@@ -6,7 +6,7 @@
 - 更新规则后，在新构建的 Windows x64 解包应用中验证了登录、主机和浏览器注册，以及许可文件。按仓库 Dockerfile 重新构建并启动的一体化镜像也通过首页、Relay 健康检查、账号登录、许可文本和旧管理网页排除检查。[跨版本与上游实测](COMPATIBILITY.md)
 - Windows x64 提供安装程序和便携版。应用程序、安装包和便携版均内嵌黑白 ICO。桌面与 Web 的「关于」页显示产品、版本和 MIT 许可证。
 - Web 库测试 88 项、Host 测试 16 项和桌面单元测试 3 项通过。Windows 打包程序在隔离配置中通过 80 项桌面验收。
-- macOS 提供 Apple Silicon 和 Intel ZIP，最低系统版本为 macOS 12。本次交叉构建已核对 Mach-O 架构、执行权限、框架链接和 ZIP 完整性，并在 Linux 验证包内的 Web、Relay 和 Host。尚未在实体 Mac 启动窗口。
+- macOS 提供 Apple Silicon 和 Intel ZIP，最低系统版本为 macOS 12。已在 Apple Silicon Mac 上将本机构建的 ZIP 解压到另一目录，通过依赖链接和许可审计，并在隔离配置中启动窗口。Web 返回 HTTP 200，Relay 就绪，真实 Host 成功连接。
 - 本次 Windows 和 macOS 构建均未进行发行签名，macOS 应用未公证。下载文件可用随附的 `SHA256SUMS.txt` 核对。
 
 ## 0.2.0 旧开发版验收记录（2026-11-25）

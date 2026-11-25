@@ -39,7 +39,11 @@ const HOST_DIR = path.join(RESOURCES, 'host')
 const AGENT_RUNTIME_DIR = path.join(HOST_DIR, 'agent-runtime', 'node_modules')
 const STUB_HOST_SRC = path.join(ROOT, 'scripts', 'stub-host.mjs')
 
-const IMAGE = process.env.DSH_SERVER_IMAGE ?? 'ghcr.io/liguobao/ds-harness-remote/server@sha256:0ff0f2b6569c5919c1c6c21d9d2dbcc13f86e6caf3cf5962cc030838088c729f'
+const DEFAULT_IMAGE = 'ghcr.io/liguobao/ds-harness-remote/server@sha256:0ff0f2b6569c5919c1c6c21d9d2dbcc13f86e6caf3cf5962cc030838088c729f'
+const IMAGE = process.env.DSH_SERVER_IMAGE ?? DEFAULT_IMAGE
+// The pinned image is amd64-only. The desktop consumes its JS files on every
+// architecture; custom images retain Docker's configured platform selection.
+const imagePlatform = IMAGE === DEFAULT_IMAGE ? ['--platform', 'linux/amd64'] : []
 const WEB_DIST = path.resolve(process.env.DSH_WEB_DIST ?? path.join(ROOT, '..', 'xw-code-web', 'app', 'dist'))
 const LOCAL_SERVER = path.resolve(process.env.DSH_SERVER_LOCAL ?? path.join(ROOT, '..', 'ds-harness-remote', 'repo', 'apps', 'server'))
 const WEB_APP = path.dirname(WEB_DIST)
@@ -113,7 +117,7 @@ function extractFromDocker() {
   log(`extracting Server from image ${IMAGE} (this may take a moment)`)
   let containerId
   try {
-    containerId = docker(['create', IMAGE])
+    containerId = docker(['create', ...imagePlatform, IMAGE])
     log(`created temporary container ${containerId.slice(0, 12)}`)
     rmrf(SERVER_DIR)
     fs.mkdirSync(SERVER_DIR, { recursive: true })
@@ -137,65 +141,46 @@ function extractFromDocker() {
   }
 }
 
-// ---------------------------------------------------------------------------
-// Windows-safe extraction.
-//
-// The image is built with pnpm, so /app/node_modules contains hundreds of
-// relative symlinks (including inside .pnpm). `docker cp` (and tar extraction)
-// creates real symlinks on the host, which Windows refuses without Developer Mode
-// or an elevated account. Instead:
-//   1. record every symlink (<relative path>\t<target>) inside the container
-//   2. delete the symlinks inside the container's writable layer
-//   3. docker cp the now symlink-free tree (files only)
-//   4. recreate the links on the host as NTFS junctions (no admin needed) or, for
-//      file links, as regular copies
-// Node follows junctions transparently, so module resolution behaves exactly like
-// the original pnpm layout while remaining ~38 MB instead of a dereferenced copy.
-// ---------------------------------------------------------------------------
+// Docker may reject pnpm's server self-link into /workspace when copying
+// /app/node_modules. Record links first and copy only the ordinary files.
+// POSIX builds (including Linux-built macOS resources) need relative links so
+// the result survives packaging. Windows uses junctions without Developer Mode.
 function recreateSymlinks(linksText, nodeModulesRoot) {
-  let junctions = 0
-  let copies = 0
-  let failed = 0
+  let count = 0
   for (const line of linksText.split(/\r?\n/u)) {
-    if (!line.trim()) continue
+    if (!line) continue
     const tab = line.indexOf('\t')
-    if (tab <= 0) continue
+    if (tab < 1) throw new Error('invalid symlink record from Relay image')
     const relative = line.slice(0, tab)
     const rawTarget = line.slice(tab + 1)
-    if (!relative || !rawTarget) continue
-    const linkPath = path.join(nodeModulesRoot, relative)
-    const absoluteTarget = rawTarget.startsWith('/')
-      ? path.join(SERVER_DIR, rawTarget.replace(/^\/app\//u, ''))
-      : path.resolve(path.dirname(linkPath), rawTarget)
-    if (!(absoluteTarget === SERVER_DIR || absoluteTarget.startsWith(SERVER_DIR + path.sep))) {
-      warn(`skipping link outside resources: ${relative} -> ${rawTarget}`)
-      failed += 1
+    const linkPath = path.resolve(nodeModulesRoot, relative)
+    if (!linkPath.startsWith(nodeModulesRoot + path.sep)) throw new Error(`invalid link path: ${relative}`)
+    const imageTarget = path.posix.resolve('/app/node_modules', path.posix.dirname(relative), rawTarget)
+    if (imageTarget !== '/app' && !imageTarget.startsWith('/app/')) {
+      warn(`skipping link outside /app: ${relative} -> ${rawTarget}`)
       continue
     }
-    fs.mkdirSync(path.dirname(linkPath), { recursive: true })
-    const isDirectory = fs.existsSync(absoluteTarget) && fs.statSync(absoluteTarget).isDirectory()
-    try {
-      if (isDirectory) {
-        fs.symlinkSync(absoluteTarget, linkPath, 'junction')
-        junctions += 1
-      } else {
-        fs.copyFileSync(absoluteTarget, linkPath)
-        copies += 1
-      }
-    } catch (error) {
-      failed += 1
-      warn(`could not restore link ${relative}: ${error.message}`)
+    const target = path.resolve(SERVER_DIR, path.posix.relative('/app', imageTarget))
+    if (target !== SERVER_DIR && !target.startsWith(SERVER_DIR + path.sep)) {
+      throw new Error(`invalid link target: ${rawTarget}`)
     }
+    if (process.platform !== 'win32') {
+      fs.symlinkSync(path.relative(path.dirname(linkPath), target), linkPath)
+    } else if (fs.statSync(target).isDirectory()) {
+      fs.symlinkSync(target, linkPath, 'junction')
+    } else {
+      fs.copyFileSync(target, linkPath)
+    }
+    count += 1
   }
-  log(`restored links as ${junctions} NTFS junctions + ${copies} file copies (${failed} failures)`)
-  if (failed > 0) warn(`${failed} links could not be restored; module resolution may be incomplete`)
+  log(`restored ${count} internal dependency links`)
 }
 
-function extractFromDockerWindowsSafe() {
-  log('using Windows-safe extraction (pnpm symlinks -> NTFS junctions)')
+function extractWithLinkRebuild() {
+  log('extracting Server files and rebuilding internal pnpm links')
   let containerId
   try {
-    containerId = docker(['create', '--entrypoint', 'sh', IMAGE, '-c', 'sleep 600'])
+    containerId = docker(['create', ...imagePlatform, '--entrypoint', 'sh', IMAGE, '-c', 'sleep 600'])
     docker(['start', containerId])
     log(`started temporary container ${containerId.slice(0, 12)}`)
     docker([
@@ -216,7 +201,7 @@ function extractFromDockerWindowsSafe() {
     if (!hasServer()) throw new Error('extracted image is missing /app/dist/main.js')
     recreateSymlinks(linksText, path.join(SERVER_DIR, 'node_modules'))
     log(`Server extracted: ${mb(dirSize(SERVER_DIR))}`)
-    return { source: 'docker-image-windows-safe', image: IMAGE }
+    return { source: 'docker-image-rebuilt-links', image: IMAGE }
   } finally {
     if (containerId) {
       try {
@@ -245,7 +230,8 @@ function copyLocalServer() {
 
 function prepareServer() {
   const marker = readMarker()
-  if (hasServer() && !FORCE) {
+  const needsPortableLinks = process.platform !== 'win32' && marker?.source === 'docker-image-windows-safe'
+  if (hasServer() && !FORCE && !needsPortableLinks) {
     log(`Server already prepared (${marker?.source ?? 'unknown'}${marker?.image ? `, ${marker.image}` : ''}); use --force to re-extract`)
     return
   }
@@ -253,14 +239,14 @@ function prepareServer() {
   if (NO_DOCKER) {
     result = copyLocalServer()
   } else {
-    const attempts = process.platform === 'win32'
+    const attempts = process.platform === 'win32' || IMAGE === DEFAULT_IMAGE
       ? [
-          ['windows-safe', extractFromDockerWindowsSafe],
+          ['rebuild-links', extractWithLinkRebuild],
           ['plain', extractFromDocker],
         ]
       : [
           ['plain', extractFromDocker],
-          ['windows-safe', extractFromDockerWindowsSafe],
+          ['rebuild-links', extractWithLinkRebuild],
         ]
     let lastError
     for (const [name, attempt] of attempts) {

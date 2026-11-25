@@ -40,16 +40,23 @@ function inspect(root, requireRuntime) {
     requireNotice(root, 'desktop-dependencies-LICENSES.txt', notice(ROOT, 'node_modules/jsqr/LICENSE'), 'qrcode@')
   }
   if (fs.existsSync(path.join(root, 'host/agent-runtime'))) throw new Error('Unexpected bundled agent runtime')
-  scanDirectories(root)
+  scanDirectories(root, requireRuntime && process.platform !== 'win32')
 }
 
-function scanDirectories(root) {
+function scanDirectories(root, checkPortableLinks = false) {
+  const runtimeRoot = checkPortableLinks ? fs.realpathSync(root) : undefined
   const directories = [root]
   while (directories.length) {
     const dir = directories.pop()
     for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
       const full = path.join(dir, entry.name)
       if (FORBIDDEN.some(suffix => full.endsWith(path.sep + suffix))) throw new Error(`Forbidden proprietary package: ${full}`)
+      if (runtimeRoot && entry.isSymbolicLink()) {
+        const target = fs.readlinkSync(full)
+        if (path.isAbsolute(target) || !fs.realpathSync(full).startsWith(runtimeRoot + path.sep)) {
+          throw new Error(`Runtime dependency link is not portable: ${full} -> ${target}`)
+        }
+      }
       if (entry.isDirectory()) directories.push(full)
     }
   }
