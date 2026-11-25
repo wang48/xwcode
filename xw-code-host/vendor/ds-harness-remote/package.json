@@ -1,0 +1,7 @@
+{
+  "name": "ds-harness-remote-vendored",
+  "version": "0.6.4",
+  "license": "MIT",
+  "type": "module",
+  "note": "Vendored verbatim from the MIT ds-harness-remote package; see LICENSE and ../README.md."
+}

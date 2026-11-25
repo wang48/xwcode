@@ -1,0 +1,1427 @@
+/**
+ * One authenticated Remote connection: Server Relay WebSocket
+ * (`AdaptiveTransport`, forceRelay) -> Noise IK (`SecureTransport`) ->
+ * `RemoteClientCore` -> feature probe -> `HarnessAlphaClient` (Typert Remote).
+ *
+ * This mirrors the verified Node smoke stack
+ * (`xw-code-web/research/smoke-node/run-relay-connect.mjs`) and the MIT VS
+ * Code client (`apps/vscode/src/remote.ts`), with the Node-only WebRTC/werift
+ * branch removed: this browser client is Relay-only in the first version.
+ */
+import {
+  AgentAcpClient,
+  CodexRemoteClient,
+  codexObservedState,
+  type CodexObservedState,
+  createCodexTimelineState,
+  reduceCodexTimelineFrame,
+  type CodexStream,
+  HarnessAlphaClient,
+  RemoteClientCore,
+  RemoteTypertGateway,
+  probeRemoteHostFeatures,
+  type HarnessClientFrame,
+  type HarnessHistoryEntry,
+  type HarnessRemoteSession,
+  type RemoteHostFeatures,
+} from '@dsh-remote/client-core'
+import { AdaptiveTransport } from '@dsh-remote/webrtc'
+import { isBackgroundBrowserTab } from './page-visibility.js'
+import {
+  type AcpAgentBackend,
+  acpEventsToMessages,
+  acpHistoryEntries,
+  acpSessionInfo,
+  agentBackendsFromFeatures,
+  agentCwdWorkspaceId,
+  codexCatalog,
+  codexHistoryEntries,
+  codexItemsToMessages,
+  codexUserContent,
+  foldAgentHistory,
+  mergeAgentCatalogs,
+  sessionBackendFromId,
+  splitAgentSessionId,
+} from './agent-backends.js'
+import { executeHostCommand } from './commands.js'
+import { composeContextBreakdown, foldSurfaceEstimate } from './context-estimate.js'
+import { MuxFrameMapper } from './events.js'
+import { toReadableError } from './errors.js'
+import { foldHistory } from './fold-history.js'
+import { executeHostFileRead, executeHostListDir } from './host-files.js'
+import { foldHistoryStats, mergeSessionStats } from './history-stats.js'
+import type { DeviceIdentity } from './identity.js'
+import { SecureTransport } from './secure-transport.js'
+import { createdSessionInfo, toModelSelection, toSessionModels } from './session-models.js'
+import { FRAME_TRANSFER_CAPABILITIES, withFrameTransfers } from './transfer-core.js'
+import {
+  codexSessionUsage,
+  latestUsageContextTokens,
+  readContextPressure,
+  readModelContextWindow,
+  readModelSelection,
+  readSessionStats,
+  usageFromParts,
+} from './usage.js'
+import type {
+  AgentBackend,
+  AgentBackendStatus,
+  ChatEvent,
+  ChatMessage,
+  CodexWriteControl,
+  CodexWriteControlResult,
+  CommandResult,
+  ConnectionState,
+  ContextBreakdown,
+  CreateSessionOptions,
+  HistoryStats,
+  HostFileRead,
+  ModelSelection,
+  PermissionPreset,
+  PromptImage,
+  ImageReference,
+  ReadFileOptions,
+  RemoteHostInfo,
+  RemoteUsage,
+  SessionInfo,
+  SessionCatalog,
+  SessionModels,
+  WorkspaceEntry,
+  WorkspaceInfo,
+} from './types.js'
+import { MAX_PROMPT_IMAGE_BYTES, PROMPT_IMAGE_TYPES } from './types.js'
+
+/** Client-wide RPC deadline; the Host-side Typert call budget is 30s. */
+const RPC_TIMEOUT_MS = 45_000
+const DEFAULT_HISTORY_LIMIT = 60
+const MAX_HISTORY_LIMIT = 500
+/** Paging for the on-demand context breakdown (unary `session/page` calls). */
+const CONTEXT_BREAKDOWN_PAGE_SIZE = 200
+const CONTEXT_BREAKDOWN_MAX_PAGES = 30
+const CONTEXT_BREAKDOWN_TTL_MS = 5 * 60_000
+const CLIENT_VERSION = '0.5.21-web'
+
+export interface RemoteConnectionOptions {
+  serverUrl: string
+  identity: DeviceIdentity
+  host: RemoteHostInfo
+  accessToken: string
+  /** Called by the transport on control-channel recovery to rotate the token. */
+  refreshAccessToken?: () => Promise<string>
+  onEvent: (event: ChatEvent) => void
+  onState: (state: ConnectionState, error?: Error) => void
+}
+
+interface HistorySnapshot {
+  messages: ChatMessage[]
+  limit: number
+  /** Latest usage-chunk context size seen in this page (footer fallback). */
+  contextTokens?: number
+  /** Raw history events, kept so `historyStats()` can recompute without a stream. */
+  events?: HarnessHistoryEntry[]
+  hasMore?: boolean
+  /** Cursor of the loaded window (`session/page` throughSeq), if provided. */
+  throughSeq?: number
+  /** Earliest event seq in the window; paging backwards starts here. */
+  earliestSeq?: number
+}
+
+interface ContextBreakdownCacheEntry {
+  value: ContextBreakdown | undefined
+  expiresAt: number
+}
+
+interface ModelWindowCacheEntry {
+  selection?: ModelSelection
+  contextWindow?: number
+}
+
+export class RemoteConnection {
+  private core?: RemoteClientCore
+  private alpha?: HarnessAlphaClient
+  private transport?: AdaptiveTransport
+  private features?: RemoteHostFeatures
+  private readonly mapper = new MuxFrameMapper()
+  private state: ConnectionState = 'idle'
+  private closedByUser = false
+  private codexStream?: CodexStream
+  private readonly codexModels = new Map<string, ModelSelection>()
+  private readonly newCodexThreads = new Set<string>()
+  private selectionGeneration = 0
+  private currentSessionId?: string
+  private readonly historyCache = new Map<string, HistorySnapshot>()
+  /** Model selection/context window per session (avoids a catalog RPC per usage poll). */
+  private readonly modelWindowCache = new Map<string, ModelWindowCacheEntry>()
+  /** Latest usage-chunk context size per session (avoids repeated history reads). */
+  private readonly usageContextCache = new Map<string, number>()
+  private readonly codexUsage = new Map<string, RemoteUsage>()
+  private lastWriteControl?: CodexWriteControl
+  private observedCodexState?: CodexObservedState
+  private writeControlVersion = 0
+  private liveTurnVersion = 0
+  /** Folded history statistics per session (model/tool time, TTFT, breakdown). */
+  private readonly historyStatsCache = new Map<string, HistoryStats>()
+  /** On-demand context breakdown cache (5 minute TTL, `undefined` included). */
+  private readonly contextBreakdownCache = new Map<string, ContextBreakdownCacheEntry>()
+  private readonly catalogRequests = new Map<AgentBackend, Promise<SessionCatalog>>()
+  private readonly lastCatalogs = new Map<AgentBackend, SessionCatalog>()
+  private codexCatalogCache?: { head:string; refreshedAt:number; catalog:ReturnType<typeof codexCatalog> }
+  /** Last turn started per Codex thread (needed for `turn/interrupt`). */
+  private readonly codexTurnByThread = new Map<string, string>()
+  /** Subagent sessions returned by `session/list` but not user-addressable. */
+  private readonly hiddenSessionIds = new Set<string>()
+
+  constructor(private readonly options: RemoteConnectionOptions) {}
+
+  getState(): ConnectionState {
+    return this.state
+  }
+
+  /** Open the Relay + Noise + Typert Remote stack. Throws a readable Error. */
+  async connect(): Promise<void> {
+    if (this.core !== undefined) return
+    this.closedByUser = false
+    this.setState('connecting')
+    const { serverUrl, identity, host, accessToken } = this.options
+    let core: RemoteClientCore | undefined
+    try {
+      const wsUrl = new URL('/ws/v1/connect', serverUrl)
+      wsUrl.protocol = wsUrl.protocol === 'https:' ? 'wss:' : 'ws:'
+      const transport = new AdaptiveTransport(wsUrl.toString(), {
+        role: 'client',
+        deviceId: identity.deviceId,
+        accessToken,
+        // First version keeps the pure WebSocket Relay data plane: no WebRTC
+        // negotiation, no TURN credentials, no werift.
+        targetDeviceId: host.deviceId,
+        capabilities: ['transport.relay', 'transport.relay.attach', 'harness.api.v1', ...FRAME_TRANSFER_CAPABILITIES],
+        preferredTransports: ['relay'],
+        forceRelay: true,
+        ...(this.options.refreshAccessToken === undefined ? {} : { refreshAccessToken: this.options.refreshAccessToken }),
+      })
+      this.transport = transport
+      core = new RemoteClientCore(new SecureTransport(transport, identity, host), RPC_TIMEOUT_MS)
+      this.core = core
+      core.onClose(error => this.handleCoreClose(core!, error))
+      await core.connect()
+
+      const features = await probeRemoteHostFeatures(core, host.clientVersion)
+      this.features = features
+      if (!features.remoteGateway) {
+        const agentOnly = features.capabilities.some(capability => capability === 'codex.appserver.v1'
+          || (capability.startsWith('agent.acp.') && capability.endsWith('.v1') && capability !== 'agent.acp.v1'))
+        if (!agentOnly) {
+          throw new Error('This Host does not support the Typert Remote protocol. Update the ds-harness-remote plugin on the Host.')
+        }
+        // Agent-only Host (standalone daemon): no Harness alpha client. The
+        // Codex/ACP catalog + history paths below talk to the virtual domains
+        // directly; native Harness calls stay unavailable for this connection.
+        this.alpha = undefined
+        if (this.core !== core) throw new Error('The remote connection closed during initialization.')
+        this.setState('connected')
+        return
+      }
+      // Oversized stream items arrive as chunked transfer markers on Hosts that
+      // advertise frame transfers; reassemble them before the Gateway sees them.
+      const alphaCore = features.capabilities.includes('harness.remote.stream.transfer.v1')
+        ? withFrameTransfers(core)
+        : core
+      const alpha = new HarnessAlphaClient(
+        alphaCore,
+        {
+          clientVersion: host.clientVersion ?? CLIENT_VERSION,
+          ...(host.harnessVersion === undefined ? {} : { harnessVersion: host.harnessVersion }),
+          ...(features.sessionFormat === undefined ? {} : { sessionFormat: features.sessionFormat }),
+        },
+        frame => this.handleFrame(frame),
+      )
+      this.alpha = alpha
+      alpha.start()
+      if (this.core !== core) throw new Error('The remote connection closed during initialization.')
+      this.setState('connected')
+    } catch (error) {
+      if (this.core === core) {
+        this.core = undefined
+        this.alpha = undefined
+        this.transport = undefined
+        await core?.close().catch(() => undefined)
+      }
+      const readable = toReadableError(error)
+      this.setState('error', readable)
+      throw readable
+    }
+  }
+
+  async close(): Promise<void> {
+    this.closedByUser = true
+    ++this.selectionGeneration
+    await this.codexStream?.close()
+    this.codexStream = undefined
+    const alpha = this.alpha
+    const core = this.core
+    this.alpha = undefined
+    this.core = undefined
+    this.transport = undefined
+    this.currentSessionId = undefined
+    this.historyCache.clear()
+    this.modelWindowCache.clear()
+    this.usageContextCache.clear()
+    this.codexUsage.clear()
+    this.historyStatsCache.clear()
+    this.contextBreakdownCache.clear()
+    this.lastCatalogs.clear()
+    this.catalogRequests.clear()
+    this.codexCatalogCache = undefined
+    this.newCodexThreads.clear()
+    this.codexModels.clear()
+    this.codexTurnByThread.clear()
+    this.hiddenSessionIds.clear()
+    this.mapper.reset()
+    await alpha?.close().catch(() => undefined)
+    await core?.close().catch(() => undefined)
+    // The owning RemoteClient decides which terminal state to publish
+    // (`idle` for logout, `disconnected` for an explicit disconnect).
+  }
+
+  async listWorkspaces(): Promise<WorkspaceInfo[]> {
+    return (await this.listCatalog()).workspaces
+  }
+
+  async listSessions(): Promise<SessionInfo[]> {
+    return (await this.listCatalog()).sessions
+  }
+
+  private async listCatalog(): Promise<SessionCatalog> {
+    const available = (await this.agentBackends()).filter(status => status.available)
+    const catalogs = await Promise.all(available.map(({ backend }) =>
+      this.listBackendCatalog(backend).catch(error => {
+        if (backend === 'harness') throw error
+        return this.lastCatalogs.get(backend) ?? { workspaces: [], sessions: [] }
+      })))
+    return mergeAgentCatalogs([], [], catalogs.flatMap(item => item.workspaces), catalogs.flatMap(item => item.sessions))
+  }
+
+  /** One live metadata read per source, shared by concurrent list and foreground refresh requests. */
+  listBackendCatalog(backend: AgentBackend): Promise<SessionCatalog> {
+    const pending = this.catalogRequests.get(backend)
+    if (pending) return pending
+    const core = this.requireCore()
+    const read = backend === 'harness' ? this.readHarnessCatalog()
+      : backend === 'codex' ? this.readCodexCatalog() : this.readAcpCatalog(backend)
+    const request = read.then(catalog => {
+      if (this.core !== core) throw new Error('The remote connection changed.')
+      this.lastCatalogs.set(backend, catalog)
+      return catalog
+    }).finally(() => {
+      if (this.catalogRequests.get(backend) === request) this.catalogRequests.delete(backend)
+    })
+    this.catalogRequests.set(backend, request)
+    return request
+  }
+
+  private async readHarnessCatalog(): Promise<SessionCatalog> {
+    const alpha = this.requireAlpha()
+    const [list, rows] = await Promise.all([alpha.workspaceList(), alpha.sessionList()])
+    const workspaces: WorkspaceInfo[] = []
+    const sessions: SessionInfo[] = []
+    const workspaceBySession = new Map<string, string>()
+    const archivedIds = new Set(list.archivedSessionIds)
+    for (const item of list.items) {
+      if (typeof item.workspaceId !== 'string') continue
+      const sessionIds = Array.isArray(item.sessionIds) ? item.sessionIds.filter((id): id is string =>
+        typeof id === 'string' && !archivedIds.has(id)) : []
+      for (const id of sessionIds) workspaceBySession.set(id, item.workspaceId)
+      const path = typeof item.path === 'string' ? item.path : ''
+      const title = typeof item.title === 'string' && item.title.length > 0 ? item.title : path.split(/[\\/]/).filter(Boolean).at(-1) ?? item.workspaceId
+      workspaces.push({ workspaceId: item.workspaceId, title, path, sessionIds })
+    }
+    for (const row of rows) {
+      if (isSubagentSession(row)) {
+        // The Host requires a durable parent address to open a subagent's history.
+        this.hiddenSessionIds.add(row.sessionId)
+      } else if (!archivedIds.has(row.sessionId)) {
+        sessions.push(toSessionInfo(row, workspaceBySession.get(row.sessionId)))
+      }
+    }
+    return { workspaces, sessions }
+  }
+
+  /** Availability of the native Harness + optional Codex/ACP domains on this Host. */
+  async agentBackends(): Promise<AgentBackendStatus[]> {
+    const features = this.features
+    if (features === undefined) return [{ backend: 'harness', available: true }]
+    return agentBackendsFromFeatures(features)
+  }
+
+  /** Read only the native Codex catalog; refreshing it never opens a conversation. */
+  private async readCodexCatalog() {
+    const core = this.requireCore()
+    const codex = new CodexRemoteClient(core)
+    const readPage = async (method: 'thread/list' | 'project/list', limit: number, cursor?: string) => {
+      const result = await codex.request(method, {
+        limit, ...(cursor ? {cursor} : {}),
+        ...(method === 'thread/list' ? {sortKey:'updated_at', sortDirection:'desc', archived:false} : {}),
+      })
+      if (!isRecord(result) || !Array.isArray(result.data)) throw new Error('Codex 列表格式无效。')
+      return { rows:result.data.filter(isRecord), cursor:typeof result.nextCursor === 'string' ? result.nextCursor : undefined }
+    }
+    const collect = async (method: 'thread/list' | 'project/list', first:Awaited<ReturnType<typeof readPage>>) => {
+      const rows = [...first.rows]
+      const cursors = new Set<string>()
+      let cursor = first.cursor
+      while (cursor) {
+        if (cursors.has(cursor)) throw new Error('Codex 列表分页重复。')
+        cursors.add(cursor)
+        const page = await readPage(method, 100, cursor)
+        rows.push(...page.rows)
+        cursor = page.cursor
+      }
+      return rows
+    }
+
+    // Poll only the most recent rows in steady state. Rescan periodically for
+    // older archives, renames or project changes outside this window.
+    const first = await readPage('thread/list', 20)
+    const head = JSON.stringify(first)
+    const cached = this.codexCatalogCache
+    if (cached && cached.head === head && Date.now() - cached.refreshedAt < 60000) return cached.catalog
+    const [threads, projects] = await Promise.all([
+      collect('thread/list', first),
+      readPage('project/list', 100).then(page => collect('project/list', page)).catch(error => {
+        if (cached?.catalog.workspaces.some(item => item.workspaceId.startsWith('codex:project:'))) throw error
+        return []
+      }),
+    ])
+    const catalog = codexCatalog(threads, projects)
+    if (core === this.core) {
+      this.codexCatalogCache = { head, refreshedAt:Date.now(), catalog }
+    }
+    return catalog
+  }
+
+  private async readAcpCatalog(backend: AcpAgentBackend): Promise<SessionCatalog> {
+    const acp = this.acpClient()
+    const roots = await acp.listWorkspaces(backend, undefined, true)
+    const previous = this.lastCatalogs.get(backend)
+    const workspaces: WorkspaceInfo[] = []
+    const sessions: SessionInfo[] = []
+    for (const root of roots.slice(0, 12)) {
+      const path = typeof root.path === 'string' ? root.path : ''
+      if (!path) continue
+      const workspaceId = agentCwdWorkspaceId(backend, path)
+      const title = typeof root.title === 'string' && root.title.length > 0 ? root.title : path.split(/[\\/]/).filter(Boolean).at(-1) ?? path
+      let rows: SessionInfo[]
+      try {
+        const items = await acp.listSessions(path, backend, 100, undefined, true)
+        rows = items.flatMap(item => {
+          const session = acpSessionInfo(backend, item, path, workspaceId)
+          return session ? [session] : []
+        })
+      } catch {
+        // A single unreadable project should keep its last rows while its peers update.
+        rows = previous?.sessions.filter(row => row.workspaceId === workspaceId) ?? []
+      }
+      workspaces.push({ workspaceId, title, path, sessionIds: rows.map(row => row.sessionId), backend })
+      sessions.push(...rows)
+    }
+    return { workspaces, sessions }
+  }
+
+  private acpClient(): AgentAcpClient {
+    const capabilities = this.features?.capabilities ?? []
+    return new AgentAcpClient(this.requireCore(), capabilities)
+  }
+
+  /**
+   * Load a session transcript. The first (unpaginated) call also opens the live
+   * `session/follow` stream for that session, so live `session/event` frames
+   * keep arriving through `onEvent`.
+   */
+  async history(sessionId: string, options?: { limit?: number }): Promise<ChatMessage[]> {
+    const limit = clampHistoryLimit(options?.limit)
+    const backend = sessionBackendFromId(sessionId)
+    if (backend !== 'harness') return this.agentHistory(sessionId, backend, limit)
+    const cached = this.historyCache.get(sessionId)
+    if (cached !== undefined && cached.limit >= limit) return cached.messages.map(message => ({ ...message }))
+    // Subagent sessions are not user-addressable (see listSessions); if the UI
+    // still asks for one, show an empty transcript instead of a Host error.
+    if (this.hiddenSessionIds.has(sessionId)) return []
+    try {
+      return await this.loadHistory(sessionId, limit)
+    } catch (error) {
+      if (!isSubagentAddressError(error)) throw error
+      this.hiddenSessionIds.add(sessionId)
+      return []
+    }
+  }
+
+  private async readCodexHistory(codex: CodexRemoteClient, nativeId: string, sessionId: string, limit: number) {
+    try {
+      const view = await codex.history(nativeId)
+      return { messages: codexItemsToMessages(view.items, sessionId), running: view.running, awaitingSync: view.awaitingSync, observedState: view.observedState }
+    } catch {
+      const page = await codex.request('dsh/sessionHistory', { threadId: nativeId, maxMessages: limit })
+      const messages = foldAgentHistory(codexHistoryEntries(page), sessionId).map(message =>
+        message.role === 'user' ? { ...message, ...codexUserContent(message.text) } : message)
+      const running = isRecord(page) && typeof page.activeTurnId === 'string'
+      return { messages, awaitingSync: false as const, running, observedState: running ? 'active' as const : codexObservedState(page) }
+    }
+  }
+
+  private async agentHistory(sessionId: string, backend: AgentBackend, limit: number): Promise<ChatMessage[]> {
+    const cached = this.historyCache.get(sessionId)
+    if (cached !== undefined && cached.limit >= limit) return cached.messages.map(message => ({ ...message }))
+    const { nativeId } = splitAgentSessionId(sessionId)
+    if (nativeId.length === 0 || (backend === 'codex' && this.newCodexThreads.has(nativeId))) return []
+    let messages: ChatMessage[] = []
+    if (backend === 'codex') {
+      const codex = new CodexRemoteClient(this.requireCore())
+      const snapshot = await this.readCodexHistory(codex, nativeId, sessionId, limit)
+      messages = snapshot.messages
+    } else {
+      const acp = this.acpClient()
+      try {
+        const result = await acp.transferCall('dsh/sessionHistory', { sessionId: nativeId, backend })
+        messages = foldAgentHistory(acpHistoryEntries(result), sessionId)
+        if (messages.length === 0) messages = acpEventsToMessages(result, sessionId)
+      } catch {
+        messages = []
+      }
+    }
+    this.historyCache.set(sessionId, { messages, limit, hasMore: false })
+    return messages.map(message => ({ ...message }))
+  }
+
+  /** Mark a session active and preload its history + live follow stream. */
+  async openSession(sessionId: string): Promise<void> {
+    if (this.currentSessionId === sessionId) return
+    this.mapper.reset(sessionId)
+    this.currentSessionId = sessionId
+    this.lastWriteControl = undefined
+    this.observedCodexState = undefined
+    if (this.hiddenSessionIds.has(sessionId)) return
+    const backend = sessionBackendFromId(sessionId)
+    if (backend === 'codex') {
+      const generation = ++this.selectionGeneration
+      const { nativeId } = splitAgentSessionId(sessionId)
+      const codex = new CodexRemoteClient(this.requireCore())
+      let timeline = createCodexTimelineState({ id: nativeId, turns: [] })!
+      this.historyCache.delete(sessionId)
+      const selected = () => this.currentSessionId === sessionId && generation === this.selectionGeneration
+      let latestLiveTokens = -1
+      const publishUsage = (snapshot: unknown, live: boolean) => {
+        const usage = codexSessionUsage(snapshot)
+        if (!usage || usage.totalTokens === undefined) return
+        // A disk snapshot can be one write behind an App Server notification.
+        if (!live && usage.totalTokens < latestLiveTokens) return
+        if (live) latestLiveTokens = usage.totalTokens
+        if (JSON.stringify(usage) === JSON.stringify(this.codexUsage.get(sessionId))) return
+        this.codexUsage.set(sessionId, usage)
+        this.options.onEvent({ type: 'usage/updated', sessionId, usage })
+      }
+      const observe = (state: CodexObservedState) => {
+        if (selected() && state !== this.observedCodexState) {
+          this.observedCodexState = state
+          this.options.onEvent({ type: 'session/observed', sessionId, state })
+        }
+      }
+      observe('unknown')
+      const subscribe = () => codex.subscribe(nativeId, frame => {
+        if (this.currentSessionId !== sessionId || generation !== this.selectionGeneration) return
+        if (frame.method === 'thread/tokenUsage/updated' && isRecord(frame.params)) {
+          publishUsage(frame.params.tokenUsage, true)
+          return
+        }
+        const previous = timeline
+        timeline = reduceCodexTimelineFrame(previous, frame)
+        if (frame.method === 'thread/status/changed' && isRecord(frame.params)) {
+          const state = codexObservedState({thread: {status: frame.params.status}})
+          if (state !== 'unknown') observe(state)
+        } else if (frame.method === 'turn/started') {
+          ++this.liveTurnVersion
+          observe('active')
+        } else if (frame.method === 'turn/completed') observe('idle')
+        else if (timeline.approval && timeline.approval !== previous.approval) observe('waitingApproval')
+        if (timeline === previous) return
+        this.historyCache.delete(sessionId)
+        const oldItems = new Set(previous.items)
+        for (const message of codexItemsToMessages(timeline.items.filter(item => !oldItems.has(item)), sessionId)) {
+          this.options.onEvent({ type: 'message/updated', sessionId, message })
+        }
+        if (timeline.activeTurnId) this.codexTurnByThread.set(nativeId, timeline.activeTurnId)
+        if (frame.method === 'turn/completed' || (previous.activeTurnId && !timeline.activeTurnId)) {
+          this.codexTurnByThread.delete(nativeId)
+          this.options.onEvent({ type: 'assistant/done', sessionId })
+        }
+        if (previous.session.status !== timeline.session.status || frame.method === 'turn/completed') {
+          this.options.onEvent({ type: 'session/updated', sessionId, running: Boolean(timeline.activeTurnId) || timeline.session.status === 'running' || timeline.session.status === 'waiting' })
+        }
+        if (frame.method === 'turn/completed' && isRecord(frame.params) && isRecord(frame.params.turn) && frame.params.turn.status === 'failed') {
+          const error = frame.params.turn.error
+          this.options.onEvent({ type: 'error', message: isRecord(error) && typeof error.message === 'string' ? error.message : 'Codex 回复失败。' })
+        }
+      }, undefined, () => {
+        if (generation !== this.selectionGeneration || this.currentSessionId !== sessionId) return
+        this.codexStream = undefined
+        observe('unknown')
+        timeline = createCodexTimelineState({ id: nativeId, turns: [] })!
+        this.codexTurnByThread.delete(nativeId)
+      })
+      let lastSubscribe = 0
+      const connectStream = async () => {
+        lastSubscribe = Date.now()
+        try {
+          const stream = await subscribe()
+          if (selected()) this.codexStream = stream
+          else await stream.close()
+        } catch (error) {
+          // Some Codex versions reject the summary read used to open a stream.
+          // Stored history has its own authorization and compatible read paths.
+          if (!isRecord(error) || !['CODEX_UPSTREAM_ERROR', 'CODEX_THREAD_UNMATERIALIZED'].includes(String(error.code))) throw error
+        }
+      }
+      try {
+        await connectStream()
+      } catch (error) {
+        if (selected()) this.currentSessionId = undefined
+        throw error
+      }
+      let lastMetadata = ''
+      let lastRead = 0
+      let lastRunning: boolean | undefined
+      let awaitingSync: false | 'pending' | 'active' = false
+      const reconcile = async (initial = false): Promise<void> => {
+        if (!selected()) return
+        const before = timeline
+        let metadataState: CodexObservedState = 'unknown'
+        try {
+          if (!initial && isBackgroundBrowserTab()) return
+          if (!initial && !this.codexStream && Date.now() - lastSubscribe >= 10000) await connectStream()
+          if (!selected()) return
+          // Native Codex windows use a separate App Server. Its writes do not
+          // arrive on this subscription, but are visible through thread/read.
+          let metadata = ''
+          const controlVersion = this.writeControlVersion
+          const result = await codex.request('thread/read', { threadId: nativeId, includeTurns: false }).catch(() => undefined)
+          if (!selected() || controlVersion !== this.writeControlVersion) return
+          if (isRecord(result)) {
+            const control = readWriteControl(result.writeControl)
+            if (control) this.publishWriteControl(sessionId, control)
+          }
+          if (before !== timeline) return
+          if (isRecord(result) && isRecord(result.thread)) {
+            publishUsage(result.tokenUsage, false)
+            metadataState = codexObservedState(result)
+            if (metadataState !== 'unknown') observe(metadataState)
+            const { updatedAt, status, preview } = result.thread
+            metadata = JSON.stringify([updatedAt, status, preview, metadataState, result.observedTurnId])
+          }
+          if (!initial && this.codexStream && timeline.activeTurnId && metadataState !== 'unknown' && metadataState !== 'idle') return
+          if (!initial && metadata === lastMetadata && !lastRunning && !awaitingSync && Date.now() - lastRead < 10000) return
+          const limit = Math.max(200, this.historyCache.get(sessionId)?.limit ?? 0)
+          const snapshot = await this.readCodexHistory(codex, nativeId, sessionId, limit)
+          if (!selected() || timeline !== before || controlVersion !== this.writeControlVersion) return
+          const state = snapshot.observedState === 'unknown' ? metadataState : snapshot.observedState
+          observe(state)
+          if (state === 'idle' && timeline.activeTurnId) {
+            timeline = { ...timeline, activeTurnId: undefined, approval: undefined }
+            this.codexTurnByThread.delete(nativeId)
+          }
+          const previous = this.historyCache.get(sessionId)
+          if (!previous || awaitingSync !== snapshot.awaitingSync || JSON.stringify(snapshot.messages) !== JSON.stringify(previous.messages)) {
+            this.historyCache.set(sessionId, { messages: snapshot.messages, limit, hasMore: false })
+            this.options.onEvent({ type: 'session/transcript', sessionId, messages: snapshot.messages, awaitingSync: snapshot.awaitingSync })
+          }
+          if (lastRunning !== snapshot.running || lastRead === 0) {
+            this.options.onEvent({ type: 'session/updated', sessionId, running: snapshot.running })
+          }
+          awaitingSync = snapshot.awaitingSync
+          lastRunning = snapshot.running
+          lastMetadata = metadata
+          lastRead = Date.now()
+        } catch {
+          // A new thread may have no readable history until its first turn.
+          if (timeline === before) observe(metadataState)
+        } finally {
+          if (selected()) setTimeout(() => { void reconcile() }, 2500)
+        }
+      }
+      await reconcile(true)
+      return
+    }
+    if (backend !== 'harness') {
+      // ACP live streams are not wired into the unified event surface yet;
+      // loading the transcript still gives the UI a usable read-only session.
+      await this.agentHistory(sessionId, backend, DEFAULT_HISTORY_LIMIT).catch(() => undefined)
+      return
+    }
+    try {
+      await this.loadHistory(sessionId, DEFAULT_HISTORY_LIMIT)
+    } catch (error) {
+      if (!isSubagentAddressError(error)) throw error
+      // Not user-addressable: keep the empty session rather than failing the UI.
+      this.hiddenSessionIds.add(sessionId)
+    }
+  }
+
+  async clipboardImage(sessionId: string, name: string): Promise<string> {
+    const { nativeId } = splitAgentSessionId(sessionId)
+    const result = await new CodexRemoteClient(this.requireCore()).request('dsh/sessionAttachment', {
+      threadId: nativeId, attachmentId: 'clipboard:' + name,
+    })
+    if (!isRecord(result) || typeof result.data !== 'string') throw new Error('图片不可用')
+    return 'data:image/png;base64,' + result.data
+  }
+
+  async sessionImage(sessionId: string, reference: ImageReference): Promise<string> {
+    const { nativeId, backend } = splitAgentSessionId(sessionId)
+    const id = reference.attachmentId
+    const result = backend === 'codex'
+      ? await new CodexRemoteClient(this.requireCore()).request('dsh/sessionAttachment', { threadId: nativeId, attachmentId: id })
+      : await this.requireAlpha().sessionAttachment(sessionId,
+        reference.mediaType && reference.width && reference.height && reference.bytes ? { ...reference } : id)
+    if (!isRecord(result) || typeof result.data !== 'string' || result.data.length > Math.ceil(MAX_PROMPT_IMAGE_BYTES / 3) * 4) {
+      throw new Error('图片不可用')
+    }
+    const attachment = isRecord(result.attachment) ? result.attachment : {}
+    const mediaType = attachment.mediaType ?? reference.mediaType
+    if (!(PROMPT_IMAGE_TYPES as readonly unknown[]).includes(mediaType) ||
+      (attachment.attachmentId && attachment.attachmentId !== id) ||
+      !/^[A-Za-z0-9+/]+={0,2}$/.test(result.data)) throw new Error('图片不可用')
+    return 'data:' + mediaType + ';base64,' + result.data
+  }
+
+  private publishWriteControl(sessionId: string, control: CodexWriteControl): void {
+    if (control.canRelease === this.lastWriteControl?.canRelease && control.turnId === this.lastWriteControl?.turnId) return
+    this.lastWriteControl = control
+    this.options.onEvent({ type: 'session/writeControl', sessionId, control })
+  }
+
+  async controlCodexSession(sessionId: string, action: 'acquire' | 'release', expectedTurnId?: string): Promise<CodexWriteControlResult> {
+    const { nativeId, backend } = splitAgentSessionId(sessionId)
+    if (backend !== 'codex' || sessionId !== this.currentSessionId) throw new Error('请先打开要交接的 Codex 会话。')
+    const generation = this.selectionGeneration
+    const codex = new CodexRemoteClient(this.requireCore())
+    const params = { threadId: nativeId, action, ...(expectedTurnId === undefined ? {} : { expectedTurnId }) }
+    const version = ++this.writeControlVersion
+    const liveTurnVersion = this.liveTurnVersion
+    let response: unknown
+    try {
+      response = await codex.request('dsh/threadWriteControl', params)
+    } catch (error) {
+      if (isRecord(error) && ['METHOD_NOT_ALLOWED', 'METHOD_NOT_FOUND', 'FEATURE_NOT_SUPPORTED'].includes(String(error.code))) {
+        return { status: 'unsupported', canRelease: false }
+      }
+      throw error
+    }
+    const control = readWriteControl(response)
+    const status = isRecord(response) ? response.status : undefined
+    if (!control || (status !== 'ready' && status !== 'busy' && status !== 'external' && status !== 'released' && status !== 'stopping')) {
+      throw new Error('未能确认会话输入权，请重新检查。')
+    }
+    if (this.currentSessionId === sessionId && this.selectionGeneration === generation && this.writeControlVersion === version) {
+      // A metadata read started before this action finished may describe the previous writer.
+      ++this.writeControlVersion
+      if ((status === 'ready' || status === 'released') && liveTurnVersion !== this.liveTurnVersion && this.observedCodexState !== 'idle') {
+        return { status: 'busy', canRelease: false }
+      }
+      this.publishWriteControl(sessionId, control)
+      if (status === 'ready' || status === 'released') {
+        this.observedCodexState = 'idle'
+        this.options.onEvent({ type: 'session/observed', sessionId, state: 'idle' })
+      }
+    }
+    return { status, ...control }
+  }
+
+  async forkSession(sessionId: string): Promise<string> {
+    if (sessionBackendFromId(sessionId) === 'codex') {
+      const { nativeId } = splitAgentSessionId(sessionId)
+      const fork = await new CodexRemoteClient(this.requireCore()).fork(nativeId)
+      this.codexCatalogCache = undefined
+      return fork.id
+    }
+    if (sessionBackendFromId(sessionId) !== 'harness') throw new Error('此会话不支持创建分支。')
+    return (await this.requireAlpha().sessionFork(sessionId)).sessionId
+  }
+
+  async closeSession(): Promise<void> {
+    ++this.selectionGeneration
+    const stream = this.codexStream
+    this.codexStream = undefined
+    const alpha = this.alpha
+    const sessionId = this.currentSessionId
+    this.currentSessionId = undefined
+    this.mapper.reset(sessionId)
+    await stream?.close()
+    if (alpha === undefined) return
+    // HarnessAlphaClient keeps `closeSessionFollow` private. It is the only way
+    // to release the follow stream (1 of 16 per connection) without tearing
+    // down `$events`/`session/control`; the HTTP-level session switch would
+    // otherwise supersede it only on the next open.
+    const followControl = alpha as unknown as { closeSessionFollow?: () => Promise<void> }
+    await followControl.closeSessionFollow?.().catch(() => undefined)
+  }
+
+  async prompt(sessionId: string, text: string, images: PromptImage[] = []): Promise<void> {
+    const trimmed = text.trim()
+    if (trimmed.length === 0 && images.length === 0) throw new Error('请添加文字或图片。')
+    const backend = sessionBackendFromId(sessionId)
+    if (backend === 'codex') {
+      const { nativeId } = splitAgentSessionId(sessionId)
+      if (this.currentSessionId !== sessionId) throw new Error('请重新打开 Codex 会话后发送。')
+      if (!this.codexStream) throw new Error('正在重新连接 Codex。草稿已保留，请稍后重试发送。')
+      const codex = new CodexRemoteClient(this.requireCore())
+      const selected = this.codexModels.get(nativeId)
+      if (!this.newCodexThreads.has(nativeId)) {
+        await codex.request('thread/resume', {threadId:nativeId, ...(selected ? {model:selected.model} : {})})
+      }
+      const result = await codex.request('turn/start', {
+        threadId:nativeId, input:[
+          ...(trimmed ? [{type:'text', text}] : []),
+          ...images.map(({mediaType, data}) => ({type:'image', mediaType, data})),
+        ],
+        ...(selected ? {model:selected.model, effort:selected.reasoningEffort} : {}),
+      })
+      this.newCodexThreads.delete(nativeId)
+      const turnId = isRecord(result) && isRecord(result.turn) && typeof result.turn.id === 'string' ? result.turn.id : undefined
+      if (turnId !== undefined) this.codexTurnByThread.set(nativeId, turnId)
+      return
+    }
+    if (backend !== 'harness') {
+      if (images.length) throw new Error('当前 Agent 不支持发送图片。')
+      const { nativeId } = splitAgentSessionId(sessionId)
+      await this.acpClient().prompt(nativeId, text, undefined, [], backend)
+      return
+    }
+    await this.requireAlpha().sessionPrompt(sessionId, text, undefined, images)
+  }
+
+  async cancel(sessionId: string): Promise<void> {
+    const backend = sessionBackendFromId(sessionId)
+    if (backend === 'codex') {
+      const { nativeId } = splitAgentSessionId(sessionId)
+      const turnId = this.codexTurnByThread.get(nativeId)
+      if (turnId === undefined) throw new Error('No running Codex turn to interrupt.')
+      await new CodexRemoteClient(this.requireCore()).interrupt(nativeId, turnId)
+      this.codexTurnByThread.delete(nativeId)
+      return
+    }
+    if (backend !== 'harness') {
+      const { nativeId } = splitAgentSessionId(sessionId)
+      await this.acpClient().cancel(nativeId)
+      return
+    }
+    await this.requireAlpha().sessionCancel(sessionId)
+  }
+
+  /**
+   * Create a session on the Host (`session/create`). The Host returns only the
+   * new id; the UI refreshes its catalog, so this returns a fully populated
+   * `SessionInfo` for the blank session instead of emitting an event.
+   */
+  async createSession(options: CreateSessionOptions = {}): Promise<SessionInfo> {
+    const workspaceId = options.workspaceId
+    const cwd = options.cwd
+    if (options.backend === 'codex' || workspaceId?.startsWith('codex:')) {
+      if (!cwd) throw new Error('请选择 Codex 工作目录。')
+      const thread = await new CodexRemoteClient(this.requireCore()).start(cwd)
+      this.newCodexThreads.add(thread.nativeId)
+      this.codexCatalogCache = undefined
+      return { sessionId: thread.id, title: thread.title || '新 Codex 对话', updatedAt: Date.now(), running: false, backend: 'codex', ...(workspaceId ? { workspaceId } : {}) }
+    }
+    if (workspaceId !== undefined && workspaceId.length === 0) throw new Error('A workspace id is required to create a session in that workspace.')
+    if (cwd !== undefined && cwd.length === 0) throw new Error('A working directory is required to create a session there.')
+    let created: { sessionId: string }
+    try {
+      created = await this.requireAlpha().sessionCreate(workspaceId, cwd)
+    } catch (error) {
+      throw toReadableError(error)
+    }
+    if (typeof created?.sessionId !== 'string' || created.sessionId.length === 0) {
+      throw new Error('The Host returned an invalid session creation result.')
+    }
+    const session = createdSessionInfo(created.sessionId, {
+      ...(workspaceId === undefined ? {} : { workspaceId }),
+      ...(cwd === undefined ? {} : { cwd }),
+    })
+    return session
+  }
+
+  /** Model catalog of one session; throws a readable error when unsupported. */
+  async sessionModels(sessionId: string): Promise<SessionModels> {
+    const backend = sessionBackendFromId(sessionId)
+    if (backend === 'codex') {
+      const {nativeId} = splitAgentSessionId(sessionId)
+      const codex = new CodexRemoteClient(this.requireCore())
+      const [view, catalog] = await Promise.all([
+        codex.history(nativeId).catch(() => undefined),
+        codex.models().catch(() => undefined),
+      ])
+      const thread = view?.session
+      let current = this.codexModels.get(nativeId)
+      if (!current && thread?.model) {
+        current = {provider:'codex',model:thread.model,...(thread.reasoningEffort ? {reasoningEffort:thread.reasoningEffort} : {})}
+        this.codexModels.set(nativeId,current)
+      }
+      const models = isRecord(catalog) && Array.isArray(catalog.data) ? catalog.data.flatMap(row =>
+        isRecord(row) && row.hidden !== true && typeof row.model === 'string' ? [{
+          id: row.model, name: typeof row.displayName === 'string' ? row.displayName : row.model,
+          reasoning: Array.isArray(row.supportedReasoningEfforts) ? {
+            defaultEffort: typeof row.defaultReasoningEffort === 'string' ? row.defaultReasoningEffort : undefined,
+            efforts: row.supportedReasoningEfforts.flatMap(e => isRecord(e) && typeof e.reasoningEffort === 'string'
+              ? [{id: e.reasoningEffort, name: e.reasoningEffort}] : []),
+          } : undefined,
+        }] : []
+      ) : []
+      return {permissionPreset:view?.permissionPreset,current:current ?? {provider:'codex',model:''},routable:models.length > 0,groups:[{id:'codex',name:'Codex',models}]}
+    }
+    if (backend !== 'harness') throw new Error('当前后端未提供会话模型。')
+    let raw
+    let permissions: SessionModels['permissionOptions']
+    let preset: string | undefined
+    try {
+      raw = await this.requireAlpha().sessionModels(sessionId)
+      const projection = await this.sessionProjections(sessionId).catch(() => ({} as Record<string, unknown>))
+      const values = projection.permissions
+      if (isRecord(values)) {
+        preset = typeof values.currentValue === 'string' ? values.currentValue : undefined
+        if (Array.isArray(values.options)) permissions = values.options.flatMap(option =>
+          isRecord(option) && typeof option.value === 'string' && option.value !== 'custom'
+            ? [{id:option.value, name:typeof option.name === 'string' ? option.name : undefined,
+              description:typeof option.description === 'string' ? option.description : undefined}] : [])
+      }
+      const selected = readModelSelection(projection.modelSelection)
+      if (selected) raw = {...raw, current:selected, usesDefault:false}
+    } catch (error) {
+      throw toReadableError(error)
+    }
+    return { ...toSessionModels(raw), permissionPreset:preset, permissionOptions:permissions }
+  }
+
+  /** Switch the session model; returns the selection the Host confirmed. */
+  async selectModel(sessionId: string, selection: ModelSelection): Promise<ModelSelection> {
+    if (typeof selection?.provider !== 'string' || selection.provider.length === 0
+      || typeof selection.model !== 'string' || selection.model.length === 0) {
+      throw new Error('Invalid model selection.')
+    }
+    if (sessionBackendFromId(sessionId) === 'codex') {
+      if (selection.provider !== 'codex') throw new Error('请选择 Codex 模型。')
+      this.codexModels.set(splitAgentSessionId(sessionId).nativeId, selection)
+      return selection
+    }
+    let selected
+    try {
+      selected = await this.requireAlpha().sessionSelectModel(sessionId, {
+        provider: selection.provider,
+        model: selection.model,
+        ...(selection.reasoningEffort === undefined ? {} : { reasoningEffort: selection.reasoningEffort }),
+      })
+    } catch (error) {
+      throw toReadableError(error)
+    }
+    return toModelSelection(selected)
+  }
+
+  /** Switch the Host-side permission preset (e.g. `workspace-write`). */
+  async selectPermission(sessionId: string, preset: PermissionPreset): Promise<void> {
+    if (typeof preset !== 'string' || preset.trim().length === 0) throw new Error('Invalid permission preset.')
+    const backend = sessionBackendFromId(sessionId)
+    if (backend === 'codex') {
+      if (preset !== 'workspace-write' && preset !== 'danger-full-access') throw new Error('Codex 不支持此权限模式。')
+      await new CodexRemoteClient(this.requireCore()).request('thread/resume', {threadId:splitAgentSessionId(sessionId).nativeId, permissionPreset:preset})
+      return
+    }
+    if (backend !== 'harness') throw new Error('此会话仅支持查看历史。')
+    try {
+      await this.requireAlpha().sessionSelectPermission(sessionId, preset)
+    } catch (error) {
+      throw toReadableError(error)
+    }
+  }
+
+  /** Persist positive/negative feedback for one assistant message on the Host. */
+  /**
+   * Read the raw Host session projection snapshot
+   * (`session/projections` unary RPC). Used to discover client-view units such
+   * as `contextPressure` / `contextBreakdown` when the Host exposes them.
+   */
+  async sessionProjections(sessionId: string): Promise<Record<string, unknown>> {
+    // Codex/ACP sessions have no Harness projection; the unified footer simply
+    // sees an empty projection rather than a Host error.
+    if (sessionBackendFromId(sessionId) !== 'harness') return {}
+    this.requireAlpha()
+    try {
+      const gateway = new RemoteTypertGateway(this.requireCore())
+      const value = await gateway.call<unknown>('session/projections', {
+        args: { request: { sessionId } },
+      })
+      const record = (candidate: unknown): Record<string, unknown> | undefined =>
+        candidate !== null && typeof candidate === 'object' && !Array.isArray(candidate)
+          ? (candidate as Record<string, unknown>)
+          : undefined
+      const outer = record(value) ?? {}
+      const values = record(outer.values) ?? record(record(outer.value)?.values)
+      return values ?? outer
+    } catch (error) {
+      throw toReadableError(error)
+    }
+  }
+
+  async setMessageFeedback(
+    sessionId: string,
+    messageId: string,
+    rating: 'positive' | 'negative',
+  ): Promise<void> {
+    if (typeof sessionId !== 'string' || sessionId.trim().length === 0) {
+      throw new Error('A session id is required to rate a message.')
+    }
+    if (typeof messageId !== 'string' || messageId.trim().length === 0) {
+      throw new Error('A message id is required to rate a message.')
+    }
+    if (rating !== 'positive' && rating !== 'negative') throw new Error('Invalid feedback rating.')
+    try {
+      await this.requireAlpha().messageFeedbackPut(sessionId.trim(), messageId.trim(), rating)
+    } catch (error) {
+      throw toReadableError(error)
+    }
+  }
+
+  /**
+   * Footer statistics for one session.
+   *
+   * Primary source is the session-list projection (`tokenUsage`, and on newer
+   * Hosts `sessionStats` / `contextPressure`). Two fields degrade on Host 0.6.4,
+   * which does not emit those newer projections:
+   *   - contextTokens: taken **only** from the history page already loaded by
+   *     the UI (its latest `assistant/chunk` usage chunk) or from live
+   *     `usage/updated` frames. This method never opens a history/follow stream
+   *     of its own — a concurrent one would cancel the UI's transcript load;
+   *   - contextWindow: fall back to the model catalog's `contextWindow`, then to
+   *     the known DeepSeek 512k window (unknown models are not guessed).
+   */
+  async sessionUsage(sessionId: string): Promise<RemoteUsage> {
+    const backend = sessionBackendFromId(sessionId)
+    if (backend === 'codex') return this.codexUsage.get(sessionId) ?? {}
+    if (backend !== 'harness') return {}
+    const alpha = this.requireAlpha()
+    let values: Record<string, unknown> = {}
+    try {
+      const sessions = await alpha.sessionList()
+      const session = sessions.find(item => item.sessionId === sessionId)
+      const projectionValues = session?.projections?.values
+      if (projectionValues !== undefined && typeof projectionValues === 'object' && projectionValues !== null) {
+        values = projectionValues as Record<string, unknown>
+      }
+    } catch (error) {
+      throw toReadableError(error)
+    }
+    // `session/list` only carries durable projections; the full projection
+    // snapshot (contextPressure/contextBreakdown/sessionStats/tokenUsage) is
+    // available through the unary `session/projections` endpoint. Use it so the
+    // footer matches the DSH desktop numbers exactly, and fall back silently on
+    // older Hosts.
+    try {
+      const projections = await this.sessionProjections(sessionId)
+      if (Object.keys(projections).length > 0) values = { ...values, ...projections }
+    } catch {
+      // Keep the session/list values.
+    }
+
+    const contextPressure = readContextPressure(values.contextPressure)
+    let selection = readModelSelection(values.modelSelection)
+    let modelContextWindow: number | undefined
+    const cachedModel = this.modelWindowCache.get(sessionId)
+    if (cachedModel !== undefined) {
+      selection = selection ?? cachedModel.selection
+      modelContextWindow = cachedModel.contextWindow
+    } else if (contextPressure?.contextWindow === undefined || selection === undefined) {
+      // The model catalog is only needed when the projection lacks the context
+      // window or the current selection. A Host without `session/modelCatalog`
+      // simply degrades: swallow the error and keep the fallback chain. The
+      // cache entry (even a partial one) prevents a catalog RPC on every poll.
+      try {
+        const catalog = await alpha.sessionModels(sessionId)
+        selection = toModelSelection(catalog.current)
+        modelContextWindow = readModelContextWindow(catalog as unknown, selection)
+        this.modelWindowCache.set(sessionId, {
+          selection,
+          ...(modelContextWindow === undefined ? {} : { contextWindow: modelContextWindow }),
+        })
+      } catch {
+        // No catalog on this Host (or an invalid one): keep the projection data.
+      }
+    }
+
+    // IMPORTANT: never start a `session/history`/follow stream here. The UI
+    // opens its own history stream for the session, and a second concurrent
+    // request supersedes/cancels it (regression: blank transcript on large
+    // sessions). Only consume values already observed by `loadHistory()` or by
+    // live `usage/updated` frames; without a cache `contextTokens` is omitted.
+    const contextTokens = this.historyCache.get(sessionId)?.contextTokens ?? this.usageContextCache.get(sessionId)
+
+    // Host 0.6.4 projects no sessionStats: fold turns/steps/model+tool time and
+    // TTFT from the loaded history window (already cached — no new stream/RPC).
+    const historyStats = this.historyStatsCache.get(sessionId)
+    const mergedSessionStats = mergeSessionStats(readSessionStats(values.sessionStats), historyStats)
+    const usage = usageFromParts({
+      tokenUsage: values.tokenUsage,
+      // Keep the raw projection when no history stats are cached yet.
+      sessionStats: mergedSessionStats ?? values.sessionStats,
+      contextPressure: values.contextPressure,
+      contextTokens,
+      modelContextWindow,
+      ...(selection === undefined ? {} : { selection }),
+    })
+    if (historyStats !== undefined && Object.keys(historyStats).length > 0) usage.historyStats = { ...historyStats }
+    return usage
+  }
+
+  /**
+   * Read a workspace file through the Host file viewer
+   * (`workspaceFiles/readBytes`) for markdown images and local file links.
+   *
+   * The request goes through `RemoteTypertGateway` (the same
+   * `harness.remote.call` RPC the verified dump used) so oversized replies are
+   * transparently transferred and binary payloads are base64-normalized by the
+   * gateway. `path` must be workspace-relative. One call returns at most
+   * `MAX_HOST_FILE_READ_BYTES` (2 MiB); read bigger files by looping with
+   * `offset` until `eof` is true (`bytes` is the whole file size).
+   */
+  async readFile(sessionId: string, path: string, options?: ReadFileOptions): Promise<HostFileRead> {
+    // Ensure the connection/alpha stack is ready before touching the core.
+    this.requireAlpha()
+    const gateway = new RemoteTypertGateway(this.requireCore())
+    try {
+      return await executeHostFileRead(
+        (endpoint, args) => gateway.call(endpoint, { args }),
+        sessionId,
+        path,
+        options,
+      )
+    } catch (error) {
+      throw toReadableError(error)
+    }
+  }
+
+  /**
+   * List a workspace directory (`workspaceFiles/list`). The UI uses this to
+   * resolve markdown-relative paths that miss the workspace-root prefix (e.g.
+   * the transcript says `app/x.png` but the file is `xw-code-web/app/x.png`).
+   * `path` defaults to the workspace root and must be workspace-relative.
+   */
+  async listDir(sessionId: string, path = '.'): Promise<WorkspaceEntry[]> {
+    this.requireAlpha()
+    const gateway = new RemoteTypertGateway(this.requireCore())
+    try {
+      return await executeHostListDir(
+        (endpoint, args) => gateway.call(endpoint, { args }),
+        sessionId,
+        path,
+      )
+    } catch (error) {
+      throw toReadableError(error)
+    }
+  }
+
+  /**
+   * Run a Host slash command (`/goal`, `/plan`, `/compact`, `/feedback`,
+   * `/export`, ...) through the official `commands/execute` endpoint.
+   *
+   * `HarnessAlphaClient.sessionExecuteCommand()` adds the version-dependent
+   * `submittedAttachments`/`images` field itself, so the line is passed through
+   * unchanged. Empty input is rejected locally, before any RPC.
+   */
+  async executeCommand(sessionId: string, line: string): Promise<CommandResult> {
+    try {
+      return await executeHostCommand(
+        (id, command) => this.requireAlpha().sessionExecuteCommand(id, command),
+        sessionId,
+        line,
+      )
+    } catch (error) {
+      throw toReadableError(error)
+    }
+  }
+
+  private async loadHistory(sessionId: string, limit: number): Promise<ChatMessage[]> {
+    const alpha = this.requireAlpha()
+    const page = await alpha.sessionHistory(sessionId, undefined, limit)
+    const messages = foldHistory(page.events, sessionId)
+    const contextTokens = latestUsageContextTokens(page.events)
+    if (contextTokens !== undefined) this.usageContextCache.set(sessionId, contextTokens)
+    const throughSeq = page.throughSeq ?? maxEventSeq(page.events)
+    const earliestSeq = earliestEventSeq(page.events)
+    this.historyCache.set(sessionId, {
+      messages,
+      limit,
+      ...(contextTokens === undefined ? {} : { contextTokens }),
+      events: page.events,
+      hasMore: page.hasMore === true,
+      ...(throughSeq === undefined ? {} : { throughSeq }),
+      ...(earliestSeq === undefined ? {} : { earliestSeq }),
+    })
+    // Fold conversation statistics (model/tool time, TTFT, decode speed,
+    // context breakdown) from the same page — no extra RPC.
+    this.historyStatsCache.set(
+      sessionId,
+      foldHistoryStats(page.events, {
+        ...(contextTokens === undefined ? {} : { contextTokens }),
+        hasMore: page.hasMore === true,
+      }),
+    )
+    // A new page invalidates an earlier on-demand breakdown.
+    this.contextBreakdownCache.delete(sessionId)
+    return messages.map(message => ({ ...message }))
+  }
+
+  /**
+   * On-demand context breakdown for the header card.
+   *
+   * The official DSH `contextBreakdown` projection is a heuristic composition of
+   * the **whole retained surface** (last surviving non-empty `system/message` is
+   * "system", every other visible node is "messages", tool schemas come from the
+   * latest `request/header`). It is not provider context pressure, so the sum
+   * may be lower than the usage `contextTokens`.
+   *
+   * The loaded window usually starts after the last `request/header`/`system`,
+   * so this pages **backwards with unary `session/page` calls**
+   * (`sessionHistory(sessionId, beforeSeq, 200)`, which never opens/replaces the
+   * live follow stream) up to 30 pages, accumulating the full surface. The
+   * result is cached for 5 minutes; `undefined` when nothing could be priced
+   * (e.g. the session was never loaded).
+   */
+  async contextBreakdown(sessionId: string): Promise<ContextBreakdown | undefined> {
+    if (sessionBackendFromId(sessionId) !== 'harness') return undefined
+    const cached = this.contextBreakdownCache.get(sessionId)
+    if (cached !== undefined && cached.expiresAt > Date.now()) {
+      return cached.value === undefined ? undefined : { ...cached.value }
+    }
+    // Prefer the Host's own `contextBreakdown` projection: this is the exact
+    // number the DSH desktop shows (system prompt included). Only fall back to
+    // the client-side history estimate when an older Host omits the unit.
+    try {
+      const projections = await this.sessionProjections(sessionId)
+      const raw = projections.contextBreakdown
+      if (raw !== null && typeof raw === 'object' && !Array.isArray(raw)) {
+        const source = raw as Record<string, unknown>
+        const number = (candidate: unknown): number | undefined =>
+          typeof candidate === 'number' && Number.isFinite(candidate) && candidate >= 0
+            ? candidate
+            : undefined
+        const systemTokens = number(source.systemTokens)
+        const toolsTokens = number(source.toolsTokens)
+        const messagesTokens = number(source.messageTokens) ?? number(source.messagesTokens)
+        if (systemTokens !== undefined || toolsTokens !== undefined || messagesTokens !== undefined) {
+          const value: ContextBreakdown = {
+            ...(systemTokens === undefined ? {} : { systemTokens }),
+            ...(toolsTokens === undefined ? {} : { toolsTokens }),
+            ...(messagesTokens === undefined ? {} : { messagesTokens }),
+            estimated: false,
+          }
+          this.contextBreakdownCache.set(sessionId, { value, expiresAt: Date.now() + CONTEXT_BREAKDOWN_TTL_MS })
+          return { ...value }
+        }
+      }
+    } catch {
+      // Older Host or transient failure: fall back to the history estimate.
+    }
+    const snapshot = this.historyCache.get(sessionId)
+    if (snapshot === undefined) return undefined
+    // Newest-first paging order keeps the official "last surviving system
+    // message" semantics (the first non-empty system node we encounter).
+    const collected: HarnessHistoryEntry[] = [...(snapshot.events ?? [])]
+    let beforeSeq = snapshot.earliestSeq
+    if (snapshot.hasMore === true && beforeSeq !== undefined) {
+      const alpha = this.requireAlpha()
+      for (let page = 0; page < CONTEXT_BREAKDOWN_MAX_PAGES && beforeSeq !== undefined; page += 1) {
+        let result
+        try {
+          result = await alpha.sessionHistory(sessionId, beforeSeq, CONTEXT_BREAKDOWN_PAGE_SIZE)
+        } catch {
+          break
+        }
+        collected.push(...result.events)
+        const earliest = earliestEventSeq(result.events)
+        if (result.hasMore !== true || earliest === undefined || earliest >= beforeSeq) break
+        beforeSeq = earliest
+      }
+    }
+
+    const estimate = foldSurfaceEstimate(collected)
+    const value = estimate.surfaceTokens === 0 && estimate.toolsTokens === 0
+      ? undefined
+      : composeContextBreakdown(estimate)
+    this.contextBreakdownCache.set(sessionId, { value, expiresAt: Date.now() + CONTEXT_BREAKDOWN_TTL_MS })
+    return value === undefined ? undefined : { ...value }
+  }
+
+  /**
+   * Folded conversation statistics for one session (window-scoped when the
+   * loaded history page had older events). Uses the cache filled by
+   * `loadHistory()`; if only the folded messages are cached it recomputes from
+   * the cached raw events (still no stream/RPC). Returns `{}` when nothing was
+   * loaded yet.
+   */
+  async historyStats(sessionId: string): Promise<HistoryStats> {
+    const cached = this.historyStatsCache.get(sessionId)
+    if (cached !== undefined) return { ...cached }
+    const snapshot = this.historyCache.get(sessionId)
+    if (snapshot?.events === undefined) return {}
+    const stats = foldHistoryStats(snapshot.events, {
+      ...(snapshot.contextTokens === undefined ? {} : { contextTokens: snapshot.contextTokens }),
+      hasMore: snapshot.hasMore === true,
+    })
+    this.historyStatsCache.set(sessionId, stats)
+    return { ...stats }
+  }
+
+  private requireAlpha(): HarnessAlphaClient {
+    if (this.alpha === undefined) throw new Error('尚未连接主机，请先连接后再试。')
+    return this.alpha
+  }
+
+  private requireCore(): RemoteClientCore {
+    if (this.core === undefined) throw new Error('尚未连接主机，请先连接后再试。')
+    return this.core
+  }
+
+  private handleFrame(frame: HarnessClientFrame): void {
+    let events: ChatEvent[]
+    try {
+      events = this.mapper.map(frame)
+    } catch {
+      // A malformed frame must never break the event pump.
+      return
+    }
+    for (const event of events) {
+      // Cache the live context size (usage chunk / projection) so later
+      // `sessionUsage()` calls need no history read of their own.
+      if (event.type === 'usage/updated' && event.usage.contextTokens !== undefined) {
+        this.usageContextCache.set(event.sessionId, event.usage.contextTokens)
+      }
+      try {
+        this.options.onEvent(event)
+      } catch {
+        // One UI listener must not stop delivery to the others.
+      }
+    }
+  }
+
+  private handleCoreClose(core: RemoteClientCore, error?: Error): void {
+    if (this.core !== core) return
+    ++this.selectionGeneration
+    this.codexStream = undefined
+    this.alpha = undefined
+    this.core = undefined
+    this.transport = undefined
+    this.historyCache.clear()
+    this.modelWindowCache.clear()
+    this.usageContextCache.clear()
+    this.codexUsage.clear()
+    this.historyStatsCache.clear()
+    this.contextBreakdownCache.clear()
+    this.lastCatalogs.clear()
+    this.catalogRequests.clear()
+    this.codexCatalogCache = undefined
+    this.newCodexThreads.clear()
+    this.codexModels.clear()
+    this.codexTurnByThread.clear()
+    this.hiddenSessionIds.clear()
+    if (this.closedByUser) return
+    const readable = toReadableError(error ?? new Error('The remote connection closed.'))
+    this.setState('disconnected', readable)
+    try {
+      this.options.onEvent({ type: 'error', message: readable.message })
+    } catch {
+      // ignore listener failures
+    }
+  }
+
+  private setState(state: ConnectionState, error?: Error): void {
+    this.state = state
+    try {
+      this.options.onState(state, error)
+    } catch {
+      // ignore listener failures
+    }
+  }
+}
+
+function toSessionInfo(session: HarnessRemoteSession, workspaceId: string | undefined): SessionInfo {
+  const projectionTitle = session.projections?.values?.title
+  const title = typeof session.title === 'string' && session.title.length > 0
+    ? session.title
+    : typeof projectionTitle === 'string' && projectionTitle.length > 0
+      ? projectionTitle
+      : 'Untitled session'
+  return {
+    sessionId: session.sessionId,
+    ...(workspaceId === undefined ? {} : { workspaceId }),
+    ...(typeof session.cwd === 'string' && session.cwd.length > 0 ? { cwd: session.cwd } : {}),
+    title,
+    ...(typeof session.updatedAt === 'number' ? { updatedAt: session.updatedAt } : {}),
+    running: session.running === true,
+    blank: session.blank === true,
+  }
+}
+
+function clampHistoryLimit(limit: number | undefined): number {
+  if (limit === undefined || !Number.isSafeInteger(limit) || limit <= 0) return DEFAULT_HISTORY_LIMIT
+  return Math.min(limit, MAX_HISTORY_LIMIT)
+}
+
+function earliestEventSeq(entries: HarnessHistoryEntry[]): number | undefined {
+  let earliest: number | undefined
+  for (const entry of entries) {
+    const seq = eventSeq(entry)
+    if (seq !== undefined && (earliest === undefined || seq < earliest)) earliest = seq
+  }
+  return earliest
+}
+
+function maxEventSeq(entries: HarnessHistoryEntry[]): number | undefined {
+  let max: number | undefined
+  for (const entry of entries) {
+    const seq = eventSeq(entry)
+    if (seq !== undefined && (max === undefined || seq > max)) max = seq
+  }
+  return max
+}
+
+function eventSeq(entry: HarnessHistoryEntry | undefined): number | undefined {
+  const seq = entry?.event?.seq
+  return typeof seq === 'number' && Number.isFinite(seq) ? seq : undefined
+}
+
+function readWriteControl(value: unknown): CodexWriteControl | undefined {
+  if (!isRecord(value) || typeof value.canRelease !== 'boolean') return undefined
+  if (value.turnId !== undefined && (typeof value.turnId !== 'string' || !value.turnId)) return undefined
+  return { canRelease: value.canRelease, ...(value.turnId === undefined ? {} : { turnId: value.turnId }) }
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value)
+}
+
+/**
+ * A subagent (child) session is not directly addressable: the Host requires the
+ * durable parent address (`{ kind: 'subagent', parentSessionId, childSessionId }`)
+ * for `session/follow` / `session/prompt`. Different Harness generations expose
+ * the parent link differently, so check the summary field and the projection
+ * values that carry `origin: 'subagent'` / `parentSessionId`.
+ */
+function isSubagentSession(session: HarnessRemoteSession): boolean {
+  if (typeof session.parentSessionId === 'string' && session.parentSessionId.length > 0) return true
+  const values = session.projections?.values
+  if (values === undefined) return false
+  if (values.origin === 'subagent') return true
+  const projectedParent = values.parentSessionId
+  return typeof projectedParent === 'string' && projectedParent.length > 0
+}
+
+/** Host wording for "this is a subagent session, address its parent instead". */
+function isSubagentAddressError(error: unknown): boolean {
+  const message = error instanceof Error ? error.message : typeof error === 'string' ? error : ''
+  return /durable parent|subagent session/i.test(message)
+}

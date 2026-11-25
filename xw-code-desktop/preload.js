@@ -1,0 +1,202 @@
+// Electron preload — minimal, context-isolated bridge for the desktop shell.
+//
+// The web console itself is unchanged (xw-code-web/app); this bridge only adds
+// desktop affordances (status, address copy, service restart, quit, folders).
+const { contextBridge, ipcRenderer, webFrame } = require('electron')
+const settingsDocument = location.protocol === 'file:' && location.pathname.endsWith('/server-manager.html')
+const supportsWorkspaceSettings = process.argv.includes('--dsh-workspace-settings')
+const sharedTheme = process.isMainFrame && process.argv.includes('--dsh-shared-theme')
+  ? ipcRenderer.sendSync('desktop:settings-theme') : null
+if (process.isMainFrame && !settingsDocument) {
+  contextBridge.exposeInMainWorld('desktopAppearance', { theme: sharedTheme })
+}
+if (process.isMainFrame && settingsDocument && supportsWorkspaceSettings) {
+  const sectionArgument = process.argv.find(argument => argument.startsWith('--dsh-settings-section='))
+  const initialSection = sectionArgument?.slice('--dsh-settings-section='.length)
+  const widthArgument = process.argv.find(argument => argument.startsWith('--dsh-settings-sidebar='))
+  // The workspace can expand behind this view while its document is loading.
+  const layout = initialSection && process.argv.includes('--dsh-settings-layout')
+    ? ipcRenderer.sendSync('desktop:initial-settings-layout') : null
+  let sidebarWidth = layout?.sidebarWidth ?? (Number(widthArgument?.split('=')[1]) || 0)
+  let sidebarHasTitle = layout?.sidebarHasTitle === true
+  function alignSidebar() {
+    const root = document.documentElement
+    if (!initialSection || !root) return
+    root.toggleAttribute('data-workspace-columns', sidebarWidth > 0)
+    root.toggleAttribute('data-workspace-settings-heading', sidebarWidth > 0 && sidebarHasTitle)
+    if (sidebarWidth > 0) root.style.setProperty('--workspace-sidebar-width', sidebarWidth + 'px')
+    else root.style.removeProperty('--workspace-sidebar-width')
+  }
+  contextBridge.exposeInMainWorld('desktopSettingsView', {
+    embedded: Boolean(initialSection),
+    theme: sharedTheme,
+    alignSidebar,
+    currentSection: () => initialSection,
+    readSection: () => ipcRenderer.invoke('desktop:current-settings'),
+    selectSection: section => ipcRenderer.send('desktop:settings-section-changed', section),
+  })
+  ipcRenderer.on('desktop:settings-sidebar', (_event, width, hasTitle) => {
+    if (!Number.isFinite(width) || width < 0) return
+    sidebarWidth = width
+    sidebarHasTitle = hasTitle === true
+    alignSidebar()
+  })
+  ipcRenderer.on('desktop:workspace-theme', (_event, theme) => {
+    if ((theme === 'light' || theme === 'dark') && document.documentElement) document.documentElement.dataset.theme = theme
+  })
+}
+let reportWorkspaceLayout
+if (process.isMainFrame) {
+  window.addEventListener('DOMContentLoaded', () => {
+    const root = document.documentElement
+    if (root.hasAttribute('data-embedded')) return
+    const appRoot = document.getElementById('root')
+    let toolbar
+    let menuBar
+    let rail
+    let lastTheme, lastHeight, lastLeft, lastTop, lastScale, lastSidebarWidth, lastSidebarHasTitle
+    const syncFrame = () => {
+      const rect = toolbar?.getBoundingClientRect()
+      const captionRow = menuBar?.getBoundingClientRect() ?? rect
+      const height = captionRow ? Math.round(captionRow.height * webFrame.getZoomFactor()) : 32
+      const theme = root.dataset.theme
+      if ((theme === 'light' || theme === 'dark') && (theme !== lastTheme || height !== lastHeight)) {
+        ipcRenderer.send('desktop:window-theme', theme, height)
+        lastTheme = theme
+        lastHeight = height
+      }
+      if (!appRoot) return
+      const left = rail && rect ? Math.round(rail.getBoundingClientRect().right) : null
+      const top = left !== null ? Math.round(rect.bottom) : null
+      const contentLeft = toolbar?.closest('.shell-main')?.getBoundingClientRect().left
+      const sidebarWidth = left !== null && contentLeft !== undefined ? Math.max(0, contentLeft - left) : 0
+      const sidebarHasTitle = !!appRoot.querySelector('.sidebar-settings-heading')
+      const scale = window.devicePixelRatio
+      if (left !== lastLeft || top !== lastTop || scale !== lastScale ||
+          sidebarWidth !== lastSidebarWidth || sidebarHasTitle !== lastSidebarHasTitle) {
+        ipcRenderer.send('desktop:workspace-layout', left === null ? null : { left, top, sidebarWidth, sidebarHasTitle })
+        lastLeft = left
+        lastTop = top
+        lastScale = scale
+        lastSidebarWidth = sidebarWidth
+        lastSidebarHasTitle = sidebarHasTitle
+      }
+    }
+    const size = new ResizeObserver(syncFrame)
+    const shellChange = new MutationObserver(syncFrame)
+    let observedShell
+    const findToolbar = () => {
+      const shell = appRoot?.querySelector('.shell')
+      const nextToolbar = shell?.querySelector('.topbar')
+      const nextMenuBar = shell?.querySelector('.desktop-menu-bar')
+      const nextRail = shell?.querySelector('.desktop-rail')
+      if (shell !== observedShell) {
+        // Showing the settings heading can leave an already-open sidebar at the same width.
+        shellChange.disconnect()
+        if (shell) shellChange.observe(shell, { attributes: true, attributeFilter: ['data-settings-visible'] })
+        observedShell = shell
+      }
+      if (nextToolbar !== toolbar || nextRail !== rail || nextMenuBar !== menuBar) {
+        size.disconnect()
+        toolbar = nextToolbar
+        menuBar = nextMenuBar
+        rail = nextRail
+        if (toolbar) size.observe(toolbar)
+        if (menuBar) size.observe(menuBar)
+        if (rail) size.observe(rail)
+      }
+      syncFrame()
+    }
+    reportWorkspaceLayout = findToolbar
+    if (appRoot) new MutationObserver(findToolbar).observe(appRoot, { childList: true })
+    new MutationObserver(syncFrame).observe(root, { attributes: true, attributeFilter: ['data-theme'] })
+    window.addEventListener('resize', syncFrame)
+    findToolbar()
+  })
+}
+
+function openSettings(section) {
+  reportWorkspaceLayout?.()
+  return ipcRenderer.invoke('desktop:open-server-manager', section)
+}
+if (process.platform === 'win32' && process.isMainFrame && !settingsDocument && supportsWorkspaceSettings) {
+  contextBridge.exposeInMainWorld('desktopChrome', {
+    openMenu: (name, x, y) => {
+      reportWorkspaceLayout?.()
+      return ipcRenderer.invoke('desktop:open-menu', name, x, y)
+    },
+  })
+}
+if (process.isMainFrame) contextBridge.exposeInMainWorld('desktopSettings', {
+  open: openSettings,
+  close: () => ipcRenderer.invoke('desktop:close-settings'),
+  onVisibilityChange: callback => {
+    // A renderer may reload a new preload before its running main process is updated.
+    if (!supportsWorkspaceSettings) { callback(null); return () => {} }
+    let waitingForSnapshot = true
+    const listener = (_event, section) => {
+      waitingForSnapshot = false
+      callback(section)
+    }
+    ipcRenderer.on('desktop:settings-visibility', listener)
+    ipcRenderer.invoke('desktop:current-settings').then(section => {
+      if (waitingForSnapshot) callback(section)
+    }).catch(() => { if (waitingForSnapshot) callback(null) })
+    return () => {
+      waitingForSnapshot = false
+      ipcRenderer.removeListener('desktop:settings-visibility', listener)
+    }
+  },
+})
+if (location.pathname === '/' && ipcRenderer.sendSync('desktop:is-console-origin')) {
+  contextBridge.exposeInMainWorld('desktopLocalLogin', () => ipcRenderer.invoke('desktop:local-login'))
+}
+if (location.protocol === 'file:' && location.pathname.endsWith('/index.html')) {
+  contextBridge.exposeInMainWorld('desktopClient', {
+    status: () => ipcRenderer.invoke('desktop:home-status'),
+    openConsole: () => ipcRenderer.invoke('desktop:home-console'),
+    connect: address => ipcRenderer.invoke('desktop:connect-remote', address),
+    settings: () => openSettings(),
+  })
+}
+if (location.protocol === 'file:' || (!location.pathname.startsWith('/__dsh_console__/') && ipcRenderer.sendSync('desktop:is-console-origin'))) contextBridge.exposeInMainWorld('desktopShell', {
+  openConsole: () => ipcRenderer.invoke('desktop:open-console'),
+  returnHome: () => ipcRenderer.invoke('desktop:return-home'),
+  openServerManager: () => openSettings(),
+  connectionSettings: () => ipcRenderer.invoke('desktop:connection-settings'),
+  serviceHealth: () => ipcRenderer.invoke('desktop:service-health'),
+  openSetupGuide: () => ipcRenderer.invoke('desktop:setup-guide'),
+  openSettingsMenu: () => ipcRenderer.invoke('desktop:settings-menu'),
+  getServerInfo: () => ipcRenderer.invoke('desktop:server-info'),
+  getAboutInfo: () => ipcRenderer.invoke('desktop:about'),
+  getServerPassword: () => ipcRenderer.invoke('desktop:server-password'),
+  configureServer: config => ipcRenderer.invoke('desktop:server-configure', config),
+  toggleServer: enabled => ipcRenderer.invoke('desktop:toggle-server', enabled),
+  /** @returns {Promise<object>} desktop status snapshot (ports, paths, phase) */
+  getStatus: () => ipcRenderer.invoke('desktop:get-status'),
+  /** Copy the console address to the clipboard. */
+  copyAddress: () => ipcRenderer.invoke('desktop:copy-address'),
+  /** Restart the embedded Relay Server + Web console. */
+  restartServices: () => ipcRenderer.invoke('desktop:restart-services'),
+  /** Open the userData folder (credentials/state/logs). */
+  openDataFolder: () => ipcRenderer.invoke('desktop:open-data'),
+  /** Open the logs folder. */
+  openLogsFolder: () => ipcRenderer.invoke('desktop:open-logs'),
+  /** Capture the window content to a PNG under userData/captures (verification/diagnostics). */
+  captureWindow: () => ipcRenderer.invoke('desktop:capture-window'),
+  /** Embedded Host ("本机 Agent") status/backends. */
+  getHostStatus: () => ipcRenderer.invoke('desktop:host-status'),
+  /** Retry starting the embedded Host from settings. */
+  retryHost: () => ipcRenderer.invoke('desktop:host-retry'),
+  /** Open the embedded Host log file. */
+  openHostLog: () => ipcRenderer.invoke('desktop:host-open-log'),
+  openPairingWindow: () => ipcRenderer.invoke('desktop:open-pairing'),
+  pairingQr: () => ipcRenderer.invoke('desktop:pairing-qr'),
+  connectAddress: address => ipcRenderer.invoke('desktop:connect-remote', address),
+  showMainWindow: () => ipcRenderer.invoke('desktop:show-window'),
+  onSettingsSection: callback => ipcRenderer.on('desktop:settings-section', (_event, section) => callback(section)),
+  /** Copy arbitrary text to the system clipboard (pairing/code UI). */
+  copyText: text => ipcRenderer.invoke('desktop:copy-text', text),
+  /** Quit the app gracefully (stops the embedded processes). */
+  quitApp: () => ipcRenderer.invoke('desktop:quit'),
+})

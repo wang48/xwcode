@@ -1,0 +1,413 @@
+import { open, realpath } from 'node:fs/promises'
+import { spawn } from 'node:child_process'
+import { basename, dirname, join } from 'node:path'
+import { tmpdir, homedir } from 'node:os'
+import { z } from 'zod'
+import { CodexRemoteDomain as UpstreamDomain } from '../vendor/ds-harness-remote/dist/codex/domain.js'
+import { CodexAppServerClient } from '../vendor/ds-harness-remote/dist/codex/app-server.js'
+import { RpcError } from '../vendor/ds-harness-remote/dist/safe-error.js'
+import { readCodexUsage } from './codex-usage.mjs'
+
+const clipboardName = /^codex-clipboard-[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}\.png$/i
+const pngHeader = Buffer.from([137, 80, 78, 71, 13, 10, 26, 10])
+const id = z.string().min(1).max(256)
+const writeControl = z.object({
+  method: z.literal('dsh/threadWriteControl'),
+  params: z.object({ threadId: id, action: z.enum(['acquire', 'release']), expectedTurnId: id.optional() }).strict(),
+}).strict()
+function clipboardPaths(thread) {
+  const paths = new Map()
+  for (const turn of thread?.turns ?? []) {
+    for (const item of turn.items ?? []) {
+      if (item.type !== 'userMessage' || !Array.isArray(item.content)) continue
+      for (const block of item.content) {
+        if (block.type === 'localImage' && typeof block.path === 'string' && clipboardName.test(basename(block.path))) {
+          paths.set(basename(block.path), block.path)
+        }
+      }
+    }
+  }
+  return paths
+}
+
+// Separate App Servers share the history index even when they cannot see
+// one another's live turns. Only query IDs already authorized by the domain.
+async function readCodexIndex(read, file = 'thread_history_1.sqlite') {
+  let db
+  try {
+    const { DatabaseSync } = await import('node:sqlite')
+    const home = process.env.CODEX_HOME || join(homedir(), '.codex')
+    db = new DatabaseSync(join(home, file), { readOnly:true })
+    return read(db)
+  } catch {
+    // Older Codex and Node versions may have no compatible history index.
+    return undefined
+  } finally {
+    db?.close()
+  }
+}
+
+function latestTurnStatement(db) {
+  const latest = ' FROM thread_turns WHERE thread_id = ? ORDER BY rollout_ordinal DESC LIMIT 1'
+  try {
+    return db.prepare('SELECT turn_id AS id, status, started_at AS startedAt, completed_at AS completedAt, duration_ms AS durationMs' + latest)
+  } catch {
+    return db.prepare('SELECT turn_id AS id, status' + latest)
+  }
+}
+
+function observedState(thread, recorded) {
+  if (thread.status?.type === 'active') {
+    const flags = thread.status.activeFlags ?? []
+    if (flags.includes('waitingOnApproval')) return 'waitingApproval'
+    if (flags.includes('waitingOnUserInput')) return 'waitingInput'
+    return 'active'
+  }
+  if (thread.status?.type === 'idle' || thread.status?.type === 'systemError') return 'idle'
+  const last = thread.turns?.at(-1)
+  // An unloaded thread can report its peer's live turn as interrupted.
+  // Compare identical turn IDs when history and its index are observed mid-write.
+  const stored = last && recorded?.id !== last.id ? undefined : recorded
+  const status = stored?.status ?? last?.status
+  if (status === 'inProgress' || status === 'running') return 'active'
+  if (status === 'completed' || status === 'failed' || (status === 'interrupted' && (stored || last?.completedAt != null))) return 'idle'
+  return 'unknown'
+}
+
+export class CodexRemoteDomain extends UpstreamDomain {
+  #threads = new Map()
+  #runningTurns = new Map()
+  #releases = new Map()
+  #resumedBy = new Map()
+  #rejectedStarts = new WeakMap()
+  #usageCache = new Map()
+  #writeQueue = new Map()
+  #verifiedIdleTurns = new Map()
+  #emptyThreads = new Set()
+
+  constructor(config, logger, createAppServer = (binary, log) => new CodexAppServerClient(binary, log,
+    command => spawn(command, ['app-server', '-c', 'thread_unload_delay_secs=0'], { stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true })), restartDelays) {
+    super(config, logger, createAppServer, restartDelays)
+  }
+
+  async handleInbound(message) {
+    const { threadId, turn, status } = message.params ?? {}
+    if (threadId && message.method === 'thread/closed') {
+      this.#releases.get(threadId)?.closed(true)
+      this.#emptyThreads.delete(threadId)
+      this.#resumedBy.delete(threadId)
+    }
+    if (threadId && message.method === 'turn/started' && turn?.id) {
+      this.#emptyThreads.delete(threadId)
+      const active = this.#runningTurns.get(threadId)
+      if (active && (!active.id || active.id === turn.id)) active.id = turn.id
+      else this.#runningTurns.set(threadId, {id: turn.id})
+      this.#verifiedIdleTurns.delete(threadId)
+    }
+    const activeId = this.#runningTurns.get(threadId)?.id
+    const terminal = activeId && ((message.method === 'turn/completed' && turn?.id === activeId)
+      || (message.method === 'thread/status/changed' && (status?.type === 'idle' || status?.type === 'systemError')))
+    const publish = super.handleInbound(message)
+    if (terminal) {
+      this.#runningTurns.delete(threadId)
+      await this.releaseNativeWriter(threadId)
+    }
+    await publish
+  }
+
+  async releaseNativeWriter(threadId) {
+    if (this.#runningTurns.has(threadId) || this.turnOwners.has(threadId) || this.#emptyThreads.has(threadId)) return false
+    const previous = this.#releases.get(threadId)
+    if (previous) return previous.done
+    // Remote observers subscribe to the Host bridge, independently of the
+    // native writer subscription. Never unload an unfinished or waiting turn.
+    let closed
+    const unloaded = new Promise(resolve => { closed = resolve })
+    const release = { closed }
+    this.#releases.set(threadId, release)
+    const timer = setTimeout(() => closed(false), 2500)
+    release.done = this.appServer.call('thread/unsubscribe', { threadId }).then(async response => {
+      // The ack can precede teardown: resuming before thread/closed may return
+      // a stale loaded session that disappears just before the next turn/start.
+      if (response?.status === 'unsubscribed') return unloaded
+      return response?.status === 'notLoaded' || response?.status === 'notSubscribed'
+    }).catch(() => { this.logger.warn('Could not release the idle Codex thread'); return false })
+    try { return await release.done } finally {
+      clearTimeout(timer)
+      if (this.#releases.get(threadId) === release) this.#releases.delete(threadId)
+    }
+  }
+
+  async handleAppServerUnavailable(server, code) {
+    if (server === this.appServer) {
+      this.#runningTurns.clear()
+      for (const release of this.#releases.values()) release.closed()
+      this.#releases.clear()
+      this.#resumedBy.clear()
+      this.#verifiedIdleTurns.clear()
+      this.#emptyThreads.clear()
+    }
+    return super.handleAppServerUnavailable(server, code)
+  }
+
+  async callUpstream(method, params) {
+    const id = params?.threadId
+    const owner = method === 'turn/start' ? this.turnOwners.get(id) : undefined
+    // The upstream connection lease disappears when a phone sleeps. Keep the
+    // authenticated device for this turn so only that device may stop it later.
+    const active = owner ? {peerDeviceId: owner.peerDeviceId, id: undefined} : undefined
+    if (active) {
+      if (this.#runningTurns.has(id)) throw new RpcError('CODEX_THREAD_BUSY', 'The Codex turn is still running.')
+      this.#runningTurns.set(id, active)
+    }
+    let attempt
+    if (owner && this.#resumedBy.get(id)?.connectionId === owner.connectionId) {
+      attempt = {connectionId: owner.connectionId, peerDeviceId: owner.peerDeviceId}
+      this.#resumedBy.set(id, attempt)
+    }
+    try {
+      const result = await super.callUpstream(method, params)
+      if (active && result?.turn?.id) {
+        active.id = result.turn.id
+        this.#emptyThreads.delete(id)
+      }
+      return result
+    } catch (error) {
+      if (active && !active.id && this.#runningTurns.get(id) === active) this.#runningTurns.delete(id)
+      // This point is reached only after the domain authorized the workspace,
+      // validated the request and claimed the writer for this connection.
+      if (attempt && error.code === 'CODEX_UPSTREAM_ERROR') this.#rejectedStarts.set(error, attempt)
+      throw error
+    }
+  }
+
+  async #withWriter(threadId, fn) {
+    const previous = this.#writeQueue.get(threadId)
+    const pending = (previous ?? Promise.resolve()).then(fn)
+    const settled = pending.catch(() => {})
+    this.#writeQueue.set(threadId, settled)
+    try { return await pending } finally {
+      if (this.#writeQueue.get(threadId) === settled) this.#writeQueue.delete(threadId)
+    }
+  }
+
+  #control(connectionId, threadId, thread) {
+    const device = this.peerDeviceIds.get(connectionId)
+    const turn = this.#runningTurns.get(threadId)
+    if (turn) return device && turn.id && turn.peerDeviceId === device
+      ? { canRelease: true, turnId: turn.id } : { canRelease: false }
+    const canRelease = Boolean(device && this.#resumedBy.get(threadId)?.peerDeviceId === device &&
+      thread?.status?.type === 'idle' && !this.turnOwners.has(threadId) && !this.#emptyThreads.has(threadId))
+    return { canRelease }
+  }
+
+  // Use the authority-checked native metadata and an actual native resume.
+  // A historical inProgress row alone cannot prove a live writer still exists.
+  async #changeWriter(connectionId, { threadId, action, expectedTurnId }, assertCurrent) {
+    await this.#releases.get(threadId)?.done
+    assertCurrent()
+    const {thread, cwd} = await this.readKnownThread(threadId)
+    assertCurrent()
+    const active = this.#runningTurns.get(threadId)
+    const indexed = await readCodexIndex(db => latestTurnStatement(db).get(threadId))
+    assertCurrent()
+    // A terminal notification can be missed during reconnection. Require the
+    // same finished turn in the journal and no pending approval before recovery.
+    if (active?.id && active === this.#runningTurns.get(threadId) && thread.status?.type !== 'active' &&
+        indexed?.id === active.id && indexed.completedAt != null && ['completed','interrupted','failed'].includes(indexed.status) &&
+        ![...this.approvals.values()].some(approval => approval.threadId === threadId)) {
+      this.#runningTurns.delete(threadId)
+      if (this.turnOwners.get(threadId)?.turnId === active.id) this.turnOwners.delete(threadId)
+    }
+    const control = this.#control(connectionId, threadId, thread)
+    if (this.#runningTurns.has(threadId) || this.turnOwners.has(threadId) || thread.status?.type === 'active') {
+      if (action === 'release' && expectedTurnId && control.canRelease && expectedTurnId === control.turnId) {
+        await this.callUpstream('turn/interrupt', { threadId, turnId: expectedTurnId })
+        return { status: 'stopping', canRelease: false }
+      }
+      return { status: 'busy', ...control }
+    }
+    if (action === 'release') {
+      // An obsolete confirmation must never act on a newer turn or draft.
+      if (expectedTurnId) throw new RpcError('CODEX_CONTROL_CHANGED', '这一轮已结束。请按当前会话状态重新操作。')
+      if (this.#emptyThreads.has(threadId)) throw new RpcError('CODEX_THREAD_UNMATERIALIZED', '请先发送第一条消息，再将会话交还给 Codex。')
+      if (thread.status?.type === 'notLoaded') return { status: 'released', canRelease: false }
+      if (!control.canRelease) return { status: 'busy', canRelease: false }
+      if (!await this.releaseNativeWriter(threadId)) throw new RpcError('CODEX_THREAD_BUSY', 'Codex has not confirmed release of the idle thread.')
+      return { status: 'released', canRelease: false }
+    }
+    if (this.#emptyThreads.has(threadId) && thread.status?.type === 'idle') return { status: 'ready', canRelease: false }
+    let resumed
+    try {
+      resumed = await this.callUpstream('thread/resume', { threadId, ...(cwd && {cwd}), excludeTurns: true })
+    } catch (error) {
+      if (error.code === 'CODEX_THREAD_BUSY') return { status: 'external', canRelease: false }
+      // A Host-created first draft already lives in our App Server and would
+      // be lost if unsubscribed before its first message creates the rollout.
+      if (thread.status?.type === 'idle' && (error.code === 'CODEX_THREAD_UNMATERIALIZED' ||
+          (error.code === 'CODEX_UPSTREAM_ERROR' && error.message.includes('not persisted yet')))) {
+        return {status: 'ready', canRelease: false}
+      }
+      throw error
+    }
+    if (resumed?.thread?.id !== threadId) throw new RpcError('CODEX_INVALID_RESPONSE', 'Codex returned a different thread.')
+    if (resumed.thread.status?.type === 'active' || this.#runningTurns.has(threadId) || this.turnOwners.has(threadId)) {
+      return {status: 'busy', ...this.#control(connectionId, threadId)}
+    }
+    // If the subsequent unsubscribe fails, its owner can still retry release.
+    this.#resumedBy.set(threadId, {connectionId, peerDeviceId:this.peerDeviceIds.get(connectionId)})
+    if (resumed.thread.status?.type === 'idle' && ['inProgress', 'running'].includes(indexed?.status)) {
+      this.#verifiedIdleTurns.set(threadId, indexed.id)
+      if (this.#verifiedIdleTurns.size > 128) this.#verifiedIdleTurns.delete(this.#verifiedIdleTurns.keys().next().value)
+    }
+    if (!await this.releaseNativeWriter(threadId)) throw new RpcError('CODEX_THREAD_BUSY', 'Codex has not confirmed release of the idle thread.')
+    return { status: 'ready', canRelease: false }
+  }
+
+  async call(connectionId, input) {
+    if (input?.method !== 'dsh/threadWriteControl') return super.call(connectionId, input)
+    const parsed = writeControl.safeParse(input)
+    if (!parsed.success) throw new RpcError('INVALID_MESSAGE', 'The Codex write-control request is invalid.')
+    if (!this.peers.has(connectionId) || !this.peerDeviceIds.get(connectionId)) {
+      throw new RpcError('CODEX_THREAD_NOT_ALLOWED', 'This connection is no longer available.')
+    }
+    const assertCurrent = this.captureCallScope(connectionId)
+    const params = parsed.data.params
+    const result = await this.#withWriter(params.threadId, () => this.#changeWriter(connectionId, params, assertCurrent))
+    assertCurrent()
+    return result
+  }
+
+  #checkedRecord(threadId, record) {
+    if (record && this.#verifiedIdleTurns.get(threadId) === record.id && ['running','inProgress'].includes(record.status)) {
+      return {...record, status: 'interrupted'}
+    }
+    return record
+  }
+
+  async callInternal(connectionId, call, assertCurrent) {
+    if (['turn/start', 'turn/interrupt', 'turn/steer', 'thread/resume', 'thread/unsubscribe'].includes(call.method)) {
+      return this.#withWriter(call.params.threadId, () => {
+        assertCurrent()
+        const active = this.#runningTurns.get(call.params.threadId)
+        if (active?.peerDeviceId && call.method.startsWith('turn/') && active.peerDeviceId !== this.peerDeviceIds.get(connectionId)) {
+          throw new RpcError('CODEX_TURN_OWNED', 'Another Remote device owns this turn.')
+        }
+        return this.#callInternal(connectionId, call, assertCurrent)
+      })
+    }
+    return this.#callInternal(connectionId, call, assertCurrent)
+  }
+
+  async #callInternal(connectionId, call, assertCurrent) {
+    const { attachmentId, threadId } = call.params
+    if (call.method === 'turn/start' || call.method === 'thread/resume') {
+      const release = this.#releases.get(threadId)
+      if (release) { await release.done; assertCurrent() }
+    }
+    if (call.method === 'thread/list') {
+      const result = await super.callInternal(connectionId, call, assertCurrent)
+      const unloaded = result.data.filter(thread => thread.status?.type === 'notLoaded')
+      if (unloaded.length) await readCodexIndex(db => {
+        const latest = latestTurnStatement(db)
+        for (const thread of unloaded) {
+          if (observedState(thread, this.#checkedRecord(thread.id, latest.get(thread.id))) === 'active') thread.status = { type: 'active', activeFlags: [] }
+        }
+      })
+      assertCurrent()
+      return result
+    }
+    if (call.method === 'thread/read' && !call.params.includeTurns) {
+      // Opening a subscription only needs metadata. readKnownThread checks
+      // the current workspace authority and can obtain this from thread/list
+      // on versions that refuse a direct read of a stored thread.
+      const { thread } = await this.readKnownThread(threadId)
+      const recorded = thread.status?.type === 'notLoaded' ? this.#checkedRecord(threadId, await readCodexIndex(db => latestTurnStatement(db).get(threadId))) : undefined
+      // The list fallback has no path. Resolve it by the already authorized ID.
+      const rollout = thread.path ?? await readCodexIndex(db =>
+        db.prepare('SELECT rollout_path FROM threads WHERE id = ?').get(threadId)?.rollout_path, 'state_5.sqlite')
+      const usage = await readCodexUsage(threadId, rollout, process.env.CODEX_HOME || join(homedir(), '.codex'), this.#usageCache)
+      assertCurrent()
+      return { thread: { ...thread, turns: [] }, observedState: observedState(thread, recorded), observedTurnId: recorded?.id,
+        writeControl: this.#control(connectionId, threadId, thread), ...(usage && { tokenUsage: usage }) }
+    }
+    if (call.method !== 'dsh/sessionAttachment' || !attachmentId.startsWith('clipboard:')) {
+      let result
+      if (call.method === 'turn/start') {
+        try {
+          result = await super.callInternal(connectionId, call, assertCurrent)
+        } catch (error) {
+          // A rejected start may leave a successful resume's idle writer open.
+          // An unmaterialized first draft cannot be resumed after an unload.
+          const attempt = this.#rejectedStarts.get(error)
+          if (attempt && this.#resumedBy.get(threadId) === attempt) {
+            await this.releaseNativeWriter(threadId)
+          }
+          throw error
+        }
+      } else {
+        result = await super.callInternal(connectionId, call, assertCurrent)
+      }
+      if (call.method === 'thread/start' && result.thread?.id) {
+        this.#emptyThreads.add(result.thread.id)
+        this.#resumedBy.set(result.thread.id, {connectionId, peerDeviceId:this.peerDeviceIds.get(connectionId)})
+      }
+      // An idempotent resume on an unmaterialized thread can return only the
+      // metadata fallback. It cannot prove this connection acquired a writer.
+      if (call.method === 'thread/resume' && result.thread?.id === threadId &&
+          (typeof result.model === 'string' || (call.params.permissionPreset && result.thread.status?.type === 'idle'))) {
+        this.#resumedBy.set(threadId, {connectionId, peerDeviceId:this.peerDeviceIds.get(connectionId)})
+      }
+      if (call.method === 'thread/fork' && result.thread?.id && result.thread.turns?.length) {
+        await this.releaseNativeWriter(result.thread.id)
+        assertCurrent()
+      }
+      if (call.method === 'dsh/sessionHistory') {
+        const recorded = this.#checkedRecord(threadId, await readCodexIndex(db => latestTurnStatement(db).get(threadId)))
+        assertCurrent()
+        if (result.activeTurnId && this.#verifiedIdleTurns.get(threadId) === result.activeTurnId && !this.#runningTurns.has(threadId)) delete result.activeTurnId
+        result.observedState = result.activeTurnId ? 'active' : observedState({}, recorded)
+      }
+      if (call.method === 'thread/read' && call.params.includeTurns && result.thread?.id === threadId) {
+        const last = result.thread.turns?.at(-1)
+        const recorded = result.thread.status?.type === 'notLoaded' ? this.#checkedRecord(threadId, await readCodexIndex(db => latestTurnStatement(db).get(threadId))) : undefined
+        assertCurrent()
+        result.observedState = observedState(result.thread, recorded)
+        if (last && recorded?.id === last.id) {
+          result.externalTurnStatus = recorded.status
+          if (last.status === 'interrupted' && last.completedAt == null) {
+            last.status = recorded.status
+            last.startedAt ??= recorded.startedAt
+            last.completedAt ??= recorded.completedAt
+            last.durationMs ??= recorded.durationMs
+          }
+        }
+        result.permissionPreset = this.permissionPresets.get(threadId) ?? null
+        this.#threads.delete(threadId)
+        this.#threads.set(threadId, clipboardPaths(result.thread))
+        if (this.#threads.size > 8) this.#threads.delete(this.#threads.keys().next().value)
+      }
+      return result
+    }
+    assertCurrent()
+    const name = attachmentId.slice('clipboard:'.length)
+    const unavailable = () => new RpcError('CODEX_ATTACHMENT_NOT_FOUND', '此会话的剪贴板原图不可用。')
+    if (!clipboardName.test(name)) throw unavailable()
+    // Resolve only a typed attachment from the workspace-authorized thread.
+    await this.readKnownThread(threadId)
+    const paths = this.#threads.get(threadId) ?? clipboardPaths(await this.readThreadForHistory(connectionId, threadId))
+    assertCurrent()
+    const source = paths.get(name)
+    if (!source) throw unavailable()
+    const file = await realpath(source).catch(() => null)
+    if (!file || basename(file) !== name || dirname(file) !== await realpath(tmpdir())) throw unavailable()
+    const handle = await open(file, 'r')
+    try {
+      const stat = await handle.stat()
+      if (!stat.isFile() || stat.size > 16 * 1024 * 1024) throw unavailable()
+      const data = await handle.readFile()
+      if (!data.subarray(0, 8).equals(pngHeader)) throw unavailable()
+      return { data: data.toString('base64') }
+    } finally { await handle.close() }
+  }
+}

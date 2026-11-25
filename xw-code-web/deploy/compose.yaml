@@ -1,0 +1,17 @@
+# Standalone nginx front for XW Code (build app/dist before starting):
+#   nginx:8080  -> XW Code SPA (static)
+#               -> /api/*, /ws/*, /healthz  reverse-proxied to the self-hosted
+#                  ds-harness-remote Server published at 127.0.0.1:18080.
+name: remote-web
+
+services:
+  web:
+    image: nginx:alpine
+    ports:
+      - "127.0.0.1:8080:8080"
+    volumes:
+      - ../app/dist:/usr/share/nginx/html:ro
+      - ./nginx.conf:/etc/nginx/nginx.conf:ro
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    restart: unless-stopped

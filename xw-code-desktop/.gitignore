@@ -1,0 +1,17 @@
+﻿node_modules/
+.npm-cache/
+resources/
+release/
+verify/.userdata/
+verify/.userdata-*/
+verify/.tmp/
+verify/.install/
+verify/.*
+*.log
+.tmp-fix-*
+
+
+verify/*.png
+verify/*.json
+verify/.pack-*
+verify/.verify-*

@@ -1,0 +1,295 @@
+/**
+ * Standalone Host daemon for XW Code.
+ *
+ * Reuses the MIT `ds-harness-remote` plugin's host-side runtime (HostPluginRuntime)
+ * so this process can serve the Codex App Server and Agent ACP (Claude/...) domains
+ * to Remote clients **without** a running DeepSeek Harness instance.
+ *
+ * The plugin runtime is copied verbatim into `vendor/ds-harness-remote/dist` by
+ * `scripts/sync-plugin-runtime.mjs`; the @dsh-remote/* protocol packages are
+ * bundled from the MIT source tree at build time. Nothing in this file writes
+ * to a DSH profile or starts DSH.
+ */
+import { createServer, type IncomingMessage, type ServerResponse } from 'node:http'
+import { existsSync } from 'node:fs'
+import { mkdir, appendFile } from 'node:fs/promises'
+import { homedir, hostname } from 'node:os'
+import { dirname, join, resolve } from 'node:path'
+import { fileURLToPath } from 'node:url'
+
+import { HostPluginRuntime } from '../vendor/ds-harness-remote/dist/service.js'
+import { IdentityStore } from '../vendor/ds-harness-remote/dist/identity-store.js'
+import { HostServerApi } from '../vendor/ds-harness-remote/dist/server-api.js'
+import { ServerCredentialStore } from '../vendor/ds-harness-remote/dist/server-credentials.js'
+import { SafeLogger, type LogLevel } from '../vendor/ds-harness-remote/dist/logging.js'
+import { detectAgents } from './agents/inventory.js'
+import { DEFAULT_REMOTE_SERVER_URL } from './config-shim.js'
+import { hostPath } from './default-paths.js'
+import type { AgentStatus } from './agents/types.js'
+
+const HERE: string = typeof __dirname === 'string' ? __dirname : process.cwd()
+
+interface StandaloneOptions {
+  serverUrl: string
+  email: string
+  password: string
+  deviceName: string
+  dataDir: string
+  healthPort: number
+  forceRelay: boolean
+  logLevel: LogLevel
+  codexEnabled: boolean
+  codexBinary: string
+  claudeEnabled: boolean
+  claudeCommand: string
+  claudeArgs: string[]
+}
+
+interface HealthState {
+  status: 'starting' | 'ready' | 'error'
+  error?: string
+  hostDeviceId?: string
+  online: boolean
+  reconnecting: boolean
+  account?: string
+  backends: AgentStatus[]
+  harness?: boolean
+  codex?: unknown
+  acp?: unknown
+  healthPort: number
+  startedAt: number
+}
+
+function parseArgs(argv: string[], env: NodeJS.ProcessEnv): StandaloneOptions {
+  const values = new Map<string, string | boolean>()
+  for (let i = 0; i < argv.length; i++) {
+    const arg = argv[i]!
+    if (!arg.startsWith('--')) continue
+    const key = arg.slice(2)
+    const next = argv[i + 1]
+    if (next === undefined || next.startsWith('--')) values.set(key, true)
+    else { values.set(key, next); i += 1 }
+  }
+  const str = (key: string, fallback: string): string => {
+    const value = values.get(key)
+    return typeof value === 'string' && value.trim() !== '' ? value.trim() : fallback
+  }
+  const bool = (key: string, fallback: boolean): boolean => {
+    const value = values.get(key)
+    if (value === true) return true
+    if (value === false) return false
+    if (typeof value === 'string') return !['0', 'false', 'no', 'off'].includes(value.toLowerCase())
+    return fallback
+  }
+  const num = (key: string, fallback: number): number => {
+    const value = values.get(key)
+    const parsed = typeof value === 'string' ? Number(value) : Number.NaN
+    return Number.isInteger(parsed) && parsed >= 0 && parsed <= 65535 ? parsed : fallback
+  }
+  const dataDir = resolve(str('data-dir', env.DSH_HOST_DATA_DIR ?? hostPath(homedir())))
+  const adapter = resolve(str('claude-command', env.DSH_HOST_CLAUDE_COMMAND ?? defaultClaudeAdapter()))
+  const rawArgs = str('claude-args', env.DSH_HOST_CLAUDE_ARGS ?? '')
+  return {
+    serverUrl: str('server-url', env.DSH_SERVER_URL ?? DEFAULT_REMOTE_SERVER_URL).replace(/\/+$/, ''),
+    email: str('email', env.DSH_SERVER_ACCOUNT ?? ''),
+    password: str('password', env.DSH_SERVER_PASSWORD ?? ''),
+    deviceName: str('name', env.DSH_HOST_NAME ?? hostname()),
+    dataDir,
+    healthPort: num('health-port', Number(env.DSH_HOST_HEALTH_PORT ?? '0')),
+    forceRelay: bool('force-relay', env.DSH_HOST_FORCE_RELAY !== '0'),
+    logLevel: (str('log-level', env.DSH_HOST_LOG_LEVEL ?? 'info') as LogLevel),
+    codexEnabled: bool('codex', env.DSH_HOST_CODEX !== '0'),
+    codexBinary: str('codex-binary', env.DSH_HOST_CODEX_BINARY ?? 'codex'),
+    claudeEnabled: bool('claude', env.DSH_HOST_CLAUDE !== '0'),
+    claudeCommand: resolve(str('claude-node', env.DSH_HOST_CLAUDE_NODE ?? process.execPath)),
+    claudeArgs: rawArgs === '' ? [adapter] : rawArgs.split(' ').filter(Boolean),
+  }
+}
+
+function defaultClaudeAdapter(): string {
+  const candidates = [
+    join(HERE, '.work-agents/node_modules/@agentclientprotocol/claude-agent-acp/dist/index.js'),
+    join(process.cwd(), '.work-agents/node_modules/@agentclientprotocol/claude-agent-acp/dist/index.js'),
+    join(HERE, '..', '.work-agents/node_modules/@agentclientprotocol/claude-agent-acp/dist/index.js'),
+  ]
+  return candidates.find(candidate => existsSync(candidate)) ?? 'claude-agent-acp'
+}
+
+function createLogger(dataDir: string, level: LogLevel): SafeLogger {
+  const logs = join(dataDir, 'logs')
+  const sink = {
+    debug: (message: string) => { void writeLog(logs, 'debug', message) },
+    info: (message: string) => { void writeLog(logs, 'info', message) },
+    warn: (message: string) => { void writeLog(logs, 'warn', message) },
+    error: (message: string) => { void writeLog(logs, 'error', message) },
+  }
+  return new SafeLogger(sink, level)
+}
+
+async function writeLog(logs: string, level: string, message: string): Promise<void> {
+  const line = `${new Date().toISOString()} ${level.toUpperCase()} ${message}\n`
+  try {
+    await mkdir(logs, { recursive: true })
+    await appendFile(join(logs, 'host.log'), line, { mode: 0o600 })
+  } catch { /* logging must never crash the daemon */ }
+  if (level === 'error') process.stderr.write(line)
+}
+
+function json(res: ServerResponse, status: number, value: unknown): void {
+  const body = JSON.stringify(value)
+  res.writeHead(status, {
+    'content-type': 'application/json; charset=utf-8',
+    'cache-control': 'no-store',
+    'content-length': Buffer.byteLength(body),
+  })
+  res.end(body)
+}
+
+function startHealthServer(port: number, state: () => HealthState, runtime: () => HostPluginRuntime | undefined): Promise<{ port: number; close: () => Promise<void> }> {
+  const server = createServer((req: IncomingMessage, res: ServerResponse) => {
+    const url = new URL(req.url ?? '/', 'http://127.0.0.1')
+    if (req.method !== 'GET') { json(res, 405, { error: 'method_not_allowed' }); return }
+    if (url.pathname === '/health' || url.pathname === '/') {
+      const value = state()
+      json(res, value.status === 'error' ? 503 : 200, value)
+      return
+    }
+    if (url.pathname === '/agents') {
+      void detectAgents().then(agents => json(res, 200, { agents }), error => json(res, 500, { error: String(error) }))
+      return
+    }
+    if (url.pathname === '/status') {
+      const instance = runtime()
+      json(res, 200, {
+        ...state(),
+        host: instance?.hostStatus(),
+        codex: instance?.codexStatus(),
+        acp: instance?.acpStatus(),
+      })
+      return
+    }
+    json(res, 404, { error: 'not_found', paths: ['/health', '/agents', '/status'] })
+  })
+  return new Promise((resolvePromise, reject) => {
+    server.once('error', reject)
+    server.listen(port, '127.0.0.1', () => {
+      const address = server.address()
+      const actual = typeof address === 'object' && address !== null ? address.port : port
+      resolvePromise({
+        port: actual,
+        close: () => new Promise<void>((done) => { server.close(() => done()) }),
+      })
+    })
+  })
+}
+
+export async function startHost(localGateway?: import('../vendor/ds-harness-remote/dist/typert-gateway-contract.js').LocalTypertGateway): Promise<void> {
+  const options = parseArgs(process.argv.slice(2), process.env)
+  await mkdir(options.dataDir, { recursive: true })
+  const logger = createLogger(options.dataDir, options.logLevel)
+  const health: HealthState = {
+    status: 'starting',
+    online: false,
+    reconnecting: false,
+    backends: [],
+    healthPort: options.healthPort,
+    startedAt: Date.now(),
+  }
+  let runtime: HostPluginRuntime | undefined
+  let healthServer: { port: number; close: () => Promise<void> } | undefined
+
+  try {
+    const identities = new IdentityStore({ directory: join(options.dataDir, 'identity'), role: 'host' })
+    const identity = await identities.loadOrCreate(options.deviceName)
+    health.hostDeviceId = identity.deviceId
+
+    const store = new ServerCredentialStore(identities.directory)
+    const api = new HostServerApi(options.serverUrl, store, fetch, 'host')
+    api.bindIdentity(identity)
+    const stored = await store.load(options.serverUrl, identity.deviceId)
+    if (stored === undefined) {
+      if (options.email === '' || options.password === '') {
+        throw new Error('Host is not authorized. Pass --email/--password (or DSH_SERVER_ACCOUNT/DSH_SERVER_PASSWORD) on first run.')
+      }
+      logger.info('authorizing Host with account')
+      await api.authorizeWithAccount(identity, options.email, options.password)
+    } else {
+      health.account = stored.account
+    }
+    await api.loadStoredPolicy()
+
+    const calls = options.claudeEnabled
+      ? [{ id: 'claude', enabled: true, command: options.claudeCommand, args: options.claudeArgs, cwd: process.cwd() }]
+      : []
+    const config = {
+      enabled: true,
+      role: 'host' as const,
+      serverUrl: options.serverUrl,
+      deviceName: options.deviceName,
+      forceRelay: options.forceRelay,
+      rotatePinnedPeerKey: false,
+      logLevel: options.logLevel,
+      reconnect: { enabled: true, initialDelayMs: 1000, maxDelayMs: 15_000, jitter: 0.2 },
+      terminal: { enabled: false },
+      sidebar: { entry: 'standard' as const },
+      hostControl: { enabled: true },
+      loopback: { ports: [] as number[] },
+      codex: { enabled: options.codexEnabled, binary: options.codexBinary },
+      cursor: { enabled: false, binary: 'agent' },
+      acp: { enabled: calls.length > 0, backends: calls },
+    }
+
+    runtime = new HostPluginRuntime(config, identities, logger, localGateway)
+    await runtime.start()
+
+    // The runtime does not host an HTTP server; expose a small loopback health
+    // surface for the desktop shell and local diagnostics.
+    healthServer = await startHealthServer(options.healthPort, () => health, () => runtime)
+    health.healthPort = healthServer.port
+    health.harness = Boolean(localGateway)
+    health.status = 'ready'
+    const agents = await detectAgents().catch(() => [])
+    health.backends = agents
+    process.stdout.write(`HOST_READY ${JSON.stringify({ healthPort: healthServer.port, deviceId: identity.deviceId, serverUrl: options.serverUrl })}\n`)
+
+    const refresh = setInterval(() => {
+      const status = runtime?.hostStatus()
+      health.online = status?.online ?? false
+      health.reconnecting = status?.reconnecting ?? false
+      health.account = status?.account ?? health.account
+    }, 1000)
+    refresh.unref()
+
+    const shutdown = (signal: string) => {
+      health.status = 'error'
+      health.error = `shutting down (${signal})`
+      void (async () => {
+        clearInterval(refresh)
+        await healthServer?.close().catch(() => undefined)
+        await runtime?.close().catch(() => undefined)
+        process.exit(0)
+      })()
+    }
+    process.once('SIGTERM', () => shutdown('SIGTERM'))
+    process.once('SIGINT', () => shutdown('SIGINT'))
+    process.on('uncaughtException', error => {
+      health.status = 'error'
+      health.error = error instanceof Error ? error.message : String(error)
+      logger.error(`uncaught exception: ${health.error}`)
+    })
+    process.on('unhandledRejection', error => {
+      health.error = error instanceof Error ? error.message : String(error)
+      logger.error(`unhandled rejection: ${health.error}`)
+    })
+  } catch (error) {
+    health.status = 'error'
+    health.error = error instanceof Error ? error.message : String(error)
+    logger.error(`standalone host failed: ${health.error}`)
+    await healthServer?.close().catch(() => undefined)
+    process.exitCode = 1
+    process.stderr.write(`HOST_FAILED ${JSON.stringify({ error: health.error })}\n`)
+  }
+}
+
+export { TypertGatewaySwitch } from '../vendor/ds-harness-remote/dist/typert-gateway-switch.js'
+export { createOwnerPeerFactory, ownerPeerConstructor } from '../vendor/ds-harness-remote/dist/owner-peer.js'

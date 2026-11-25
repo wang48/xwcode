@@ -1,0 +1,88 @@
+import { useEffect, useRef } from 'react'
+import { IconPlus } from './icons'
+import { SessionList, type LiveSessionStatus, type SessionListFolds } from './SessionList'
+import type { SessionGroup } from './session-groups.js'
+import type { SessionInfo } from '../lib/types.js'
+import { useChromeAutoHide } from './useChromeAutoHide'
+
+export interface SessionsScreenProps {
+  harnessNotice?: string | undefined
+  folds: SessionListFolds
+  groups: SessionGroup[]
+  loading: boolean
+  selectedSessionId: string | undefined
+  liveSession: LiveSessionStatus | undefined
+  showHost: boolean
+  searchEmptyText?: string | undefined
+  creatingSession: boolean
+  onChromeAutoHide: (hidden: boolean) => void
+  onSelect: (group: SessionGroup, session: SessionInfo) => void
+  onNewSession: () => void
+}
+
+/** Mobile-first full-screen session browser (Codex-style). */
+export function SessionsScreen({
+  harnessNotice,
+  folds,
+  groups,
+  loading,
+  selectedSessionId,
+  liveSession,
+  showHost,
+  searchEmptyText,
+  creatingSession,
+  onChromeAutoHide,
+  onSelect,
+  onNewSession,
+}: SessionsScreenProps) {
+  const scrollRef = useRef<HTMLDivElement>(null)
+  const { handleChromeScroll, resetChrome } = useChromeAutoHide(onChromeAutoHide)
+
+  // Show the toolbar again when returning to the list.
+  useEffect(() => {
+    resetChrome()
+  }, [resetChrome])
+
+  return (
+    <section className="sessions-screen" data-testid="sessions-screen">
+      <div className="sessions-head">
+        <h2>会话</h2>
+        <button
+          type="button"
+          className="btn-ghost sessions-new-btn"
+          disabled={creatingSession}
+          onClick={onNewSession}
+        >
+          {creatingSession ? (
+            <span className="spinner" aria-hidden="true" />
+          ) : (
+            <IconPlus size={14} />
+          )}
+          新建
+        </button>
+      </div>
+
+      <div
+        className="sessions-scroll"
+        ref={scrollRef}
+        onScroll={() => {
+          const element = scrollRef.current
+          if (element !== null) handleChromeScroll(element)
+        }}
+      >
+        <SessionList
+          harnessNotice={harnessNotice}
+          folds={folds}
+          groups={groups}
+          loading={loading}
+          selectedSessionId={selectedSessionId}
+          liveSession={liveSession}
+          showHost={showHost}
+          skeletonCount={8}
+          emptyText={searchEmptyText ?? '还没有会话，点击「新建」开始一段新对话。'}
+          onSelect={onSelect}
+        />
+      </div>
+    </section>
+  )
+}

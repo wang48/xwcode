@@ -1,0 +1,32 @@
+{
+  "name": "xw-code-web",
+  "version": "0.1.0-rc.1",
+  "description": "XW Code web client for self-hosted ds-harness-remote servers.",
+  "license": "MIT",
+  "type": "module",
+  "scripts": {
+    "dev": "vite --host 127.0.0.1 --port 5173",
+    "build": "vite build",
+    "preview": "vite preview --host 127.0.0.1 --port 4173",
+    "check": "tsc --noEmit",
+    "test": "node --disable-warning=ExperimentalWarning --experimental-transform-types scripts/smoke-lib.mjs"
+  },
+  "dependencies": {
+    "@lukeburns/clatterjs": "1.0.0",
+    "@noble/ciphers": "1.3.0",
+    "@noble/curves": "1.9.7",
+    "@noble/hashes": "1.8.0",
+    "react": "^19.1.1",
+    "react-dom": "^19.1.1",
+    "react-markdown": "^10.1.0",
+    "remark-gfm": "^4.0.1",
+    "zod": "4.6.7"
+  },
+  "devDependencies": {
+    "@types/react": "^19.1.10",
+    "@types/react-dom": "^19.1.7",
+    "@vitejs/plugin-react": "^5.0.0",
+    "typescript": "^5.7.3",
+    "vite": "^7.1.0"
+  }
+}

@@ -1,0 +1,25 @@
+# XW Code front container for an existing server_default Docker network.
+# Joins the backend compose network (project "server", network "server_default")
+# and reaches the backend container directly by name on its internal port 8080.
+# Only the front is published: 127.0.0.1:8080. The backend stays 127.0.0.1:18080.
+name: remote-web
+
+services:
+  web:
+    build:
+      context: ../app
+      dockerfile: Dockerfile
+    image: xw-code-web:local
+    ports:
+      - "127.0.0.1:8080:8080"
+    environment:
+      HOST: 0.0.0.0
+      PORT: "8080"
+      STATIC_ROOT: /app/dist
+      BACKEND: http://server-server-1:8080
+    restart: unless-stopped
+
+networks:
+  default:
+    name: server_default
+    external: true

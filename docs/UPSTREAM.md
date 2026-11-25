@@ -1,0 +1,21 @@
+# 上游代码与版权归属
+
+XW Code 的灵感来自 liguobao 维护的 DSH Remote 插件（`ds-harness-remote`），复用了部分上游代码。主机端通过 `HostPluginRuntime`、设备身份存储和服务器凭据存储接入 Relay。网页端复用了上游的协议、加密和传输模块，桌面与容器部署使用上游发布的 Relay 服务。[DSH Remote 上游](https://github.com/liguobao/ds-harness-remote)
+
+| 组件 | 固定来源 | 本仓库如何使用 |
+| --- | --- | --- |
+| Web 协议、加密、传输与客户端 | 导入记录为上游根包 0.6.4、共享包 0.5.21 | `xw-code-web/app/src/vendor/` 保存源码及本地适配，Web 与独立 Host 构建共用 |
+| HostPluginRuntime 与相关模块 | npm 包 `ds-harness-remote@0.6.4` | 同步脚本校验压缩包的 SHA256，解包到忽略提交的 `vendor/ds-harness-remote/dist/`，由 Host 构建使用 |
+| Relay Server | 上游发布的 `ghcr.io/liguobao/ds-harness-remote/server` 镜像 | 桌面从镜像提取运行资源；容器方案使用相同的固定摘要 |
+| 界面、桌面集成与 Host 适配 | 本仓库 | React 移动和桌面布局、Electron 服务管理、本机会话接入和 Codex 写入权交接 |
+
+## 如何核对
+
+- Host 输入包的 SHA256 为 `6055a0e45096062524b44a2c36f9bd8238f15eea724d234ceb4a666bbb21cb39`。[同步脚本](../xw-code-host/scripts/sync-plugin-runtime.mjs)
+- Relay 镜像摘要为 `sha256:0ff0f2b6569c5919c1c6c21d9d2dbcc13f86e6caf3cf5962cc030838088c729f`。[桌面准备脚本](../xw-code-desktop/scripts/prepare-server.mjs) · [容器定义](../xw-code-web/app/deploy/Dockerfile.allinone)
+- 导入时留下了[文件哈希](upstream-files.sha256.json)。首发核查另按上游源码快照 `1a69007698255e66d39309df8f70981abe50de03` 逐文件比对四个共享模块。统一换行符后，22 个 TypeScript 文件中 15 个一致，7 个有本地差异，集中在 `client-core` 的 ACP、Codex、Harness、网关和 `webrtc` 的自适应传输、导出、发送背压。该提交标识本次核查的参照版本，历史导入提交号未记录。[参照源码](https://github.com/liguobao/ds-harness-remote/tree/1a69007698255e66d39309df8f70981abe50de03/packages) · [Vendor 说明](../xw-code-web/app/src/vendor/README.md)
+- 自有代码使用 MIT 许可。上游原有的 `Copyright (c) 2026 DSH Remote contributors` 署名随许可保留。桌面、Web、Host 的第三方依赖分别见对应清单；生成的分发包也应保留所含依赖的许可证。[上游 MIT 原文](../xw-code-web/app/THIRD-PARTY-LICENSES/ds-harness-remote-MIT.txt) · [桌面](../xw-code-desktop/THIRD-PARTY-NOTICES.md) · [Web](../xw-code-web/app/THIRD-PARTY-NOTICES.md) · [Host](../xw-code-host/THIRD-PARTY-NOTICES.md)
+
+## 更新依赖
+
+更新 Host 时同步修改固定版本和包哈希。更新 vendored 源码时记录新来源、上游 commit 或包版本、文件哈希及保留的本地差异。Relay 更新后回归登录、授权、主机发现、会话、文件传输和重连。npm 版本及完整性由各组件的 lockfile 记录。

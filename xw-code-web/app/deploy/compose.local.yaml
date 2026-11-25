@@ -1,0 +1,30 @@
+# Local deployment of the XW Code app at the SAME ORIGIN as the self-hosted
+# Server (project "server", network "server_default", backend 127.0.0.1:18080).
+# Browser origin http://localhost:8080 must equal DSH_SERVER_PUBLIC_URL.
+#
+# Uses the already-pulled ds-harness-remote image as a Node runtime and bind
+# mounts the built SPA + serve.mjs, so no Docker Hub access and no rebuild is
+# needed when dist changes (just restart the container).
+name: remote-web-app
+
+services:
+  web:
+    image: ghcr.io/liguobao/ds-harness-remote/server@sha256:0ff0f2b6569c5919c1c6c21d9d2dbcc13f86e6caf3cf5962cc030838088c729f
+    command: ["node", "/app/server/serve.mjs"]
+    working_dir: /app
+    ports:
+      - "127.0.0.1:8080:8080"
+    environment:
+      HOST: 0.0.0.0
+      PORT: "8080"
+      STATIC_ROOT: /app/dist
+      BACKEND: http://server-server-1:8080
+    volumes:
+      - ../dist:/app/dist:ro
+      - ../server:/app/server:ro
+    restart: unless-stopped
+
+networks:
+  default:
+    name: server_default
+    external: true

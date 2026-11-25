@@ -1,0 +1,21 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>XW Code</title>
+  <style>
+    body { margin: 0; min-height: 100vh; display: grid; place-items: center; background: #f5f6f8; color: #182031; font: 16px/1.6 "Segoe UI", sans-serif }
+    main { width: min(440px, 80vw) }
+    h1 { margin: 0; font-size: 32px }
+    p { color: #556176 }
+    button { padding: 9px 16px; border: 0; border-radius: 7px; background: #304fcb; color: white; font: inherit; cursor: pointer }
+  </style>
+</head>
+<body><main>
+  <h1>XW Code</h1>
+  <p>服务端未启动。你可以在设置中配置端口、局域网访问和密码，然后启动服务。</p>
+  <button type="button" id="settings">打开服务设置</button>
+</main><script>
+  document.getElementById('settings').onclick = () => window.desktopShell.openServerManager()
+</script></body></html>

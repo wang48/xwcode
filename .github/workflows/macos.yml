@@ -1,0 +1,107 @@
+name: Desktop packages
+
+on:
+  workflow_dispatch:
+  push:
+    tags: ['v*']
+
+permissions:
+  contents: read
+
+jobs:
+  resources:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version-file: .nvmrc
+      - working-directory: xw-code-web/app
+        run: npm ci && npm run build
+      - working-directory: xw-code-host
+        run: npm ci && npm run sync-plugin-runtime && npm run build:standalone
+      - working-directory: xw-code-desktop
+        run: |
+          npm ci --ignore-scripts
+          node scripts/prepare-server.mjs
+          node scripts/audit-distribution.mjs --require-resources
+          tar czf "$RUNNER_TEMP/runtime.tar.gz" resources
+      - uses: actions/upload-artifact@v4
+        with:
+          name: desktop-runtime
+          path: ${{ runner.temp }}/runtime.tar.gz
+          retention-days: 1
+
+  package:
+    needs: resources
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: macos-15
+            arch: arm64
+          - runner: macos-15-intel
+            arch: x64
+    runs-on: ${{ matrix.runner }}
+    defaults:
+      run:
+        working-directory: xw-code-desktop
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version-file: .nvmrc
+      - uses: actions/download-artifact@v4
+        with:
+          name: desktop-runtime
+          path: ${{ runner.temp }}
+      - name: Build the native application
+        run: |
+          npm ci --ignore-scripts
+          tar xzf "$RUNNER_TEMP/runtime.tar.gz"
+          npm run pack:mac -- --${{ matrix.arch }}
+      - name: Check the actual ZIP, launch the app and check its embedded services
+        run: |
+          ditto -x -k release/XW-Code-*-mac-${{ matrix.arch }}.zip "$RUNNER_TEMP/verify-app"
+          app="$RUNNER_TEMP/verify-app/XW Code.app"
+          node scripts/audit-distribution.mjs --unpacked "$app"
+          actual=$(ELECTRON_RUN_AS_NODE=1 "$app/Contents/MacOS/XW Code" -p 'process.arch')
+          test "$actual" = "${{ matrix.arch }}"
+          node verify/mac-startup.mjs "$app"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: XW-Code-mac-${{ matrix.arch }}
+          path: xw-code-desktop/release/XW-Code-*-mac-${{ matrix.arch }}.zip
+          if-no-files-found: error
+
+  windows:
+    name: Audit the packaged Windows application
+    needs: resources
+    runs-on: windows-latest
+    timeout-minutes: 30
+    defaults:
+      run:
+        working-directory: xw-code-desktop
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version-file: .nvmrc
+      - uses: actions/download-artifact@v4
+        with:
+          name: desktop-runtime
+          path: ${{ runner.temp }}
+      - name: Restore the prepared runtime
+        run: tar -xzf "$env:RUNNER_TEMP/runtime.tar.gz"
+      - run: npm ci --ignore-scripts
+      - run: node scripts/install-electron.mjs
+      - run: npm run pack:dir
+      - run: node scripts/audit-distribution.mjs --unpacked release/win-unpacked

@@ -1,0 +1,1677 @@
+// XW Code desktop application.
+//
+// One app, zero setup: the app starts the MIT Relay Server (no database, JSON
+// state) and the XW Code Web console on loopback, then opens a BrowserWindow
+// at the Web origin (same-origin with DSH_SERVER_PUBLIC_URL).
+//
+//   BrowserWindow ── http://127.0.0.1:<webPort> ──► web-server.mjs (SPA + proxy)
+//                                                        └─► Server http://127.0.0.1:<serverPort>
+//
+// Why PUBLIC_URL = web origin: the protocol requires Origin === DSH_SERVER_PUBLIC_URL.
+// The browser talks to the Web server, so the Server must be told the Web origin,
+// not its own internal port.
+//
+// Processes are plain Node children of Electron (`ELECTRON_RUN_AS_NODE=1`), so the
+// same code works in dev and in a packaged app. `/healthz` must pass before the
+// window is shown. State, credentials and logs live under app.getPath('userData').
+//
+// The embedded Host is a third child process with its own health check and log.
+const { app, BrowserWindow, WebContentsView, Tray, Menu, nativeImage, nativeTheme, clipboard, dialog, ipcMain, screen, shell } = require('electron')
+const { spawn } = require('node:child_process')
+const crypto = require('node:crypto')
+const fs = require('node:fs')
+const net = require('node:net')
+const os = require('node:os')
+const path = require('node:path')
+const { resolveWindowsDshRuntime, resolveMacDshRuntime } = require('./src/dsh-runtime.cjs')
+
+if (process.platform === 'darwin') {
+  // Finder starts apps without the user's shell PATH. Include the standard
+  // locations for Homebrew, user-installed CLIs and the native Codex app.
+  const cliPaths = [path.join(os.homedir(), '.local', 'bin'), '/opt/homebrew/bin',
+    '/usr/local/bin', '/Applications/Codex.app/Contents/Resources']
+  process.env.PATH = [...new Set([...(process.env.PATH ?? '').split(':').filter(Boolean), ...cliPaths])].join(':')
+}
+
+const { selectProfile } = require('./src/profile.cjs')
+const APP_TITLE = require('./package.json').productName
+// Keep the installer identity stable across upgrades from DeepSeek Remote.
+// A branded development executable has a custom filename, which on Windows
+// makes Electron set isPackaged even when its default app loads this checkout.
+const IS_PACKAGED = app.isPackaged && !process.defaultApp
+const APP_USER_MODEL_ID = IS_PACKAGED ? 'com.deepseek.dsh.remote.desktop' : 'com.deepseek.dsh.remote.desktop.Dev'
+const READY_TIMEOUT_MS = 45_000
+const LOG_MAX_BYTES = 2 * 1024 * 1024
+
+// Set both paths before the single-instance lock and Chromium session start.
+const profile = selectProfile(app.getPath('appData'), APP_TITLE, process.env.DSH_DESKTOP_USER_DATA)
+fs.mkdirSync(profile, { recursive: true })
+app.setName(APP_TITLE)
+app.setPath('userData', profile)
+app.setPath('sessionData', profile)
+app.setAppUserModelId(APP_USER_MODEL_ID)
+
+const ROOT = __dirname
+const RESOURCES_DIR = IS_PACKAGED ? path.join(process.resourcesPath, 'resources') : path.join(ROOT, 'resources')
+const SERVER_ENTRY = path.join(RESOURCES_DIR, 'server', 'dist', 'main.js')
+const WEB_ENTRY = path.join(RESOURCES_DIR, 'web-server.mjs')
+const WEB_DIST = path.join(RESOURCES_DIR, 'web')
+const PRELOAD = path.join(ROOT, 'preload.js')
+// Windows loads ICOs through native APIs, so this file must be outside app.asar.
+const WINDOW_ICON = process.platform === 'win32'
+  ? path.join(IS_PACKAGED ? path.join(process.resourcesPath, 'app.asar.unpacked') : ROOT, 'assets', 'icon.ico')
+  : path.join(ROOT, 'assets', 'icon.png')
+const TRAY_ICON = path.join(ROOT, 'assets', 'tray.png')
+const HOST_DIR = path.join(RESOURCES_DIR, 'host')
+const HOST_REAL_ENTRY = path.join(HOST_DIR, 'standalone.mjs')
+const HOST_STUB_ENTRY = path.join(HOST_DIR, 'stub-host.mjs')
+const HOST_READY_TIMEOUT_MS = 20_000
+
+const state = {
+  phase: 'starting',
+  userData: app.getPath('userData'),
+  serverPort: 0,
+  webPort: 0,
+  url: '',
+  serverPid: 0,
+  webPid: 0,
+  // Embedded Host ("本机 Agent"): Phase 2a integration skeleton. Status is one of
+  // starting | ready | missing | error | stopped; a failed host never blocks the Web.
+  hostPid: 0,
+  hostStatus: 'starting',
+  hostMode: '', // real | stub | missing
+  hostFallbackFrom: '', // 'real' when the real host failed and the stub took over
+  hostOnline: false, // real host connected to the embedded Relay Server
+  hostHealthPort: 0,
+  hostHealth: null,
+  hostDeviceId: '',
+  hostBackends: [],
+  startedAt: new Date().toISOString(),
+  lastError: '',
+  credentialsFile: '',
+  logsDir: '',
+}
+let credentials = null
+let serverProc = null
+let webProc = null
+let hostProc = null
+let hostStartPromise = null
+let hostMonitorTimer = null
+let mainWindow = null
+let tray = null
+let shuttingDown = false
+let servicesStarting = false
+let logs = {}
+const childLogQueues = new Map()
+
+// ---------------------------------------------------------------------------
+// Logging
+// ---------------------------------------------------------------------------
+
+function rotateLog(file) {
+  try {
+    const st = fs.statSync(file)
+    if (st.size > LOG_MAX_BYTES) fs.renameSync(file, file.replace(/\.log$/u, '.1.log'))
+  } catch {
+    /* no previous log */
+  }
+}
+
+function openLog(name) {
+  const logsDir = path.join(state.userData, 'logs')
+  fs.mkdirSync(logsDir, { recursive: true })
+  const file = path.join(logsDir, `${name}.log`)
+  rotateLog(file)
+  const stream = fs.createWriteStream(file, { flags: 'a' })
+  logs[name] = stream
+  return stream
+}
+
+function logLine(stream, line) {
+  if (!stream) return
+  stream.write(`${line}\n`)
+}
+
+function appLog(message) {
+  const line = `${new Date().toISOString()} [desktop] ${message}`
+  console.log(line)
+  logLine(logs.app, line)
+}
+
+function crashLog(kind, error) {
+  const line = `${new Date().toISOString()} [desktop] ${kind}: ${error && error.stack ? error.stack : String(error)}`
+  console.error(line)
+  logLine(logs.app, line)
+  if (logs.app && typeof logs.app.write === 'function') logs.app.write('\n')
+}
+
+// Raw child output goes to its own log file and to stdout (useful for verification).
+function pipeChildOutput(child, name, stream) {
+  const forward = chunk => {
+    if (stream) stream.write(chunk)
+    // Buffer to lines so the console output stays readable; never reorder.
+    const text = chunk.toString('utf8')
+    let queue = (childLogQueues.get(name) ?? '') + text
+    const lines = queue.split(/\r?\n/u)
+    queue = lines.pop() ?? ''
+    childLogQueues.set(name, queue)
+    for (const line of lines) if (line.trim() !== '') console.log(`[${name}] ${line}`)
+  }
+  child.stdout?.on('data', forward)
+  child.stderr?.on('data', forward)
+}
+
+// ---------------------------------------------------------------------------
+// Status / credentials / ports
+// ---------------------------------------------------------------------------
+
+function statusFile() {
+  return path.join(state.userData, 'desktop-status.json')
+}
+
+function writeStatus(patch = {}) {
+  Object.assign(state, patch, { updatedAt: new Date().toISOString() })
+  try {
+    fs.mkdirSync(state.userData, { recursive: true })
+    const file = statusFile()
+    const tmp = `${file}.tmp`
+    fs.writeFileSync(tmp, JSON.stringify(state, null, 2), { mode: 0o600 })
+    fs.renameSync(tmp, file)
+  } catch (error) {
+    appLog(`could not write status file: ${error.message}`)
+  }
+}
+
+function loadOrCreateCredentials() {
+  const file = path.join(state.userData, 'credentials.json')
+  state.credentialsFile = file
+  try {
+    const parsed = JSON.parse(fs.readFileSync(file, 'utf8'))
+    if (typeof parsed.account === 'string' && parsed.account.trim() && typeof parsed.password === 'string' && parsed.password.length >= 12) {
+      return { ...parsed, created: false }
+    }
+    appLog('credentials.json invalid, regenerating')
+  } catch (error) {
+    if (error.code !== 'ENOENT') appLog(`could not read credentials.json: ${error.message}`)
+  }
+  return { account: `desktop-${crypto.randomBytes(3).toString('hex')}@local.dsh`, password: '' }
+}
+
+function getFreePort() {
+  return new Promise((resolve, reject) => {
+    const probe = net.createServer()
+    probe.unref()
+    probe.once('error', reject)
+    probe.listen(0, '127.0.0.1', () => {
+      const port = probe.address().port
+      probe.close(() => resolve(port))
+    })
+  })
+}
+
+function sleep(ms) {
+  return new Promise(resolve => setTimeout(resolve, ms))
+}
+
+async function waitForHealthz(url, timeoutMs, child, label) {
+  const deadline = Date.now() + timeoutMs
+  let lastError = ''
+  while (Date.now() < deadline) {
+    if (child && child.exitCode !== null) throw new Error(`${label} exited during startup (code ${child.exitCode})`)
+    try {
+      const response = await fetch(url, { signal: AbortSignal.timeout(2000) })
+      if (response.ok) return await response.json().catch(() => ({}))
+      lastError = `HTTP ${response.status}`
+    } catch (error) {
+      lastError = error.message
+    }
+    await sleep(200)
+  }
+  throw new Error(`${label} not ready after ${timeoutMs}ms (${url}): ${lastError}`)
+}
+
+// ---------------------------------------------------------------------------
+// Embedded processes
+// ---------------------------------------------------------------------------
+
+function spawnEmbedded(name, entry, env, options = {}) {
+  if (!fs.existsSync(entry)) {
+    throw new Error(`${name} entry not found: ${entry} (run "npm run prepare")`)
+  }
+  const stream = openLog(name)
+  const child = spawn(options.executable ?? process.execPath, options.args ?? [entry], {
+    cwd: options.cwd ?? RESOURCES_DIR,
+    env: {
+      ...process.env,
+      ELECTRON_RUN_AS_NODE: '1',
+      // Keep the embedded Node processes quiet and deterministic.
+      NODE_ENV: 'production',
+      ...env,
+    },
+    stdio: ['ignore', 'pipe', 'pipe', 'ipc'],
+    windowsHide: true,
+  })
+  if (options.dsh) {
+    // DSH prints its local Web login token during startup. Keep that output private.
+    child.stdout.resume()
+    child.stderr.resume()
+  } else pipeChildOutput(child, name, stream)
+  child.on('error', error => {
+    appLog(`${name} spawn error: ${error.message}`)
+  })
+  child.on('exit', (code, signal) => {
+    logLine(stream, `${new Date().toISOString()} [${name}] exited code=${code} signal=${signal}`)
+    try {
+      stream.end()
+    } catch {
+      /* ignore */
+    }
+    if (!shuttingDown) {
+      if (name === 'host' && child !== hostProc) return
+      appLog(`${name} exited unexpectedly (code=${code} signal=${signal})`)
+      if (name === 'host') {
+        if (hostProc && hostProc.exitCode !== null) hostProc = null
+        stopHostMonitor()
+        writeStatus({ hostPid: 0, hostStatus: 'error', hostHealth: null, lastError: `host exited (code=${code} signal=${signal})` })
+        return
+      }
+      if (state.phase === 'ready') {
+        writeStatus({ phase: 'degraded', lastError: `${name} exited (code=${code})` })
+        tray?.setToolTip(`${APP_TITLE} — ${name} stopped`)
+      }
+    }
+  })
+  return child
+}
+
+function killChild(child, name, { gracefulIpc = false } = {}) {
+  return new Promise(resolve => {
+    if (!child || child.exitCode !== null) {
+      resolve()
+      return
+    }
+    let settled = false
+    const done = () => {
+      if (settled) return
+      settled = true
+      resolve()
+    }
+    const timer = setTimeout(() => {
+      try {
+        child.kill('SIGKILL')
+      } catch {
+        /* already gone */
+      }
+      done()
+    }, 4000)
+    child.once('exit', () => {
+      clearTimeout(timer)
+      done()
+    })
+    // Our web server understands a "shutdown" IPC message (graceful socket close).
+    // The Relay Server has no IPC hook, but its JSON state is written atomically on
+    // every mutation (tmp + rename), so terminating it cannot lose committed state.
+    if (gracefulIpc) {
+      try {
+        child.send({ type: 'shutdown' }, () => {
+          try {
+            child.kill('SIGTERM')
+          } catch {
+            /* ignore */
+          }
+        })
+        setTimeout(() => {
+          try {
+            child.kill('SIGTERM')
+          } catch {
+            /* ignore */
+          }
+        }, 500)
+        return
+      } catch {
+        /* fall through to signal */
+      }
+    }
+    try {
+      child.kill('SIGTERM')
+    } catch {
+      done()
+    }
+  })
+}
+
+// ---------------------------------------------------------------------------
+// Embedded Host ("本机 Agent") — Phase 2a integration skeleton
+//
+// The real standalone Host (xw-code-host/dist/standalone.mjs + standalone.cjs) is
+// prepared by scripts/prepare-server.mjs when available; if it is missing, or fails
+// to start, a checked-in stub Host keeps the desktop integration testable so the Web
+// console never regresses. Env contract (Phase 2a, unchanged for real host):
+//   DSH_SERVER_URL / DSH_SERVER_ACCOUNT / DSH_SERVER_PASSWORD
+//   DSH_HOST_NAME / DSH_HOST_DATA_DIR / DSH_HOST_FORCE_RELAY / DSH_HOST_HEALTH_PORT
+// Phase 2b: Claude is optional and user-installed.
+//   DSH_HOST_CLAUDE_NODE=<system Node.js>
+//   DSH_HOST_CLAUDE_COMMAND=<locally installed claude-agent-acp entry>
+//   CLAUDE_CODE_EXECUTABLE=<locally installed Claude CLI, resolved at launch>
+// The adapter is never bundled: its @anthropic-ai/claude-agent-sdk dependency is
+// proprietary ("All rights reserved") and must be installed by the user. When no
+// adapter is found the Host starts with Claude disabled (Codex still works).
+// `DSH_HOST_CLAUDE_ARGS` is intentionally NOT used: the host splits it on spaces, so
+// an install path containing spaces (e.g. "Program Files") would break the adapter.
+// The host supports `--claude-command`/DSH_HOST_CLAUDE_COMMAND as a single resolved
+// path, which is space-safe.
+// ---------------------------------------------------------------------------
+
+const HOST_MANIFEST_FILE = path.join(HOST_DIR, 'host.json')
+
+// Locate a user-installed Claude ACP adapter. This project does not redistribute
+// the adapter or its proprietary Anthropic SDK; docs point users at `npm i -g`.
+function resolveClaudeAdapter() {
+  const override = process.env.DSH_CLAUDE_ACP_ENTRY
+  if (override && fs.existsSync(override)) return override
+  const candidates = [
+    path.join(
+      app.getPath('userData'),
+      'host',
+      'agent-runtime',
+      'node_modules',
+      '@agentclientprotocol',
+      'claude-agent-acp',
+      'dist',
+      'index.js',
+    ),
+  ]
+  const npmRoots = [
+    process.env.APPDATA ? path.join(process.env.APPDATA, 'npm', 'node_modules') : '',
+    path.join(os.homedir(), '.npm-global', 'lib', 'node_modules'),
+    path.join(os.homedir(), '.local', 'lib', 'node_modules'),
+    path.join(os.homedir(), 'AppData', 'Roaming', 'npm', 'node_modules'),
+  ].filter(Boolean)
+  for (const root of npmRoots) {
+    candidates.push(path.join(root, '@agentclientprotocol', 'claude-agent-acp', 'dist', 'index.js'))
+  }
+  for (const dir of (process.env.PATH ?? '').split(path.delimiter).filter(Boolean)) {
+    candidates.push(path.join(dir, 'node_modules', '@agentclientprotocol', 'claude-agent-acp', 'dist', 'index.js'))
+    candidates.push(path.join(dir, '..', 'lib', 'node_modules', '@agentclientprotocol', 'claude-agent-acp', 'dist', 'index.js'))
+  }
+  return candidates.find(candidate => {
+    try {
+      return fs.statSync(candidate).isFile()
+    } catch {
+      return false
+    }
+  }) ?? ''
+}
+
+function readHostManifest() {
+  try {
+    return JSON.parse(fs.readFileSync(HOST_MANIFEST_FILE, 'utf8'))
+  } catch {
+    return {}
+  }
+}
+
+function resolveHostEntry() {
+  if (fs.existsSync(HOST_REAL_ENTRY)) return { entry: HOST_REAL_ENTRY, mode: 'real' }
+  if (fs.existsSync(HOST_STUB_ENTRY)) return { entry: HOST_STUB_ENTRY, mode: 'stub' }
+  return { entry: null, mode: 'missing' }
+}
+
+// Claude ACP adapter needs a Claude CLI. We do not ship the ~350 MB native bundle;
+// instead reuse the locally installed CLI (explicit env override first, then
+// PATH/npm-global locations). Returns '' when nothing is found.
+function resolveClaudeExecutable() {
+  const override = process.env.CLAUDE_CODE_EXECUTABLE
+  if (override && fs.existsSync(override)) return override
+  const exeName = process.platform === 'win32' ? 'claude.exe' : 'claude'
+  const candidates = []
+  for (const dir of (process.env.PATH ?? '').split(path.delimiter).filter(Boolean)) {
+    candidates.push(path.join(dir, exeName))
+    if (process.platform === 'win32') {
+      // npm shim (claude.cmd) points at the package's native binary.
+      candidates.push(path.join(dir, 'node_modules', '@anthropic-ai', 'claude-code', 'bin', exeName))
+    }
+  }
+  if (process.platform === 'win32' && process.env.APPDATA) {
+    candidates.push(path.join(process.env.APPDATA, 'npm', 'node_modules', '@anthropic-ai', 'claude-code', 'bin', exeName))
+  }
+  candidates.push(path.join(os.homedir(), '.local', 'bin', exeName))
+  candidates.push(path.join(os.homedir(), '.claude', 'local', exeName))
+  return (
+    candidates.find(candidate => {
+      try {
+        return fs.statSync(candidate).isFile()
+      } catch {
+        return false
+      }
+    }) ?? ''
+  )
+}
+
+// The Claude ACP adapter must run on a real Node.js runtime, not on
+// Electron-as-node: when Electron executes the adapter with ELECTRON_RUN_AS_NODE,
+// the Claude CLI it spawns cannot open its transcript files
+// (EPERM opening ~/.claude/projects/*.jsonl), so session/load fails. Use the
+// system Node when present, with Electron as the last-resort fallback.
+function resolveNodeExecutable() {
+  const override = process.env.DSH_HOST_CLAUDE_NODE
+  if (override && fs.existsSync(override)) return override
+  const exeName = process.platform === 'win32' ? 'node.exe' : 'node'
+  for (const dir of (process.env.PATH ?? '').split(path.delimiter).filter(Boolean)) {
+    const candidate = path.join(dir, exeName)
+    try {
+      if (fs.statSync(candidate).isFile() && path.resolve(candidate) !== path.resolve(process.execPath)) return candidate
+    } catch {
+      /* keep looking */
+    }
+  }
+  return process.execPath
+}
+
+// The ACP runtime uses the host process cwd as the Claude project directory:
+// session/load validates the transcript's project against it. The desktop therefore
+// starts the host in the user's home directory (override: DSH_HOST_CWD), where the
+// Claude/Codex session catalogs live.
+function hostWorkingDirectory() {
+  const override = process.env.DSH_HOST_CWD
+  if (override && fs.existsSync(override)) return override
+  return os.homedir()
+}
+
+// Codex App Server binary: npm shim (codex.cmd) cannot be spawned directly on
+// Windows without a shell, so resolve the native codex.exe from the npm package.
+function resolveCodexExecutable() {
+  const override = process.env.DSH_HOST_CODEX_BINARY
+  if (override && fs.existsSync(override)) return override
+  const isWin = process.platform === 'win32'
+  const exeName = isWin ? 'codex.exe' : 'codex'
+  const searchDirs = (process.env.PATH ?? '').split(path.delimiter).filter(Boolean)
+  const candidates = searchDirs.map(dir => path.join(dir, exeName))
+  for (const dir of searchDirs) {
+    if (!isWin) continue
+    const vendorRoot = path.join(
+      dir,
+      'node_modules',
+      '@openai',
+      'codex',
+      'node_modules',
+      '@openai',
+      `codex-${process.platform}-${process.arch}`,
+      'vendor',
+    )
+    try {
+      for (const platformDir of fs.readdirSync(vendorRoot)) {
+        candidates.push(path.join(vendorRoot, platformDir, 'codex', exeName))
+      }
+    } catch {
+      /* not an npm prefix */
+    }
+  }
+  return (
+    candidates.find(candidate => {
+      try {
+        return fs.statSync(candidate).isFile()
+      } catch {
+        return false
+      }
+    }) ?? ''
+  )
+}
+
+function normalizeHostHealth(health) {
+  const value = health && typeof health === 'object' ? health : {}
+  return {
+    deviceId:
+      typeof value.deviceId === 'string'
+        ? value.deviceId
+        : typeof value.hostDeviceId === 'string'
+          ? value.hostDeviceId
+          : '',
+    hostName: typeof value.hostName === 'string' ? value.hostName : os.hostname(),
+    backends: Array.isArray(value.backends) ? value.backends : [],
+    version: typeof value.version === 'string' ? value.version : '',
+    online: value.online === true,
+  }
+}
+
+// The real host answers /health with { status, online, backends, hostDeviceId, ... }
+// and only fills `backends` after it has finished agent detection. Wait until the
+// host is ready, connected to the embedded Relay Server and has detected agents.
+async function waitForRealHostReady(healthPort, timeoutMs, child) {
+  const url = `http://127.0.0.1:${healthPort}/health`
+  const deadline = Date.now() + timeoutMs
+  let last = ''
+  while (Date.now() < deadline) {
+    if (child.exitCode !== null || child.signalCode || child !== hostProc) {
+      throw new Error(`host exited during startup (code ${child.exitCode ?? child.signalCode}); see logs/host.log`)
+    }
+    try {
+      const response = await fetch(url, { signal: AbortSignal.timeout(2000) })
+      const data = await response.json().catch(() => null)
+      if (data && typeof data === 'object') {
+        if (data.status === 'error') throw new Error(`host reported error: ${data.error ?? 'unknown'}`)
+        const backends = Array.isArray(data.backends) ? data.backends : []
+        if (data.status === 'ready' && data.online === true && backends.length > 0) return data
+        last = `status=${data.status} online=${data.online} backends=${backends.length}`
+      } else {
+        last = `HTTP ${response.status}`
+      }
+    } catch (error) {
+      if (error.message.startsWith('host reported error')) throw error
+      last = error.message
+    }
+    await sleep(400)
+  }
+  throw new Error(`host not ready after ${timeoutMs}ms (${last})`)
+}
+
+function startHostMonitor(healthPort) {
+  stopHostMonitor()
+  let signature = ''
+  hostMonitorTimer = setInterval(async () => {
+    if (shuttingDown || !hostProc) return
+    try {
+      const response = await fetch(`http://127.0.0.1:${healthPort}/health`, { signal: AbortSignal.timeout(2500) })
+      const data = await response.json().catch(() => null)
+      if (!data || typeof data !== 'object') return
+      const backends = Array.isArray(data.backends) ? data.backends : []
+      const nextSignature = JSON.stringify({
+        status: data.status,
+        online: data.online,
+        backends: backends.map(backend => `${backend.backend}:${backend.version ?? backend.status ?? ''}`),
+      })
+      state.hostOnline = data.online === true
+      state.hostHealth = data
+      if (backends.length > 0) state.hostBackends = backends
+      if (data.status === 'error') {
+        writeStatus({ hostStatus: 'error', hostHealth: data, lastError: `host: ${data.error ?? 'error'}` })
+        return
+      }
+      if (nextSignature !== signature) {
+        signature = nextSignature
+        writeStatus({ hostHealth: data, hostOnline: state.hostOnline, hostBackends: state.hostBackends })
+      }
+    } catch {
+      /* transient fetch failure; the exit handler reports real failures */
+    }
+  }, 5000)
+  hostMonitorTimer.unref?.()
+}
+
+function stopHostMonitor() {
+  if (hostMonitorTimer) {
+    clearInterval(hostMonitorTimer)
+    hostMonitorTimer = null
+  }
+}
+
+async function spawnHostProcess(serverPort, entry, mode, extra = {}) {
+  const owner = serverProc
+  const healthPort = await getFreePort()
+  if (!owner || owner !== serverProc) return { mode, error: 'server stopped' }
+  const fallbackFrom = extra.fallbackFrom ?? ''
+  appLog(`starting embedded host (${mode}) on health port ${healthPort}${fallbackFrom ? ` [fallback from ${fallbackFrom}]` : ''}`)
+  writeStatus({
+    hostStatus: 'starting',
+    hostMode: mode === 'real' ? 'real' : 'stub',
+    hostFallbackFrom: fallbackFrom,
+    hostOnline: false,
+    hostHealth: null,
+    hostHealthPort: healthPort,
+    hostPid: 0,
+    lastError: fallbackFrom ? `real host failed: ${extra.reason ?? ''}` : '',
+  })
+
+  const hostEnv = {
+    DSH_SERVER_URL: `http://127.0.0.1:${serverPort}`,
+    DSH_SERVER_ACCOUNT: credentials.account,
+    DSH_SERVER_PASSWORD: credentials.password,
+    DSH_HOST_NAME: os.hostname(),
+    DSH_HOST_DATA_DIR: path.join(state.userData, 'host'),
+    DSH_HOST_FORCE_RELAY: '1',
+    DSH_HOST_HEALTH_PORT: String(healthPort),
+    DSH_HOST_LOG_LEVEL: process.env.DSH_HOST_LOG_LEVEL ?? 'info',
+  }
+  if (mode === 'real') {
+    const codexExecutable = resolveCodexExecutable()
+    if (codexExecutable) {
+      hostEnv.DSH_HOST_CODEX_BINARY = codexExecutable
+      appLog(`host Codex CLI: ${codexExecutable}`)
+    } else {
+      appLog('WARN: no native codex executable found (DSH_HOST_CODEX_BINARY / PATH); Codex sessions may be unavailable')
+    }
+    const adapterEntry = resolveClaudeAdapter()
+    if (adapterEntry) {
+      const claudeNode = resolveNodeExecutable()
+      hostEnv.DSH_HOST_CLAUDE_NODE = claudeNode
+      hostEnv.DSH_HOST_CLAUDE_COMMAND = adapterEntry
+      if (!adapterEntry.includes(' ')) hostEnv.DSH_HOST_CLAUDE_ARGS = adapterEntry
+      if (path.resolve(claudeNode) === path.resolve(process.execPath)) {
+        appLog('WARN: no system Node.js found for the Claude adapter; using Electron-as-node (Claude history may fail)')
+      } else {
+        appLog(`host Claude adapter runtime: ${claudeNode}`)
+      }
+      const claudeExecutable = resolveClaudeExecutable()
+      if (claudeExecutable) {
+        hostEnv.CLAUDE_CODE_EXECUTABLE = claudeExecutable
+        appLog(`host Claude CLI: ${claudeExecutable}`)
+      } else {
+        appLog('WARN: no local Claude CLI found (CLAUDE_CODE_EXECUTABLE / PATH); Claude sessions may fail')
+      }
+    } else {
+      hostEnv.DSH_HOST_CLAUDE = '0'
+      appLog('Claude ACP adapter not installed (proprietary SDK is not bundled; run: npm install -g @agentclientprotocol/claude-agent-acp). Host starts with Claude disabled.')
+    }
+  }
+
+  try {
+    const hostCwd = mode === 'real' ? hostWorkingDirectory() : RESOURCES_DIR
+    if (mode === 'real') appLog(`host working directory: ${hostCwd}`)
+    let launch = { cwd: hostCwd }
+    if (extra.dsh) {
+      const patch = path.join(state.userData, 'host-runtime.patch.json')
+      const plugin = path.join(path.dirname(entry), 'dsh-host.mjs')
+      fs.writeFileSync(patch, JSON.stringify([{ insert: [{ id: 'remote-console-host', name: require('node:url').pathToFileURL(plugin).href }] }]))
+      const port = await getFreePort()
+      // A separate profile keeps Web UI plugins out of the service process while
+      // DSH_HOME still points at the owner's normal sessions and model settings.
+      const profile = 'remote-console-' + crypto.createHash('sha256').update(state.userData).digest('hex').slice(0, 12)
+      const dshHome = process.env.DSH_HOME || path.join(os.homedir(), '.dsh')
+      const profileDirectory = path.join(dshHome, 'profiles', profile)
+      const template = fs.existsSync(profileDirectory) ? [] : ['--from-default-profile', 'web']
+      launch = { ...launch, dsh: true, executable: extra.dsh.executable,
+        args: ['--expose-internals', extra.dsh.cli, '--profile', profile, ...template, '--patch', patch, '--no-open', '--host', '127.0.0.1', '--port', String(port)] }
+    }
+    if (owner !== serverProc) return { mode, error: 'server stopped' }
+    hostProc = spawnEmbedded('host', entry, hostEnv, launch)
+    writeStatus({ hostPid: hostProc.pid ?? 0 })
+    const health =
+      mode === 'real'
+        ? await waitForRealHostReady(healthPort, 60_000, hostProc)
+        : await waitForHealthz(`http://127.0.0.1:${healthPort}/health`, HOST_READY_TIMEOUT_MS, hostProc, 'host')
+    const info = normalizeHostHealth(health)
+    writeStatus({
+      hostStatus: 'ready',
+      hostHealth: health,
+      hostOnline: info.online,
+      hostDeviceId: info.deviceId,
+      hostBackends: info.backends,
+    })
+    if (mode === 'real') startHostMonitor(healthPort)
+    appLog(
+      `embedded host ready (${mode === 'real' ? 'real' : mode})${info.deviceId ? ` deviceId=${info.deviceId}` : ''}` +
+        ` online=${info.online} backends=${info.backends.length}${info.backends.length ? ` [${info.backends.map(b => b.backend).join(',')}]` : ''}`,
+    )
+    return { mode, health }
+  } catch (error) {
+    if (owner !== serverProc) return { mode, error: 'server stopped' }
+    // Host failure must never break the Web console.
+    appLog(`embedded host failed (${mode}): ${error.message} — Web continues`)
+    writeStatus({ hostStatus: 'error', hostHealth: null, lastError: `host: ${error.message}` })
+    const failed = hostProc
+    hostProc = null
+    stopHostMonitor()
+    if (failed) await killChild(failed, 'host', { gracefulIpc: true }).catch(() => {})
+    writeStatus({ hostPid: 0 })
+    return { mode, error: error.message }
+  }
+}
+
+async function startHost(serverPort) {
+  // Test/advanced switch: keep the app running as Server+Web only, so an external
+  // Host (e.g. an out-of-Electron debug host) can be pointed at the same embedded
+  // Server for E2E verification. Never set in normal desktop use.
+  if (process.env.DSH_DESKTOP_DISABLE_EMBEDDED_HOST === '1') {
+    appLog('embedded host disabled by DSH_DESKTOP_DISABLE_EMBEDDED_HOST=1 (external host expected)')
+    writeStatus({ hostStatus: 'disabled', hostMode: 'disabled', hostHealth: null, hostPid: 0, hostHealthPort: 0 })
+    return { mode: 'disabled' }
+  }
+  const owningServer = serverProc
+  const resolved = resolveHostEntry()
+  state.hostMode = resolved.mode
+  if (!resolved.entry) {
+    appLog('embedded host missing (resources/host/standalone.mjs not prepared); Web keeps running without 本机 Agent')
+    writeStatus({ hostStatus: 'missing', hostMode: 'missing', hostHealth: null, hostPid: 0, hostHealthPort: 0 })
+    return { mode: 'missing' }
+  }
+  if (resolved.mode === 'real' && (process.platform === 'win32' || process.platform === 'darwin')) {
+    const home = process.env.DSH_HOME || path.join(os.homedir(), '.dsh')
+    const dsh = process.platform === 'darwin' ? resolveMacDshRuntime({
+      applicationDirs: [path.join(os.homedir(), 'Applications'), '/Applications'],
+      home,
+    }) : resolveWindowsDshRuntime({
+      readShortcutLink: file => shell.readShortcutLink(file),
+      desktop: app.getPath('desktop'),
+      home,
+    })
+    if (dsh && fs.existsSync(path.join(path.dirname(resolved.entry), 'dsh-host.mjs'))) {
+      appLog('DSH runtime: ' + dsh.cli)
+      const combined = await spawnHostProcess(serverPort, resolved.entry, 'real', { dsh })
+      if (!combined.error || shuttingDown || !serverProc || owningServer !== serverProc) return combined
+      appLog('DSH gateway unavailable, starting standalone Host: ' + combined.error)
+    }
+  }
+  const result = await spawnHostProcess(serverPort, resolved.entry, resolved.mode)
+  if (result.error && owningServer === serverProc && !shuttingDown && resolved.mode === 'real' && fs.existsSync(HOST_STUB_ENTRY) && process.env.DSH_DESKTOP_NO_STUB_FALLBACK !== '1') {
+    appLog('real host failed; falling back to the stub host so the Web console stays usable (see logs/host.log)')
+    const stubResult = await spawnHostProcess(serverPort, HOST_STUB_ENTRY, 'stub-fallback', {
+      fallbackFrom: 'real',
+      reason: result.error,
+    })
+    if (!stubResult.error) return { ...stubResult, fallbackFrom: 'real', realError: result.error }
+  }
+  return result
+}
+
+async function retryHost() {
+  if (shuttingDown) return { ok: false, reason: 'shutting down' }
+  if (hostStartPromise) return hostStartPromise
+  appLog('retrying embedded host')
+  if (hostProc) {
+    const previous = hostProc
+    hostProc = null
+    stopHostMonitor()
+    await killChild(previous, 'host', { gracefulIpc: true }).catch(() => {})
+  }
+  const pending = startHost(state.serverPort)
+  hostStartPromise = pending.finally(() => {
+    hostStartPromise = null
+  })
+  return pending
+}
+
+async function stopServices() {
+  // Stop the Host first: it only talks to the Server, so no new relay work starts
+  // while the Server/Web are shutting down.
+  stopHostMonitor()
+  const hostStopping = hostProc ? killChild(hostProc, 'host', { gracefulIpc: true }) : Promise.resolve()
+  hostProc = null
+  hostStartPromise = null
+  const stopping = [killChild(serverProc, 'server'), killChild(webProc, 'web', { gracefulIpc: true })]
+  serverProc = null
+  webProc = null
+  await Promise.all([hostStopping, ...stopping])
+  writeStatus({
+    serverPid: 0,
+    webPid: 0,
+    hostPid: 0,
+    hostHealth: null,
+    hostStatus: shuttingDown ? 'stopped' : 'starting',
+  })
+  appLog('embedded services stopped (host, web, server)')
+}
+
+async function startServices() {
+  if (servicesStarting) throw new Error('services are already starting')
+  servicesStarting = true
+  try {
+    writeStatus({ phase: 'starting', lastError: '' })
+    // Pick both loopback ports first: the Server needs the WEB origin as PUBLIC_URL.
+    const network = readNetworkConfig()
+    const webPort = network.port
+    const bindAddress = network.enabled ? network.address : '127.0.0.1'
+    await new Promise((resolve, reject) => {
+      const probe = net.createServer()
+      probe.once('error', async error => {
+        if (error.code !== 'EADDRINUSE') return reject(error)
+        try { reject(new Error(`端口 ${webPort} 已被占用，请改用 ${await getFreePort()} 或其他空闲端口后重试。`)) }
+        catch (probeError) { reject(probeError) }
+      })
+      probe.listen(webPort, bindAddress, () => probe.close(resolve))
+    })
+    let serverPort = await getFreePort()
+    while (serverPort === webPort) serverPort = await getFreePort()
+    const publicUrl = `http://${network.enabled ? network.address : '127.0.0.1'}:${webPort}`
+
+    appLog(`starting embedded Relay Server on 127.0.0.1:${serverPort} (public url ${publicUrl})`)
+    writeStatus({ phase: 'starting-server', serverPort, webPort, url: publicUrl })
+    serverProc = spawnEmbedded('server', SERVER_ENTRY, {
+      DSH_SERVER_HOST: '127.0.0.1',
+      DSH_SERVER_PORT: String(serverPort),
+      DSH_SERVER_DATA_FILE: path.join(state.userData, 'state.json'),
+      DSH_SERVER_PUBLIC_URL: publicUrl,
+      DSH_SERVER_ACCOUNT: credentials.account,
+      DSH_SERVER_PASSWORD: credentials.password,
+      DSH_SERVER_LOG_LEVEL: process.env.DSH_SERVER_LOG_LEVEL ?? 'info',
+      DSH_SERVER_MAX_FRAMES_PER_SEC: process.env.DSH_SERVER_MAX_FRAMES_PER_SEC ?? '8192',
+      DSH_SERVER_HEARTBEAT_INTERVAL_MS: process.env.DSH_SERVER_HEARTBEAT_INTERVAL_MS ?? '60000',
+      DSH_SERVER_HEARTBEAT_DISCONNECT_MS: process.env.DSH_SERVER_HEARTBEAT_DISCONNECT_MS ?? '300000',
+    })
+    writeStatus({ serverPid: serverProc.pid ?? 0 })
+    await waitForHealthz(`http://127.0.0.1:${serverPort}/healthz`, READY_TIMEOUT_MS, serverProc, 'server')
+    appLog('Relay Server ready')
+
+    appLog(`starting embedded Web console on 127.0.0.1:${webPort}`)
+    writeStatus({ phase: 'starting-web' })
+    webProc = spawnEmbedded('web', WEB_ENTRY, {
+      HOST: network.enabled ? network.address : '127.0.0.1',
+      PORT: String(webPort),
+      STATIC_ROOT: WEB_DIST,
+      BACKEND: `http://127.0.0.1:${serverPort}`,
+    })
+    writeStatus({ webPid: webProc.pid ?? 0 })
+    await waitForHealthz(`${publicUrl}/healthz`, READY_TIMEOUT_MS, webProc, 'web console')
+
+    writeStatus({ phase: 'ready', url: publicUrl, startedAt: new Date().toISOString() })
+    appLog(`ready: ${publicUrl}`)
+    tray?.setToolTip(`${APP_TITLE} — ${publicUrl}`)
+    buildTrayMenu()
+    // Start the embedded Host after Server+Web are up. It is intentionally NOT
+    // awaited here so the window opens immediately; host progress is reported via
+    // desktop-status.json and settings. A host failure never blocks the Web console.
+    hostStartPromise = startHost(serverPort).finally(() => {
+      hostStartPromise = null
+    })
+    return publicUrl
+  } catch (error) {
+    writeStatus({ phase: 'error', lastError: error.message })
+    appLog(`startup failed: ${error.message}`)
+    await stopServices()
+    throw error
+  } finally {
+    servicesStarting = false
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Window / tray / preload bridge
+// ---------------------------------------------------------------------------
+
+let desktopTheme = 'dark'
+function windowBackground(theme) {
+  return theme === 'dark' ? '#1b1c1d' : '#f5f5f4'
+}
+function windowsOverlay(theme, height = 32) {
+  // Let the actual menu or settings title row paint underneath the native buttons.
+  return { color: '#00000000', symbolColor: theme === 'dark' ? '#e8e8ed' : '#242428', height }
+}
+
+const rendererPreferences = {
+  additionalArguments: ['--dsh-workspace-settings', '--dsh-shared-theme'],
+  preload: PRELOAD,
+  contextIsolation: true,
+  nodeIntegration: false,
+  sandbox: true,
+  spellcheck: false,
+}
+
+function createWindow(url) {
+  // Requested 1280x860, but never larger than the available work area (Windows
+  // display scaling can make "1280 DIP" wider than the physical screen).
+  const workArea = screen.getPrimaryDisplay().workAreaSize
+  const width = Math.min(1280, Math.max(960, workArea.width - 40))
+  const height = Math.min(860, Math.max(640, workArea.height - 40))
+  const win = new BrowserWindow({
+    width,
+    height,
+    minWidth: 960,
+    minHeight: 640,
+    show: false,
+    title: APP_TITLE,
+    icon: WINDOW_ICON,
+    ...(process.platform === 'win32' ? {
+      titleBarStyle: 'hidden',
+      titleBarOverlay: windowsOverlay(desktopTheme),
+    } : {}),
+    backgroundColor: windowBackground(desktopTheme),
+    autoHideMenuBar: true,
+    webPreferences: rendererPreferences,
+  })
+  if (process.platform === 'win32') {
+    const executable = IS_PACKAGED && process.env.PORTABLE_EXECUTABLE_FILE || process.execPath
+    win.setAppDetails({
+      appId: APP_USER_MODEL_ID,
+      appIconPath: IS_PACKAGED ? executable : WINDOW_ICON,
+      appIconIndex: 0,
+      relaunchCommand: IS_PACKAGED ? `"${executable}"` : `"${executable}" "${ROOT}"`,
+      relaunchDisplayName: IS_PACKAGED ? APP_TITLE : APP_TITLE + ' (Dev)',
+    })
+    // Settings remain available in the rail and the tray; keep one window toolbar.
+    win.setMenu(null)
+    const frameStyles = fs.readFileSync(path.join(ROOT, 'src', 'windows-frame.css'), 'utf8')
+    win.webContents.on('dom-ready', () => {
+      win.webContents.insertCSS(frameStyles).catch(error => appLog('Window frame styling failed: ' + error.message))
+    })
+  } else if (process.platform === 'linux') {
+    win.setMenu(Menu.buildFromTemplate([{ label: '设置', submenu: settingsItems() }]))
+    win.setMenuBarVisibility(true)
+  }
+  const restrictNavigation = event => event.preventDefault()
+  win.webContents.on('will-navigate', restrictNavigation)
+  win.webContents.on('will-redirect', restrictNavigation)
+  win.webContents.on('did-start-navigation', navigation => {
+    if (navigation.isMainFrame && !navigation.isSameDocument) {
+      workspaceLayout = null
+      disposeSettingsView()
+    }
+  })
+  win.on('resize', sizeSettingsView)
+  win.on('closed', () => {
+    workspaceLayout = null
+    disposeSettingsView()
+  })
+  win.webContents.on('did-fail-load', (_event, code, _description, _url, isMainFrame) => {
+    if (isMainFrame && code !== -3) appLog(`main page failed to load (code ${code})`)
+  })
+  win.once('ready-to-show', () => {
+    win.show()
+    appLog('window shown')
+  })
+  win.webContents.on('render-process-gone', (_event, details) => {
+    crashLog('renderer-process-gone', JSON.stringify(details))
+    if (!shuttingDown) win.reload()
+  })
+  win.webContents.setWindowOpenHandler(({ url: target }) => {
+    if (/^https?:/u.test(target)) shell.openExternal(target)
+    return { action: 'deny' }
+  })
+  // Closing the window hides it to the tray; quitting really quits (tray menu).
+  win.on('close', event => {
+    if (!shuttingDown) {
+      event.preventDefault()
+      if (settingsView) closeSettings()
+      win.hide()
+    }
+  })
+  win.loadURL(url).catch(error => appLog(`loadURL failed: ${error.message}`))
+  return win
+}
+
+function showWindow() {
+  if (mainWindow && !mainWindow.isDestroyed()) {
+    if (mainWindow.isMinimized()) mainWindow.restore()
+    mainWindow.show()
+    mainWindow.focus()
+    return
+  }
+  if (state.phase === 'ready' && state.url) mainWindow = createWindow(state.url)
+  else mainWindow = createWindow(homeUrl)
+}
+
+// ---------------------------------------------------------------------------
+function settingsItems() {
+  return [
+      { label: '返回 XW Code 主页', click: () => settingsView ? closeSettings() : mainWindow.loadURL(workspaceUrl()) },
+      { label: '开启服务端', type: 'checkbox', checked: state.phase === 'ready', enabled: !networkSaving && !servicesStarting,
+        click: item => toggleServer(item.checked).catch(error => dialog.showErrorBox('服务端', error.message)).finally(buildTrayMenu) },
+      { label: '连接其他服务器…', click: () => { clientUrl = homeUrl; loadWorkspacePage(homeUrl + '#connect') } },
+      { label: '打开控制台', enabled: state.phase === 'ready', click: openConsole },
+      { label: '复制访问地址', click: () => clipboard.writeText(state.url || '') },
+      { label: '服务端口、网络与密码…', click: () => openServerManager('network') },
+      { label: '复制登录账号', click: () => clipboard.writeText(credentials?.account ?? '') },
+      { label: '复制登录密码', click: () => clipboard.writeText(credentials?.password ?? '') },
+      { type: 'separator' },
+      { label: '配对设备…', click: () => openServerManager('pairing') },
+      { type: 'separator' },
+      { label: '重启服务', enabled: state.phase === 'ready', click: () => restartServices().catch(error => appLog(`restart failed: ${error.message}`)) },
+      { label: '打开日志目录', click: () => shell.openPath(path.join(state.userData, 'logs')) },
+      { label: '打开数据目录', click: () => shell.openPath(state.userData) },
+      { type: 'separator' },
+      { label: '退出', click: () => app.quit() },
+  ]
+}
+
+function buildTrayMenu() {
+  const settings = { label: '设置', submenu: settingsItems() }
+  if (process.platform === 'darwin') {
+    Menu.setApplicationMenu(Menu.buildFromTemplate([{ role: 'appMenu' }, { role: 'editMenu' }, settings, { role: 'windowMenu' }]))
+  } else if (process.platform === 'linux') {
+    mainWindow?.setMenu(Menu.buildFromTemplate([settings]))
+  }
+  tray?.setContextMenu(Menu.buildFromTemplate([{ label: '打开主窗口', click: showWindow }, ...settingsItems()]))
+}
+
+function workspaceMenu(name, win) {
+  switch (name) {
+    case 'file':
+      return [
+        { label: '设置…', click: () => openServerManager() },
+        { label: '设备配对…', click: () => openServerManager('pairing') },
+        { label: '连接其他服务器…', click: () => { clientUrl = homeUrl; loadWorkspacePage(homeUrl + '#connect') } },
+        { type: 'separator' },
+        { label: '退出', click: () => app.quit() },
+      ]
+    case 'edit': {
+      const target = settingsAttached ? settingsView.webContents : win.webContents
+      const edit = (label, command) => ({ label, click() {
+        if (!target.isDestroyed()) {
+          target.focus()
+          target[command]()
+        }
+      } })
+      return [
+        edit('撤销', 'undo'), edit('重做', 'redo'), { type: 'separator' },
+        edit('剪切', 'cut'), edit('复制', 'copy'), edit('粘贴', 'paste'), edit('全选', 'selectAll'),
+      ]
+    }
+    case 'view': {
+      const contents = win.webContents
+      const zoom = contents.getZoomLevel()
+      const setZoom = level => {
+        contents.setZoomLevel(level)
+        sizeSettingsView()
+      }
+      return [
+        { label: '放大', enabled: zoom < 3, click: () => setZoom(Math.min(3, zoom + 1)) },
+        { label: '缩小', enabled: zoom > -3, click: () => setZoom(Math.max(-3, zoom - 1)) },
+        { label: '实际大小', click: () => setZoom(0) },
+        { type: 'separator' },
+        { label: win.isFullScreen() ? '退出全屏' : '进入全屏', click: () => win.setFullScreen(!win.isFullScreen()) },
+      ]
+    }
+    case 'help':
+      return [
+        { label: '启动引导…', click: () => { clientUrl = homeUrl; loadWorkspacePage(homeUrl + '#setup') } },
+        { label: '关于 ' + APP_TITLE, click: () => openServerManager('about') },
+      ]
+  }
+}
+
+ipcMain.handle('desktop:open-menu', (event, name, left, bottom) => {
+  if (process.platform !== 'win32' || !isWorkspaceFrame(event) || !workspaceLayout ||
+      !Number.isFinite(left) || !Number.isFinite(bottom)) return
+  const items = workspaceMenu(name, mainWindow)
+  if (!items) return
+  const [width, height] = mainWindow.getContentSize()
+  const zoom = mainWindow.webContents.getZoomFactor()
+  Menu.buildFromTemplate(items).popup({
+    window: mainWindow,
+    x: Math.max(0, Math.min(width - 1, Math.round(left * zoom))),
+    y: Math.max(0, Math.min(height - 1, Math.round(bottom * zoom))),
+  })
+})
+
+function createTray() {
+  let icon = nativeImage.createEmpty()
+  try {
+    if (fs.existsSync(TRAY_ICON)) icon = nativeImage.createFromPath(TRAY_ICON)
+  } catch (error) {
+    appLog(`tray icon failed: ${error.message}`)
+  }
+  if (icon.isEmpty()) {
+    // 16x16 rounded blue PNG fallback (no external asset needed).
+    icon = nativeImage.createFromBuffer(
+      Buffer.from(
+        'iVBORw0KGgoAAAANSUhEUgAAABAAAAAQCAYAAAAf8/9hAAACYElEQVR4nGVSPWsVQRQ9d3b24+UlzyQqFoqQwsIynfIKLYMI1toHRAj2kVSihW1ABAtB0cLCD7DwD6SwM4Wk0MIoSaEJ+Xgfu5nZuVfubPAlOnBZZvacM+feMwQAcwvSycD3ILjNIhMQPSXCsSUCAgxRD4QnDubBx2Xapxt3dyZrN/4hK2zXVT5C/2GOJA6/WZHCVfWKzfrXrauKxbxlu+Wg9MZQKgKE8L+IkpOk8VUOal+MtboHZbFIc/ODkkAZSMh7UGqB8TaBedSEihoD9AcCXwNpCoGQCMRZiBSCEG+daBOW7rQwc87ANd1EERXLUuD7BuP+4xL9oVBi4kQKw+wFYJRlwIXzhNmLCawldMYJ05MURSc7hDxv/ilGscpRrhFmEg5QF75m1AHgIHj66hd+b9cwBHgPBAZqRsQoNnKYyYgwWFg3gHC03R4jXLnUwbPXWwhBINrt38E22MgRhmUOSPSYBYaaoFTrx6bD6WmLVkFgOUyBVEStq81m0DY60IlDsNevYROgNxCEwJi/eQqrayUOnIBFcPZMhrIKhyIU06Grt36qb9JpOy+4PNvC0sJJrH3z+PR5iC9fh/BOY9QIDdY3w9E3KlZEKPZuKA5vfcPh+ZtdvHi7FwUn2tpgs9S6OtSbY1NkyHLwFZHJJHDMtqpqvHy3gzwltFs6fY2sWSNyZIuwd5rCcpKeMBzqmhCwveOQWUUxvGdIGBVrcYBilaNc03P2oau2Vmw+lWo0RBxvVaBIAB8trpvo8qlUOco1q+9ndn2Oa971HwHJvrCIcBDN+niF+BwUo1jlKPcP0eGmepY7mOkAAAAASUVORK5CYII=',
+        'base64',
+      ),
+    )
+  }
+  tray = new Tray(process.platform === 'darwin' ? icon.resize({ width: 18, height: 18 }) : icon)
+  tray.setToolTip(APP_TITLE)
+  tray.on('click', showWindow)
+  tray.on('double-click', showWindow)
+  buildTrayMenu()
+}
+
+async function restartServices() {
+  const wasConsole = state.url && mainWindow?.webContents.getURL() === state.url + '/'
+  if (!serverProc && !networkSaving) throw new Error('请先在服务设置中启动服务')
+  appLog('restarting embedded services')
+  if (mainWindow && !mainWindow.isDestroyed()) mainWindow.webContents.send?.('desktop:restarting')
+  await stopServices()
+  const url = await startServices()
+  // An explicit restart also waits for the Host startup attempt.
+  const pendingHost = hostStartPromise
+  if (pendingHost) await pendingHost.catch(() => {})
+  if (mainWindow && !mainWindow.isDestroyed() && wasConsole) {
+    if (settingsView) reloadWorkspaceOnReturn = true
+    else await mainWindow.loadURL(url)
+  }
+  return url
+}
+
+async function shutdownAndExit(exitCode = 0) {
+  if (shuttingDown) return
+  shuttingDown = true
+  appLog('shutting down')
+  writeStatus({ phase: 'stopping' })
+  try {
+    tray?.destroy()
+  } catch {
+    /* ignore */
+  }
+  tray = null
+  disposeSettingsView()
+  mainWindow = null
+  await stopServices().catch(error => appLog(`stopServices failed: ${error.message}`))
+  writeStatus({ phase: 'stopped', url: '' })
+  for (const stream of Object.values(logs)) {
+    try {
+      stream.end()
+    } catch {
+      /* ignore */
+    }
+  }
+  logs = {}
+  app.exit(exitCode)
+}
+
+// ---------------------------------------------------------------------------
+// IPC
+// ---------------------------------------------------------------------------
+
+
+const settingsUrl = require('node:url').pathToFileURL(path.join(ROOT, 'src', 'server-manager.html')).href
+const homeUrl = require('node:url').pathToFileURL(path.join(WEB_DIST, 'index.html')).href
+ipcMain.on('desktop:is-console-origin', event => {
+  const page = URL.parse(event.senderFrame?.url || '')
+  event.returnValue = Boolean(state.url && page && event.sender === mainWindow?.webContents &&
+    event.senderFrame === event.sender.mainFrame && page.origin === new URL(state.url).origin)
+})
+let clientUrl = homeUrl
+const clientPrefix = '/__dsh_console__/'
+
+let clientRoutesInstalled = false
+function installClientRoutes() {
+  if (clientRoutesInstalled) return
+  clientRoutesInstalled = true
+  const electron = require('electron')
+  for (const scheme of ['http', 'https']) {
+    electron.protocol.handle(scheme, request => {
+      const url = new URL(request.url)
+      if (clientUrl !== homeUrl && url.origin === new URL(clientUrl).origin && url.pathname.startsWith(clientPrefix)) {
+        const name = url.pathname.slice(clientPrefix.length)
+        if (!/^(index\.html|favicon\.svg|assets\/[\w.-]+)$/.test(name)) return new Response(null, { status: 404 })
+        return electron.net.fetch(require('node:url').pathToFileURL(path.join(WEB_DIST, name)).href)
+      }
+      return electron.net.fetch(request, { bypassCustomProtocolHandlers: true })
+    })
+  }
+}
+ipcMain.handle('desktop:connect-remote', async (event, address) => {
+  if (event.senderFrame?.url === settingsUrl) requireManager(event)
+  else requireHome(event)
+  const target = new URL(address)
+  if (!['http:', 'https:'].includes(target.protocol) || target.username || target.password || target.pathname !== '/' || target.search || target.hash) throw new Error('请输入 HTTP 或 HTTPS 服务地址和端口')
+  if (state.phase === 'ready' && target.origin === state.url) return openConsole()
+  const response = await fetch(new URL('/healthz', target), { signal: AbortSignal.timeout(5000), redirect: 'error' })
+  if (!response.ok) throw new Error('服务健康检查失败，请确认地址和端口')
+  clientUrl = target.origin + clientPrefix + 'index.html'
+  installClientRoutes()
+  await loadWorkspacePage(clientUrl)
+  saveResume({ destination: target.origin })
+})
+let networkSaving = false
+function localAddresses() {
+  return [...new Set(Object.values(os.networkInterfaces()).flat().filter(item => item && item.family === 'IPv4' && !item.internal).map(item => item.address))]
+}
+// The first window and later settings views share this desktop appearance.
+let resumeState = { running: false, destination: 'home' }
+function saveResume(patch) {
+  const next = { ...resumeState, ...patch }
+  const file = path.join(state.userData, 'resume.json')
+  fs.writeFileSync(file + '.tmp', JSON.stringify(next))
+  fs.renameSync(file + '.tmp', file)
+  resumeState = next
+}
+function workspaceUrl() {
+  if (resumeState.destination === 'local' && state.phase === 'ready') return state.url
+  if (/^https?:/.test(resumeState.destination)) {
+    const target = new URL(resumeState.destination)
+    if (target.origin === resumeState.destination) {
+      clientUrl = target.origin + clientPrefix + 'index.html'
+      installClientRoutes()
+      return clientUrl
+    }
+  }
+  return homeUrl
+}
+function readNetworkConfig() {
+  const file = path.join(state.userData, 'network.json')
+  if (!fs.existsSync(file)) return { enabled: false, address: '', port: 18080 }
+  return JSON.parse(fs.readFileSync(file, 'utf8'))
+}
+let managerSection = 'overview'
+let managerConnection = ''
+let managerOpenedFromLocal = false
+let workspaceLayout = null
+let settingsView = null
+let settingsAttached = false
+let reloadWorkspaceOnReturn = false
+
+function isWorkspaceFrame(event) {
+  return Boolean(mainWindow && !mainWindow.isDestroyed() && event.sender === mainWindow.webContents &&
+    event.senderFrame && event.senderFrame === event.sender.mainFrame)
+}
+function isManagerFrame(event) {
+  return Boolean(event.senderFrame?.url === settingsUrl && event.senderFrame === event.sender.mainFrame &&
+    (isWorkspaceFrame(event) || event.sender === settingsView?.webContents))
+}
+function normalizedSection(section) {
+  return ['network', 'pairing', 'tools', 'about'].includes(section) ? section : 'overview'
+}
+function sendSettingsVisibility() {
+  if (mainWindow && !mainWindow.isDestroyed() && !mainWindow.webContents.isDestroyed()) {
+    mainWindow.webContents.send('desktop:settings-visibility', settingsView ? managerSection : null)
+  }
+}
+function sizeSettingsView() {
+  if (!settingsView || !workspaceLayout || !mainWindow || mainWindow.isDestroyed()) return
+  const [width, height] = mainWindow.getContentSize()
+  const zoom = mainWindow.webContents.getZoomFactor()
+  const x = Math.min(width, Math.round(workspaceLayout.left * zoom))
+  const y = Math.min(height, Math.round(workspaceLayout.top * zoom))
+  settingsView.setBounds({ x, y, width: width - x, height: height - y })
+  if (settingsView.webContents.getZoomFactor() !== zoom) settingsView.webContents.setZoomFactor(zoom)
+  if (settingsAttached) {
+    settingsView.webContents.send('desktop:settings-sidebar', workspaceLayout.sidebarWidth, workspaceLayout.sidebarHasTitle)
+  }
+}
+function disposeSettingsView() {
+  if (!settingsView) return
+  const view = settingsView
+  settingsView = null
+  reloadWorkspaceOnReturn = false
+  if (settingsAttached && mainWindow && !mainWindow.isDestroyed()) {
+    mainWindow.contentView.removeChildView(view)
+  }
+  settingsAttached = false
+  if (!view.webContents.isDestroyed()) view.webContents.close()
+  sendSettingsVisibility()
+}
+function loadWorkspacePage(url) {
+  disposeSettingsView()
+  return mainWindow.loadURL(url)
+}
+function closeSettings() {
+  const navigate = reloadWorkspaceOnReturn
+  disposeSettingsView()
+  if (navigate) return mainWindow.loadURL(workspaceUrl())
+  mainWindow?.webContents.focus()
+}
+function showSettingsView() {
+  if (settingsView) {
+    if (settingsAttached) settingsView.webContents.send('desktop:settings-section', managerSection)
+    sendSettingsVisibility()
+    return
+  }
+  const view = new WebContentsView({ webPreferences: {
+    ...rendererPreferences,
+    additionalArguments: [...rendererPreferences.additionalArguments, '--dsh-settings-section=' + managerSection,
+      '--dsh-settings-layout'],
+  } })
+  view.setBackgroundColor(windowBackground(desktopTheme))
+  settingsView = view
+  sendSettingsVisibility()
+  sizeSettingsView()
+  const contents = view.webContents
+  contents.on('will-frame-navigate', event => event.preventDefault())
+  contents.on('will-redirect', event => event.preventDefault())
+  contents.setWindowOpenHandler(() => ({ action: 'deny' }))
+  contents.on('render-process-gone', () => {
+    if (settingsView === view) loadWorkspacePage(settingsUrl)
+  })
+  contents.loadURL(settingsUrl).then(() => {
+    if (settingsView !== view) return
+    settingsAttached = true
+    sizeSettingsView()
+    mainWindow.contentView.addChildView(view)
+    contents.send('desktop:workspace-theme', desktopTheme)
+    contents.send('desktop:settings-section', managerSection)
+    contents.focus()
+  }).catch(error => {
+    if (settingsView !== view) return
+    appLog('Could not display embedded settings: ' + error.message)
+    loadWorkspacePage(settingsUrl)
+  })
+}
+function openServerManager(section = 'overview') {
+  managerSection = normalizedSection(section)
+  const current = mainWindow?.webContents.getURL()
+  if (!settingsView && current !== settingsUrl) {
+    managerConnection = current && /^https?:/.test(current) ? new URL(current).origin : ''
+    managerOpenedFromLocal = Boolean(state.url && current === state.url + '/')
+  }
+
+  if (mainWindow?.webContents.getURL() === homeUrl) clientUrl = homeUrl
+  if (!mainWindow || mainWindow.isDestroyed()) mainWindow = createWindow(settingsUrl)
+  else if (workspaceLayout && current !== settingsUrl) showSettingsView()
+  else if (current !== settingsUrl) mainWindow.loadURL(settingsUrl)
+  else mainWindow.webContents.send('desktop:settings-section', managerSection)
+  showWindow()
+}
+function openConsole() {
+  if (state.phase !== 'ready') return
+  saveResume({ destination: 'local' })
+  showWindow()
+  const reload = reloadWorkspaceOnReturn
+  disposeSettingsView()
+  if (reload || mainWindow.webContents.getURL() !== state.url + '/') mainWindow.loadURL(state.url)
+}
+function requireManager(event) {
+  if (!isManagerFrame(event)) throw new Error('仅本机设置可执行此操作')
+}
+ipcMain.on('desktop:workspace-layout', (event, layout) => {
+  if (!isWorkspaceFrame(event) || event.senderFrame.url === settingsUrl) return
+  if (layout === null) {
+    workspaceLayout = null
+    if (settingsView) loadWorkspacePage(settingsUrl)
+  } else if (Number.isFinite(layout?.left) && layout.left >= 0 && Number.isFinite(layout.top) && layout.top >= 0) {
+    const sidebarWidth = Number.isFinite(layout.sidebarWidth) && layout.sidebarWidth > 0 ? layout.sidebarWidth : 0
+    workspaceLayout = { left: layout.left, top: layout.top, sidebarWidth, sidebarHasTitle: layout.sidebarHasTitle === true }
+    sizeSettingsView()
+  }
+})
+ipcMain.on('desktop:initial-settings-layout', event => {
+  event.returnValue = isManagerFrame(event) && event.sender === settingsView?.webContents
+    ? workspaceLayout : null
+})
+function currentSettingsSection(event) {
+  return isManagerFrame(event) || (isWorkspaceFrame(event) && settingsView) ? managerSection : null
+}
+ipcMain.handle('desktop:current-settings', currentSettingsSection)
+// Keep older preloads usable if a running development window reloads during an update.
+ipcMain.on('desktop:current-settings', event => { event.returnValue = currentSettingsSection(event) })
+ipcMain.on('desktop:settings-embedded', event => {
+  event.returnValue = isManagerFrame(event) && event.sender === settingsView?.webContents
+})
+ipcMain.on('desktop:settings-section-changed', (event, section) => {
+  if (!isManagerFrame(event)) return
+  managerSection = normalizedSection(section)
+  if (settingsView) sendSettingsVisibility()
+})
+ipcMain.handle('desktop:close-settings', event => {
+  if (settingsView && (isWorkspaceFrame(event) || isManagerFrame(event))) return closeSettings()
+})
+ipcMain.handle('desktop:open-server-manager', (event, section) => {
+  if (!isWorkspaceFrame(event) && !isManagerFrame(event)) return false
+  openServerManager(section)
+  return true
+})
+ipcMain.handle('desktop:connection-settings', event => {
+  requireManager(event)
+  clientUrl = homeUrl
+  return loadWorkspacePage(homeUrl + '#connect')
+})
+ipcMain.handle('desktop:service-health', async event => {
+  requireManager(event)
+  async function reachable(address, route) {
+    if (!address) return null
+    try {
+      return (await fetch(new URL(route, address), { redirect: 'error', signal: AbortSignal.timeout(1800) })).ok
+    } catch { return false }
+  }
+  const [web, server, connection] = await Promise.all([
+    reachable(webProc && state.url, '/'),
+    reachable(serverProc && 'http://127.0.0.1:' + state.serverPort, '/healthz'),
+    reachable(managerConnection, '/healthz'),
+  ])
+  return { web, server, connection, target: managerConnection, section: managerSection }
+})
+ipcMain.handle('desktop:setup-guide', event => {
+  requireManager(event)
+  clientUrl = homeUrl
+  return loadWorkspacePage(homeUrl + '#setup')
+})
+ipcMain.handle('desktop:return-home', event => {
+  requireManager(event)
+  if (settingsView) return closeSettings()
+  return mainWindow.loadURL(managerConnection || resumeState.destination === 'local' ? workspaceUrl() : homeUrl)
+})
+ipcMain.handle('desktop:home-status', event => {
+  requireHome(event)
+  return { phase: state.phase, url: state.url, hostOnline: state.hostOnline, defaultAddress: state.url || (fs.existsSync(path.join(state.userData, 'network.json')) ? 'http://127.0.0.1:' + readNetworkConfig().port : 'http://localhost:8080') }
+})
+ipcMain.handle('desktop:home-console', event => {
+  requireHome(event)
+  openConsole()
+})
+function requireHome(event) {
+  if (event.sender !== mainWindow?.webContents || event.senderFrame !== event.sender.mainFrame ||
+      event.senderFrame.url.split('#')[0] !== homeUrl) throw new Error('请从客户端首页操作')
+}
+ipcMain.on('desktop:settings-theme', event => {
+  event.returnValue = isManagerFrame(event) ? desktopTheme : isWorkspaceFrame(event) ? resumeState.theme ?? null : null
+})
+ipcMain.on('desktop:window-theme', (event, theme, toolbarHeight) => {
+  if (event.sender === mainWindow?.webContents && event.senderFrame === event.sender.mainFrame &&
+      (theme === 'dark' || theme === 'light')) {
+    if (theme !== desktopTheme) {
+      desktopTheme = theme
+      nativeTheme.themeSource = theme
+      mainWindow.setBackgroundColor(windowBackground(theme))
+      if (settingsView && !settingsView.webContents.isDestroyed()) {
+        settingsView.setBackgroundColor(windowBackground(theme))
+        settingsView.webContents.send('desktop:workspace-theme', theme)
+      }
+      try { saveResume({ theme }) } catch (error) { appLog('Could not save desktop appearance: ' + error.message) }
+    }
+    if (process.platform === 'win32') {
+      const height = Number.isInteger(toolbarHeight) ? Math.max(20, Math.min(96, toolbarHeight)) : 32
+      mainWindow.setTitleBarOverlay(windowsOverlay(theme, height))
+    }
+  }
+})
+ipcMain.handle('desktop:settings-menu', event => {
+  if (isWorkspaceFrame(event)) openServerManager()
+})
+ipcMain.handle('desktop:server-info', event => {
+  requireManager(event)
+  return { url: state.url, phase: state.phase, error: state.lastError, account: credentials.account, passwordSet: Boolean(credentials.password), hostOnline: state.hostOnline, network: readNetworkConfig(), addresses: localAddresses() }
+})
+ipcMain.handle('desktop:about', async event => {
+  requireManager(event)
+  const licensePath = IS_PACKAGED ? path.join(process.resourcesPath, 'licenses', 'LICENSE') : path.join(ROOT, 'LICENSE')
+  return { version: app.getVersion(), license: await fs.promises.readFile(licensePath, 'utf8') }
+})
+ipcMain.handle('desktop:local-login', async event => {
+  if (!serverProc || serverProc.exitCode !== null || state.phase !== 'ready' ||
+      event.sender !== mainWindow?.webContents || event.senderFrame !== event.sender.mainFrame ||
+      event.senderFrame.url !== state.url + '/') throw new Error('仅限本机控制台登录')
+  const response = await fetch('http://127.0.0.1:' + state.serverPort + '/api/v1/auth/login', {
+    method: 'POST', redirect: 'error', signal: AbortSignal.timeout(5000),
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ email: credentials.account, password: credentials.password }),
+  })
+  if (!response.ok) throw new Error('本机自动登录失败，请手动登录')
+  const { account, token } = await response.json()
+  return { account, token }
+})
+ipcMain.handle('desktop:open-console', event => {
+  requireManager(event)
+  openConsole()
+})
+ipcMain.handle('desktop:server-password', event => {
+  requireManager(event)
+  return credentials.password
+})
+ipcMain.handle('desktop:server-configure', async (event, config) => {
+  requireManager(event)
+  return configureServer(config)
+})
+async function toggleServer(enabled) {
+  if (networkSaving || servicesStarting) throw new Error('服务状态正在切换')
+  if (enabled) return configureServer(readNetworkConfig())
+  networkSaving = true
+  try {
+    const wasLocalWorkspace = state.url && mainWindow?.webContents.getURL() === state.url + '/'
+    await stopServices()
+    writeStatus({ phase: 'stopped', url: '', hostOnline: false, hostStatus: 'stopped' })
+    saveResume({ running: false, destination: resumeState.destination === 'local' ? 'home' : resumeState.destination })
+    if (settingsView && wasLocalWorkspace) reloadWorkspaceOnReturn = true
+    else if (!settingsView && mainWindow && ![homeUrl, settingsUrl, clientUrl].includes(mainWindow.webContents.getURL())) await mainWindow.loadURL(workspaceUrl())
+  } finally { networkSaving = false; buildTrayMenu() }
+}
+ipcMain.handle('desktop:toggle-server', (event, enabled) => {
+  requireManager(event)
+  return toggleServer(enabled === true)
+})
+async function configureServer(config) {
+  if (networkSaving || servicesStarting) throw new Error('服务正在重启，请稍后再试')
+  const port = Number(config.port)
+  if (!Number.isInteger(port) || port < 1024 || port > 65535) throw new Error('端口须为 1024–65535')
+  if (config.enabled && !localAddresses().includes(config.address)) throw new Error('请选择本机当前的局域网地址')
+  const file = path.join(state.userData, 'network.json')
+  const previous = readNetworkConfig()
+  const password = config.password || credentials.password || crypto.randomBytes(24).toString('base64url')
+  if (typeof password !== 'string' || password.length < 12 || password.length > 1024) throw new Error('请设置 12–1024 位登录密码')
+  const priorCredentials = credentials
+  const wasRunning = state.phase === 'ready'
+  networkSaving = true
+  try {
+    fs.writeFileSync(file, JSON.stringify({ enabled: Boolean(config.enabled), address: config.address, port }))
+    credentials = { account: credentials.account, password, configured: true }
+    try {
+      await restartServices()
+      const temp = state.credentialsFile + '.tmp'
+      fs.writeFileSync(temp, JSON.stringify(credentials), { mode: 0o600 })
+      fs.renameSync(temp, state.credentialsFile)
+    }
+    catch (error) {
+      fs.writeFileSync(file, JSON.stringify(previous))
+      credentials = priorCredentials
+      await stopServices()
+      writeStatus({ phase: 'stopped', url: '' })
+      if (wasRunning) await restartServices()
+      throw error
+    }
+    const currentPage = mainWindow?.webContents.getURL() || ''
+    const currentOrigin = currentPage === settingsUrl ? managerConnection : /^https?:/.test(currentPage) ? new URL(currentPage).origin : ''
+    const inSettings = settingsView || currentPage === settingsUrl
+    const chooseLocal = !currentOrigin || currentOrigin === state.url || resumeState.destination === 'local' || (inSettings && managerOpenedFromLocal)
+    saveResume({ running: true, destination: chooseLocal ? 'local' : resumeState.destination })
+    if (chooseLocal && mainWindow?.webContents.getURL().split('#')[0] === homeUrl) {
+      if (settingsView) reloadWorkspaceOnReturn = true
+      else openConsole()
+    }
+    return { ok: true }
+  } finally { networkSaving = false; buildTrayMenu() }
+}
+
+ipcMain.handle('desktop:get-status', () => ({ ...state, credentialsFile: state.credentialsFile }))
+ipcMain.handle('desktop:copy-address', () => {
+  clipboard.writeText(state.url || '')
+  return { url: state.url }
+})
+ipcMain.handle('desktop:get-credentials', () => ({ account: credentials?.account, note: 'local only' }))
+ipcMain.handle('desktop:restart-services', async () => ({ url: await restartServices() }))
+ipcMain.handle('desktop:open-data', () => shell.openPath(state.userData))
+ipcMain.handle('desktop:open-logs', () => shell.openPath(path.join(state.userData, 'logs')))
+// Embedded Host ("本机 Agent") controls.
+ipcMain.handle('desktop:host-status', () => ({
+  hostStatus: state.hostStatus,
+  hostMode: state.hostMode,
+  hostFallbackFrom: state.hostFallbackFrom,
+  hostDeviceId: state.hostDeviceId,
+  hostOnline: state.hostOnline,
+  hostHealth: state.hostHealth,
+  hostBackends: state.hostBackends,
+  hostPid: state.hostPid,
+  hostHealthPort: state.hostHealthPort,
+}))
+ipcMain.handle('desktop:host-retry', async () => ({ result: await retryHost() }))
+ipcMain.handle('desktop:host-open-log', () => shell.openPath(path.join(state.userData, 'logs', 'host.log')))
+ipcMain.handle('desktop:show-window', event => { requireManager(event); showWindow() })
+ipcMain.handle('desktop:open-pairing', () => { openServerManager('pairing'); return true })
+ipcMain.handle('desktop:pairing-qr', async event => {
+  requireManager(event)
+  if (state.phase !== 'ready' || !state.url || !localAddresses().includes(new URL(state.url).hostname)) return null
+  const link = new URL(state.url)
+  link.hash = new URLSearchParams({ account: credentials.account }).toString()
+  return { address: state.url, image: await require('qrcode').toDataURL(link.href, { width: 232, margin: 4 }) }
+})
+ipcMain.handle('desktop:copy-text', (_event, text) => {
+  if (typeof text === 'string') clipboard.writeText(text)
+  return { ok: true }
+})
+// Window content capture (used by verify/ and by future "copy screenshot" actions).
+// Saves under userData/captures/ so the renderer cannot write outside the profile.
+ipcMain.handle('desktop:capture-window', async () => {
+  if (!mainWindow || mainWindow.isDestroyed()) throw new Error('no main window')
+  const image = await mainWindow.capturePage()
+  if (image.isEmpty()) throw new Error('captured an empty window image')
+  const dir = path.join(state.userData, 'captures')
+  fs.mkdirSync(dir, { recursive: true })
+  const file = path.join(dir, `window-${Date.now()}.png`)
+  fs.writeFileSync(file, image.toPNG())
+  const { width, height } = image.getSize()
+  return { path: file, width, height, bytes: fs.statSync(file).size }
+})
+ipcMain.handle('desktop:quit', () => {
+  setImmediate(() => app.quit())
+  return { ok: true }
+})
+
+// ---------------------------------------------------------------------------
+// App lifecycle
+// ---------------------------------------------------------------------------
+
+process.on('uncaughtException', error => crashLog('uncaughtException', error))
+process.on('unhandledRejection', error => crashLog('unhandledRejection', error))
+
+const gotLock = app.requestSingleInstanceLock()
+if (!gotLock) {
+  console.log(`${APP_TITLE}: another instance is already running; exiting.`)
+  app.exit(0)
+} else {
+  app.on('second-instance', () => showWindow())
+
+  app.on('before-quit', event => {
+    if (!shuttingDown) {
+      event.preventDefault()
+      shutdownAndExit(0)
+    }
+  })
+
+  app.on('window-all-closed', () => {
+    // Keep running in the tray on every platform; quitting is explicit.
+  })
+
+  app.on('activate', () => showWindow())
+
+  app.whenReady().then(async () => {
+    logs = {
+      app: openLog('app'),
+    }
+    appLog(`app ready (electron ${process.versions.electron}, node ${process.versions.node}, packaged=${IS_PACKAGED})`)
+    appLog(`userData: ${state.userData}`)
+    appLog(`resources: ${RESOURCES_DIR}`)
+    Menu.setApplicationMenu(null)
+    credentials = loadOrCreateCredentials()
+    writeStatus({ credentialsFile: state.credentialsFile, logsDir: path.join(state.userData, 'logs') })
+    try {
+      writeStatus({ phase: 'stopped', url: '', hostStatus: 'stopped' })
+      const resumeFile = path.join(state.userData, 'resume.json')
+      const hasResume = fs.existsSync(resumeFile)
+      if (hasResume) {
+        try {
+          const saved = JSON.parse(fs.readFileSync(resumeFile, 'utf8'))
+          if (typeof saved.destination === 'string') resumeState = { destination: saved.destination, running: saved.running === true }
+          if (saved.theme === 'dark' || saved.theme === 'light') {
+            desktopTheme = saved.theme
+            resumeState.theme = saved.theme
+          }
+        } catch (error) { appLog('Could not read workspace preferences: ' + error.message) }
+      }
+      nativeTheme.themeSource = desktopTheme
+      showWindow()
+      createTray()
+      if (hasResume) {
+        try {
+          if (resumeState.running) {
+            await startServices()
+            if (hostStartPromise) await hostStartPromise
+          }
+          if (!shuttingDown && mainWindow && ['', homeUrl].includes(mainWindow.webContents.getURL())) {
+            const url = workspaceUrl()
+            if (url !== homeUrl) {
+              if (settingsView) reloadWorkspaceOnReturn = true
+              else await mainWindow.loadURL(url)
+            }
+          }
+        } catch (error) {
+          appLog('Could not restore workspace: ' + error.message)
+          if (mainWindow?.webContents.getURL() === homeUrl) openServerManager('network')
+        }
+      }
+    } catch (error) {
+      crashLog('startup', error)
+      dialog.showErrorBox(
+        `${APP_TITLE} failed to start`,
+        `${error.message}\n\nLogs: ${path.join(state.userData, 'logs')}\n\nRun "npm run prepare" first if resources are missing.`,
+      )
+      await shutdownAndExit(1)
+    }
+  })
+}

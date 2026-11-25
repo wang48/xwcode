@@ -1,0 +1,41 @@
+# Same-origin deployment example: the web app and the ds-harness-remote Server
+# must share ONE browser origin, because the official protocol requires
+#   Origin === DSH_SERVER_PUBLIC_URL
+# and the client uses same-origin /api + /ws paths.
+#
+# The `web` service serves the SPA and reverse-proxies /api,/ws to `server`,
+# so the browser origin is http://<host>:8080 — set DSH_SERVER_PUBLIC_URL to
+# exactly that origin.
+# Keep the existing Compose project and its server-data volume across upgrades.
+name: dsh-remote-web
+
+services:
+  web:
+    build:
+      context: ..
+      dockerfile: Dockerfile
+    ports:
+      - "${DSH_WEB_BIND:-0.0.0.0}:8080:8080"
+    environment:
+      HOST: 0.0.0.0
+      PORT: "8080"
+      STATIC_ROOT: /app/dist
+      BACKEND: http://server:8080
+    restart: unless-stopped
+
+  server:
+    image: ghcr.io/liguobao/ds-harness-remote/server@sha256:0ff0f2b6569c5919c1c6c21d9d2dbcc13f86e6caf3cf5962cc030838088c729f
+    environment:
+      DSH_SERVER_ACCOUNT: ${DSH_SERVER_ACCOUNT:?set DSH_SERVER_ACCOUNT}
+      DSH_SERVER_PASSWORD: ${DSH_SERVER_PASSWORD:?set DSH_SERVER_PASSWORD (>=12 chars)}
+      DSH_SERVER_PUBLIC_URL: ${DSH_SERVER_PUBLIC_URL:-http://localhost:8080}
+      DSH_SERVER_LOG_LEVEL: ${DSH_SERVER_LOG_LEVEL:-info}
+      # Longer heartbeat tolerance for the self-hosted Server's long-lived links.
+      DSH_SERVER_HEARTBEAT_INTERVAL_MS: "60000"
+      DSH_SERVER_HEARTBEAT_DISCONNECT_MS: "300000"
+    volumes:
+      - server-data:/data
+    restart: unless-stopped
+
+volumes:
+  server-data:

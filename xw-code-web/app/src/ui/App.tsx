@@ -1,0 +1,573 @@
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import type {
+  AccountInfo,
+  ConnectionState,
+  LoginInput,
+  RemoteClient,
+  RemoteHostInfo,
+} from '../lib/types.js'
+import { errorMessage } from './errors'
+import { defaultHostPreferences, readHostPreferences, withNativeSource, type HostPreferences } from './host-preferences'
+import { HostPicker } from './HostPicker'
+import { connectionIssue, HostReconnect, HOST_RETRY_DELAYS, needsConnectionAction } from './host-reconnect'
+import { IconAlertCircle } from './icons'
+import { LoginScreen } from './LoginScreen'
+import { PromptDrafts } from './prompt-draft'
+import { Shell } from './Shell'
+import { SessionHistoryCache } from './session-history-cache.js'
+import { clearCatalogPreviews } from './catalog-preview'
+import type { CatalogSnapshot, HostFilter } from './session-groups.js'
+import { useTheme } from './theme'
+import { useServerHealth } from './useServerHealth'
+
+type Phase = 'boot' | 'login' | 'hosts' | 'shell'
+
+export interface AppProps {
+  client: RemoteClient
+  isMock: boolean
+}
+
+interface SwitchOptions {
+  filter?: HostFilter
+  sessionId?: string
+}
+
+function hostKey(account: AccountInfo) {
+  return JSON.stringify(['remote.lastHost.v1', account.serverUrl, account.account])
+}
+
+function readChoice(key: string) {
+  try { return localStorage.getItem(key) } catch { return null }
+}
+
+function rememberChoice(key: string, value: string) {
+  try { localStorage.setItem(key, value) } catch { /* optional in private browsing */ }
+}
+
+/**
+ * Root state machine:
+ *   boot(restore) -> login(未登录) | hosts(已登录未选主机) -> shell(已连接)
+ *
+ * Also owns cross-host concerns that must survive a Shell remount:
+ * the per-host catalog cache for the all-hosts view, the active host filter,
+ * host-switch rollback state and a pending session to open after switching.
+ */
+export function App({ client, isMock }: AppProps) {
+  const { theme, toggleTheme } = useTheme()
+  const desktopHome = 'desktopClient' in window
+  const settings = window.desktopSettings
+  const [settingsSection, setSettingsSection] = useState<string | null>(null)
+  useEffect(() => settings?.onVisibilityChange?.(setSettingsSection), [settings])
+  const [desktopRoute, setDesktopRoute] = useState(location.hash)
+  useEffect(() => {
+    if (!desktopHome) return
+    const sync = () => setDesktopRoute(location.hash)
+    window.addEventListener('hashchange', sync)
+    return () => window.removeEventListener('hashchange', sync)
+  }, [desktopHome])
+  const [phase, setPhase] = useState<Phase>('boot')
+  const [account, setAccount] = useState<AccountInfo | undefined>(undefined)
+  const drafts = useMemo(() => new PromptDrafts(), [account?.serverUrl, account?.account])
+  const historyCache = useMemo(() => account ? new SessionHistoryCache(account, isMock) : undefined,
+    [account?.serverUrl, account?.account, isMock])
+  const [connection, setConnection] = useState<ConnectionState>(() => client.getState())
+  const serverHealth = useServerHealth(account?.serverUrl, isMock, connection)
+  const [hosts, setHosts] = useState<RemoteHostInfo[]>([])
+  const [hostsLoading, setHostsLoading] = useState(false)
+  const [hostsError, setHostsError] = useState<string | undefined>(undefined)
+  const [connectingHostId, setConnectingHostId] = useState<string | undefined>(undefined)
+  const [currentHost, setCurrentHost] = useState<RemoteHostInfo | undefined>(undefined)
+  const [catalogs, setCatalogs] = useState<Record<string, CatalogSnapshot>>({})
+  const [pickerMode, setPickerMode] = useState<'session-scope'>()
+  const [hostFilter, setHostFilter] = useState<HostFilter>('all')
+  const [switchingHostId, setSwitchingHostId] = useState<string | undefined>(undefined)
+  const [switchError, setSwitchError] = useState<string | undefined>(undefined)
+  const [reconnectError, setReconnectError] = useState<string | null>(null)
+  const [retryDirectory, setRetryDirectory] = useState(false)
+  const directoryRequest = useRef(0)
+  const fetchingHosts = useRef<Promise<RemoteHostInfo[]> | undefined>(undefined)
+  const hostOperation = useRef(0)
+  const switching = useRef(false)
+  const [pendingSessionId, setPendingSessionId] = useState<string | undefined>(undefined)
+  const [loginError, setLoginError] = useState<string | undefined>(undefined)
+  const [loggingIn, setLoggingIn] = useState(false)
+
+  const preferenceKey = JSON.stringify(['remote.hostPreferences.v1', account?.serverUrl, account?.account])
+  const [preferenceRevision, refreshPreferences] = useState(0)
+  const preferences = useMemo(() => readHostPreferences(preferenceKey), [preferenceKey, preferenceRevision])
+  function savePreferences(id: string, value: HostPreferences) {
+    localStorage.setItem(preferenceKey, JSON.stringify({...readHostPreferences(preferenceKey), [id]:withNativeSource(value)}))
+    refreshPreferences(n => n + 1)
+  }
+  const displayHost = useCallback((host: RemoteHostInfo) => {
+    const alias = preferences[host.deviceId]?.alias
+    return alias ? {...host, name:alias} : host
+  }, [preferences])
+  const displayCurrent = useMemo(() => currentHost && displayHost(currentHost), [currentHost, displayHost])
+  const visibleCatalogs = useMemo(() => Object.fromEntries(Object.entries(catalogs).map(([id, snapshot]) => {
+    const sources = (preferences[id] ?? defaultHostPreferences).sources
+    const original = hosts.find(host => host.deviceId === id) ?? snapshot.host
+    return [id, {...snapshot, host:displayHost(original), sessions:snapshot.sessions.filter(item => sources.includes(item.backend ?? 'harness'))}]
+  })), [catalogs, preferences, displayHost, hosts])
+
+  const readHostDirectory = useCallback(() => {
+    if (fetchingHosts.current) return fetchingHosts.current
+    const request = client.listHosts().finally(() => {
+      if (fetchingHosts.current === request) fetchingHosts.current = undefined
+    })
+    fetchingHosts.current = request
+    return request
+  }, [client])
+
+  const recovery = useMemo(() => new HostReconnect({listHosts: readHostDirectory, connect: host => client.connect(host)}, {
+    attempting(target) {
+      setConnectingHostId(target.deviceId)
+      setConnection('connecting')
+    },
+    hosts: setHosts,
+    connected(target) {
+      const owner = client.getAccount()
+      if (owner) rememberChoice(hostKey(owner), target.deviceId)
+      setCurrentHost(target)
+      setConnectingHostId(undefined)
+      setReconnectError(null)
+      setConnection('connected')
+    },
+    failed(error, stage) {
+      setConnectingHostId(undefined)
+      setConnection('error')
+      setReconnectError(connectionIssue(error, stage))
+    },
+  }), [client, readHostDirectory])
+
+  useEffect(() => {
+    const unsubscribe = client.onState((state, error) => {
+      setConnection(state)
+      if (state === 'disconnected' || state === 'error') recovery.schedule(error)
+    })
+    const online = () => {
+      if (client.getState() !== 'connected') recovery.schedule()
+    }
+    window.addEventListener('online', online)
+    return () => {
+      directoryRequest.current++
+      hostOperation.current++
+      recovery.clear()
+      unsubscribe()
+      window.removeEventListener('online', online)
+    }
+  }, [client, recovery])
+
+  const loadHosts = useCallback(async (resume?: AccountInfo, background = false): Promise<void> => {
+    const request = ++directoryRequest.current
+    if (!resume) setPhase('hosts')
+    else setConnection('connecting')
+    setHostsLoading(true)
+    setHostsError(undefined)
+    try {
+      const list = await readHostDirectory()
+      if (request !== directoryRequest.current) return
+      setHosts(list)
+      if (resume) {
+        setReconnectError(null)
+        let id = readChoice(hostKey(resume))
+        let waitingForLocalHost = false
+        if (id === null) {
+          const local = (window as Window & { desktopShell?: { getHostStatus(): Promise<{ hostDeviceId?: string }> } }).desktopShell
+          if ('desktopLocalLogin' in window && local) {
+            id = (await local.getHostStatus()).hostDeviceId || null
+            waitingForLocalHost = !id
+          }
+        }
+        if (request !== directoryRequest.current) return
+        const target = list.find(host => host.deviceId === id)
+        if (target) {
+          setRetryDirectory(false)
+          setCurrentHost(target)
+          setPhase('shell')
+          recovery.watch(target)
+          await recovery.retry(target)
+          return
+        }
+        if (id || waitingForLocalHost) {
+          const reason = waitingForLocalHost ? '正在等待本机主机出现在服务器列表中。'
+            : '上次连接的主机暂未出现在服务器列表中。可以重试或选择其他主机。'
+          setHostsError(reason)
+          setReconnectError(reason)
+          setRetryDirectory(true)
+          setConnection('error')
+        } else {
+          setRetryDirectory(false)
+          setConnection(client.getState())
+        }
+        if (!background) setPhase('hosts')
+      }
+    } catch (error) {
+      if (request !== directoryRequest.current) return
+      const message = connectionIssue(error, 'directory')
+      setHostsError(message)
+      if (resume) {
+        setReconnectError(message)
+        setRetryDirectory(!needsConnectionAction(error))
+        setConnection('error')
+      }
+      if (!background) setPhase('hosts')
+    } finally {
+      if (request === directoryRequest.current) setHostsLoading(false)
+    }
+  }, [client, readHostDirectory, recovery])
+
+  useEffect(() => {
+    if (!retryDirectory || !account) return
+    let stopped = false
+    let timer: ReturnType<typeof setTimeout>
+    const schedule = (index: number) => {
+      if (stopped) return
+      timer = setTimeout(async () => {
+        await loadHosts(account, true)
+        schedule(index + 1)
+      }, HOST_RETRY_DELAYS[Math.min(index, HOST_RETRY_DELAYS.length - 1)])
+    }
+    schedule(0)
+    return () => { stopped = true; clearTimeout(timer) }
+  }, [account, loadHosts, retryDirectory])
+
+  // boot: restore the persisted device session, then decide the first screen.
+  useEffect(() => {
+    if (desktopHome) { setPhase('shell'); return }
+    let cancelled = false
+    void (async () => {
+      try {
+        let restored = await client.restore()
+        if (cancelled) return
+        if (!restored && readChoice('remote.skipLocalLogin') !== 'yes') restored = await client.loginLocal?.()
+        if (cancelled) return
+        if (restored === undefined) {
+          setPhase('login')
+          return
+        }
+        setAccount(restored)
+        setLoginError(undefined)
+        await loadHosts(restored)
+      } catch (error) {
+        if (cancelled) return
+        setLoginError(errorMessage(error, '恢复登录状态失败，请重新登录'))
+        setPhase('login')
+      }
+    })()
+    return () => {
+      cancelled = true
+    }
+  }, [client, desktopHome, loadHosts])
+
+  const handleLogin = useCallback(
+    async (input: LoginInput): Promise<void> => {
+      setLoggingIn(true)
+      setLoginError(undefined)
+      try {
+        const nextAccount = await client.login(input)
+        setAccount(nextAccount)
+        rememberChoice('remote.skipLocalLogin', '')
+        await loadHosts(nextAccount)
+      } catch (error) {
+        setLoginError(errorMessage(error))
+      } finally {
+        setLoggingIn(false)
+      }
+    },
+    [client, loadHosts],
+  )
+
+  const handleConnect = useCallback(
+    async (host: RemoteHostInfo): Promise<void> => {
+      if (switching.current) return
+      ++directoryRequest.current
+      setHostsLoading(false)
+      setRetryDirectory(false)
+      setHostsError(undefined)
+      setReconnectError(null)
+      setCurrentHost(host)
+      setHostFilter('all')
+      setSwitchError(undefined)
+      setPendingSessionId(undefined)
+      setPhase('shell')
+      recovery.watch(host)
+      await recovery.retry(host)
+    },
+    [recovery],
+  )
+
+  /** Switch connections without losing cached catalogs when the new host is unavailable. */
+  const switchHost = useCallback(
+    async (target: RemoteHostInfo, options?: SwitchOptions): Promise<void> => {
+      if (switching.current) return
+      if (target.deviceId === currentHost?.deviceId) {
+        if (options?.filter !== undefined) setHostFilter(options.filter)
+        if (options?.sessionId !== undefined) setPendingSessionId(options.sessionId)
+        setPhase('shell')
+        if (client.getState() !== 'connected') await recovery.retry()
+        return
+      }
+      if (!target.online) {
+        setSwitchError(`主机「${target.name}」当前离线，无法切换`)
+        return
+      }
+      const previousHost = currentHost
+      const previousFilter = hostFilter
+      const operation = ++hostOperation.current
+      ++directoryRequest.current
+      switching.current = true
+      recovery.clear()
+      setConnectingHostId(undefined)
+      setHostsLoading(false)
+      setReconnectError(null)
+      setSwitchingHostId(target.deviceId)
+      setSwitchError(undefined)
+
+      try {
+        await client.disconnect()
+        if (hostOperation.current !== operation) return
+        await client.connect(target)
+        if (hostOperation.current !== operation) return
+        recovery.watch(target)
+        if (account) rememberChoice(hostKey(account), target.deviceId)
+        setPhase('shell')
+        setCurrentHost(target)
+        setHostFilter(options?.filter ?? 'all')
+        if (options?.sessionId !== undefined) setPendingSessionId(options.sessionId)
+      } catch (error) {
+        if (hostOperation.current !== operation) return
+        const message = connectionIssue(error, 'host')
+        let rolledBack = false
+        if (previousHost !== undefined) {
+          try {
+            await client.disconnect()
+            if (hostOperation.current !== operation) return
+            await client.connect(previousHost)
+            if (hostOperation.current !== operation) return
+            recovery.watch(previousHost)
+            setCurrentHost(previousHost)
+            rolledBack = true
+          } catch {
+            rolledBack = false
+          }
+        }
+        if (hostOperation.current !== operation) return
+        setHostFilter(previousFilter)
+        if (rolledBack) {
+          setSwitchError(message)
+        } else {
+          if (previousHost) {
+            recovery.watch(previousHost)
+            recovery.schedule()
+          }
+          setReconnectError('切换主机失败，原主机也已断开。可以重试连接原主机。')
+          setConnection('error')
+          setPhase('shell')
+        }
+      } finally {
+        if (hostOperation.current === operation) {
+          switching.current = false
+          setSwitchingHostId(undefined)
+        }
+      }
+    },
+    [account, client, currentHost, hostFilter, recovery],
+  )
+
+  const handleOpenSessionOnHost = useCallback(
+    (host: RemoteHostInfo, sessionId: string): void => {
+      void switchHost(host, { sessionId, filter: host.deviceId })
+    },
+    [switchHost],
+  )
+
+  const handleCatalogLoaded = useCallback((snapshot: CatalogSnapshot): void => {
+    setCatalogs(previous => ({ ...previous, [snapshot.host.deviceId]: snapshot }))
+  }, [])
+
+  const cancelHostIntent = useCallback(() => {
+    ++hostOperation.current
+    ++directoryRequest.current
+    fetchingHosts.current = undefined
+    switching.current = false
+    recovery.clear()
+    setConnectingHostId(undefined)
+    setSwitchingHostId(undefined)
+    setHostsLoading(false)
+    setRetryDirectory(false)
+    setReconnectError(null)
+  }, [recovery])
+
+  const backToHosts = useCallback(async (): Promise<void> => {
+    cancelHostIntent()
+    if (account) rememberChoice(hostKey(account), '')
+    setCurrentHost(undefined)
+    setHostFilter('all')
+    setPendingSessionId(undefined)
+    setSwitchError(undefined)
+    try {
+      await client.disconnect()
+    } catch {
+      // already disconnected — the picker still works
+    }
+    setPhase('hosts')
+    await loadHosts()
+  }, [account, cancelHostIntent, client, loadHosts])
+
+  const handleLogout = useCallback(async (): Promise<void> => {
+    historyCache?.clear()
+    cancelHostIntent()
+    if (historyCache) clearCatalogPreviews(historyCache)
+    if (account) rememberChoice(hostKey(account), '')
+    rememberChoice('remote.skipLocalLogin', 'yes')
+    try {
+      await client.disconnect()
+    } catch { /* already disconnected */ }
+    try {
+      await client.logout()
+    } catch {
+      // logging out locally is still the right outcome
+    }
+    setAccount(undefined)
+    setCurrentHost(undefined)
+    setHosts([])
+    setCatalogs({})
+    setHostFilter('all')
+    setSwitchError(undefined)
+    setPendingSessionId(undefined)
+    setHostsError(undefined)
+    setLoginError(undefined)
+    setPhase('login')
+  }, [account, cancelHostIntent, client, historyCache])
+
+  if (phase === 'boot') {
+    return (
+      <div className="boot-screen" data-testid="boot-screen" role="status">
+        <span className="spinner" aria-hidden="true" />
+        <p>正在打开工作区…</p>
+      </div>
+    )
+  }
+
+  if (desktopHome && desktopRoute === '#setup') {
+    return (
+      <LoginScreen
+        loading={loggingIn}
+        error={loginError}
+        isMock={isMock}
+        theme={theme}
+        onToggleTheme={toggleTheme}
+        onLogin={input => {
+          void handleLogin(input)
+        }}
+      />
+    )
+  }
+
+  const hostConnection = switchingHostId ? 'connecting' : connection
+  const reconnectHost = currentHost ? () => { if (!switching.current) void recovery.retry() }
+    : retryDirectory && account ? () => { void loadHosts(account) } : undefined
+  return (
+    <>
+    <Shell
+      settingsSection={settingsSection}
+      drafts={drafts}
+      historyCache={historyCache}
+      pickerOpen={phase === 'hosts' || (desktopHome && desktopRoute === '#connect')}
+      key={currentHost?.deviceId ?? 'none'}
+      client={client}
+      account={account}
+      host={displayCurrent}
+      serverHealth={serverHealth}
+      hosts={hosts.map(displayHost)}
+      connection={hostConnection}
+      reconnectError={reconnectError}
+      onReconnectHost={reconnectHost}
+      theme={theme}
+      isMock={isMock}
+      visibleSources={(preferences[currentHost?.deviceId ?? ''] ?? defaultHostPreferences).sources}
+      catalogs={visibleCatalogs}
+      hostFilter={hostFilter}
+      switchingHostId={switchingHostId}
+      switchError={switchError}
+      pendingSessionId={pendingSessionId}
+      onToggleTheme={toggleTheme}
+      onOpenSessionOnHost={handleOpenSessionOnHost}
+      onCatalogLoaded={handleCatalogLoaded}
+      onConsumePendingSession={() => setPendingSessionId(undefined)}
+      onDismissSwitchError={() => setSwitchError(undefined)}
+      onOpenHostPicker={mode => {
+        setPickerMode(mode)
+        if (desktopHome) location.hash = desktopRoute === '#connect' ? '' : 'connect'
+        else if (!account) setPhase('login')
+        else if (phase === 'hosts') setPhase('shell')
+        else void loadHosts()
+      }}
+      onDisconnect={() => {
+        if (desktopHome) location.hash = 'connect'
+        else if (!account) setPhase('login')
+        else void backToHosts()
+      }}
+      onLogout={() => {
+        void handleLogout()
+      }}
+    />
+    {phase === 'hosts' && (
+      <HostPicker
+        serverHealth={serverHealth}
+        currentHost={displayCurrent}
+        connection={hostConnection}
+        onReconnectHost={reconnectHost}
+        isMock={isMock}
+        sessionFilter={pickerMode === 'session-scope' && currentHost ? hostFilter : undefined}
+        onShowAll={() => {
+          setHostFilter('all')
+          setPhase('shell')
+        }}
+        preferences={preferences}
+        onSave={savePreferences}
+        catalogs={catalogs}
+        onDismiss={() => setPhase('shell')}
+        activeId={connection === 'connected' ? currentHost?.deviceId : undefined}
+        hosts={hosts}
+        loading={hostsLoading}
+        retryConnection={retryDirectory}
+        error={hostsError ?? switchError ?? (hostConnection === 'error' || hostConnection === 'disconnected' ? reconnectError ?? undefined : undefined)}
+        connectingHostId={connectingHostId ?? switchingHostId}
+        onConnect={host => {
+          if (currentHost) void switchHost(host, {
+            filter: host.deviceId !== currentHost.deviceId || pickerMode === 'session-scope' ? host.deviceId : undefined,
+          })
+          else void handleConnect(host)
+        }}
+        onRefresh={() => {
+          serverHealth.retry()
+          void loadHosts(retryDirectory ? account : undefined)
+        }}
+      />
+    )}
+    {(phase === 'login' || (desktopHome && desktopRoute === '#connect')) && (
+      <LoginScreen suspended={settingsSection !== null} onDismiss={() => { if (desktopHome) location.hash = ''; setPhase('shell') }} error={loginError} loading={loggingIn} isMock={isMock} theme={theme} onToggleTheme={toggleTheme} onLogin={handleLogin} />
+    )}
+    </>
+  )
+}
+
+export interface StartupErrorProps {
+  message: string
+}
+
+/** Rendered by main.tsx when the transport factory cannot be created. */
+export function StartupError({ message }: StartupErrorProps) {
+  return (
+    <div className="fatal-screen" data-testid="startup-error">
+      <IconAlertCircle size={26} aria-hidden="true" />
+      <h1>客户端未能启动</h1>
+      <p role="alert">{message}</p>
+      <button type="button" className="btn-primary" onClick={() => window.location.reload()}>
+        重新加载
+      </button>
+    </div>
+  )
+}

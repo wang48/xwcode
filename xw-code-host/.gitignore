@@ -1,0 +1,9 @@
+﻿node_modules/
+.npm-cache/
+.work-agents/
+dist/
+.xw-code-host-token
+.dsh-remote-host-token
+*.log
+.verify-standalone/
+.verify-standalone2/

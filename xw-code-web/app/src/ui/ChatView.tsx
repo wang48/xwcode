@@ -1,0 +1,289 @@
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import type {
+  AgentBackend,
+  ChatMessage,
+  ConnectionState,
+  RemoteClient,
+  SessionInfo,
+  WorkspaceInfo,
+} from '../lib/types.js'
+import { backendLabel } from './backend.js'
+import { AssistantTurn } from './AssistantTurn'
+import { Composer, type ComposerProps } from './Composer'
+import { FileContextProvider } from './file-context'
+import { FilePreviewProvider } from './file-preview'
+import { Message } from './Message'
+import { IconArrowDown } from './icons'
+import { useChromeAutoHide } from './useChromeAutoHide'
+import type { OutgoingTurn } from './outgoing-turn'
+
+export interface ChatViewProps {
+  client: RemoteClient
+  session: SessionInfo | undefined
+  workspace: WorkspaceInfo | undefined
+  backend?: AgentBackend
+  messages: ChatMessage[]
+  outgoing?: OutgoingTurn
+  awaitingSync?: false | 'pending' | 'active'
+  historyLoading: boolean
+  cachedPreview?: boolean
+  onRetryHistory?: () => void
+  running: boolean
+  connection: ConnectionState
+  sendError?: string
+  composer: ComposerProps
+  onChromeAutoHide: (hidden: boolean) => void
+  onSend: ComposerProps['onSend']
+  onCancel: () => void
+}
+
+type DisplayGroup =
+  | { kind: 'single'; id: string; message: ChatMessage }
+  | { kind: 'turn'; id: string; messages: ChatMessage[]; startedAt?: number }
+
+/**
+ * Group consecutive non-user/notice messages into a single assistant turn so the
+ * UI keeps its thinking, tools and answer together. User
+ * messages and subagent notices stay standalone and break assistant turns.
+ */
+function groupMessages(messages: ChatMessage[]): DisplayGroup[] {
+  const groups: DisplayGroup[] = []
+  let startedAt: number | undefined
+  for (const message of messages) {
+    if (message.role === 'user' || message.role === 'notice') {
+      if (message.role === 'user') startedAt = message.createdAt
+      groups.push({ kind: 'single', id: `${message.role}-${message.id}`, message })
+      continue
+    }
+    const last = groups[groups.length - 1]
+    if (last !== undefined && last.kind === 'turn') {
+      last.messages.push(message)
+    } else {
+      groups.push({ kind: 'turn', id: `turn-${message.id}`, messages: [message], startedAt })
+    }
+  }
+  return groups
+}
+
+export function ChatView({
+  client,
+  session,
+  workspace,
+  backend = 'harness',
+  messages,
+  outgoing,
+  awaitingSync,
+  historyLoading,
+  cachedPreview,
+  onRetryHistory,
+  running,
+  connection,
+  sendError,
+  composer,
+  onChromeAutoHide,
+  onSend,
+  onCancel,
+}: ChatViewProps) {
+  const scrollRef = useRef<HTMLDivElement>(null)
+  const atBottomRef = useRef(true)
+  const [atBottom, setAtBottom] = useState(true)
+  const signatureRef = useRef('')
+  // Scroll events also follow image layout and history updates. Only a recent
+  // reader gesture should allow them to fold the navigation.
+  const userScrollUntil = useRef(0)
+  const armUserScroll = () => { userScrollUntil.current = performance.now() + 400 }
+  const { handleChromeScroll, resetChrome } = useChromeAutoHide(onChromeAutoHide)
+
+  const displayGroups = useMemo(() => groupMessages(messages), [messages])
+
+  // Notices can trail a running turn; keep streaming state attached to the last
+  // assistant turn rather than the last array item.
+  const lastTurnIndex = useMemo(() => {
+    for (let index = displayGroups.length - 1; index >= 0; index -= 1) {
+      const group = displayGroups[index]
+      if (group.kind === 'turn') {
+        const last = group.messages.at(-1)
+        const settledAnswer = !outgoing && last?.role === 'assistant' && last.completedAt !== undefined && last.assistantPhase !== 'commentary'
+        return settledAnswer || group.messages.some(message => message.turnCompletedAt !== undefined) ? -1 : index
+      }
+      if (group.message.role === 'user') break
+    }
+    return -1
+  }, [displayGroups, outgoing])
+
+  // Only the trailing assistant fragment can be streaming; this avoids putting
+  // a cursor on an older answer while a tool call is running.
+  const activeGroup = displayGroups[lastTurnIndex]
+  const tail = activeGroup?.kind === 'turn' ? activeGroup.messages.at(-1) : undefined
+  const streamingId = running && tail?.role === 'assistant' ? tail.id : undefined
+  let statusLabel: string | undefined
+  if (outgoing?.stopping) statusLabel = '正在停止…'
+  else if (composer.observedState === 'waitingApproval') statusLabel = '等待批准'
+  else if (composer.observedState === 'waitingInput') statusLabel = '等待输入'
+  else if (!outgoing && (composer.observingTurn || awaitingSync === 'active')) statusLabel = 'Codex 正在处理'
+  else if (awaitingSync) statusLabel = '正在同步会话状态'
+  const waitingForUser = !outgoing?.stopping &&
+    (composer.observedState === 'waitingApproval' || composer.observedState === 'waitingInput')
+  let pendingLabel: string | undefined
+  if (lastTurnIndex < 0 && (running || awaitingSync)) {
+    pendingLabel = statusLabel ?? (outgoing && !outgoing.acknowledged && !outgoing.echo && !outgoing.started
+      ? '正在发送…' : `等待 ${backendLabel(backend)} 回复…`)
+  }
+
+  const scrollToBottom = useCallback((behavior: ScrollBehavior = 'auto') => {
+    const element = scrollRef.current
+    if (element === null) return
+    userScrollUntil.current = 0
+    element.scrollTo({ top: element.scrollHeight, behavior })
+    atBottomRef.current = true
+    setAtBottom(true)
+  }, [])
+
+  // Follow new content while the reader is parked at the bottom.
+  useEffect(() => {
+    const last = messages.length > 0 ? messages[messages.length - 1] : undefined
+    const signature = `${messages.length}:${last?.id ?? ''}:${last?.text.length ?? 0}:${pendingLabel ?? ''}`
+    if (signature === signatureRef.current) return
+    signatureRef.current = signature
+    if (atBottomRef.current) scrollToBottom()
+  }, [messages, pendingLabel, scrollToBottom])
+  const outgoingId = outgoing?.user.id
+  useEffect(() => {
+    if (outgoingId) scrollToBottom()
+  }, [outgoingId, scrollToBottom])
+
+  // Jump to the newest message when switching sessions / loading history.
+  useEffect(() => {
+    signatureRef.current = ''
+    atBottomRef.current = true
+    setAtBottom(true)
+    resetChrome()
+    userScrollUntil.current = 0
+    const element = scrollRef.current
+    if (element !== null) element.scrollTop = element.scrollHeight
+  }, [session?.sessionId, resetChrome])
+
+  const handleScroll = (): void => {
+    const element = scrollRef.current
+    if (element === null) return
+    const distance = element.scrollHeight - element.scrollTop - element.clientHeight
+    const next = distance < 96
+    atBottomRef.current = next
+    setAtBottom(next)
+    handleChromeScroll(element, performance.now() < userScrollUntil.current)
+  }
+
+  const empty = messages.length === 0 && !pendingLabel && !historyLoading
+  const agent = backendLabel(backend)
+  const readOnly = composer.readOnly === true
+  let emptyTitle = `与 ${agent} 对话`
+  let emptyHint: string | undefined
+  if (!session) {
+    emptyTitle = connection === 'connected' ? '选择会话' : '连接主机'
+    emptyHint = connection === 'connected' ? '打开已有会话，或新建一段对话。' : '选择一台主机，查看它的会话。'
+  } else if (connection !== 'connected') {
+    emptyTitle = connection === 'connecting' ? '正在连接主机…' : '主机未连接'
+    emptyHint = '连接恢复后会自动载入这段会话。'
+  } else if (readOnly) {
+    emptyTitle = sendError ? '未能载入会话' : '暂无历史消息'
+  } else if (running) {
+    emptyTitle = `等待 ${agent} 回复`
+  }
+
+  const fileContext = {
+    client,
+    sessionId: session?.sessionId,
+    workspacePath: workspace?.path,
+    cwd: session?.cwd ?? workspace?.path,
+  }
+
+  return (
+    <FileContextProvider value={fileContext}>
+      <FilePreviewProvider>
+        <main className="chat-area" data-testid="chat-view">
+      <div className="chat-scroll" ref={scrollRef} onScroll={handleScroll} data-testid="chat-scroll"
+        onTouchMove={event => {
+          if (event.touches.length === 1) armUserScroll()
+        }}
+        onWheel={event => {
+          if (!event.ctrlKey && event.deltaY !== 0) armUserScroll()
+        }}
+        onKeyDown={event => {
+          if (['ArrowDown', 'ArrowUp', 'PageDown', 'PageUp', 'Home', 'End', ' '].includes(event.key)) armUserScroll()
+        }}
+        onPointerDown={event => {
+          const element = event.currentTarget
+          if (event.pointerType === 'mouse' && event.clientX >= element.getBoundingClientRect().left + element.clientWidth) armUserScroll()
+        }}
+      >
+        {historyLoading && messages.length === 0 ? (
+          <div className="chat-empty">
+            <span className="spinner lg" aria-label="正在加载会话" />
+          </div>
+        ) : empty ? (
+          <div className="chat-empty">
+            <div className="welcome">
+              <h1>{emptyTitle}</h1>
+              {emptyHint && <p>{emptyHint}</p>}
+              {readOnly && connection === 'connected' && sendError && <p role="alert">{sendError}</p>}
+            </div>
+          </div>
+        ) : (
+          <div className="chat-inner" data-testid="message-list">
+            {displayGroups.map((group, index) =>
+              group.kind === 'single' ? (
+                <Message key={group.id} message={group.message} />
+              ) : (
+                <AssistantTurn
+                  key={group.id}
+                  client={client}
+                  sessionId={session?.sessionId}
+                  messages={group.messages}
+                  startedAt={group.startedAt}
+                  statusLabel={index === lastTurnIndex ? statusLabel : undefined}
+                  waitingForUser={index === lastTurnIndex && waitingForUser}
+                  awaitingSync={index === lastTurnIndex && awaitingSync}
+                  running={running && index === lastTurnIndex}
+                  streamingId={streamingId}
+                />
+              ),
+            )}
+            {cachedPreview && <div className="turn-status" role="status" data-testid="history-preview-status">
+              {historyLoading ? '已显示最近消息，正在同步…' : '正在显示本机缓存'}
+              {!historyLoading && connection === 'connected' && onRetryHistory &&
+                <button className="text-btn" type="button" onClick={onRetryHistory}>重新同步</button>}
+            </div>}
+            {pendingLabel ? (
+              <div className="turn-status" data-testid="turn-status" role="status" data-state={waitingForUser ? 'waiting' : awaitingSync ? 'syncing' : 'running'}>
+                <span className="turn-status-label"><span className={waitingForUser ? undefined : 'working-text'}>{pendingLabel}</span></span>
+              </div>
+            ) : null}
+          </div>
+        )}
+      </div>
+
+      {(session || connection === 'connected') && <div className="composer-dock">
+        {!atBottom && messages.length > 0 ? (
+          <button
+            type="button"
+            className="scroll-bottom-btn"
+            title="回到最新消息"
+            aria-label="回到最新消息"
+            onClick={() => scrollToBottom('smooth')}
+          >
+            <IconArrowDown size={16} />
+          </button>
+        ) : null}
+        {readOnly ? (
+          <p className="chat-readonly-note" data-testid="agent-readonly-notice">
+            只读会话。要继续对话，请在主机上打开 {agent}。
+          </p>
+        ) : (
+          <Composer key={composer.sessionId} {...composer} error={sendError} onSend={onSend} onCancel={onCancel} />
+        )}
+      </div>}
+    </main>
+      </FilePreviewProvider>
+    </FileContextProvider>
+  )
+}

@@ -1,0 +1,117 @@
+import type { AgentBackend, RemoteHostInfo, SessionInfo, WorkspaceInfo } from '../lib/types.js'
+
+export type HostFilter = 'all' | string
+
+export interface CatalogSnapshot {
+  host: RemoteHostInfo
+  workspaces: WorkspaceInfo[]
+  sessions: SessionInfo[]
+}
+
+export interface SessionGroup {
+  key: string
+  hostId: string
+  hostName: string
+  hostOnline: boolean
+  workspaceId: string
+  workspaceTitle: string
+  workspacePath: string
+  backend: AgentBackend
+  sessions: SessionInfo[]
+  latest: number
+}
+
+function matchesQuery(
+  session: SessionInfo,
+  workspaceTitle: string,
+  hostName: string,
+  query: string,
+): boolean {
+  if (query === '') return true
+  const haystack = `${session.title} ${workspaceTitle} ${hostName}`.toLowerCase()
+  return haystack.includes(query)
+}
+
+export function sessionWorkspace(session: SessionInfo, candidates: readonly WorkspaceInfo[]): WorkspaceInfo | undefined {
+  const backend = session.backend ?? 'harness'
+  return candidates.find(item => item.workspaceId === session.workspaceId && (item.backend ?? 'harness') === backend)
+    // Older shared workspaces explicitly list sessions from several agents.
+    ?? candidates.find(item => item.workspaceId === session.workspaceId && item.backend === undefined && item.sessionIds.includes(session.sessionId))
+}
+
+/**
+ * Merge the per-host catalog cache into renderable workspace groups.
+ * `filter` is `'all'` (every cached host) or a single deviceId.
+ */
+export function buildSessionGroups(
+  catalogs: Record<string, CatalogSnapshot>,
+  filter: HostFilter,
+  query: string,
+  currentHostId: string | undefined,
+): SessionGroup[] {
+  const normalizedQuery = query.trim().toLowerCase()
+  const snapshots =
+    filter === 'all'
+      ? Object.values(catalogs)
+      : catalogs[filter] !== undefined
+        ? [catalogs[filter]]
+        : []
+
+  const ordered = [...snapshots].sort((left, right) => {
+    if (left.host.deviceId === currentHostId) return -1
+    if (right.host.deviceId === currentHostId) return 1
+    return left.host.name.localeCompare(right.host.name)
+  })
+
+  const groups = new Map<string, SessionGroup>()
+
+  for (const snapshot of ordered) {
+    const workspaces = new Map<string, WorkspaceInfo[]>()
+    for (const workspace of snapshot.workspaces) {
+      const candidates = workspaces.get(workspace.workspaceId)
+      if (candidates) candidates.push(workspace)
+      else workspaces.set(workspace.workspaceId, [workspace])
+    }
+
+    for (const session of snapshot.sessions) {
+      const backend = session.backend ?? 'harness'
+      const candidates = session.workspaceId === undefined ? undefined : workspaces.get(session.workspaceId)
+      const workspace = candidates && sessionWorkspace(session, candidates)
+      const title = workspace?.title ?? '未分组'
+      if (!matchesQuery(session, title, snapshot.host.name, normalizedQuery)) continue
+      const key = JSON.stringify([snapshot.host.deviceId, backend, workspace?.workspaceId ?? null])
+      let group = groups.get(key)
+      if (!group) {
+        group = {
+          key,
+          hostId: snapshot.host.deviceId,
+          hostName: snapshot.host.name,
+          hostOnline: snapshot.host.online,
+          workspaceId: workspace?.workspaceId ?? '__orphan',
+          workspaceTitle: title,
+          workspacePath: workspace?.path ?? '',
+          backend,
+          sessions: [],
+          latest: 0,
+        }
+        groups.set(key, group)
+      }
+      group.sessions.push(session)
+      group.latest = Math.max(group.latest, session.updatedAt ?? 0)
+    }
+  }
+
+  for (const group of groups.values()) {
+    group.sessions.sort((left, right) => (right.updatedAt ?? 0) - (left.updatedAt ?? 0))
+  }
+  return [...groups.values()].sort((left, right) => {
+    if (left.hostId === currentHostId && right.hostId !== currentHostId) return -1
+    if (right.hostId === currentHostId && left.hostId !== currentHostId) return 1
+    return right.latest - left.latest
+  })
+}
+
+/** Flatten groups into a session list (used for running/lookup needs). */
+export function flattenGroups(groups: SessionGroup[]): SessionInfo[] {
+  return groups.flatMap(group => group.sessions)
+}

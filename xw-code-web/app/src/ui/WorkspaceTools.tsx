@@ -1,0 +1,141 @@
+import { useId, useRef, useState, type Ref } from 'react'
+import { createPortal } from 'react-dom'
+import type { AccountInfo, RemoteHostInfo } from '../lib/types'
+import type { Theme } from './theme'
+import { AboutDialog } from './AboutDialog'
+import { IconInfo, IconLogOut, IconMonitor, IconMoon, IconSearch, IconSettings, IconSun, IconWifiOff } from './icons'
+import { useToolPopup } from './useToolPopup'
+
+export function ThemeToggle({ theme, onToggleTheme }: { theme: Theme; onToggleTheme: () => void }) {
+  const next = theme === 'dark' ? '浅色' : '深色'
+  return <button type="button" className="icon-btn theme-btn" data-testid="theme-toggle"
+    title={'切换到' + next + '主题'} aria-label={'切换到' + next + '主题'} onClick={onToggleTheme}>
+    {theme === 'dark' ? <IconSun size={17} /> : <IconMoon size={17} />}
+  </button>
+}
+
+export function SearchToggle({ searchOpen, onToggleSearch, ref }: {
+  searchOpen: boolean
+  onToggleSearch: () => void
+  ref?: Ref<HTMLButtonElement>
+}) {
+  return <button type="button" className={searchOpen ? 'icon-btn active' : 'icon-btn'} data-testid="search-toggle"
+    ref={ref} aria-expanded={searchOpen} title="搜索会话" aria-label="搜索会话" onClick={onToggleSearch}>
+    <IconSearch size={17} />
+  </button>
+}
+
+interface AccountMenuProps {
+  placement?: 'toolbar' | 'rail'
+  account: AccountInfo | undefined
+  host: RemoteHostInfo | undefined
+  theme: Theme
+  isMock: boolean
+  settingsSelected?: boolean
+  beforeOpen?: () => Promise<boolean | void> | boolean | void
+  onToggleTheme: () => void
+  onOpenHostPicker: () => void
+  onDisconnect: () => void
+  onLogout: () => void
+}
+
+export function AccountMenu({ placement, account, theme, host, isMock, settingsSelected, beforeOpen, onToggleTheme, onOpenHostPicker, onDisconnect, onLogout }: AccountMenuProps) {
+  const settings = window.desktopSettings
+  const [open, setOpen] = useState(false)
+  const [aboutOpen, setAboutOpen] = useState(false)
+  const buttonRef = useRef<HTMLButtonElement>(null)
+  const panelRef = useRef<HTMLDivElement>(null)
+  const rail = placement === 'rail'
+  const menuId = useId()
+  const name = account?.displayName ?? account?.account ?? '未登录'
+  useToolPopup(open, setOpen, rail, buttonRef, panelRef)
+  const panel = open && (
+    <div className={rail ? 'menu-panel rail-menu-panel' : 'menu-panel'} role="menu" id={menuId} aria-label="账号菜单" ref={panelRef}
+      onKeyDown={event => {
+        if (!['ArrowDown', 'ArrowUp', 'Home', 'End'].includes(event.key)) return
+        const items = Array.from(event.currentTarget.querySelectorAll<HTMLButtonElement>('[role="menuitem"]:enabled'))
+        const index = items.indexOf(document.activeElement as HTMLButtonElement)
+        const next = event.key === 'Home' ? 0 : event.key === 'End' ? items.length - 1 :
+          (index + (event.key === 'ArrowDown' ? 1 : -1) + items.length) % items.length
+        event.preventDefault()
+        items[next]?.focus()
+      }}>
+      <div className="menu-account">
+        <span className="menu-item-body">
+          <span className="menu-account-name">
+            {name}
+          </span>
+          {account?.displayName && account.displayName !== account.account && (
+            <span className="menu-account-sub">{account.account}</span>
+          )}
+        </span>
+      </div>
+      <div className="menu-sep" />
+      {settings ? <button type="button" className="menu-item" role="menuitem" data-testid="account-settings"
+        onClick={() => { setOpen(false); void settings.open() }}>
+        <IconSettings size={15} />设置
+      </button> : <button type="button" className="menu-item" role="menuitem" aria-haspopup="dialog"
+        onClick={() => { setOpen(false); setAboutOpen(true) }}>
+        <IconInfo size={15} />关于 XW Code
+      </button>}
+      <button
+        type="button"
+        className="menu-item"
+        role="menuitem"
+        onClick={() => {
+          setOpen(false)
+          buttonRef.current?.focus()
+          onToggleTheme()
+        }}
+      >
+        {theme === 'dark' ? <IconSun size={15} /> : <IconMoon size={15} />}
+        切换到{theme === 'dark' ? '浅色' : '深色'}主题
+      </button>
+      <button
+        type="button"
+        className="menu-item"
+        data-testid="open-host-picker"
+        role="menuitem"
+        onClick={() => {
+          setOpen(false)
+          onOpenHostPicker()
+        }}
+      >
+        <IconMonitor size={15} />
+        管理主机
+      </button>
+      {host && <button type="button" className="menu-item" role="menuitem" data-testid="disconnect-host"
+        onClick={() => { setOpen(false); onDisconnect() }}>
+        <IconWifiOff size={15} />断开主机
+      </button>}
+      <div className="menu-sep" />
+      <div className="menu-label">服务器</div>
+      <div className="menu-account-sub" style={{ padding: '0 10px 8px' }}>
+        {account?.serverUrl ?? '—'}
+      </div>
+      {isMock ? (
+        <div className="menu-account-sub" style={{ padding: '0 10px 6px' }}>
+          当前为演示数据（?mock=1）
+        </div>
+      ) : null}
+      <div className="menu-sep" />
+      <button type="button" className="menu-item danger" role="menuitem" data-testid="logout"
+        onClick={() => { setOpen(false); onLogout() }}>
+        <IconLogOut size={15} />退出登录
+      </button>
+    </div>
+  )
+  return <div className={rail ? 'rail-account' : 'menu'} data-menu-root>
+    <button type="button" className="avatar-btn" ref={buttonRef} data-testid="account-menu"
+      aria-current={settingsSelected ? 'page' : undefined}
+      aria-haspopup="menu" aria-expanded={open} aria-controls={open ? menuId : undefined}
+      aria-label="账号菜单" title={'账号 · ' + name}
+      onClick={async () => {
+        if (open) { setOpen(false); return }
+        if (beforeOpen && await beforeOpen() === false) return
+        setOpen(true)
+      }}><span aria-hidden="true">{account ? name.slice(0, 1).toUpperCase() : '?'}</span></button>
+    {rail && panel ? createPortal(panel, document.body) : panel}
+    {aboutOpen && <AboutDialog onClose={() => { setAboutOpen(false); buttonRef.current?.focus() }} />}
+  </div>
+}

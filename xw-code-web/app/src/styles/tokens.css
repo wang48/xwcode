@@ -1,0 +1,169 @@
+/* ==========================================================================
+   Apple / macOS / iOS inspired design tokens.
+   The app follows the stored/system theme via `:root[data-theme='dark']`.
+   Legacy token names are kept so existing components keep working.
+   ========================================================================== */
+
+:root {
+  color-scheme: light;
+
+  --font-sans:
+    -apple-system, BlinkMacSystemFont, 'SF Pro Text', 'SF Pro Display', 'Segoe UI', system-ui,
+    'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', 'Noto Sans SC', sans-serif;
+  --font-mono:
+    ui-monospace, 'SF Mono', SFMono-Regular, Menlo, 'Cascadia Code', 'Roboto Mono', Consolas,
+    monospace;
+
+  /* Apple palette */
+  --apple-blue: #007aff;
+  --apple-blue-dark: #0a84ff;
+  --apple-green: #34c759;
+  --apple-orange: #ff9f0a;
+  --apple-red: #ff3b30;
+  --apple-grouped-bg: #f2f2f7;
+  --apple-grouped-bg-dark: #1c1c1e;
+  --apple-material: rgba(255, 255, 255, 0.72);
+  --apple-material-sidebar: rgba(246, 246, 248, 0.78);
+  --apple-material-dark: rgba(28, 28, 30, 0.72);
+  --apple-material-sidebar-dark: rgba(44, 44, 46, 0.78);
+  --material-popover: rgba(255, 255, 255, 0.95);
+  --apple-blur: saturate(180%) blur(20px);
+  --apple-ease: cubic-bezier(0.25, 0.1, 0.25, 1);
+  --apple-duration: 160ms;
+
+  /* surfaces */
+  --workspace-shell: #f5f5f4;
+  --workspace-canvas: #ffffff;
+  --workspace-edge: #e4e4e2;
+  --workspace-rail-line: #e4e4e2;
+  --workspace-selection: #e7e7e5;
+  --workspace-input: #f3f3f2;
+  --workspace-input-edge: #dededb;
+  --composer-surface: #fff;
+  --composer-send: #366de0;
+  --bg: var(--workspace-shell);
+  --bg-content: var(--workspace-canvas);
+  --bg-sidebar: var(--workspace-shell);
+  --bg-header: var(--apple-material);
+  --bg-elevated: #ffffff;
+  --bg-subtle: #f2f2f7;
+  --selection-fill: var(--workspace-selection);
+  --bg-hover: rgba(120, 120, 128, 0.1);
+  --bg-active: rgba(0, 122, 255, 0.12);
+  --bg-user: #f2f2f7;
+  --bg-user-bubble: #eef0f3;
+  --bg-code: #f5f5f7;
+  --bg-overlay: rgba(0, 0, 0, 0.32);
+
+  /* lines */
+  --border: rgba(60, 60, 67, 0.16);
+  --border-strong: rgba(60, 60, 67, 0.28);
+  --border-input: rgba(60, 60, 67, 0.22);
+
+  /* type */
+  --text: #1c1c1e;
+  --text-secondary: #494a52;
+  --text-tertiary: #676872;
+  --text-inverse: #ffffff;
+  --type-caption: 12px;
+  --type-control: 13px;
+  --type-body: 14px;
+  --type-heading: 16px;
+  --type-page: 20px;
+
+  /* accent */
+  --accent: #007aff;
+  --accent-hover: #006ee6;
+  --accent-soft: rgba(0, 122, 255, 0.12);
+  --accent-contrast: #ffffff;
+  --accent-grad: linear-gradient(180deg, #0a84ff 0%, #007aff 100%);
+
+  /* states */
+  --success: #34c759;
+  --connection-ok: #237044;
+  --connection-wait: #855708;
+  --connection-failed: #a63732;
+  --success-soft: rgba(52, 199, 89, 0.14);
+  --warning: #ff9f0a;
+  --warning-soft: rgba(255, 159, 10, 0.14);
+  --danger: #ad302b;
+  --danger-soft: rgba(255, 59, 48, 0.12);
+
+  /* shape */
+  --radius-sm: 8px;
+  --radius-md: 10px;
+  --radius-lg: 14px;
+  --radius-xl: 18px;
+  --radius-full: 999px;
+  --shadow-sm: 0 1px 2px rgba(0, 0, 0, 0.04);
+  --shadow-md: 0 8px 24px rgba(0, 0, 0, 0.08), 0 1px 2px rgba(0, 0, 0, 0.04);
+  --shadow-lg: 0 20px 48px rgba(0, 0, 0, 0.14), 0 2px 6px rgba(0, 0, 0, 0.05);
+  --focus-ring: 0 0 0 3px rgba(0, 122, 255, 0.25);
+
+  /* metrics */
+  --sidebar-w: clamp(224px, 25vw, 328px);
+  --topbar-h: 52px;
+  --chat-max: 780px;
+  --ease: var(--apple-ease);
+  --t-control: 150ms;
+  --t-popover: 160ms;
+}
+
+:root[data-theme='dark'] {
+  color-scheme: dark;
+
+  --apple-material: var(--apple-material-dark);
+  --apple-material-sidebar: var(--apple-material-sidebar-dark);
+  --material-popover: rgba(44, 44, 46, 0.96);
+  --apple-blue: #0a84ff;
+  --apple-grouped-bg: #1c1c1e;
+
+  --workspace-shell: #1b1c1d;
+  --workspace-canvas: #181818;
+  --workspace-edge: #2b2b2b;
+  --workspace-rail-line: #2e2f30;
+  --workspace-selection: #2d2e2f;
+  --workspace-input: #363636;
+  --workspace-input-edge: #454545;
+  --composer-surface: var(--workspace-input);
+  --composer-send: #426ed0;
+  --bg-header: var(--apple-material-dark);
+  --bg-elevated: #2c2c2e;
+  --bg-subtle: #2c2c2e;
+  --bg-hover: rgba(255, 255, 255, 0.08);
+  --bg-active: rgba(10, 132, 255, 0.18);
+  --bg-user: #2c2c2e;
+  --bg-user-bubble: #303033;
+  --bg-code: #242426;
+  --bg-overlay: rgba(0, 0, 0, 0.5);
+
+  --border: rgba(84, 84, 88, 0.5);
+  --border-strong: rgba(120, 120, 128, 0.6);
+  --border-input: rgba(120, 120, 128, 0.55);
+
+  --text: #f2f2f7;
+  --text-secondary: #c6c6ce;
+  --text-tertiary: #a2a2ab;
+  --text-inverse: #1c1c1e;
+
+  --accent: #0a84ff;
+  --accent-hover: #409cff;
+  --accent-soft: rgba(10, 132, 255, 0.2);
+  --accent-contrast: #ffffff;
+  --accent-grad: linear-gradient(180deg, #409cff 0%, #0a84ff 100%);
+
+  --success: #30d158;
+  --connection-ok: #79c897;
+  --connection-wait: #e9b962;
+  --connection-failed: #fa978d;
+  --success-soft: rgba(48, 209, 88, 0.16);
+  --warning: #ffd60a;
+  --warning-soft: rgba(255, 214, 10, 0.16);
+  --danger: #ff453a;
+  --danger-soft: rgba(255, 69, 58, 0.16);
+
+  --shadow-sm: 0 1px 2px rgba(0, 0, 0, 0.35);
+  --shadow-md: 0 10px 30px rgba(0, 0, 0, 0.38), 0 1px 2px rgba(0, 0, 0, 0.3);
+  --shadow-lg: 0 24px 56px rgba(0, 0, 0, 0.5), 0 2px 8px rgba(0, 0, 0, 0.35);
+  --focus-ring: 0 0 0 3px rgba(10, 132, 255, 0.35);
+}

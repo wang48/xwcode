@@ -1,0 +1,52 @@
+# XW Code 桌面端
+
+Windows 和 macOS 桌面程序使用 Electron，提供 Web 控制台、服务设置和系统托盘。它可以连接已有 Server，也可以在本机运行 Web 前端、Relay 和 Host，供手机及其他电脑访问。
+
+## 首次从源码启动
+
+准备 Node.js 22.18+、npm、可运行 Linux 容器的 Docker Desktop，以及要使用的本机 Agent。首次构建会从 npm 获取固定的上游 Host 运行时，从 GHCR 获取固定摘要的 Relay 镜像。容器用于准备资源；已准备好的桌面程序直接运行本机子进程。
+
+在仓库根目录打开 PowerShell，依次执行：
+
+```powershell
+cd xw-code-web/app
+npm ci
+npm run build
+
+cd ../../xw-code-host
+npm ci
+npm run sync-plugin-runtime
+npm run build:standalone
+
+cd ../xw-code-desktop
+npm ci
+npm run prepare
+npm run dev:fast
+```
+
+修改 Web 界面后，桌面目录的 `npm run dev` 会重新构建、复制 Web 资源并启动开发版。修改 Host 后，先在 Host 目录执行 `npm run build:standalone`，再回桌面目录执行 `npm run prepare` 并重新启动桌面程序。重启前先结束使用中的任务。
+
+## 使用
+
+- **在手机上继续工作**。设置中打开「Web 与 Server」，启动本机服务，设置账号密码及局域网访问地址。在手机浏览器打开所示地址，登录后选择主机。[跨设备登录](../docs/SERVER-MANAGEMENT.md)
+- **连接另一台计算机**。让对应主机的 Host 和客户端登录同一台 Server；要连接另一个 Server，可在桌面设置的运行概览中切换目标。
+- **DSH 与 Codex**。Windows 桌面会尝试使用本机已安装的 DeepSeek Harness。若无法加载 DSH 运行时，可使用独立 Host 的 Codex 能力，或连接运行上游插件的主机。[兼容性](../docs/COMPATIBILITY.md)
+- **排查连接**。「运行概览」区分本机 Web、Server 和 Host 的状态；「应用与维护」可打开日志和数据目录。本地配置包含登录凭据和设备身份，请勿公开。
+
+桌面应用会复用已有的测试配置目录，以保留账号、浏览器登录状态与主机配对。全新安装使用 XW Code 目录。可在「应用与维护」中查看当前实际使用的数据目录。
+
+## Windows 验证与打包
+
+从桌面目录执行 `npm run verify`，在隔离的验证配置中检查 Electron 窗口、内置服务和退出流程。更多真实 Agent 测试的前置条件见[兼容性说明](../docs/COMPATIBILITY.md)。
+
+```powershell
+npm run pack:dir
+node scripts/audit-distribution.mjs --unpacked release/win-unpacked
+npm run pack:nsis
+```
+
+解包程序与安装包写入 `release/`。`npm run pack` 还可生成便携版。桌面分发需要包含上游 Relay 和 Host 所用第三方许可证。[第三方归属](THIRD-PARTY-NOTICES.md) · [桌面发行验证](../docs/DESKTOP-VERIFICATION.md)
+
+## macOS 构建
+
+在 macOS 上准备好 Web、Host 和桌面运行资源后，从本目录运行 `npm run pack:mac -- --arm64` 或 `npm run pack:mac -- --x64`。输出是包含 `XW Code.app` 的 ZIP。仓库中的 [macOS 工作流](../.github/workflows/macos.yml) 也可以先在 Linux 从固定镜像准备运行资源，再分别交给 Apple Silicon 和 Intel runner 打包并启动验收。

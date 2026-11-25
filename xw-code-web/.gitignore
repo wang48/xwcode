@@ -1,0 +1,13 @@
+﻿node_modules/
+app/node_modules/
+app/dist/
+app/.tmp/
+app/.npm-cache/
+.npm-cache/
+.work-asar/
+research/smoke-node/cache/
+research/smoke-node/.work-relay/
+*.log
+
+app/verify-e2e/
+verify/

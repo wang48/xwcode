@@ -1,0 +1,45 @@
+<!doctype html>
+<html lang="zh-CN"><head><meta charset="utf-8"><title>本机 DSH 会话</title>
+<style>body{font:15px/1.6 system-ui;margin:24px;color:#203044}main{display:grid;grid-template-columns:minmax(220px,30%) 1fr;gap:24px}aside,article{height:72vh;overflow:auto}button{font:inherit;cursor:pointer}aside button{display:block;width:100%;padding:8px;text-align:left;overflow-wrap:anywhere}pre{white-space:pre-wrap;overflow-wrap:anywhere;font:inherit}</style></head>
+<body><button id="back">返回主页面</button> <button id="refresh">刷新列表</button><h1>本机 DSH 会话</h1>
+<main><aside></aside><article aria-live="polite">选择会话以查看聊天记录。</article></main>
+<script>
+const list = document.querySelector('aside')
+const view = document.querySelector('article')
+let selection = 0
+async function show(id) {
+  const current = ++selection
+  view.textContent = '正在读取…'
+  try {
+    const result = await window.desktopShell.readDshHistory(id)
+    if (current !== selection) return
+    const title = document.createElement('h2')
+    title.textContent = result.title
+    view.replaceChildren(title)
+    for (const message of result.messages) {
+      const label = document.createElement('strong')
+      label.textContent = message.role
+      const text = document.createElement('pre')
+      text.textContent = message.text
+      view.append(label, text)
+    }
+    if (!result.messages.length) view.append('此会话没有可显示的文本消息。')
+  } catch (error) { if (current === selection) view.textContent = error.message }
+}
+async function refresh() {
+  try {
+    const items = await window.desktopShell.listDshHistory()
+    list.replaceChildren()
+    for (const item of items) {
+      const button = document.createElement('button')
+      button.textContent = item.workspace + ' · ' + item.session + ' · ' + new Date(item.updated).toLocaleString()
+      button.onclick = () => show(item.id)
+      list.append(button)
+    }
+    if (!items.length) list.textContent = '当前用户没有本机 DSH 会话。'
+  } catch (error) { list.textContent = error.message }
+}
+document.querySelector('#back').onclick = () => window.desktopShell.returnHome()
+document.querySelector('#refresh').onclick = refresh
+refresh()
+</script></body></html>

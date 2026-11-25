@@ -1,0 +1,123 @@
+let shareAddress = ''
+let scanGeneration = 0
+let cameraStream
+let frameTimer
+const canvas = document.createElement('canvas')
+const context = canvas.getContext('2d', { willReadFrequently: true })
+
+async function renderShare(info) {
+  el('check-server').textContent = info.phase === 'ready' ? '已启动' : '未就绪'
+  el('check-server').dataset.state = info.phase === 'ready' ? 'online' : 'idle'
+  el('check-lan').textContent = info.network.enabled ? '已允许' : '未允许'
+  el('check-lan').dataset.state = info.network.enabled ? 'online' : 'idle'
+  el('check-host').textContent = info.hostOnline ? '已连接' : '未连接，可在「应用与维护」中重试'
+  el('check-host').dataset.state = info.hostOnline ? 'online' : 'idle'
+  const address = info.phase === 'ready' && info.network.enabled && info.url && info.addresses.includes(new URL(info.url).hostname) ? info.url : ''
+  el('share-help').textContent = address ? '用手机系统相机扫码，首次登录只需输入密码。'
+    : info.phase === 'ready' ? '当前仅限本机访问。请在网络设置中允许局域网设备连接，然后保存。' : '开启本机服务并允许局域网连接后，这里会显示二维码。'
+  el('share-address').textContent = address
+  el('share-account').textContent = address ? '登录账号 · ' + info.account : ''
+  if (address === shareAddress && !el('qr').hidden) return
+  shareAddress = address
+  el('qr').hidden = true
+  if (!address) return
+  const qr = await bridge.pairingQr()
+  if (qr && qr.address === shareAddress) {
+    el('qr').src = qr.image
+    el('qr').hidden = false
+  }
+}
+
+function stopScanner() {
+  scanGeneration++
+  clearTimeout(frameTimer)
+  cameraStream?.getTracks().forEach(track => track.stop())
+  cameraStream = undefined
+  el('preview').srcObject = null
+  el('preview').hidden = true
+  el('stop-camera').hidden = true
+  el('camera').disabled = false
+}
+
+function decodeFrame(source, width, height) {
+  const scale = Math.min(1, 1200 / Math.max(width, height))
+  canvas.width = Math.max(1, Math.round(width * scale))
+  canvas.height = Math.max(1, Math.round(height * scale))
+  context.drawImage(source, 0, 0, canvas.width, canvas.height)
+  const pixels = context.getImageData(0, 0, canvas.width, canvas.height)
+  return jsQR(pixels.data, pixels.width, pixels.height)?.data
+}
+
+function acceptScan(value) {
+  let url
+  try { url = new URL(value) } catch {}
+  const fragment = new URLSearchParams(url?.hash.slice(1))
+  const account = fragment.get('account')
+  const accountHint = [...fragment.keys()].length === 1 && account?.length <= 254 && /^[^\s@]+@[^\s@]+$/.test(account)
+  if (!url || !['https:', 'http:'].includes(url.protocol) || url.username || url.password || url.pathname !== '/' || url.search || (url.hash && !accountHint)) {
+    throw new Error('二维码中没有可用的 Web 服务地址。')
+  }
+  el('scan-address').textContent = url.origin
+  el('scan-result').hidden = false
+  el('scan-status').textContent = '已识别服务器地址'
+}
+
+function beginScan() {
+  stopScanner()
+  el('scan-result').hidden = true
+  el('scan-address').textContent = ''
+  el('scan-status').textContent = ''
+  return scanGeneration
+}
+
+el('camera').onclick = async () => {
+  const generation = beginScan()
+  const video = el('preview')
+  el('camera').disabled = true
+  el('stop-camera').hidden = false
+  try {
+    const stream = await navigator.mediaDevices.getUserMedia({ video: { facingMode: { ideal: 'environment' } }, audio: false })
+    if (generation !== scanGeneration) { stream.getTracks().forEach(track => track.stop()); return }
+    cameraStream = stream
+    video.srcObject = stream
+    video.hidden = false
+    await video.play()
+    function scan() {
+      if (generation !== scanGeneration) return
+      try {
+        const value = video.readyState >= 2 && decodeFrame(video, video.videoWidth, video.videoHeight)
+        if (value) { stopScanner(); acceptScan(value); return }
+        frameTimer = setTimeout(scan, 250)
+      } catch (error) {
+        stopScanner()
+        el('scan-status').textContent = error.message
+      }
+    }
+    scan()
+  } catch {
+    if (generation !== scanGeneration) return
+    stopScanner()
+    el('scan-status').textContent = '摄像头不可用。请检查相机权限，或选择二维码图片。'
+  }
+}
+el('stop-camera').onclick = stopScanner
+el('image-file').onclick = () => { beginScan(); el('qr-file').click() }
+el('qr-file').onchange = async event => {
+  const file = event.target.files[0]
+  event.target.value = ''
+  if (!file) return
+  const generation = beginScan()
+  let bitmap
+  try {
+    bitmap = await createImageBitmap(file)
+    if (generation !== scanGeneration) return
+    const value = decodeFrame(bitmap, bitmap.width, bitmap.height)
+    if (!value) throw new Error('未识别到二维码，请选择清晰、完整的二维码图片。')
+    acceptScan(value)
+  } catch (error) {
+    if (generation === scanGeneration) el('scan-status').textContent = error.message
+  } finally { bitmap?.close() }
+}
+action('connect-scan', () => bridge.connectAddress(el('scan-address').textContent))
+window.addEventListener('pagehide', stopScanner)
+document.addEventListener('visibilitychange', () => { if (document.hidden) stopScanner() })

@@ -1,0 +1,2069 @@
+/**
+ * Offline smoke test for the transport layer's pure mappings and thin command
+ * helpers.
+ *
+ * The wire/transport stack itself needs the real Server + Host (Relay + Noise
+ * handshake); `npm run build` proves those vendored modules bundle for the
+ * browser, and the Lead runs the browser E2E against the live Server. This
+ * script covers the pure event/history/model/command mapping code without a
+ * network (the `RemoteConnection.executeCommand` cases inject a fake alpha
+ * client, so no transport is created).
+ *
+ * Run (Node >= 23.6; the TypeScript transform is needed because the vendored
+ * sources use parameter properties):
+ *   cd app
+ *   node --disable-warning=ExperimentalWarning --experimental-transform-types scripts/smoke-lib.mjs
+ */
+import assert from 'node:assert/strict'
+import { register } from 'node:module'
+
+// `src/lib` imports siblings with `.js` specifiers; the browser build maps them
+// to `.ts`, so the test needs the same mapping (see ts-resolve-hooks.mjs).
+register(new URL('./ts-resolve-hooks.mjs', import.meta.url))
+
+const lib = new URL('../src/lib/', import.meta.url)
+
+const { foldHistory } = await import(new URL('fold-history.ts', lib))
+const { waitForRelayCapacity } = await import(new URL('../vendor/webrtc/websocket-backpressure.ts', lib))
+const { turnAnswers, turnTiming } = await import(new URL('turn-presentation.ts', lib))
+const { HostReconnect, connectionIssue } = await import(new URL('../ui/host-reconnect.ts', lib))
+const { toReadableError } = await import(new URL('errors.ts', lib))
+const { ServerApi, ServerApiError } = await import(new URL('server-api.ts', lib))
+const { codexObservedState, createCodexTimelineState, projectCodexHistory, reduceCodexTimelineFrame } = await import(new URL('../vendor/client-core/codex-client.ts', lib))
+const { MuxFrameMapper } = await import(new URL('events.ts', lib))
+const { createdSessionInfo, toModelSelection, toSessionModels } = await import(new URL('session-models.ts', lib))
+const { outgoingTurn, echoesPrompt, withOutgoingUser, reconcileOutgoingSnapshot } = await import(new URL('../ui/outgoing-turn.ts', lib))
+const { noticeFields } = await import(new URL('message-fields.ts', lib))
+const { foldHistoryStats, mergeSessionStats, sessionStatsFromHistory } = await import(new URL('history-stats.ts', lib))
+const {
+  acpEventsToMessages,
+  acpHistoryEntries,
+  acpSessionInfo,
+  agentBackendsFromFeatures,
+  agentCwdWorkspaceId,
+  agentCwdWorkspacePath,
+  codexCatalog,
+  codexHistoryEntries,
+  codexItemsToMessages,
+  foldAgentHistory,
+  mergeAgentCatalogs,
+  sessionBackendFromId,
+  splitAgentSessionId,
+} = await import(new URL('agent-backends.ts', lib))
+const {
+  CHARS_PER_TOKEN,
+  ROLE_OVERHEAD,
+  composeContextBreakdown,
+  estimateContent,
+  estimateMessage,
+  estimateStructuralBlock,
+  estimateSystemMessage,
+  estimateToolsTokens,
+  foldSurfaceEstimate,
+  surfaceNodeForEvent,
+} = await import(new URL('context-estimate.ts', lib))
+const { executeHostCommand, normalizeCommandResult, validateCommandInput } = await import(new URL('commands.ts', lib))
+const {
+  DEEPSEEK_CONTEXT_WINDOW,
+  codexSessionUsage,
+  knownContextWindow,
+  latestUsageContextTokens,
+  readContextPressure,
+  readModelContextWindow,
+  readSessionStats,
+  readTokenUsage,
+  usageFromParts,
+} = await import(new URL('usage.ts', lib))
+const {
+  MAX_FILE_READ_BYTES,
+  MAX_HOST_FILE_READ_BYTES,
+  buildListDirArgs,
+  buildReadFileArgs,
+  executeHostFileRead,
+  executeHostListDir,
+  normalizeWorkspaceDirPath,
+  parseHostFileRead,
+  parseWorkspaceEntries,
+  validateListDirInput,
+  validateReadFileInput,
+} = await import(new URL('host-files.ts', lib))
+const { RemoteConnection } = await import(new URL('connection.ts', lib))
+const { buildSessionGroups } = await import(new URL('../ui/session-groups.ts', lib))
+const { buildComposerStats } = await import(new URL('../ui/usage.ts', lib))
+const { SessionHistoryCache } = await import(new URL('../ui/session-history-cache.ts', lib))
+const { RemoteGatewayError } = await import('@dsh-remote/client-core')
+
+const results = []
+check('history previews survive reopening, exclude payloads, expire and invalidate other tabs on logout', () => {
+  const data = new Map()
+  const storage = {
+    get length() { return data.size }, key: i => [...data.keys()][i],
+    getItem: key => data.get(key) ?? null, setItem: (key, value) => data.set(key, value), removeItem: key => data.delete(key),
+  }
+  const account = { serverUrl: 'https://a.test', account: 'reader' }
+  const cache = new SessionHistoryCache(account, false, storage)
+  const otherTab = new SessionHistoryCache(account, false, storage)
+  const clock = Date.now()
+  const messages = [
+    { id: 'u1', role: 'user', text: 'question', attachments: [{ name: 'private.jpg', uri: 'data:image/jpeg;base64,secret' }] },
+    { id: 't1', role: 'tool', text: 'tool', toolInput: 'secret', toolOutput: 'private result' },
+    { id: 'a1', role: 'assistant', text: 'answer', reasoning: 'private reasoning' },
+  ]
+  const write = (id, stamp) => cache.write('hostA', id, messages, stamp)
+  write('old', clock - 8 * 86400000)
+  assert.deepEqual(otherTab.read('hostA', 'old'), [])
+  for (let i = 0; i < 13; i++) write('s' + i, clock + i)
+  assert.deepEqual(otherTab.read('hostA', 's0'), [])
+  assert.equal(data.size, 12)
+  write('codex:main', clock + 14)
+  assert.deepEqual(otherTab.read('hostA', 'codex:main').map(m => m.text), ['question', 'answer'])
+  assert.doesNotMatch([...data.values()].join(''), /private|secret/)
+  assert.deepEqual(otherTab.read('hostB', 'codex:main'), [])
+  assert.deepEqual(otherTab.read('hostA', 'main'), [])
+  for (const other of [new SessionHistoryCache({...account, account: 'second'}, false, storage),
+    new SessionHistoryCache({...account, serverUrl: 'https://b.test'}, false, storage),
+    new SessionHistoryCache(account, true, storage)]) {
+    assert.deepEqual(other.read('hostA', 'codex:main'), [])
+  }
+  cache.write('hostA', 'codex:main', [], clock + 15)
+  assert.deepEqual(otherTab.read('hostA', 'codex:main'), [])
+  cache.clear()
+  assert.equal(otherTab.isCurrent(), false)
+  otherTab.write('hostA', 'codex:main', messages, clock + 16)
+  assert.deepEqual(new SessionHistoryCache(account, false, storage).read('hostA', 'codex:main'), [])
+})
+function check(name, run) {
+  try {
+    run()
+    results.push(`ok ${results.length + 1}: ${name}`)
+  } catch (error) {
+    results.push(`FAIL ${results.length + 1}: ${name} -> ${error instanceof Error ? error.message : String(error)}`)
+  }
+}
+
+async function checkAsync(name, run) {
+  try {
+    await run()
+    results.push(`ok ${results.length + 1}: ${name}`)
+  } catch (error) {
+    results.push(`FAIL ${results.length + 1}: ${name} -> ${error instanceof Error ? error.message : String(error)}`)
+  }
+}
+
+const history = [
+  { event: { type: 'user/message', seq: 1, time: 1000, data: { message: { content: [{ type: 'text', text: 'hello' }] } } } },
+  { event: { type: 'assistant/chunk', seq: 2, time: 1100, data: { chunk: { type: 'text-delta', text: 'Hel' } } } },
+  { event: { type: 'assistant/chunk', seq: 3, time: 1200, data: { chunk: { type: 'reasoning-delta', text: 'thinking' } } } },
+  { event: { type: 'assistant/chunk', seq: 4, time: 1300, data: { chunk: { type: 'text-delta', text: 'lo' } } } },
+  { event: { type: 'tool/call', seq: 5, time: 1400, data: { callId: 'c1', name: 'shell' } }, view: { for: 'call', view: { title: 'Run shell', kind: 'exec', description: 'ls' } } },
+  { event: { type: 'tool/result', seq: 6, time: 1500, data: { callId: 'c1' }, view: { for: 'result', view: { title: 'Run shell' } } } },
+  { event: { type: 'assistant/message', seq: 7, time: 1600, data: { message: { content: [{ type: 'text', text: 'Hello done' }] } } } },
+]
+
+check('foldHistory produces user/assistant/tool rows with stable ids', () => {
+  const messages = foldHistory(history, 's1')
+  assert.deepEqual(messages.map(m => m.role), ['user', 'assistant', 'tool', 'assistant'])
+  assert.equal(messages[0].text, 'hello')
+  // text-delta and reasoning-delta accumulate into separate fields.
+  assert.equal(messages[1].text, 'Hello')
+  assert.equal(messages[1].reasoning, 'thinking')
+  assert.equal(messages[2].text, 'Run shell')
+  assert.equal(messages[2].toolState, 'completed')
+  assert.equal(messages[2].toolCallId, 'c1')
+  assert.equal(messages[2].toolOutput, undefined)
+  assert.equal(messages[3].text, 'Hello done')
+  assert.deepEqual(messages.map(m => m.id), ['s1:e1', 's1:s2', 's1:t5', 's1:e7'])
+  assert.equal(messages[1].createdAt, 1100)
+  assert.equal(messages[1].completedAt, 1300)
+  assert.equal(messages[2].toolKind, 'exec')
+  assert.equal(messages[2].toolDetail, 'ls')
+})
+
+check('foldHistory keeps reasoning-only chunk runs as text=\'\' assistant rows', () => {
+  const messages = foldHistory([
+    { event: { type: 'assistant/chunk', seq: 1, time: 10, data: { chunk: { type: 'reasoning-delta', text: 'think ' } } } },
+    { event: { type: 'assistant/chunk', seq: 2, time: 20, data: { chunk: { type: 'reasoning-delta', text: 'hard' } } } },
+    { event: { type: 'assistant/chunk', seq: 3, time: 30, data: { chunk: { type: 'text-delta', text: 'answer' } } } },
+  ], 's1')
+  assert.deepEqual(messages, [{
+    id: 's1:s1',
+    role: 'assistant',
+    text: 'answer',
+    reasoning: 'think hard',
+    createdAt: 10,
+    completedAt: 30,
+  }])
+  const onlyReasoning = foldHistory([
+    { event: { type: 'assistant/chunk', seq: 9, time: 90, data: { chunk: { type: 'reasoning-delta', text: 'only thinking' } } } },
+  ], 's1')
+  assert.deepEqual(onlyReasoning, [{ id: 's1:s9', role: 'assistant', text: '', reasoning: 'only thinking', createdAt: 90, completedAt: 90 }])
+})
+
+check('foldHistory extracts reasoning blocks and tool card/input/output/error', () => {
+  const messages = foldHistory([
+    {
+      event: {
+        type: 'assistant/message',
+        seq: 1,
+        time: 10,
+        data: {
+          message: {
+            content: [
+              { type: 'reasoning', text: 'why' },
+              { type: 'text', text: 'answer' },
+            ],
+          },
+        },
+      },
+    },
+    {
+      event: { type: 'tool/call', seq: 2, time: 20, data: { callId: 'x', name: 'shell', arguments: { cmd: 'ls', env: [] } } },
+      view: { for: 'call', view: { title: 'Run shell', kind: 'exec', card: 'terminal', description: 'list files' } },
+    },
+    {
+      event: { type: 'tool/result', seq: 3, time: 30, data: { callId: 'x', message: { content: [{ type: 'tool-result', content: [{ type: 'text', text: 'a.txt' }] }] } } },
+      view: { for: 'result', view: { title: 'Run shell', card: 'terminal' } },
+    },
+    {
+      event: { type: 'tool/call', seq: 4, time: 40, data: { callId: 'y', name: 'read' } },
+    },
+    {
+      event: { type: 'tool/result', seq: 5, time: 50, data: { callId: 'y', error: { message: 'no such file' } } },
+    },
+  ], 's1')
+  assert.equal(messages[0].text, 'answer')
+  assert.equal(messages[0].reasoning, 'why')
+  assert.equal(messages[1].toolCard, 'terminal')
+  assert.equal(messages[1].toolInput, '{"cmd":"ls","env":[]}')
+  assert.equal(messages[1].toolOutput, 'a.txt')
+  assert.equal(messages[1].toolState, 'completed')
+  assert.equal(messages[2].toolState, 'failed')
+  assert.equal(messages[2].toolError, 'no such file')
+})
+
+check('foldHistory marks failed tool results and keeps unknown calls', () => {
+  const messages = foldHistory([
+    { event: { type: 'tool/call', seq: 1, time: 10, data: { callId: 'a' } } },
+    { event: { type: 'tool/result', seq: 2, time: 20, data: { callId: 'a', error: { message: 'boom' } } } },
+    { event: { type: 'tool/result', seq: 3, time: 30, data: { callId: 'b' } }, view: { for: 'result', view: { title: 'Unknown tool' } } },
+  ])
+  assert.equal(messages.length, 2)
+  assert.equal(messages[0].toolState, 'failed')
+  assert.equal(messages[0].toolError, 'boom')
+  assert.equal(messages[1].text, 'Unknown tool')
+  assert.equal(messages[1].toolState, 'completed')
+})
+
+check('MuxFrameMapper streams deltas then reconciles the final message', () => {
+  const mapper = new MuxFrameMapper()
+  const events = []
+  events.push(...mapper.map({ rpcId: '', payload: { type: 'session/event', sessionId: 's1', event: { type: 'turn/start', seq: 1, time: 1, data: {} } } }))
+  events.push(...mapper.map({ rpcId: '', payload: { type: 'session/event', sessionId: 's1', event: { type: 'assistant/chunk', seq: 2, time: 2, data: { chunk: { type: 'text-delta', text: 'Hi' } } } } }))
+  events.push(...mapper.map({ rpcId: '', payload: { type: 'session/event', sessionId: 's1', event: { type: 'assistant/message', seq: 3, time: 3, data: { message: { content: [{ type: 'text', text: 'Hi' }] } } } } }))
+  events.push(...mapper.map({ rpcId: '', payload: { type: 'session/event', sessionId: 's1', event: { type: 'turn/end', seq: 4, time: 4, data: {} } } }))
+  assert.deepEqual(events.map(e => e.type), ['session/updated', 'assistant/delta', 'assistant/done', 'session/updated', 'assistant/done'])
+  assert.equal(events[0].running, true)
+  assert.equal(events[1].kind, 'text')
+  assert.equal(events[3].running, false)
+  assert.deepEqual(events[4], {type:'assistant/done', sessionId:'s1', turnStartedAt:1, turnCompletedAt:4})
+})
+
+check('Codex live completion and history keep answer phase, elapsed time and finish time', () => {
+  const items = [
+    { id:'a', type:'agentMessage', phase:'commentary', text:'progress' },
+    { id:'b', type:'agentMessage', phase:'final_answer', text:'answer' },
+  ]
+  const turn = { id:'turn-1', status:'completed', startedAt:1780000000, completedAt:1780000287, durationMs:287015, items }
+  const thread = { id:'t', turns:[turn] }
+  const history = codexItemsToMessages(projectCodexHistory(thread), 'codex:t')
+  let live = createCodexTimelineState({id:'t', turns:[]})
+  live = reduceCodexTimelineFrame(live, { method:'turn/started', params:{turn:{id:turn.id, startedAt:turn.startedAt, items:[]}} })
+  for (const item of items) live = reduceCodexTimelineFrame(live, { method:'item/completed', params:{turnId:turn.id, item} })
+  assert.equal(live.items[0].turnStartedAt, 1780000000000)
+  live = reduceCodexTimelineFrame(live, { method:'turn/completed', params:{turn:{...turn, startedAt:null, items:[]}} })
+  for (const messages of [history, codexItemsToMessages(live.items, 'codex:t')]) {
+    const answers = turnAnswers(messages)
+    assert.deepEqual(answers.map(message => message.text), ['answer'])
+    assert.deepEqual(turnTiming(messages, answers), {start:1780000000000, end:1780000287000, duration:287015})
+  }
+})
+
+check('DSH keeps legacy multipart answers and omits unknown completion timing', () => {
+  const streamed = foldHistory([
+    {event:{type:'assistant/chunk',seq:1,time:100,data:{chunk:{type:'reasoning-delta',text:'working'}}}},
+    {event:{type:'assistant/chunk',seq:2,time:110,data:{chunk:{type:'text-delta',text:'answer'}}}},
+    {event:{type:'assistant/message',seq:3,time:120,data:{message:{content:'answer'}}}},
+  ])
+  assert.equal(streamed.length, 1)
+  assert.equal(streamed[0].reasoning, 'working')
+  const messages = foldHistory(history, 's')
+  messages.push({...messages.at(-1), id:'more', text:'second paragraph'})
+  assert.deepEqual(turnAnswers(messages).map(message => message.text), ['Hello done','second paragraph'])
+  const unknown = [{id:'msg',role:'assistant',text:'answer',createdAt:1760000000000}]
+  assert.deepEqual(turnTiming(unknown, turnAnswers(unknown)), {start:undefined, end:undefined, duration:undefined})
+  const ended = foldHistory([{event:{type:'turn/start',seq:0,time:900,data:{}}}, ...history,
+    {event:{type:'turn/end',seq:8,time:1900,data:{}}}], 's')
+  assert.deepEqual(turnTiming(ended,turnAnswers(ended)), {start:900,end:1900,duration:1000})
+})
+
+check('MuxFrameMapper emits reasoning deltas with kind=reasoning and keeps text apart', () => {
+  const mapper = new MuxFrameMapper()
+  const event = (seq, type, data) => ({ rpcId: '', payload: { type: 'session/event', sessionId: 's1', event: { type, seq, time: seq, data } } })
+  assert.deepEqual(
+    mapper.map(event(1, 'assistant/chunk', { chunk: { type: 'reasoning-delta', text: 'why' } })),
+    [{ type: 'assistant/delta', sessionId: 's1', text: 'why', kind: 'reasoning' }],
+  )
+  assert.deepEqual(
+    mapper.map(event(2, 'assistant/chunk', { chunk: { type: 'text-delta', text: 'answer' } })),
+    [{ type: 'assistant/delta', sessionId: 's1', text: 'answer', kind: 'text' }],
+  )
+  // Final message repeats exactly what was streamed: only `done`, no duplicate.
+  assert.deepEqual(
+    mapper.map(event(3, 'assistant/message', {
+      message: { content: [{ type: 'reasoning', text: 'why' }, { type: 'text', text: 'answer' }] },
+    })),
+    [{ type: 'assistant/done', sessionId: 's1' }],
+  )
+})
+
+check('MuxFrameMapper adds reasoning-only final messages without mixing text', () => {
+  const mapper = new MuxFrameMapper()
+  const events = mapper.map({
+    rpcId: '',
+    payload: {
+      type: 'session/event',
+      sessionId: 's1',
+      event: {
+        type: 'assistant/message',
+        seq: 4,
+        time: 40,
+        data: { message: { content: [{ type: 'reasoning', text: 'deep thought' }] } },
+      },
+    },
+  })
+  assert.deepEqual(events, [
+    {
+      type: 'message/added',
+      sessionId: 's1',
+      message: { id: 's1:e4', role: 'assistant', text: '', reasoning: 'deep thought', createdAt: 40, completedAt: 40 },
+    },
+    { type: 'assistant/done', sessionId: 's1' },
+  ])
+})
+
+check('MuxFrameMapper emits message/added for a final message not seen as deltas', () => {
+  const mapper = new MuxFrameMapper()
+  const events = mapper.map({
+    rpcId: '',
+    payload: { type: 'session/event', sessionId: 's1', event: { type: 'user/message', seq: 9, time: 90, data: { message: { content: [{ type: 'text', text: 'ping' }] } } } },
+  })
+  assert.equal(events.length, 1)
+  assert.equal(events[0].type, 'message/added')
+  assert.deepEqual(events[0].message, { id: 's1:e9', role: 'user', text: 'ping', createdAt: 90 })
+})
+
+check('MuxFrameMapper maps tool call/result into added/updated rows', () => {
+  const mapper = new MuxFrameMapper()
+  const added = mapper.map({
+    rpcId: '',
+    payload: {
+      type: 'session/event',
+      sessionId: 's1',
+      event: { type: 'tool/call', seq: 5, time: 50, data: { callId: 'c9', name: 'shell', arguments: { cmd: 'ls' } } },
+      view: { for: 'call', view: { title: 'Run shell', kind: 'exec', card: 'terminal', description: 'list files' } },
+    },
+  })
+  assert.equal(added.length, 1)
+  assert.equal(added[0].type, 'message/added')
+  assert.equal(added[0].message.toolState, 'running')
+  assert.equal(added[0].message.toolCard, 'terminal')
+  assert.equal(added[0].message.toolInput, '{"cmd":"ls"}')
+  assert.equal(added[0].message.toolDetail, 'list files')
+  const updated = mapper.map({
+    rpcId: '',
+    payload: {
+      type: 'session/event',
+      sessionId: 's1',
+      event: {
+        type: 'tool/result',
+        seq: 6,
+        time: 60,
+        data: { callId: 'c9', message: { content: [{ type: 'text', text: 'a.txt' }] } },
+      },
+      view: { for: 'result', view: { title: 'Run shell', card: 'terminal' } },
+    },
+  })
+  assert.equal(updated.length, 1)
+  assert.equal(updated[0].type, 'message/updated')
+  assert.equal(updated[0].message.id, 's1:t5')
+  assert.equal(updated[0].message.toolState, 'completed')
+  assert.equal(updated[0].message.toolKind, 'exec')
+  assert.equal(updated[0].message.text, 'Run shell')
+  assert.equal(updated[0].message.toolCard, 'terminal')
+  assert.equal(updated[0].message.toolInput, '{"cmd":"ls"}')
+  assert.equal(updated[0].message.toolOutput, 'a.txt')
+})
+
+check('MuxFrameMapper reports stream failures and ignores approval/question frames', () => {
+  const mapper = new MuxFrameMapper()
+  const error = mapper.map({ rpcId: '', payload: { type: 'stream/closed', reason: 'failed', error: { code: 'X', message: 'stream died' } } })
+  assert.deepEqual(error, [{ type: 'error', message: 'stream died' }])
+  assert.deepEqual(mapper.map({ rpcId: 'r1', payload: { type: 'approval/requested', sessionId: 's1', approvalId: 'r1' } }), [])
+  assert.deepEqual(mapper.map({ rpcId: 'r2', payload: { type: 'question/requested', sessionId: 's1', questions: [] } }), [])
+})
+
+check('MuxFrameMapper maps the title projection', () => {
+  const mapper = new MuxFrameMapper()
+  const events = mapper.map({ rpcId: '', payload: { type: 'session/projection', sessionId: 's1', key: 'title', value: 'New title' } })
+  assert.deepEqual(events, [{ type: 'session/updated', sessionId: 's1', title: 'New title' }])
+})
+
+check('toSessionModels maps the Host catalog into ModelGroup/ModelOption', () => {
+  const models = toSessionModels({
+    current: { provider: 'deepseek', model: 'deepseek-chat', reasoningEffort: 'high' },
+    routable: true,
+    groups: [
+      {
+        id: 'deepseek',
+        name: 'DeepSeek',
+        models: [
+          {
+            id: 'deepseek-chat',
+            name: 'DeepSeek Chat',
+            description: 'fast',
+            reasoning: { efforts: [{ id: 'high', name: 'High' }, { id: 'off' }], defaultEffort: 'high' },
+          },
+          { id: 'deepseek-reasoner', name: 'Reasoner' },
+          { name: 'malformed (no id)' },
+        ],
+      },
+      { id: 'empty', models: [] },
+      { name: 'malformed group (no id)' },
+    ],
+  })
+  assert.deepEqual(models.current, { provider: 'deepseek', model: 'deepseek-chat', reasoningEffort: 'high' })
+  assert.equal(models.routable, true)
+  assert.deepEqual(models.groups.map(g => g.id), ['deepseek', 'empty'])
+  assert.deepEqual(models.groups[0].models.map(m => m.id), ['deepseek-chat', 'deepseek-reasoner'])
+  assert.equal(models.groups[0].models[0].description, 'fast')
+  assert.deepEqual(models.groups[0].models[0].reasoning.efforts, [{ id: 'high', name: 'High' }, { id: 'off', name: 'off' }])
+  assert.equal(models.groups[0].models[0].reasoning.defaultEffort, 'high')
+  assert.equal(models.groups[0].models[1].reasoning, undefined)
+  assert.equal(models.groups[1].name, 'empty')
+})
+
+check('toSessionModels rejects a malformed current selection', () => {
+  assert.throws(() => toSessionModels({ current: { provider: 'p' }, groups: [], routable: false }), /invalid model selection/i)
+})
+
+check('an outgoing prompt stays below inherited history, including an identical earlier question', () => {
+  const previous = [{ id:'old', role:'user', text:'检查' }, { id:'answer', role:'assistant', text:'旧回复' }]
+  const turn = outgoingTurn(previous, '检查')
+  assert.equal(echoesPrompt(turn, previous[0]), false)
+  assert.deepEqual(withOutgoingUser(previous, turn).map(message => message.id), ['old','answer',turn.user.id])
+  const reply = { id:'new-answer', role:'assistant', text:'新回复' }
+  const echo = { id:'server-user', role:'user', text:'检查' }
+  assert.deepEqual(withOutgoingUser([...previous, reply, echo], turn).map(message => message.id),
+    ['old','answer','server-user','new-answer'])
+  assert.deepEqual(withOutgoingUser(previous, { ...turn, echo }).map(message => message.id), ['old','answer','server-user'])
+  const live = [...previous, echo, reply]
+  assert.equal(reconcileOutgoingSnapshot(live, previous, { ...turn, echo }), live)
+  assert.equal(reconcileOutgoingSnapshot(live, [...previous, echo], { ...turn, echo }), live)
+  const imageTurn = outgoingTurn(previous, '', [{ name: 'sample.png', mediaType: 'image/png', data: 'AA==' }])
+  const imageEcho = { id: 'image-echo', role: 'user', text: '' }
+  const imageMessages = withOutgoingUser([...previous, imageEcho], imageTurn)
+  assert.equal(imageMessages.length, previous.length + 1)
+  assert.equal(imageMessages.at(-1).id, 'image-echo')
+  assert.equal(imageMessages.at(-1).attachments[0].uri, 'data:image/png;base64,AA==')
+})
+
+check('toModelSelection normalizes a Host-confirmed selection', () => {
+  assert.deepEqual(toModelSelection({ provider: 'p', model: 'm', reasoningEffort: 'low' }), { provider: 'p', model: 'm', reasoningEffort: 'low' })
+  assert.deepEqual(toModelSelection({ provider: 'p', model: 'm', reasoningEffort: '' }), { provider: 'p', model: 'm' })
+  assert.throws(() => toModelSelection({ provider: '', model: 'm' }), /invalid model selection/i)
+})
+
+check('createdSessionInfo returns a blank, immediately usable SessionInfo', () => {
+  const created = createdSessionInfo('sess-1', { workspaceId: 'ws-1', now: 1234 })
+  assert.deepEqual(created, {
+    sessionId: 'sess-1',
+    workspaceId: 'ws-1',
+    title: '新会话',
+    updatedAt: 1234,
+    running: false,
+    blank: true,
+  })
+  const bare = createdSessionInfo('sess-2', { now: 1 })
+  assert.equal(bare.workspaceId, undefined)
+  assert.equal(bare.title, '新会话')
+})
+
+// --- subagent settle notices ------------------------------------------------
+
+const NOTICE_TEXT = 'Background subagent 01ABC finished and will do no further work unless you send it more.'
+const NOTICE_BODY = '## Result\n\nFixed **3** files.'
+const noticePayload = {
+  message: {
+    content: [
+      { type: 'text', text: NOTICE_TEXT },
+      { type: 'text', text: 'Its closing message:' },
+      { type: 'text', text: NOTICE_BODY },
+    ],
+    source: {
+      kind: 'subagent-settled',
+      form: 'notice',
+      summary: NOTICE_TEXT,
+      senderSessionId: 'child-session-1',
+    },
+  },
+}
+
+check('noticeFields splits a subagent-settled user/message into summary + markdown body', () => {
+  assert.deepEqual(noticeFields(noticePayload), {
+    noticeKind: 'subagent-settled',
+    noticeSummary: NOTICE_TEXT,
+    senderId: 'child-session-1',
+    text: NOTICE_BODY,
+  })
+  // Flat payload shape (source/content not wrapped in `message`).
+  assert.deepEqual(noticeFields({ content: noticePayload.message.content, source: noticePayload.message.source }), {
+    noticeKind: 'subagent-settled',
+    noticeSummary: NOTICE_TEXT,
+    senderId: 'child-session-1',
+    text: NOTICE_BODY,
+  })
+  // Any `subagent*` kind is a notice; missing separator and summary still work.
+  const noSummary = noticeFields({
+    message: {
+      content: [{ type: 'text', text: '## Answer\n\nok' }],
+      source: { kind: 'subagent-update', senderSessionId: 'child-2' },
+    },
+  })
+  assert.deepEqual(noSummary, { noticeKind: 'subagent-update', senderId: 'child-2', text: '## Answer\n\nok' })
+  // Empty body still yields a notice card with text ''.
+  assert.deepEqual(noticeFields({ message: { content: [{ type: 'text', text: NOTICE_TEXT }], source: { kind: 'subagent-settled', summary: NOTICE_TEXT } } }), {
+    noticeKind: 'subagent-settled',
+    noticeSummary: NOTICE_TEXT,
+    text: '',
+  })
+})
+
+check('noticeFields ignores ordinary user messages and malformed sources', () => {
+  assert.equal(noticeFields({ message: { content: [{ type: 'text', text: 'hi' }], source: { kind: 'user' } } }), undefined)
+  assert.equal(noticeFields({ message: { content: [{ type: 'text', text: 'hi' }] } }), undefined)
+  assert.equal(noticeFields({ message: { source: 'not-a-record' } }), undefined)
+  assert.equal(noticeFields(null), undefined)
+  assert.equal(noticeFields({ message: { source: { kind: 42 } } }), undefined)
+  // Malformed content blocks do not throw.
+  assert.deepEqual(noticeFields({ message: { content: [42, { type: 'text', text: 7 }, { type: 'text', text: 'body' }], source: { kind: 'subagent-settled' } } }), {
+    noticeKind: 'subagent-settled',
+    text: 'body',
+  })
+})
+
+check('foldHistory emits a notice row and ignores agent/inbox/spliced duplicates', () => {
+  const messages = foldHistory([
+    { event: { type: 'assistant/chunk', seq: 1, time: 10, data: { chunk: { type: 'text-delta', text: 'working' } } } },
+    { event: { type: 'user/message', seq: 2, time: 20, data: noticePayload } },
+    { event: { type: 'agent/inbox/spliced', seq: 3, time: 30, data: noticePayload } },
+    { event: { type: 'user/message', seq: 4, time: 40, data: { message: { content: [{ type: 'text', text: 'real user' }], source: { kind: 'user' } } } } },
+  ], 's1')
+  assert.deepEqual(messages.map(m => m.role), ['assistant', 'notice', 'user'])
+  assert.deepEqual(messages[1], {
+    id: 's1:n2',
+    role: 'notice',
+    text: NOTICE_BODY,
+    noticeKind: 'subagent-settled',
+    noticeSummary: NOTICE_TEXT,
+    senderId: 'child-session-1',
+    createdAt: 20,
+  })
+  // agent/inbox/spliced carries the same payload but must not duplicate it.
+  assert.equal(messages[2].text, 'real user')
+})
+
+check('MuxFrameMapper maps a live subagent notice to message/added (no assistant events)', () => {
+  const mapper = new MuxFrameMapper()
+  const events = mapper.map({
+    rpcId: '',
+    payload: { type: 'session/event', sessionId: 's1', event: { type: 'user/message', seq: 7, time: 70, data: noticePayload } },
+  })
+  assert.deepEqual(events, [{
+    type: 'message/added',
+    sessionId: 's1',
+    message: {
+      id: 's1:n7',
+      role: 'notice',
+      text: NOTICE_BODY,
+      noticeKind: 'subagent-settled',
+      noticeSummary: NOTICE_TEXT,
+      senderId: 'child-session-1',
+      createdAt: 70,
+    },
+  }])
+  // Ordinary user messages keep the normal mapping.
+  const userEvents = mapper.map({
+    rpcId: '',
+    payload: {
+      type: 'session/event',
+      sessionId: 's1',
+      event: { type: 'user/message', seq: 8, time: 80, data: { message: { content: [{ type: 'text', text: 'hello' }], source: { kind: 'user' } } } },
+    },
+  })
+  assert.equal(userEvents[0].message.role, 'user')
+})
+
+// Agent Teams relay messages: content = ['Team message from <name>:', '<markdown>'].
+const AGENT_SUMMARY = 'Team message from transport-dev:'
+const AGENT_BODY = '## Update\n\nDone with the transfer layer.'
+const agentMessagePayload = {
+  message: {
+    content: [
+      { type: 'text', text: AGENT_SUMMARY },
+      { type: 'text', text: AGENT_BODY },
+    ],
+    source: { kind: 'agent-message', form: 'relay', senderSessionId: 'agent-session-1' },
+  },
+}
+
+check('noticeFields splits an agent-message (Agent Teams relay) into summary + markdown body', () => {
+  assert.deepEqual(noticeFields(agentMessagePayload), {
+    noticeKind: 'agent-message',
+    noticeSummary: AGENT_SUMMARY,
+    senderId: 'agent-session-1',
+    text: AGENT_BODY,
+  })
+  // Multiple body segments are joined with a blank line, markdown preserved.
+  assert.deepEqual(noticeFields({
+    message: {
+      content: [{ type: 'text', text: AGENT_SUMMARY }, { type: 'text', text: 'line one' }, { type: 'text', text: '**line two**' }],
+      source: { kind: 'agent-message', senderSessionId: 'agent-2' },
+    },
+  }), {
+    noticeKind: 'agent-message',
+    noticeSummary: AGENT_SUMMARY,
+    senderId: 'agent-2',
+    text: 'line one\n\n**line two**',
+  })
+  // Single segment: it becomes the summary and the body is empty.
+  assert.deepEqual(noticeFields({
+    message: { content: [{ type: 'text', text: AGENT_SUMMARY }], source: { kind: 'agent-message' } },
+  }), { noticeKind: 'agent-message', noticeSummary: AGENT_SUMMARY, text: '' })
+  // Malformed content/missing sender must not throw.
+  assert.deepEqual(noticeFields({ message: { content: null, source: { kind: 'agent-message' } } }), {
+    noticeKind: 'agent-message',
+    text: '',
+  })
+  // Similar but unrelated kinds stay ordinary user messages.
+  for (const kind of ['user', 'time-context', 'repeat-tool-reminder', 'agent-message-extra', 'agent']) {
+    assert.equal(noticeFields({ message: { content: [{ type: 'text', text: 'hi' }], source: { kind } } }), undefined, kind)
+  }
+})
+
+check('foldHistory and MuxFrameMapper emit agent-message rows as notices', () => {
+  const messages = foldHistory([
+    { event: { type: 'user/message', seq: 9, time: 90, data: agentMessagePayload } },
+  ], 's1')
+  assert.deepEqual(messages, [{
+    id: 's1:n9',
+    role: 'notice',
+    text: AGENT_BODY,
+    noticeKind: 'agent-message',
+    noticeSummary: AGENT_SUMMARY,
+    senderId: 'agent-session-1',
+    createdAt: 90,
+  }])
+  const mapper = new MuxFrameMapper()
+  const events = mapper.map({
+    rpcId: '',
+    payload: { type: 'session/event', sessionId: 's1', event: { type: 'user/message', seq: 10, time: 100, data: agentMessagePayload } },
+  })
+  assert.deepEqual(events, [{
+    type: 'message/added',
+    sessionId: 's1',
+    message: {
+      id: 's1:n10',
+      role: 'notice',
+      text: AGENT_BODY,
+      noticeKind: 'agent-message',
+      noticeSummary: AGENT_SUMMARY,
+      senderId: 'agent-session-1',
+      createdAt: 100,
+    },
+  }])
+})
+
+// --- slash commands (`commands/execute`) ------------------------------------
+
+check('validateCommandInput rejects empty session/command locally', () => {
+  assert.throws(() => validateCommandInput('', '/plan'), /session id is required/i)
+  assert.throws(() => validateCommandInput('   ', '/plan'), /session id is required/i)
+  assert.throws(() => validateCommandInput('s1', ''), /Cannot run an empty command/i)
+  assert.throws(() => validateCommandInput('s1', '   '), /Cannot run an empty command/i)
+  assert.throws(() => validateCommandInput(undefined, '/plan'), /session id is required/i)
+  assert.deepEqual(validateCommandInput(' s1 ', ' /plan '), { sessionId: 's1', line: '/plan' })
+})
+
+check('normalizeCommandResult validates and forwards {kind,text}', () => {
+  assert.deepEqual(normalizeCommandResult({ kind: 'success', text: 'done' }), { kind: 'success', text: 'done' })
+  assert.deepEqual(normalizeCommandResult({ kind: 'error', text: 'bad command' }), { kind: 'error', text: 'bad command' })
+  assert.deepEqual(normalizeCommandResult({ kind: 'success' }), { kind: 'success' })
+  assert.deepEqual(normalizeCommandResult({ kind: 'success', text: '' }), { kind: 'success' })
+  assert.deepEqual(normalizeCommandResult({ kind: 'success', text: 42 }), { kind: 'success' })
+  assert.throws(() => normalizeCommandResult({ kind: 'weird' }), /invalid command result/i)
+  assert.throws(() => normalizeCommandResult(null), /invalid command result/i)
+})
+
+await checkAsync('executeHostCommand validates, passes the trimmed line through and returns the result', async () => {
+  const calls = []
+  const result = await executeHostCommand(async (sessionId, line) => {
+    calls.push([sessionId, line])
+    return { kind: 'success', text: 'ok' }
+  }, ' session-1 ', ' /plan step 2 ')
+  assert.deepEqual(result, { kind: 'success', text: 'ok' })
+  assert.deepEqual(calls, [['session-1', '/plan step 2']])
+})
+
+await checkAsync('executeHostCommand does not call the Host for an empty command', async () => {
+  let calls = 0
+  await assert.rejects(executeHostCommand(async () => { calls += 1 }, 's1', '   '), /empty command/i)
+  assert.equal(calls, 0)
+})
+
+await checkAsync('RemoteConnection.executeCommand forwards and maps a slash command', async () => {
+  const connection = makeConnection()
+  const calls = []
+  connection.alpha = {
+    sessionExecuteCommand: async (sessionId, line) => {
+      calls.push([sessionId, line])
+      return { kind: 'error', text: 'Unknown command: /nope' }
+    },
+  }
+  const result = await connection.executeCommand('s1', ' /nope ')
+  assert.deepEqual(result, { kind: 'error', text: 'Unknown command: /nope' })
+  assert.deepEqual(calls, [['s1', '/nope']])
+})
+
+await checkAsync('RemoteConnection.executeCommand rejects an empty command without an RPC', async () => {
+  const connection = makeConnection()
+  let calls = 0
+  connection.alpha = { sessionExecuteCommand: async () => { calls += 1; return { kind: 'success' } } }
+  await assert.rejects(connection.executeCommand('s1', '  '), /empty command/i)
+  await assert.rejects(connection.executeCommand(' ', '/plan'), /session id is required/i)
+  assert.equal(calls, 0)
+})
+
+await checkAsync('RemoteConnection.executeCommand maps an unsupported Host to a readable error', async () => {
+  const connection = makeConnection()
+  connection.alpha = {
+    sessionExecuteCommand: async () => { throw new RemoteGatewayError('UNSUPPORTED', '') },
+  }
+  await assert.rejects(connection.executeCommand('s1', '/compact'), /does not support this operation/i)
+})
+
+await checkAsync('RemoteConnection.executeCommand rejects an invalid Host result', async () => {
+  const connection = makeConnection()
+  connection.alpha = { sessionExecuteCommand: async () => ({ kind: 'nope' }) }
+  await assert.rejects(connection.executeCommand('s1', '/goal ship it'), /invalid command result/i)
+})
+
+function makeConnection() {
+  // A never-connected RemoteConnection: the command tests inject a fake
+  // `alpha` client so no transport/RPC is involved.
+  return new RemoteConnection({
+    serverUrl: 'http://localhost:8080',
+    identity: { deviceId: 'client-1', name: 'smoke', platform: 'web', publicKey: 'p'.repeat(43), privateKey: 'k'.repeat(43) },
+    host: { deviceId: 'host-1', name: 'host', platform: 'web', identityKey: 'i'.repeat(43), membershipId: 'member-1', online: true },
+    accessToken: 'test-token',
+    onEvent: () => {},
+    onState: () => {},
+  })
+}
+
+// --- session usage (footer statistics) --------------------------------------
+
+check('Codex footer separates all-time tokens, cache hits and last request context', () => {
+  const usage = codexSessionUsage({
+    total: { inputTokens: 100, cachedInputTokens: 75, cacheWriteInputTokens: 5, outputTokens: 20, totalTokens: 120 },
+    last: { totalTokens: 16 }, modelContextWindow: 128,
+  })
+  assert.deepEqual(usage, { totalTokens: 120, contextTokens: 16, contextWindow: 128, cacheHitPercent: 75,
+    tokenUsage: { uncachedInputTokens: 20, cacheReadTokens: 75, cacheWriteTokens: 5, outputTokens: 20 } })
+  assert.deepEqual(codexSessionUsage({ total: { totalTokens: 0 } }), { totalTokens: 0 })
+  assert.equal(codexSessionUsage({}), undefined)
+})
+
+check('usage readers accept only finite non-negative numbers', () => {
+  assert.deepEqual(readTokenUsage({ uncachedInputTokens: 3, cacheReadTokens: 0, cacheWriteTokens: undefined, outputTokens: 5 }), {
+    uncachedInputTokens: 3,
+    cacheReadTokens: 0,
+    outputTokens: 5,
+  })
+  assert.equal(readTokenUsage({ uncachedInputTokens: -1, cacheReadTokens: 'x', outputTokens: Number.NaN }), undefined)
+  assert.equal(readTokenUsage(null), undefined)
+  assert.deepEqual(readSessionStats({ turns: 2, steps: 4, decodeMs: 100, decodeTokens: 50, llmMs: 90, toolMs: 10, bogus: 1 }), {
+    turns: 2, steps: 4, decodeMs: 100, decodeTokens: 50, llmMs: 90, toolMs: 10,
+  })
+  assert.equal(readSessionStats({ turns: Infinity }), undefined)
+  assert.deepEqual(readContextPressure({ pressureTokens: 178655, projectedTokens: 190000, contextWindow: 512000 }), {
+    pressureTokens: 178655,
+    projectedTokens: 190000,
+    contextWindow: 512000,
+  })
+  assert.equal(readContextPressure({ pressureTokens: -5 }), undefined)
+})
+
+check('usageFromParts derives total/cache-hit/decode-speed (official accounting)', () => {
+  const usage = usageFromParts({
+    tokenUsage: { uncachedInputTokens: 1_000_000, cacheReadTokens: 165_000_000, cacheWriteTokens: 0, outputTokens: 5_000 },
+    sessionStats: { turns: 3, steps: 7, decodeMs: 2_000, decodeTokens: 1_000 },
+  })
+  assert.equal(usage.totalTokens, 166_000_000)
+  // cacheRead / total * 100 = 99.397... -> 99.4
+  assert.equal(usage.cacheHitPercent, 99.4)
+  assert.equal(usage.decodeTokensPerSecond, 500)
+  assert.equal(usage.contextTokens, undefined)
+  assert.equal(usage.contextWindow, undefined)
+  // decode speed needs both values and a positive duration.
+  assert.equal(usageFromParts({ sessionStats: { decodeTokens: 10, decodeMs: 0 } }).decodeTokensPerSecond, undefined)
+  assert.equal(usageFromParts({}).totalTokens, undefined)
+})
+
+check('composer offers details for local counts, reported zeroes and partial usage', () => {
+  const counts = buildComposerStats(undefined, 46, 2438)
+  assert.deepEqual(counts.sessionDetail.rows, [
+    { label: '对话轮数', value: '46 轮' }, { label: '执行步数', value: '2438 步' },
+  ])
+  assert.equal(counts.detail, undefined)
+  assert.equal(buildComposerStats(undefined, 0, 0).sessionDetail, undefined)
+
+  const zero = buildComposerStats({ sessionStats: { turns: 0, steps: 0 }, tokenUsage: { cacheWriteTokens: 0 } }, 0, 0)
+  assert.equal(zero.sessionDetail.rows[1].value, '0 步')
+  assert.deepEqual(zero.detail.rows, [{ label: '缓存写入', value: '0 tok' }])
+
+  const speed = buildComposerStats({ historyStats: { turns: 4, steps: 8 }, decodeTokensPerSecond: 0 }, 2, 3)
+  assert.equal(speed.steps, 8)
+  assert.equal(speed.sessionDetail.rows.at(-1).value, '0 tok/s')
+  assert.equal(speed.detail, undefined)
+
+  const context = buildComposerStats({ contextTokens: 512 }, 3, 5)
+  assert.equal(context.detail, undefined)
+  assert.equal(context.contextDetail.percent, undefined)
+  assert.match(context.contextDetail.tokensText, /512 tok/)
+})
+
+check('usageFromParts prioritizes contextPressure over history usage and model fallbacks', () => {
+  const pressured = usageFromParts({
+    contextPressure: { pressureTokens: 178655, projectedTokens: 190000, contextWindow: 512000 },
+    contextTokens: 999,
+    modelContextWindow: 256000,
+    selection: { provider: 'deepseek', model: 'deepseek-chat' },
+  })
+  assert.equal(pressured.contextTokens, 178655)
+  assert.equal(pressured.contextWindow, 512000)
+
+  const historyFallback = usageFromParts({
+    contextTokens: 178655,
+    modelContextWindow: 256000,
+    selection: { provider: 'deepseek', model: 'deepseek-chat' },
+  })
+  assert.equal(historyFallback.contextTokens, 178655)
+  assert.equal(historyFallback.contextWindow, 256000)
+
+  // projectedTokens is the second pressure fallback.
+  assert.equal(usageFromParts({ contextPressure: { projectedTokens: 200000 } }).contextTokens, 200000)
+
+  // Known-model fallback only for DeepSeek; unknown models are not guessed.
+  assert.equal(knownContextWindow({ provider: 'deepseek', model: 'deepseek-reasoner' }), DEEPSEEK_CONTEXT_WINDOW)
+  assert.equal(knownContextWindow({ provider: 'openai', model: 'gpt-5.2' }), undefined)
+  assert.equal(knownContextWindow(undefined), undefined)
+  assert.equal(usageFromParts({ selection: { provider: 'deepseek', model: 'deepseek-chat' } }).contextWindow, 512_000)
+  assert.equal(usageFromParts({ selection: { provider: 'openai', model: 'gpt-5.2' } }).contextWindow, undefined)
+})
+
+check('latestUsageContextTokens reads the newest usage chunk and sums when total is absent', () => {
+  const entries = [
+    { event: { type: 'assistant/chunk', data: { chunk: { type: 'usage', usage: { totalTokens: 100 } } } } },
+    { event: { type: 'assistant/chunk', data: { chunk: { type: 'text-delta', text: 'x' } } } },
+    { event: { type: 'assistant/chunk', data: { chunk: { type: 'usage', usage: { totalTokens: 178655 } } } } },
+  ]
+  assert.equal(latestUsageContextTokens(entries), 178655)
+  assert.equal(latestUsageContextTokens([
+    { event: { type: 'assistant/chunk', data: { chunk: { type: 'usage', usage: { inputTokens: 150000, cacheReadTokens: 28000, outputTokens: 655 } } } } },
+  ]), 178655)
+  assert.equal(latestUsageContextTokens([{ event: { type: 'assistant/chunk', data: { chunk: { type: 'usage' } } } }]), undefined)
+  assert.equal(latestUsageContextTokens([]), undefined)
+})
+
+check('readModelContextWindow reads raw catalog contextWindow fields defensively', () => {
+  const catalog = {
+    current: { provider: 'p', model: 'm1' },
+    groups: [
+      { id: 'g', name: 'G', models: [{ id: 'm1', name: 'M1', contextWindow: 256000 }, { id: 'm2', name: 'M2', maxContextTokens: 128000 }] },
+    ],
+  }
+  assert.equal(readModelContextWindow(catalog, { provider: 'p', model: 'm1' }), 256000)
+  assert.equal(readModelContextWindow(catalog, { provider: 'p', model: 'm2' }), 128000)
+  assert.equal(readModelContextWindow(catalog, { provider: 'p', model: 'missing' }), undefined)
+  assert.equal(readModelContextWindow(catalog, undefined), undefined)
+  assert.equal(readModelContextWindow({ groups: [{ models: [{ id: 'm1', contextWindow: -1 }] }] }, { provider: 'p', model: 'm1' }), undefined)
+})
+
+check('MuxFrameMapper merges usage projections into usage/updated', () => {
+  const mapper = new MuxFrameMapper()
+  const projection = (key, value) => ({ rpcId: '', payload: { type: 'session/projection', sessionId: 's1', key, value } })
+  const first = mapper.map(projection('tokenUsage', { uncachedInputTokens: 1_000_000, cacheReadTokens: 165_000_000, cacheWriteTokens: 0 }))
+  assert.equal(first.length, 1)
+  assert.equal(first[0].type, 'usage/updated')
+  assert.equal(first[0].usage.totalTokens, 166_000_000)
+  assert.equal(first[0].usage.cacheHitPercent, 99.4)
+  const second = mapper.map(projection('sessionStats', { turns: 3, steps: 7, decodeMs: 2_000, decodeTokens: 1_000 }))
+  assert.equal(second[0].usage.decodeTokensPerSecond, 500)
+  // Earlier tokenUsage stays merged.
+  assert.equal(second[0].usage.totalTokens, 166_000_000)
+  const third = mapper.map(projection('contextPressure', { pressureTokens: 178655, contextWindow: 512000 }))
+  assert.equal(third[0].usage.contextTokens, 178655)
+  assert.equal(third[0].usage.contextWindow, 512000)
+  assert.equal(third[0].usage.totalTokens, 166_000_000)
+  // Title projection and unknown keys keep their old behaviour.
+  assert.deepEqual(mapper.map(projection('title', 'T')), [{ type: 'session/updated', sessionId: 's1', title: 'T' }])
+  assert.deepEqual(mapper.map(projection('permissions', { mode: 'ask' })), [])
+  // Reset drops per-session usage state.
+  mapper.reset('s1')
+  assert.equal(mapper.map(projection('sessionStats', { turns: 1 }))[0].usage.totalTokens, undefined)
+})
+
+check('MuxFrameMapper caches live usage chunks as contextTokens', () => {
+  const mapper = new MuxFrameMapper()
+  const usageChunk = { rpcId: '', payload: { type: 'session/event', sessionId: 's1', event: { type: 'assistant/chunk', seq: 9, time: 9, data: { chunk: { type: 'usage', usage: { totalTokens: 178655 } } } } } }
+  const events = mapper.map(usageChunk)
+  assert.equal(events.length, 1)
+  assert.equal(events[0].type, 'usage/updated')
+  assert.equal(events[0].usage.contextTokens, 178655)
+  // A following projection keeps the cached context size.
+  const projected = mapper.map({ rpcId: '', payload: { type: 'session/projection', sessionId: 's1', key: 'tokenUsage', value: { uncachedInputTokens: 10, cacheReadTokens: 90, cacheWriteTokens: 0 } } })
+  assert.equal(projected[0].usage.contextTokens, 178655)
+  assert.equal(projected[0].usage.totalTokens, 100)
+  // Non-usage chunks stay silent.
+  assert.deepEqual(mapper.map({ rpcId: '', payload: { type: 'session/event', sessionId: 's1', event: { type: 'assistant/chunk', seq: 10, time: 10, data: { chunk: { type: 'usage' } } } } }), [])
+})
+
+await checkAsync('sessionUsage never opens a session/history stream (regression)', async () => {
+  const connection = makeConnection()
+  let modelCalls = 0
+  let historyCalls = 0
+  connection.alpha = {
+    sessionList: async () => [{
+      sessionId: 's1',
+      updatedAt: 1,
+      running: false,
+      blank: false,
+      projections: {
+        values: {
+          tokenUsage: { uncachedInputTokens: 1_000_000, cacheReadTokens: 165_000_000, cacheWriteTokens: 0, outputTokens: 5_000 },
+          modelSelection: { provider: 'deepseek', model: 'deepseek-chat' },
+        },
+      },
+    }],
+    sessionModels: async () => {
+      modelCalls += 1
+      return { current: { provider: 'deepseek', model: 'deepseek-chat' }, routable: true, groups: [], failures: [] }
+    },
+    sessionHistory: async () => {
+      historyCalls += 1
+      return { events: [], hasMore: false }
+    },
+  }
+  const usage = await connection.sessionUsage('s1')
+  assert.equal(usage.totalTokens, 166_000_000)
+  assert.equal(usage.cacheHitPercent, 99.4)
+  // No cached history page => contextTokens omitted, and NO history RPC/stream.
+  assert.equal(usage.contextTokens, undefined)
+  assert.equal(usage.contextWindow, 512_000) // DeepSeek fallback
+  assert.equal(modelCalls, 1)
+  assert.equal(historyCalls, 0)
+  // A second poll also stays RPC-free.
+  await connection.sessionUsage('s1')
+  assert.equal(modelCalls, 1)
+  assert.equal(historyCalls, 0)
+})
+
+await checkAsync('sessionUsage uses the usage chunk cached by the UI history load', async () => {
+  const connection = makeConnection()
+  let modelCalls = 0
+  let historyCalls = 0
+  connection.alpha = {
+    sessionList: async () => [{
+      sessionId: 's1',
+      updatedAt: 1,
+      running: false,
+      blank: false,
+      projections: { values: { tokenUsage: { uncachedInputTokens: 10, cacheReadTokens: 90, cacheWriteTokens: 0 } } },
+    }],
+    sessionModels: async () => {
+      modelCalls += 1
+      return { current: { provider: 'deepseek', model: 'deepseek-chat' }, routable: true, groups: [], failures: [] }
+    },
+    sessionHistory: async () => {
+      historyCalls += 1
+      return {
+        events: [{ event: { type: 'assistant/chunk', seq: 9, time: 9, data: { chunk: { type: 'usage', usage: { totalTokens: 178655 } } } } }],
+        hasMore: false,
+      }
+    },
+  }
+  // The UI loads history for the open session first.
+  await connection.history('s1')
+  assert.equal(historyCalls, 1)
+  const usage = await connection.sessionUsage('s1')
+  assert.equal(usage.contextTokens, 178655)
+  assert.equal(usage.totalTokens, 100)
+  assert.equal(usage.contextWindow, 512_000)
+  // sessionUsage itself added no history/model RPC (history() did one, catalog one).
+  assert.equal(historyCalls, 1)
+  assert.equal(modelCalls, 1)
+  const again = await connection.sessionUsage('s1')
+  assert.equal(again.contextTokens, 178655)
+  assert.equal(historyCalls, 1)
+  assert.equal(modelCalls, 1)
+})
+
+await checkAsync('RemoteConnection.sessionUsage prefers contextPressure and avoids fallback RPCs', async () => {
+  const connection = makeConnection()
+  let modelCalls = 0
+  let historyCalls = 0
+  connection.alpha = {
+    sessionList: async () => [{
+      sessionId: 's1',
+      updatedAt: 1,
+      running: false,
+      blank: false,
+      projections: {
+        values: {
+          tokenUsage: { uncachedInputTokens: 10, cacheReadTokens: 90, cacheWriteTokens: 0 },
+          sessionStats: { turns: 2, steps: 5, decodeMs: 1_000, decodeTokens: 300 },
+          contextPressure: { pressureTokens: 178655, contextWindow: 512000 },
+          modelSelection: { provider: 'deepseek', model: 'deepseek-chat' },
+        },
+      },
+    }],
+    sessionModels: async () => { modelCalls += 1; return { current: { provider: 'x', model: 'y' }, routable: false, groups: [], failures: [] } },
+    sessionHistory: async () => { historyCalls += 1; return { events: [], hasMore: false } },
+  }
+  const usage = await connection.sessionUsage('s1')
+  assert.deepEqual(usage, {
+    tokenUsage: { uncachedInputTokens: 10, cacheReadTokens: 90, cacheWriteTokens: 0 },
+    sessionStats: { turns: 2, steps: 5, decodeMs: 1_000, decodeTokens: 300 },
+    contextPressure: { pressureTokens: 178655, contextWindow: 512000 },
+    contextTokens: 178655,
+    contextWindow: 512000,
+    totalTokens: 100,
+    cacheHitPercent: 90,
+    decodeTokensPerSecond: 300,
+  })
+  assert.equal(modelCalls, 0)
+  assert.equal(historyCalls, 0)
+})
+
+// --- workspace file reads (markdown images / local links) -------------------
+
+check('validateReadFileInput enforces workspace-relative paths and range bounds', () => {
+  // Default length matches the Host's per-read cap (2 MiB), not 4 MiB.
+  assert.equal(MAX_HOST_FILE_READ_BYTES, 2 * 1024 * 1024)
+  assert.equal(MAX_FILE_READ_BYTES, MAX_HOST_FILE_READ_BYTES)
+  assert.deepEqual(validateReadFileInput(' s1 ', ' xw-code-web/app/x.png '), {
+    sessionId: 's1',
+    path: 'xw-code-web/app/x.png',
+    offset: 0,
+    length: MAX_HOST_FILE_READ_BYTES,
+  })
+  assert.deepEqual(validateReadFileInput('s1', 'a/b c/d.png', { offset: 10, length: 20 }), {
+    sessionId: 's1',
+    path: 'a/b c/d.png',
+    offset: 10,
+    length: 20,
+  })
+  // Exactly 2 MiB is allowed (boundary).
+  assert.equal(validateReadFileInput('s1', 'x.png', { length: MAX_HOST_FILE_READ_BYTES }).length, 2 * 1024 * 1024)
+  for (const bad of ['', '   ', '/abs/x.png', '\\abs\\x.png', 'C:\\x.png', 'https://x/y.png', '../x.png', 'a/../../x.png', 'a\0b.png']) {
+    assert.throws(() => validateReadFileInput('s1', bad), /path|workspace|relative/i, JSON.stringify(bad))
+  }
+  assert.throws(() => validateReadFileInput('', 'x.png'), /session id is required/i)
+  assert.throws(() => validateReadFileInput('s1', 'x.png', { offset: -1 }), /offset/i)
+  assert.throws(() => validateReadFileInput('s1', 'x.png', { offset: 1.5 }), /offset/i)
+  assert.throws(() => validateReadFileInput('s1', 'x.png', { length: 0 }), /length/i)
+  // Over-cap lengths are rejected locally (before an RPC) and mention chunking.
+  assert.throws(
+    () => validateReadFileInput('s1', 'x.png', { length: MAX_HOST_FILE_READ_BYTES + 1 }),
+    /limited to 2097152 bytes.*offset/i,
+  )
+})
+
+check('buildReadFileArgs uses workspaceFileScopeId (not sessionId) and a range', () => {
+  const args = buildReadFileArgs({ sessionId: 's1', path: 'img/x.png', offset: 0, length: 3 })
+  assert.deepEqual(args, { workspaceFileScopeId: 's1', path: 'img/x.png', range: { offset: 0, length: 3 } })
+  assert.equal('sessionId' in args, false)
+})
+
+check('parseHostFileRead accepts the envelope/unwrapped/nested shapes defensively', () => {
+  const value = { absolutePath: '/w/img/x.png', version: 'v1', bytes: 3, offset: 0, data: 'YWJj', eof: true }
+  const expected = { path: 'img/x.png', absolutePath: '/w/img/x.png', bytes: 3, offset: 0, eof: true, data: 'YWJj' }
+  assert.deepEqual(parseHostFileRead({ ok: true, value }, 'img/x.png'), expected)
+  assert.deepEqual(parseHostFileRead(value, 'img/x.png'), expected)
+  assert.deepEqual(parseHostFileRead({ ok: true, value: { value } }, 'img/x.png'), expected)
+  // Gateway-restored binary data (Uint8Array) is re-encoded to base64.
+  assert.deepEqual(parseHostFileRead({ ok: true, value: { ...value, data: new Uint8Array([97, 98, 99]) } }, 'img/x.png'), expected)
+  // Missing eof derives from the reported file size.
+  assert.equal(parseHostFileRead({ ok: true, value: { bytes: 3, offset: 0, data: '' } }, 'img/x.png').eof, false)
+  assert.equal(parseHostFileRead({ ok: true, value: { bytes: 0, offset: 0, data: '' } }, 'img/x.png').eof, true)
+  // Malformed payloads throw readable errors.
+  assert.throws(() => parseHostFileRead({ ok: true, value: { offset: 0 } }, 'img/x.png'), /invalid file read result/i)
+  assert.throws(() => parseHostFileRead({ ok: true, value: { offset: -1, data: '' } }, 'img/x.png'), /offset/i)
+  assert.throws(() => parseHostFileRead({ ok: true, value: { offset: 0, bytes: -2, data: '' } }, 'img/x.png'), /file size/i)
+  assert.throws(() => parseHostFileRead({ ok: true, value: { offset: 0, eof: 'yes', data: '' } }, 'img/x.png'), /EOF/i)
+  assert.throws(() => parseHostFileRead(null, 'x.png'), /invalid file read result/i)
+  // Host-side denial envelope surfaces its message.
+  assert.throws(
+    () => parseHostFileRead({ ok: false, error: { code: 'WORKSPACE_PATH_DENIED', message: 'outside the workspace' } }, 'x.png'),
+    /outside the workspace/,
+  )
+})
+
+await checkAsync('executeHostFileRead builds the readBytes request and parses the reply', async () => {
+  const calls = []
+  const result = await executeHostFileRead(async (endpoint, args) => {
+    calls.push([endpoint, args])
+    return { ok: true, value: { absolutePath: '/w/a.png', bytes: 1, offset: 0, data: 'AA==', eof: true } }
+  }, 's1', 'a.png', { offset: 0, length: 1 })
+  assert.deepEqual(calls, [['workspaceFiles/readBytes', {
+    workspaceFileScopeId: 's1',
+    path: 'a.png',
+    range: { offset: 0, length: 1 },
+  }]])
+  assert.deepEqual(result, { path: 'a.png', absolutePath: '/w/a.png', bytes: 1, offset: 0, eof: true, data: 'AA==' })
+})
+
+await checkAsync('RemoteConnection.readFile forwards through harness.remote.call and rejects bad input locally', async () => {
+  const connection = makeConnection()
+  const calls = []
+  connection.alpha = {}
+  connection.core = {
+    rpc: async (method, params) => {
+      calls.push([method, params])
+      return { ok: true, value: { absolutePath: '/w/img/x.png', bytes: 3, offset: 0, data: 'YWJj', eof: true } }
+    },
+  }
+  const read = await connection.readFile('s1', ' img/x.png ')
+  assert.deepEqual(calls, [['harness.remote.call', {
+    endpoint: 'workspaceFiles/readBytes',
+    payload: {
+      args: {
+        workspaceFileScopeId: 's1',
+        path: 'img/x.png',
+        range: { offset: 0, length: MAX_HOST_FILE_READ_BYTES },
+      },
+    },
+  }]])
+  assert.deepEqual(read, { path: 'img/x.png', absolutePath: '/w/img/x.png', bytes: 3, offset: 0, eof: true, data: 'YWJj' })
+
+  // Invalid paths never reach the Host.
+  const before = calls.length
+  await assert.rejects(connection.readFile('s1', '../etc/passwd'), /must not contain/i)
+  await assert.rejects(connection.readFile('s1', '/abs.png'), /absolute path/i)
+  assert.equal(calls.length, before)
+
+  // Host-side denials surface a readable error.
+  connection.core = { rpc: async () => ({ ok: false, error: { code: 'WORKSPACE_PATH_DENIED', message: 'The requested workspace path is outside the workspace.', details: {} } }) }
+  await assert.rejects(connection.readFile('s1', 'x.png'), /outside the workspace/i)
+})
+
+// --- workspace directory listing (path prefix fallback) --------------------
+
+check('normalizeWorkspaceDirPath normalizes and rejects unsafe directory paths', () => {
+  assert.equal(normalizeWorkspaceDirPath(undefined), '.')
+  assert.equal(normalizeWorkspaceDirPath(''), '.')
+  assert.equal(normalizeWorkspaceDirPath(' . '), '.')
+  assert.equal(normalizeWorkspaceDirPath('./a/b/'), 'a/b')
+  assert.equal(normalizeWorkspaceDirPath('a//b///c'), 'a/b/c')
+  assert.equal(normalizeWorkspaceDirPath('a\\b\\c'), 'a/b/c')
+  assert.equal(normalizeWorkspaceDirPath('././xw-code-web/app'), 'xw-code-web/app')
+  for (const bad of ['/abs', '\\abs', 'C:\\x', 'https://x/y', 'a/../b', '..', 'a\0b']) {
+    assert.throws(() => normalizeWorkspaceDirPath(bad), /path|workspace|relative/i, JSON.stringify(bad))
+  }
+  assert.deepEqual(validateListDirInput(' s1 '), { sessionId: 's1', path: '.' })
+  assert.deepEqual(validateListDirInput('s1', './xw-code-web//app/'), { sessionId: 's1', path: 'xw-code-web/app' })
+  assert.throws(() => validateListDirInput('', '.'), /session id is required/i)
+  assert.deepEqual(buildListDirArgs({ sessionId: 's1', path: 'a/b' }), { workspaceFileScopeId: 's1', path: 'a/b' })
+})
+
+check('parseWorkspaceEntries maps names/types/sizes with forward-slash paths', () => {
+  const listing = {
+    path: '.',
+    entries: [
+      { name: 'xw-code-web', type: 'directory' },
+      { name: 'README.md', type: 'file', size: 123 },
+      { name: 'big.bin', type: 'file', size: 'nope' },
+      { name: '../escape', type: 'file' },
+      { name: 'nested/name', type: 'file' },
+      { type: 'file' },
+      'not-a-record',
+    ],
+    truncated: false,
+  }
+  assert.deepEqual(parseWorkspaceEntries({ ok: true, value: listing }, '.'), [
+    { name: 'xw-code-web', path: 'xw-code-web', isDirectory: true },
+    { name: 'README.md', path: 'README.md', isDirectory: false, size: 123 },
+    { name: 'big.bin', path: 'big.bin', isDirectory: false },
+  ])
+  // Unwrapped and nested shapes, plus a parent path.
+  assert.deepEqual(parseWorkspaceEntries(listing, './xw-code-web/'), [
+    { name: 'xw-code-web', path: 'xw-code-web/xw-code-web', isDirectory: true },
+    { name: 'README.md', path: 'xw-code-web/README.md', isDirectory: false, size: 123 },
+    { name: 'big.bin', path: 'xw-code-web/big.bin', isDirectory: false },
+  ])
+  assert.deepEqual(parseWorkspaceEntries({ ok: true, value: { value: listing } }, 'a/b'), parseWorkspaceEntries(listing, 'a/b'))
+  // A real-world fallback: root listing reveals the workspace top-level dir.
+  const root = parseWorkspaceEntries({
+    ok: true,
+    value: { path: '.', entries: [{ name: 'xw-code-web', type: 'directory' }, { name: 'other', type: 'directory' }] },
+  })
+  assert.deepEqual(root.filter(entry => entry.isDirectory).map(entry => entry.path), ['xw-code-web', 'other'])
+  assert.throws(() => parseWorkspaceEntries({ ok: true, value: {} }, '.'), /invalid directory listing/i)
+  assert.throws(() => parseWorkspaceEntries(null, '.'), /invalid directory listing/i)
+  assert.throws(
+    () => parseWorkspaceEntries({ ok: false, error: { code: 'WORKSPACE_UNAVAILABLE', message: 'The workspace is unavailable.', details: {} } }, '.'),
+    /workspace is unavailable/i,
+  )
+})
+
+await checkAsync('executeHostListDir builds workspaceFiles/list and maps the reply', async () => {
+  const calls = []
+  const entries = await executeHostListDir(async (endpoint, args) => {
+    calls.push([endpoint, args])
+    return { ok: true, value: { path: 'xw-code-web', entries: [{ name: 'app', type: 'directory' }] } }
+  }, 's1', 'xw-code-web')
+  assert.deepEqual(calls, [['workspaceFiles/list', { workspaceFileScopeId: 's1', path: 'xw-code-web' }]])
+  assert.deepEqual(entries, [{ name: 'app', path: 'xw-code-web/app', isDirectory: true }])
+})
+
+await checkAsync('RemoteConnection.listDir forwards workspaceFiles/list and defaults to the root', async () => {
+  const connection = makeConnection()
+  const calls = []
+  connection.alpha = {}
+  connection.core = {
+    rpc: async (method, params) => {
+      calls.push([method, params])
+      return { ok: true, value: { path: '.', entries: [{ name: 'xw-code-web', type: 'directory' }, { name: 'README.md', type: 'file', size: 10 }] } }
+    },
+  }
+  const root = await connection.listDir('s1')
+  assert.deepEqual(calls[0], ['harness.remote.call', {
+    endpoint: 'workspaceFiles/list',
+    payload: { args: { workspaceFileScopeId: 's1', path: '.' } },
+  }])
+  assert.deepEqual(root, [
+    { name: 'xw-code-web', path: 'xw-code-web', isDirectory: true },
+    { name: 'README.md', path: 'README.md', isDirectory: false, size: 10 },
+  ])
+  const nested = await connection.listDir('s1', ' ./xw-code-web/app/ ')
+  assert.deepEqual(calls[1][1].payload.args, { workspaceFileScopeId: 's1', path: 'xw-code-web/app' })
+  assert.equal(nested.length, 2)
+  // Invalid paths never reach the Host.
+  const before = calls.length
+  await assert.rejects(connection.listDir('s1', '../etc'), /must not contain/i)
+  assert.equal(calls.length, before)
+})
+
+// --- history stats / per-message usage / feedback --------------------------
+
+const STATS_ENTRIES = [
+  { event: { type: 'turn/start', seq: 1, time: 1000, data: { turn: 1 } } },
+  { event: { type: 'step/start', seq: 2, time: 1100, data: { turn: 1, step: 1 } } },
+  { event: { type: 'request/header', seq: 3, time: 1150, data: { header: { tools: [{ name: 'a' }, { name: 'b' }] } } } },
+  {
+    event: {
+      type: 'assistant/message',
+      seq: 4,
+      time: 5000,
+      data: {
+        turn: 1,
+        step: 1,
+        message: { id: 'msg-1', content: [{ type: 'text', text: 'hello' }] },
+        usage: { inputTokens: 100, outputTokens: 50, totalTokens: 1000, cacheReadTokens: 40 },
+        stream: [{ type: 'reasoning-chunks', time0: 2100, dt: [10] }, { type: 'chunk', time: 2300 }, { type: 'chunk', time: 2400 }],
+      },
+    },
+  },
+  { event: { type: 'assistant/chunk', seq: 5, time: 5200, data: { chunk: { type: 'usage', usage: { totalTokens: 1000 } } } } },
+  { event: { type: 'tool/call', seq: 6, time: 6000, data: { turn: 1, step: 1, callId: 'c1', name: 'shell', arguments: { cmd: 'ls' } } } },
+  { event: { type: 'tool/result', seq: 7, time: 7500, data: { turn: 1, step: 1, callId: 'c1', message: { content: [{ type: 'text', text: 'ok' }] } } } },
+  { event: { type: 'step/end', seq: 8, time: 8000, data: { turn: 1, step: 1 } } },
+  { event: { type: 'turn/end', seq: 9, time: 8100, data: { turn: 1 } } },
+]
+
+check('foldHistory attaches usage/completedAt/turn/step and keeps Host message ids', () => {
+  const messages = foldHistory(STATS_ENTRIES, 's1')
+  const assistant = messages.find(message => message.role === 'assistant' && message.text === 'hello')
+  assert.deepEqual(assistant, {
+    id: 'msg-1',
+    role: 'assistant',
+    text: 'hello',
+    usage: { inputTokens: 100, outputTokens: 50, totalTokens: 1000, cacheReadTokens: 40 },
+    createdAt: 5000,
+    completedAt: 5000,
+    turn: 1,
+    step: 1,
+  })
+  const tool = messages.find(message => message.role === 'tool')
+  assert.equal(tool.turn, 1)
+  assert.equal(tool.step, 1)
+  assert.equal(tool.toolOutput, 'ok')
+})
+
+check('foldHistoryStats folds model/tool time, TTFT and decode speed', () => {
+  const stats = foldHistoryStats(STATS_ENTRIES, { contextTokens: 1000, hasMore: false })
+  assert.equal(stats.turns, 1)
+  assert.equal(stats.steps, 1)
+  assert.equal(stats.llmMs, 3900)       // 5000 - step/start 1100
+  assert.equal(stats.ttftMs, 1000)      // first stream time 2100 - 1100
+  assert.equal(stats.ttftSteps, 1)
+  assert.equal(stats.decodeMs, 2900)    // 5000 - 2100
+  assert.equal(stats.decodeTokens, 50)
+  assert.equal(stats.toolMs, 1500)      // 7500 - 6000
+  assert.equal(stats.windowScoped, false)
+  assert.equal(foldHistoryStats(STATS_ENTRIES, { contextTokens: 1000, hasMore: true }).windowScoped, true)
+})
+
+check('foldHistoryStats estimates the context breakdown (tools/messages/system)', () => {
+  const stats = foldHistoryStats(STATS_ENTRIES, { contextTokens: 1000 })
+  const breakdown = stats.breakdown
+  assert.equal(breakdown.estimated, true)
+  assert.ok(breakdown.toolsTokens > 0)
+  assert.ok(breakdown.messagesTokens > 0)
+  assert.equal(breakdown.toolsTokens + breakdown.messagesTokens + breakdown.systemTokens, 1000)
+  // Without a context size the breakdown is omitted (contextTokens comes from
+  // the usage chunk in STATS_ENTRIES, so pass an explicit zero-ish page).
+  const noContext = foldHistoryStats([{ event: { type: 'assistant/message', seq: 1, time: 10, data: { message: { content: [{ type: 'text', text: 'x' }] } } } }])
+  assert.equal(noContext.breakdown, undefined)
+})
+
+check('sessionStatsFromHistory/mergeSessionStats prefer projected values', () => {
+  const history = { turns: 2, steps: 3, llmMs: 100, toolMs: 50, ttftMs: 10, ttftSteps: 1, decodeMs: 40, decodeTokens: 4 }
+  const mapped = sessionStatsFromHistory(history)
+  assert.deepEqual(mapped, history)
+  const projected = { turns: 9, steps: 10 }
+  assert.deepEqual(mergeSessionStats(projected, history), { ...history, turns: 9, steps: 10 })
+  assert.deepEqual(mergeSessionStats(projected, undefined), projected)
+  assert.deepEqual(mergeSessionStats(undefined, history), history)
+  assert.deepEqual(mergeSessionStats(undefined, undefined), undefined)
+})
+
+check('MuxFrameMapper publishes usage and message metadata for live assistant messages', () => {
+  const mapper = new MuxFrameMapper()
+  const events = mapper.map({
+    rpcId: '',
+    payload: {
+      type: 'session/event',
+      sessionId: 's1',
+      event: {
+        type: 'assistant/message',
+        seq: 3,
+        time: 300,
+        data: {
+          turn: 2,
+          step: 4,
+          message: { id: 'live-msg', content: [{ type: 'text', text: 'Hi' }] },
+          usage: { inputTokens: 10, outputTokens: 5, totalTokens: 500 },
+        },
+      },
+    },
+  })
+  assert.deepEqual(events.map(event => event.type), ['message/added', 'assistant/done', 'usage/updated'])
+  assert.deepEqual(events[0].message, {
+    id: 'live-msg',
+    role: 'assistant',
+    text: 'Hi',
+    usage: { inputTokens: 10, outputTokens: 5, totalTokens: 500 },
+    createdAt: 300,
+    completedAt: 300,
+    turn: 2,
+    step: 4,
+  })
+  assert.equal(events[2].usage.contextTokens, 500)
+})
+
+await checkAsync('loadHistory caches historyStats and sessionUsage degrades to them on Host 0.6.4', async () => {
+  const connection = makeConnection()
+  let historyCalls = 0
+  connection.alpha = {
+    sessionList: async () => [{
+      sessionId: 's1',
+      updatedAt: 1,
+      running: false,
+      blank: false,
+      projections: { values: { tokenUsage: { uncachedInputTokens: 10, cacheReadTokens: 90, cacheWriteTokens: 0 }, modelSelection: { provider: 'deepseek', model: 'deepseek-chat' } } },
+    }],
+    sessionModels: async () => ({ current: { provider: 'deepseek', model: 'deepseek-chat' }, routable: true, groups: [], failures: [] }),
+    sessionHistory: async () => { historyCalls += 1; return { events: STATS_ENTRIES, hasMore: false } },
+  }
+  await connection.history('s1')
+  assert.equal(historyCalls, 1)
+  const stats = await connection.historyStats('s1')
+  assert.equal(stats.llmMs, 3900)
+  assert.equal(stats.breakdown.estimated, true)
+  // No cache => empty stats, and no stream/RPC is started.
+  assert.deepEqual(await connection.historyStats('other'), {})
+  assert.equal(historyCalls, 1)
+
+  const usage = await connection.sessionUsage('s1')
+  assert.equal(usage.sessionStats.turns, 1)
+  assert.equal(usage.sessionStats.steps, 1)
+  assert.equal(usage.sessionStats.llmMs, 3900)
+  assert.equal(usage.sessionStats.toolMs, 1500)
+  assert.equal(usage.sessionStats.ttftMs, 1000)
+  assert.equal(usage.sessionStats.ttftSteps, 1)
+  assert.equal(usage.sessionStats.decodeMs, 2900)
+  assert.equal(usage.sessionStats.decodeTokens, 50)
+  // decodeTokensPerSecond derived from the history fallback (50 / 2.9s -> 17.2).
+  assert.equal(usage.decodeTokensPerSecond, 17.2)
+  assert.equal(usage.historyStats.llmMs, 3900)
+  assert.equal(usage.contextTokens, 1000)
+  // sessionUsage itself must not open a history stream.
+  assert.equal(historyCalls, 1)
+})
+
+await checkAsync('RemoteConnection.setMessageFeedback validates input and calls the Host', async () => {
+  const connection = makeConnection()
+  const calls = []
+  connection.alpha = {
+    messageFeedbackPut: async (sessionId, messageId, rating) => {
+      calls.push([sessionId, messageId, rating])
+      return { messageId, rating, version: 'v1' }
+    },
+  }
+  await connection.setMessageFeedback(' s1 ', ' msg-1 ', 'positive')
+  await connection.setMessageFeedback('s1', 'msg-2', 'negative')
+  assert.deepEqual(calls, [['s1', 'msg-1', 'positive'], ['s1', 'msg-2', 'negative']])
+  await assert.rejects(connection.setMessageFeedback('s1', 'msg-3', 'meh'), /invalid feedback rating/i)
+  await assert.rejects(connection.setMessageFeedback('', 'msg-3', 'positive'), /session id is required/i)
+  await assert.rejects(connection.setMessageFeedback('s1', '  ', 'positive'), /message id is required/i)
+  assert.equal(calls.length, 2)
+})
+
+// --- official DSH heuristic + context composition --------------------------
+
+const HEADER_TOOLS = [{ name: 'shell', description: 'run a command' }, { name: 'read_file' }]
+
+check('official token heuristic matches DSH estimate.js', () => {
+  assert.equal(CHARS_PER_TOKEN, 4)
+  assert.equal(ROLE_OVERHEAD, 4)
+  // text/reasoning block = ceil(len/4)+4
+  assert.equal(estimateContent([{ type: 'text', text: 'abcd' }]), 5)
+  assert.equal(estimateContent([{ type: 'reasoning', text: 'abcde' }]), 6)
+  assert.equal(estimateContent([{ type: 'text', text: '' }]), 4)
+  // message = sum(blocks)+4
+  assert.equal(estimateMessage([{ type: 'text', text: 'hello' }]), 10)
+  // tool-call node = ceil(name/4)+ceil(args/4)+4 block +4 role
+  const toolCall = surfaceNodeForEvent({ type: 'tool/call', data: { callId: 'c', name: 'shell', arguments: { cmd: 'ls' } } })
+  assert.equal(toolCall.tokens, 2 + 3 + 4 + 4)
+  // other/image block = 4+ceil(JSON/4)
+  const image = { type: 'image', mediaType: 'image/png' }
+  assert.equal(estimateStructuralBlock(image), 4 + Math.ceil(JSON.stringify(image).length / 4))
+  // system = ceil(chars/4)+4
+  assert.equal(estimateSystemMessage([{ type: 'text', text: 'abcd' }]), 5)
+  assert.equal(estimateSystemMessage([]), 0)
+  // tools = ceil(JSON/4)+4
+  const tools = [{ name: 'shell' }]
+  assert.equal(estimateToolsTokens(tools), Math.ceil(JSON.stringify(tools).length / 4) + 4)
+  assert.equal(estimateToolsTokens([]), 0)
+  assert.equal(estimateToolsTokens(undefined), 0)
+})
+
+check('official context composition: last system is system, other nodes are messages', () => {
+  const entries = [
+    { event: { type: 'system/message', seq: 1, data: { message: { content: [{ type: 'text', text: 'abcd' }] } } } },
+    { event: { type: 'system/message', seq: 2, data: { message: { content: [{ type: 'text', text: 'abcdefgh' }] } } } },
+    { event: { type: 'request/header', seq: 3, data: { header: { tools: [{ name: 'shell' }] } } } },
+    { event: { type: 'user/message', seq: 4, data: { message: { content: [{ type: 'text', text: 'hello' }] } } } },
+    { event: { type: 'assistant/message', seq: 5, data: { message: { content: [{ type: 'text', text: 'hi' }, { type: 'reasoning', text: 'think' }] } } } },
+    { event: { type: 'tool/call', seq: 6, data: { callId: 'c', name: 'shell', arguments: { cmd: 'ls' } } } },
+    { event: { type: 'tool/result', seq: 7, data: { callId: 'c', message: { content: [{ type: 'text', text: 'ok' }] } } } },
+    // stream chunks are not surface events and must not be priced.
+    { event: { type: 'assistant/chunk', seq: 8, data: { chunk: { type: 'text-delta', text: 'stream' } } } },
+  ]
+  const estimate = foldSurfaceEstimate(entries)
+  const olderSystem = estimateSystemMessage([{ type: 'text', text: 'abcd' }]) // 5
+  const system = estimateSystemMessage([{ type: 'text', text: 'abcdefgh' }]) // last system: ceil(8/4)+4
+  const user = estimateMessage([{ type: 'text', text: 'hello' }])
+  const assistant = estimateMessage([{ type: 'text', text: 'hi' }, { type: 'reasoning', text: 'think' }])
+  const toolCall = 2 + 3 + 4 + 4
+  const toolResult = estimateMessage([{ type: 'text', text: 'ok' }])
+  const toolsTokens = Math.ceil(JSON.stringify([{ name: 'shell' }]).length / 4) + 4
+  // The official projection sums *_every_ surface node_ and then classifies the
+  // last surviving system prompt as system; the rest (including superseded
+  // system prompts still in the window) counts as messages.
+  const surfaceTokens = olderSystem + system + user + assistant + toolCall + toolResult
+  assert.equal(estimate.systemTokens, system)
+  assert.equal(estimate.toolsTokens, toolsTokens)
+  assert.equal(estimate.surfaceTokens, surfaceTokens)
+  assert.deepEqual(composeContextBreakdown(estimate), {
+    systemTokens: system,
+    toolsTokens,
+    messagesTokens: surfaceTokens - system,
+    estimated: true,
+  })
+  // No system/message node => systemTokens is omitted, never fabricated from a
+  // provider-pressure difference.
+  const noSystem = foldSurfaceEstimate([
+    { event: { type: 'user/message', seq: 1, data: { message: { content: [{ type: 'text', text: 'hello' }] } } } },
+  ])
+  const noSystemBreakdown = composeContextBreakdown(noSystem)
+  assert.deepEqual(noSystemBreakdown, { toolsTokens: 0, messagesTokens: 10, estimated: true })
+  assert.equal('systemTokens' in noSystemBreakdown, false)
+})
+
+function messageEntry(seq, type, text) {
+  return { event: { type, seq, time: seq, data: { message: { content: [{ type: 'text', text }] } } } }
+}
+
+check('foldSurfaceEstimate prunes shadowedSeqs and prices the compaction summary', () => {
+  const bigA = messageEntry(1, 'user/message', 'A'.repeat(400))
+  const bigB = messageEntry(2, 'assistant/message', 'B'.repeat(400))
+  const small = messageEntry(3, 'user/message', 'C'.repeat(40))
+  const prune = { event: { type: 'compaction/prune', seq: 4, time: 4, data: { shadowedSeqs: [1, 2], shadowedTokenCount: 216, shadowedRange: { start: 1, end: 2 } } } }
+  const before = foldSurfaceEstimate([bigA, bigB, small])
+  const after = foldSurfaceEstimate([small, prune, bigA, bigB]) // unordered input is sorted by seq
+  const removedTokens = estimateMessage([{ type: 'text', text: 'A'.repeat(400) }])
+    + estimateMessage([{ type: 'text', text: 'B'.repeat(400) }])
+  assert.equal(before.surfaceTokens - after.surfaceTokens, removedTokens)
+  assert.equal(after.surfaceTokens, estimateMessage([{ type: 'text', text: 'C'.repeat(40) }]))
+  assert.equal(composeContextBreakdown(after).messagesTokens, after.surfaceTokens)
+
+  // compaction/summary: shadowed range is removed and the summary is priced.
+  const summary = { event: { type: 'compaction/summary', seq: 3, time: 3, data: { shadowedSeqs: [1, 2], summary: 'S'.repeat(80) } } }
+  const summarized = foldSurfaceEstimate([bigA, bigB, summary])
+  assert.equal(summarized.surfaceTokens, estimateMessage([{ type: 'text', text: 'S'.repeat(80) }]))
+  assert.equal(summarized.systemTokens, undefined)
+  // Empty summary removes without adding.
+  const emptySummary = foldSurfaceEstimate([bigA, bigB, { event: { type: 'compaction/summary', seq: 3, data: { shadowedSeqs: [1, 2] } } }])
+  assert.equal(emptySummary.surfaceTokens, 0)
+  // shadowedRange fallback when shadowedSeqs is absent.
+  const ranged = foldSurfaceEstimate([bigA, bigB, { event: { type: 'compaction/prune', seq: 3, data: { shadowedRange: { start: 1, end: 1 } } } }])
+  assert.equal(ranged.surfaceTokens, estimateMessage([{ type: 'text', text: 'B'.repeat(400) }]))
+})
+
+check('foldSurfaceEstimate applies surfaceOp replace and drops pruned system prompts', () => {
+  const system = { event: { type: 'system/message', seq: 1, data: { message: { content: [{ type: 'text', text: 'S'.repeat(40) }] } } } }
+  const user = messageEntry(2, 'user/message', 'U'.repeat(40))
+  const replace = {
+    event: {
+      type: 'user/message',
+      seq: 3,
+      time: 3,
+      surfaceOp: { op: 'replace', startSeq: 1, endSeq: 1 },
+      data: { message: { content: [{ type: 'text', text: 'R'.repeat(40) }] } },
+    },
+  }
+  const replaced = foldSurfaceEstimate([system, user, replace])
+  // seq1 system replaced by the seq3 user message.
+  assert.equal(replaced.systemTokens, undefined)
+  assert.equal(replaced.surfaceTokens, estimateMessage([{ type: 'text', text: 'U'.repeat(40) }]) + estimateMessage([{ type: 'text', text: 'R'.repeat(40) }]))
+  // Pruning the system prompt also drops systemTokens.
+  const pruned = foldSurfaceEstimate([system, user, { event: { type: 'compaction/prune', seq: 3, data: { shadowedSeqs: [1] } } }])
+  assert.equal(pruned.systemTokens, undefined)
+  assert.equal(pruned.surfaceTokens, estimateMessage([{ type: 'text', text: 'U'.repeat(40) }]))
+})
+
+
+function surfacePage(seqs, { system = false, header = false, hasMore = true } = {}) {
+  const events = seqs.map(seq => ({ event: { type: 'user/message', seq, time: seq, data: { message: { content: [{ type: 'text', text: 'x'.repeat(8) }] } } } }))
+  const minSeq = Math.min(...seqs)
+  if (system) events.push({ event: { type: 'system/message', seq: minSeq - 1, time: 1, data: { message: { content: [{ type: 'text', text: 'S'.repeat(40) }] } } } })
+  if (header) events.push({ event: { type: 'request/header', seq: minSeq - 2, time: 1, data: { header: { tools: HEADER_TOOLS } } } })
+  return { events, hasMore }
+}
+
+await checkAsync('contextBreakdown pages to the earliest history (official composition) and caches it', async () => {
+  const connection = makeConnection()
+  const calls = []
+  connection.alpha = {
+    sessionHistory: async (sessionId, beforeSeq, limit) => {
+      calls.push([sessionId, beforeSeq, limit])
+      if (beforeSeq === undefined) return surfacePage([100, 101], { hasMore: true })
+      if (beforeSeq === 100) return surfacePage([50, 60], { system: true, header: true, hasMore: false })
+      throw new Error(`unexpected beforeSeq ${beforeSeq}`)
+    },
+  }
+  // The UI opens the session first (loads the newest window).
+  await connection.history('s1')
+  assert.equal(calls.length, 1)
+
+  const breakdown = await connection.contextBreakdown('s1')
+  const userMessageTokens = estimateMessage([{ type: 'text', text: 'x'.repeat(8) }]) // 6+4=10
+  const systemTokens = estimateSystemMessage([{ type: 'text', text: 'S'.repeat(40) }])
+  const toolsTokens = Math.ceil(JSON.stringify(HEADER_TOOLS).length / 4) + 4
+  assert.deepEqual(breakdown, {
+    systemTokens,
+    toolsTokens,
+    messagesTokens: userMessageTokens * 4,
+    estimated: true,
+  })
+  // Paged from the window's earliest seq with 200-event unary pages.
+  assert.deepEqual(calls[1], ['s1', 100, 200])
+
+  // 5-minute cache: no repeated paging.
+  assert.deepEqual(await connection.contextBreakdown('s1'), breakdown)
+  assert.equal(calls.length, 2)
+})
+
+await checkAsync('contextBreakdown caps at 30 pages, omits unknown system and caches the result', async () => {
+  const connection = makeConnection()
+  let pageCalls = 0
+  connection.alpha = {
+    sessionHistory: async (_sessionId, beforeSeq) => {
+      if (beforeSeq === undefined) return surfacePage([900, 901], { hasMore: true })
+      pageCalls += 1
+      return surfacePage([900 - pageCalls * 10, 900 - pageCalls * 10 + 1], { hasMore: true })
+    },
+  }
+  await connection.history('s1')
+  const breakdown = await connection.contextBreakdown('s1')
+  assert.ok(breakdown !== undefined)
+  assert.equal(breakdown.estimated, true)
+  assert.equal('systemTokens' in breakdown, false)
+  assert.ok(breakdown.messagesTokens > 0)
+  assert.equal(pageCalls, 30)
+  // Cached result: no further paging.
+  await connection.contextBreakdown('s1')
+  assert.equal(pageCalls, 30)
+  // Unknown session => undefined without RPC.
+  assert.equal(await connection.contextBreakdown('other'), undefined)
+})
+
+check('prune drops 200+ historical messages and the summary replaces them', () => {
+  const entries = []
+  for (let index = 1; index <= 200; index += 1) {
+    entries.push(messageEntry(index, index % 2 === 1 ? 'user/message' : 'assistant/message', 'M'.repeat(100)))
+  }
+  const before = foldSurfaceEstimate(entries)
+  const perMessage = estimateMessage([{ type: 'text', text: 'M'.repeat(100) }])
+  assert.equal(before.surfaceTokens, perMessage * 200)
+  const summaryText = 'S'.repeat(400)
+  const after = foldSurfaceEstimate([
+    ...entries,
+    { event: { type: 'compaction/summary', seq: 201, data: { shadowedSeqs: entries.map(entry => entry.event.seq), summary: summaryText } } },
+  ])
+  const summaryPrice = estimateMessage([{ type: 'text', text: summaryText }])
+  assert.equal(after.surfaceTokens, summaryPrice)
+  // Massive drop: the compacted history is no longer in the surface.
+  assert.ok(after.surfaceTokens < before.surfaceTokens / 10)
+  // messagesTokens never exceeds the surface total and equals it without system.
+  assert.equal(composeContextBreakdown(after).messagesTokens, after.surfaceTokens)
+})
+
+await checkAsync('contextBreakdown applies compaction pruning across pages', async () => {
+  const connection = makeConnection()
+  connection.alpha = {
+    sessionHistory: async (_sessionId, beforeSeq) => {
+      if (beforeSeq === undefined) return { events: [messageEntry(100, 'user/message', 'x'.repeat(8))], hasMore: true }
+      if (beforeSeq === 100) {
+        return {
+          events: [
+            messageEntry(1, 'user/message', 'A'.repeat(400)),
+            messageEntry(2, 'assistant/message', 'B'.repeat(400)),
+            { event: { type: 'compaction/prune', seq: 3, data: { shadowedSeqs: [1, 2] } } },
+          ],
+          hasMore: false,
+        }
+      }
+      throw new Error(`unexpected beforeSeq ${beforeSeq}`)
+    },
+  }
+  await connection.history('s1')
+  const breakdown = await connection.contextBreakdown('s1')
+  // The older page is entirely shadowed: only the loaded window message remains.
+  assert.equal(breakdown.messagesTokens, estimateMessage([{ type: 'text', text: 'x'.repeat(8) }]))
+  assert.equal(breakdown.estimated, true)
+})
+
+// --- unified agent backends (Codex / ACP) -----------------------------------
+
+check('agent backend ids are parsed from session prefixes', () => {
+  assert.equal(sessionBackendFromId('codex:t1'), 'codex')
+  assert.equal(sessionBackendFromId('claude:abc'), 'claude')
+  assert.equal(sessionBackendFromId('opencode:x'), 'opencode')
+  assert.equal(sessionBackendFromId('dsh-session-1'), 'harness')
+  assert.equal(sessionBackendFromId('claude:'), 'harness')
+  assert.deepEqual(splitAgentSessionId('codex:t1'), { backend: 'codex', nativeId: 't1' })
+  assert.deepEqual(splitAgentSessionId('s1'), { nativeId: 's1' })
+  assert.equal(agentCwdWorkspacePath(agentCwdWorkspaceId('claude', 'C:\\work\\proj'))?.path, 'C:\\work\\proj')
+  assert.equal(agentCwdWorkspacePath('codex:project:p1'), undefined)
+})
+
+check('agentBackendsFromFeatures honours capabilities and workspace-type readiness', () => {
+  const statuses = agentBackendsFromFeatures({
+    remoteGateway: true,
+    capabilities: [
+      'harness.remote.v3',
+      'codex.appserver.v1',
+      'agent.acp.claude.v1',
+      'agent.acp.cursor.v1',
+    ],
+    workspaceTypes: [
+      { id: 'codex', capability: 'codex.appserver.v1', available: true },
+      { id: 'claude', capability: 'agent.acp.claude.v1', available: true },
+      { id: 'cursor', capability: 'agent.acp.cursor.v1', available: false },
+    ],
+  })
+  const byBackend = new Map(statuses.map(status => [status.backend, status]))
+  assert.equal(byBackend.get('harness')?.available, true)
+  assert.equal(byBackend.get('codex')?.available, true)
+  assert.equal(byBackend.get('claude')?.available, true)
+  assert.equal(byBackend.get('cursor')?.available, false)
+  assert.match(byBackend.get('cursor')?.reason ?? '', /not ready/i)
+  assert.equal(byBackend.get('pi')?.available, false)
+  assert.match(byBackend.get('pi')?.reason ?? '', /not enabled/i)
+  // Legacy Host without workspaceTypes: capability presence is enough.
+  const legacy = agentBackendsFromFeatures({ capabilities: ['harness.remote.v3', 'codex.appserver.v1'] })
+  assert.equal(legacy.find(status => status.backend === 'codex')?.available, true)
+})
+
+check('Codex observation distinguishes native waiting flags, persisted turns and insufficient evidence', () => {
+  const legacyRead = (status, turns = []) => ({thread:{status, turns}})
+  assert.equal(codexObservedState(legacyRead({type:'active',activeFlags:['waitingOnApproval']})), 'waitingApproval')
+  assert.equal(codexObservedState(legacyRead({type:'active',activeFlags:['waitingOnUserInput']})), 'waitingInput')
+  const external = legacyRead({type:'notLoaded'}, [{status:'interrupted',completedAt:null}])
+  assert.equal(codexObservedState(external), 'unknown')
+  assert.equal(codexObservedState({...external,externalTurnStatus:'inProgress'}), 'active')
+  for (const finished of ['completed','failed','interrupted']) {
+    assert.equal(codexObservedState({...external,externalTurnStatus:finished}), 'idle')
+  }
+  assert.equal(codexObservedState({...external,observedState:'waitingApproval'}), 'waitingApproval')
+  assert.equal(codexObservedState(legacyRead({type:'notLoaded'},[{status:'completed'}])), 'idle')
+})
+
+check('codexCatalog maps projects/threads onto unified workspace/session shapes', () => {
+  const catalog = codexCatalog(
+    [
+      { id: 't1', name: 'Chat one', cwd: 'C:\\work\\proj\\sub', updatedAt: 1_700_000_000, status: { type: 'idle' } },
+      { id: 't2', cwd: 'D:\\other', updatedAt: 1_700_000_100 },
+    ],
+    [{ id: 'p1', name: 'Proj', roots: [{ path: 'C:\\work\\proj' }], position: 0 }],
+  )
+  const workspaces = new Map(catalog.workspaces.map(workspace => [workspace.workspaceId, workspace]))
+  assert.equal(workspaces.get('codex:project:p1')?.path, 'C:\\work\\proj')
+  assert.equal(workspaces.get('codex:project:p1')?.backend, 'codex')
+  assert.ok(workspaces.has(`codex:cwd:${encodeURIComponent('D:\\other')}`))
+  const sessions = new Map(catalog.sessions.map(session => [session.sessionId, session]))
+  assert.equal(sessions.get('codex:t1')?.workspaceId, 'codex:project:p1')
+  assert.equal(sessions.get('codex:t1')?.backend, 'codex')
+  assert.equal(sessions.get('codex:t1')?.cwd, 'C:\\work\\proj\\sub')
+  assert.equal(sessions.get('codex:t2')?.workspaceId, `codex:cwd:${encodeURIComponent('D:\\other')}`)
+})
+
+check('ACP workspaces/sessions merge with native Harness lists without touching native ids', () => {
+  const nativeWorkspace = { workspaceId: 'w1', title: 'Harness', path: '/repo', sessionIds: ['s1'] }
+  const nativeSession = { sessionId: 's1', workspaceId: 'w1', title: 'Harness chat', backend: 'harness' }
+  const acpWorkspace = { workspaceId: agentCwdWorkspaceId('claude', '/repo/claude'), title: 'claude', path: '/repo/claude', sessionIds: [], backend: 'claude' }
+  const claudeSession = acpSessionInfo('claude', { conversationId: 'abc', title: 'Claude chat', updatedAt: 42 }, '/repo/claude', acpWorkspace.workspaceId)
+  const merged = mergeAgentCatalogs([nativeWorkspace], [nativeSession], [acpWorkspace], [claudeSession])
+  assert.deepEqual(merged.sessions.find(session => session.sessionId === 's1'), nativeSession)
+  assert.equal(merged.sessions.find(session => session.sessionId === 'claude:abc')?.backend, 'claude')
+  assert.equal(merged.sessions.find(session => session.sessionId === 'claude:abc')?.workspaceId, acpWorkspace.workspaceId)
+  assert.equal(merged.workspaces.find(workspace => workspace.workspaceId === 'w1')?.title, 'Harness')
+  // Duplicate workspace ids merge session ids instead of duplicating rows.
+  const twice = mergeAgentCatalogs([nativeWorkspace], [], [{ ...nativeWorkspace, sessionIds: ['s2'] }], [])
+  assert.equal(twice.workspaces.length, 1)
+  assert.deepEqual(twice.workspaces[0].sessionIds.sort(), ['s1', 's2'])
+})
+
+check('DSH and Codex projects with the same ids keep their metadata, order and fold keys after a refresh', () => {
+  const host = { deviceId: 'pc', name: 'Computer', online: true }
+  const dsh = [
+    { sessionId: 'd-a', workspaceId: 'a', title: 'DSH A', updatedAt: 10 },
+    { sessionId: 'd-b', workspaceId: 'b', title: 'DSH B', updatedAt: 20 },
+  ]
+  const codex = [
+    { sessionId: 'codex:a', workspaceId: 'a', title: 'Codex A', backend: 'codex', updatedAt: 30 },
+    { sessionId: 'codex:b', workspaceId: 'b', title: 'Codex B', backend: 'codex', updatedAt: 5 },
+  ]
+  const asWorkspace = session => ({
+    workspaceId: session.workspaceId, title: session.title, path: '/' + session.sessionId,
+    backend: session.backend, sessionIds: [session.sessionId],
+  })
+  const catalog = mergeAgentCatalogs(dsh.map(asWorkspace), dsh, codex.map(asWorkspace), codex)
+  const groups = sessions => buildSessionGroups({ pc: { ...catalog, host, sessions } }, 'all', '', 'pc')
+  const before = groups(catalog.sessions)
+  const after = groups(catalog.sessions.map(s => s.sessionId === 'codex:b' ? { ...s, updatedAt: 40 } : s))
+  const source = (rows, backend) => rows.filter(g => g.backend === backend)
+  const titles = rows => rows.map(g => g.workspaceTitle)
+  assert.deepEqual(titles(source(before, 'harness')), ['DSH B', 'DSH A'])
+  assert.deepEqual(titles(source(before, 'codex')), ['Codex A', 'Codex B'])
+  assert.deepEqual(source(after, 'harness'), source(before, 'harness'))
+  assert.deepEqual(titles(source(after, 'codex')), ['Codex B', 'Codex A'])
+  assert.equal(new Set(before.map(g => g.key)).size, 4)
+  for (const group of after) {
+    assert.equal(group.sessions.length, 1)
+    const session = group.sessions[0]
+    assert.equal(group.workspacePath, '/' + session.sessionId)
+    assert.equal(group.key, before.find(g => g.sessions[0].sessionId === session.sessionId).key)
+  }
+})
+
+check('legacy shared workspace metadata places each listed session under its own agent', () => {
+  const host = { deviceId: 'pc', name: 'Computer', online: true }
+  const workspace = { workspaceId: 'shared', title: 'Shared', path: '/shared', sessionIds: ['native', 'codex:old'] }
+  const sessions = [
+    { sessionId: 'native', workspaceId: 'shared', title: 'First' },
+    { sessionId: 'codex:old', workspaceId: 'shared', title: 'Second', backend: 'codex' },
+  ]
+  const groups = buildSessionGroups({ pc: { host, workspaces: [workspace], sessions } }, 'pc', '', 'pc')
+  assert.deepEqual(groups.map(g => [g.backend, g.workspaceTitle, g.sessions.map(s => s.sessionId)]).sort(), [
+    ['codex', 'Shared', ['codex:old']], ['harness', 'Shared', ['native']],
+  ])
+  assert.notEqual(groups[0].key, groups[1].key)
+})
+
+check('Codex virtual history records fold into text/tool/reasoning chat messages', () => {
+  const page = {
+    header: { id: 'codex:t1' },
+    hasMore: false,
+    records: [
+      { type: 'event', event: { type: 'user/message', seq: 1, time: 10, data: { message: { content: [{ type: 'text', text: 'hello' }] } } } },
+      {
+        type: 'event',
+        event: {
+          type: 'assistant/message',
+          seq: 2,
+          time: 20,
+          data: {
+            message: { content: [{ type: 'reasoning', text: 'thinking' }, { type: 'text', text: 'hi' }] },
+            turn: 1,
+            step: 1,
+          },
+        },
+      },
+      { type: 'event', event: { type: 'tool/call', seq: 3, time: 30, data: { callId: 'c1', name: 'shell', arguments: { cmd: 'ls' } } } },
+      { type: 'event', event: { type: 'tool/result', seq: 4, time: 40, data: { callId: 'c1', message: { content: [{ type: 'text', text: 'ok' }] } } } },
+    ],
+  }
+  const messages = foldAgentHistory(codexHistoryEntries(page), 'codex:t1')
+  assert.deepEqual(messages.map(message => message.role), ['user', 'assistant', 'tool'])
+  assert.equal(messages[0].text, 'hello')
+  assert.equal(messages[1].text, 'hi')
+  assert.equal(messages[1].reasoning, 'thinking')
+  assert.equal(messages[2].toolOutput, 'ok')
+})
+
+check('ACP history transfer reply folds into chat messages', () => {
+  const result = {
+    events: [
+      { event: { type: 'user/message', seq: 1, time: 10, data: { message: { content: [{ type: 'text', text: 'hi claude' }] } } } },
+      { event: { type: 'assistant/message', seq: 2, time: 20, data: { message: { content: [{ type: 'text', text: 'hello!' }] } } } },
+    ],
+  }
+  const messages = foldAgentHistory(acpHistoryEntries(result), 'claude:abc')
+  assert.deepEqual(messages.map(message => [message.role, message.text]), [['user', 'hi claude'], ['assistant', 'hello!']])
+  // Raw ACP `session/update` items degrade to plain text/tool rows.
+  const fallback = acpEventsToMessages({
+    events: [
+      { event: { type: 'session/update', time: 10, params: { update: { sessionUpdate: 'agent_message_chunk', content: [{ type: 'text', text: 'part one ' }] } } } },
+      { event: { type: 'session/update', time: 11, params: { update: { sessionUpdate: 'agent_message_chunk', content: [{ type: 'text', text: 'part two' }] } } } },
+      { event: { type: 'session/update', time: 12, params: { update: { sessionUpdate: 'tool_call', title: 'Read file', content: [{ type: 'text', text: 'ok' }] } } } },
+    ],
+  }, 'claude:abc')
+  assert.equal(fallback[0]?.text, 'part one part two')
+  assert.equal(fallback[1]?.role, 'tool')
+  assert.equal(fallback[1]?.toolOutput, 'ok')
+})
+
+check('Codex thread projection fallback maps messages and tool rows', () => {
+  const messages = codexItemsToMessages([
+    { id: 'm1', sessionId: 'codex:t1', backend: 'codex', kind: 'message', role: 'user', text: 'ask', nativeRef: {} },
+    { id: 'm2', sessionId: 'codex:t1', backend: 'codex', kind: 'message', role: 'assistant', text: 'answer', nativeRef: {} },
+    { id: 't1', sessionId: 'codex:t1', backend: 'codex', kind: 'tool', text: 'shell\n\nok', status: 'completed', nativeRef: {} },
+  ], 'codex:t1')
+  assert.deepEqual(messages.map(message => message.role), ['user', 'assistant', 'tool'])
+  assert.equal(messages[2].toolState, 'completed')
+  assert.equal(messages[2].toolOutput, 'shell\n\nok')
+})
+
+await checkAsync('Codex handoff acts on the selected thread and never sends a prompt or forks', async () => {
+  const connection = makeConnection()
+  connection.currentSessionId = 'codex:t1'
+  const calls = []
+  connection.core = { rpc: async (method, envelope) => {
+    calls.push([method, envelope])
+    return { status: 'stopping', canRelease: false }
+  } }
+  await assert.rejects(connection.controlCodexSession('codex:other', 'release', 'old-turn'))
+  assert.deepEqual(await connection.controlCodexSession('codex:t1', 'release', 'turn-1'), {
+    status: 'stopping', canRelease: false,
+  })
+  assert.deepEqual(calls, [['codex.app.call', {
+    method: 'dsh/threadWriteControl', params: { threadId: 't1', action: 'release', expectedTurnId: 'turn-1' },
+  }]])
+  connection.core.rpc = async () => { throw Object.assign(new Error('old Host'), { code: 'METHOD_NOT_ALLOWED' }) }
+  assert.deepEqual(await connection.controlCodexSession('codex:t1', 'acquire'), { status: 'unsupported', canRelease: false })
+  connection.core.rpc = async () => ({ status: 'ready' })
+  await assert.rejects(connection.controlCodexSession('codex:t1', 'acquire'), /未能确认/)
+})
+
+await checkAsync('connection guards agent sessions from Harness-only APIs', async () => {
+  const connection = makeConnection()
+  assert.deepEqual(await connection.sessionUsage('codex:t1'), {})
+  assert.deepEqual(await connection.historyStats('codex:t1'), {})
+  assert.equal(await connection.contextBreakdown('claude:abc'), undefined)
+  connection.features = {
+    remoteGateway: true,
+    capabilities: ['harness.remote.v3', 'codex.appserver.v1', 'agent.acp.claude.v1'],
+    workspaceTypes: [
+      { id: 'codex', capability: 'codex.appserver.v1', available: true },
+      { id: 'claude', capability: 'agent.acp.claude.v1', available: true },
+    ],
+  }
+  connection.alpha = {}
+  const backends = await connection.agentBackends()
+  assert.equal(backends.find(status => status.backend === 'codex')?.available, true)
+  assert.equal(backends.find(status => status.backend === 'claude')?.available, true)
+  assert.equal(backends.find(status => status.backend === 'cursor')?.available, false)
+})
+
+check('connection failures explain which side to check in Chinese', () => {
+  assert.match(connectionIssue(new Error('Failed to fetch'), 'directory'), /服务器/)
+  assert.match(connectionIssue(new Error('The Host did not answer in time.'), 'host'), /主机响应超时/)
+  assert.match(connectionIssue(new Error('Connection timed out'), 'directory'), /服务器响应超时/)
+  assert.match(connectionIssue(new Error('Your session expired. Sign in again.'), 'host'), /重新登录/)
+  assert.match(connectionIssue(new Error('noise handshake failed'), 'host'), /主机服务/)
+})
+
+await checkAsync('host recovery refreshes the exact device and coalesces clicks during a handshake', async () => {
+  const host = { deviceId: 'studio', name: 'Studio', online: true, identityKey: 'old' }
+  const updated = { ...host, identityKey: 'fresh' }
+  const gate = Promise.withResolvers()
+  const calls = []
+  const recovery = new HostReconnect({
+    async listHosts() { calls.push('list'); return [{ ...host, deviceId: 'other' }, updated] },
+    async connect(entry) { calls.push(entry.identityKey); await gate.promise },
+  }, {
+    attempting() {}, hosts() {}, connected(entry) { calls.push(entry.deviceId) }, failed(error) { throw error },
+  }, [])
+  recovery.watch(host)
+  const first = recovery.retry()
+  assert.equal(recovery.retry(), first)
+  gate.resolve()
+  await first
+  assert.deepEqual(calls, ['list', 'fresh', 'studio'])
+})
+
+await checkAsync('a remembered host recovers automatically after a prolonged outage without switching devices', async () => {
+  const host = { deviceId: 'studio', name: 'Studio', online: false }
+  const other = { deviceId: 'other', name: 'Other', online: true }
+  const restored = Promise.withResolvers()
+  let failures = 0, reads = 0
+  const connections = []
+  const recovery = new HostReconnect({
+    async listHosts() { reads++; return [other, { ...host, online: reads >= 5 }] },
+    async connect(entry) { connections.push(entry.deviceId) },
+  }, {
+    attempting() {}, hosts() {}, connected() { restored.resolve() },
+    failed(error) {
+      assert.match(error.message, /Studio/)
+      failures++
+    },
+  }, [0, 0])
+  recovery.watch(host)
+  await recovery.retry(host)
+  let timeout
+  try {
+    await Promise.race([restored.promise, new Promise((_, reject) => {
+      timeout = setTimeout(() => reject(Error('automatic recovery stopped')), 1000)
+    })])
+  } finally {
+    clearTimeout(timeout)
+    recovery.clear()
+  }
+  assert.deepEqual([failures, reads], [5, 5])
+  assert.deepEqual(connections, ['studio'])
+})
+
+await checkAsync('a replaced connection yields until its user explicitly reconnects', async () => {
+  const host = { deviceId:'studio', online:true }
+  let connections = 0
+  const errors = []
+  const recovery = new HostReconnect({
+    async listHosts() { return [host] }, async connect() { connections++ },
+  }, { attempting() {}, hosts() {}, connected() {}, failed(e) { errors.push(e.message) } }, [0])
+  recovery.watch(host)
+  recovery.schedule()
+  const replaced = toReadableError(Object.assign(new Error('WebSocket 4003'), {code:'CONNECTION_REPLACED'}))
+  recovery.schedule(replaced)
+  recovery.schedule()
+  await new Promise(resolve => setTimeout(resolve, 15))
+  assert.equal(connections, 0)
+  assert.deepEqual(errors, [replaced.message])
+  await recovery.retry()
+  assert.equal(connections, 1)
+  recovery.clear()
+})
+
+await checkAsync('a rate-limited presence read reports the server failure, not an offline device', async () => {
+  const server = new ServerApi('http://127.0.0.1')
+  server.request = async path => path === '/api/v1/devices' ? {items:[{deviceId:'studio',role:'host'}]} : {identityKey:'key',membershipId:'m'}
+  const limited = new ServerApiError(429, 'RATE_LIMITED', 'Too many requests')
+  server.presence = async () => { throw limited }
+  await assert.rejects(server.hosts(), error => error === limited)
+  assert.match(connectionIssue(toReadableError(limited), 'directory'), /过于频繁/)
+})
+
+await checkAsync('explicit disconnect cancels delayed retries and ignores a stale directory response', async () => {
+  const host = { deviceId: 'studio', online: true }
+  const reading = Promise.withResolvers(), directory = Promise.withResolvers()
+  let reads = 0, handshakes = 0
+  const recovery = new HostReconnect({
+    async listHosts() { reads++; reading.resolve(); return directory.promise },
+    async connect() { handshakes++ },
+  }, { attempting() {}, hosts() {}, connected() {}, failed(error) { throw error } }, [0])
+  recovery.watch(host)
+  recovery.schedule()
+  recovery.clear()
+  await new Promise(resolve => setTimeout(resolve, 5))
+  assert.equal(reads, 0)
+  recovery.watch(host)
+  const pending = recovery.retry()
+  await reading.promise
+  recovery.clear()
+  directory.resolve([host])
+  await pending
+  assert.deepEqual([reads, handshakes], [1, 0])
+})
+
+await checkAsync('concurrent clients share a relay socket byte budget for large transfers', async () => {
+  const socket = { readyState: 1, bufferedAmount: 0 }
+  const chunk = 48 * 1024
+  const frameBytes = Math.ceil(chunk / 3) * 4 + 512
+  const sent = []
+  async function transfer() {
+    for (let i = 0; i < 155; i++) {
+      await waitForRelayCapacity(socket, chunk)
+      sent.push(performance.now())
+    }
+  }
+  await Promise.all([transfer(), transfer()])
+  assert.ok(sent.length * frameBytes > 16 * 1024 * 1024)
+  let first = 0
+  for (let last = 0; last < sent.length; last++) {
+    while (sent[last] - sent[first] >= 1000) first++
+    assert.ok((last - first + 1) * frameBytes < 16 * 1024 * 1024, 'one-second relay byte limit')
+  }
+  socket.readyState = 3
+  await assert.rejects(waitForRelayCapacity(socket, chunk), /closed/)
+})
+
+const failures = results.filter(line => line.startsWith('FAIL'))
+console.log(results.join('\n'))
+if (failures.length > 0) {
+  console.error(`\n${failures.length} smoke check(s) failed`)
+  process.exit(1)
+}
+console.log('\nLIB SMOKE PASSED')

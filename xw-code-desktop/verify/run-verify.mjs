@@ -1,0 +1,1114 @@
+#!/usr/bin/env node
+// End-to-end verification for the desktop shell (M5 Phase 1 + Phase 2a).
+//
+// What it proves, with the real Electron app (not a mock):
+//   1. resources/ are prepared and the embedded Relay Server + Web console start
+//   2. /healthz answers on the loopback ports from the status file
+//   3. the embedded Host ("本机 Agent") spawns, answers /health, reports backends and
+//      exits cleanly (stub host until xw-code-host/dist/standalone.mjs exists)
+//   4. a real BrowserWindow opens (window screenshot via Win32) and loads the SPA
+//   5. the login form is prefilled with the generated local credentials
+//   6. logging in through the real UI succeeds (host picker appears, no errors)
+//   7. settings show LAN sharing availability and decode a QR image locally
+//   8. a second instance refuses to start (single-instance lock)
+//   9. quitting via the shell bridge stops server/web/host children (no leftovers)
+//
+// Usage: npm run verify
+// Screenshots: verify/desktop-window.png (real window), verify/desktop-page.png (page)
+// Result:      verify/verify-result.json
+import { spawn, spawnSync } from 'node:child_process'
+import fs from 'node:fs'
+import net from 'node:net'
+import os from 'node:os'
+import path from 'node:path'
+import { fileURLToPath } from 'node:url'
+import { devRuntime } from '../scripts/dev-runtime.mjs'
+import { checkWindowsExecutableIcon } from './windows-icon.mjs'
+
+const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..')
+const VERIFY_DIR = path.join(ROOT, 'verify')
+const USER_DATA = path.join(VERIFY_DIR, '.userdata')
+const RESULT_FILE = path.join(VERIFY_DIR, 'verify-result.json')
+const PACKAGED_EXE = process.env.DSH_DESKTOP_VERIFY_EXE
+const ELECTRON = PACKAGED_EXE ? path.resolve(PACKAGED_EXE) : process.env.DSH_DESKTOP_VERIFY_ELECTRON || await devRuntime()
+const RESOURCES = PACKAGED_EXE ? path.join(path.dirname(ELECTRON), 'resources', 'resources') : path.join(ROOT, 'resources')
+
+const checks = []
+const record = (name, ok, detail) => {
+  checks.push({ name, ok: Boolean(ok), detail: detail === undefined ? '' : String(detail) })
+  console.log(`${ok ? 'PASS' : 'FAIL'}  ${name}${detail ? ` — ${detail}` : ''}`)
+  return ok
+}
+const sleep = ms => new Promise(resolve => setTimeout(resolve, ms))
+
+async function getFreePort() {
+  return new Promise((resolve, reject) => {
+    const probe = net.createServer()
+    probe.unref()
+    probe.once('error', reject)
+    probe.listen(0, '127.0.0.1', () => {
+      const port = probe.address().port
+      probe.close(() => resolve(port))
+    })
+  })
+}
+
+async function fetchOk(url) {
+  const response = await fetch(url, { signal: AbortSignal.timeout(3000) })
+  return { status: response.status, ok: response.ok, body: await response.json().catch(() => ({})) }
+}
+
+// ---------------------------------------------------------------------------
+// Minimal CDP client (Node >= 22 has a global WebSocket; no dependencies)
+// ---------------------------------------------------------------------------
+class Cdp {
+  static async connect(url, timeoutMs = 15000) {
+    const cdp = new Cdp()
+    await new Promise((resolve, reject) => {
+      const timer = setTimeout(() => reject(new Error('CDP connect timeout')), timeoutMs)
+      const ws = new WebSocket(url)
+      ws.addEventListener('open', () => {
+        clearTimeout(timer)
+        cdp.ws = ws
+        cdp.pending = new Map()
+        cdp.nextId = 1
+        ws.addEventListener('message', event => cdp.onMessage(event))
+        ws.addEventListener('close', () => {
+          for (const request of cdp.pending.values()) request.reject(new Error('CDP target closed'))
+          cdp.pending.clear()
+        })
+        resolve()
+      })
+      ws.addEventListener('error', () => {
+        clearTimeout(timer)
+        reject(new Error('CDP websocket error'))
+      })
+    })
+    return cdp
+  }
+
+  onMessage(event) {
+    let message
+    try {
+      message = JSON.parse(typeof event.data === 'string' ? event.data : event.data.toString())
+    } catch {
+      return
+    }
+    if (!message.id) return
+    const pending = this.pending.get(message.id)
+    if (!pending) return
+    this.pending.delete(message.id)
+    if (message.error) pending.reject(new Error(message.error.message ?? 'CDP error'))
+    else pending.resolve(message.result)
+  }
+
+  send(method, params = {}) {
+    if (this.ws.readyState !== WebSocket.OPEN) return Promise.reject(new Error('CDP target closed'))
+    const id = this.nextId++
+    return new Promise((resolve, reject) => {
+      this.pending.set(id, { resolve, reject })
+      this.ws.send(JSON.stringify({ id, method, params }))
+    })
+  }
+
+  async evaluate(expression) {
+    const result = await this.send('Runtime.evaluate', { expression, awaitPromise: true, returnByValue: true })
+    if (result.exceptionDetails) {
+      const description = result.exceptionDetails.exception?.description ?? result.exceptionDetails.text
+      throw new Error(`page JS error: ${description}`)
+    }
+    return result.result?.value
+  }
+
+  async waitFor(expression, timeoutMs, label) {
+    const deadline = Date.now() + timeoutMs
+    let last = ''
+    while (Date.now() < deadline) {
+      try {
+        const value = await this.evaluate(expression)
+        if (value) return value
+      } catch (error) {
+        if (this.ws.readyState !== WebSocket.OPEN) throw error
+        last = error.message
+      }
+      await sleep(250)
+    }
+    throw new Error(`timeout waiting for ${label}${last ? ` (${last})` : ''}`)
+  }
+
+  close() {
+    try {
+      this.ws.close()
+    } catch {
+      /* ignore */
+    }
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Helpers
+// ---------------------------------------------------------------------------
+function electronEnv(userData) {
+  const env = { ...process.env, DSH_DESKTOP_USER_DATA: userData }
+  // Optional conversation/catalog suites supply their own agent fixtures.
+  // The standard desktop smoke test must never open the user's real sessions.
+  if (![env.DSH_VERIFY_CODEX_CHAT, env.DSH_VERIFY_COMBINED_CHAT, env.DSH_VERIFY_PLUGIN_CHAT, env.DSH_VERIFY_EXISTING_CATALOG].includes('1')) {
+    env.CODEX_HOME = path.join(userData, 'codex')
+    env.DSH_HOME = path.join(userData, 'dsh')
+    env.DSH_HOST_CWD = path.join(userData, 'workspace')
+    for (const directory of [env.CODEX_HOME, env.DSH_HOME, env.DSH_HOST_CWD]) fs.mkdirSync(directory, { recursive: true })
+  }
+  // The DSH harness shell may inject ELECTRON_RUN_AS_NODE=1; the desktop app must
+  // start as a real Electron browser process, and embedded children set it themselves.
+  delete env.ELECTRON_RUN_AS_NODE
+  delete env.ELECTRON_SKIP_BINARY_DOWNLOAD
+  return env
+}
+
+function startElectron(userData, debugPort, extraArgs = []) {
+  // --no-sandbox by default ONLY for this automated run: the DSH agent sandbox runs
+  // files at Low mandatory level, and Chromium's sandbox aborts with
+  // STATUS_BREAKPOINT (0x80000003) for such a binary. The very same Electron build
+  // works unsandboxed when copied to a normal (medium-integrity) folder — see
+  // VERIFY.md. Interactive `npm run dev` from Explorer/Terminal does not need this
+  // switch. Set DSH_DESKTOP_VERIFY_SANDBOX=1 to test the sandboxed path anyway.
+  const sandboxArgs = process.env.DSH_DESKTOP_VERIFY_SANDBOX === '1' ? [] : ['--no-sandbox']
+  const child = spawn(ELECTRON, [...sandboxArgs, `--remote-debugging-port=${debugPort}`, ...(PACKAGED_EXE ? [] : ['.']), ...extraArgs], {
+    cwd: ROOT,
+    env: electronEnv(userData),
+    stdio: ['ignore', 'pipe', 'pipe'],
+    windowsHide: false,
+  })
+  child.stdoutText = ''
+  child.stderrText = ''
+  child.stdout.on('data', chunk => {
+    child.stdoutText += chunk.toString('utf8')
+  })
+  child.stderr.on('data', chunk => {
+    child.stderrText += chunk.toString('utf8')
+  })
+  return child
+}
+
+async function waitForExit(child, timeoutMs) {
+  return new Promise(resolve => {
+    if (child.exitCode !== null) {
+      resolve({ code: child.exitCode, timedOut: false })
+      return
+    }
+    const timer = setTimeout(() => resolve({ code: null, timedOut: true }), timeoutMs)
+    child.once('exit', code => {
+      clearTimeout(timer)
+      resolve({ code, timedOut: false })
+    })
+  })
+}
+
+function isProcessAlive(pid) {
+  if (!pid) return false
+  try {
+    process.kill(pid, 0)
+    return true
+  } catch {
+    return false
+  }
+}
+
+function ps(command) {
+  const result = spawnSync('powershell.exe', ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-Command', command], {
+    encoding: 'utf8',
+    timeout: 30000,
+    windowsHide: true,
+  })
+  return { status: result.status, stdout: (result.stdout ?? '').trim(), stderr: (result.stderr ?? '').trim() }
+}
+
+function killTree(pid) {
+  if (!pid) return
+  spawnSync('taskkill', ['/PID', String(pid), '/T', '/F'], { stdio: 'ignore' })
+}
+
+async function readJson(file) {
+  try {
+    return JSON.parse(fs.readFileSync(file, 'utf8'))
+  } catch {
+    return undefined
+  }
+}
+
+async function settingsView(debugPort, section) {
+  const deadline = Date.now() + 15000
+  while (Date.now() < deadline) {
+    const targets = await (await fetch(`http://127.0.0.1:${debugPort}/json/list`)).json()
+    const target = targets.find(item => item.webSocketDebuggerUrl &&
+      item.url.startsWith('file:') && new URL(item.url).pathname.endsWith('/server-manager.html'))
+    if (target) {
+      const view = await Cdp.connect(target.webSocketDebuggerUrl)
+      await view.waitFor(`Boolean(document.querySelector('[data-page=${section}][aria-current]'))`, 10000, 'settings section ' + section)
+      return view
+    }
+    await sleep(100)
+  }
+  throw new Error('Local settings view did not open')
+}
+
+function captureRenderedWindow(pid, name) {
+  const destination = path.join(VERIFY_DIR, name + '.png')
+  const capture = spawnSync('powershell.exe', ['-NoProfile', '-ExecutionPolicy', 'Bypass',
+    '-File', path.join(VERIFY_DIR, 'capture-window.ps1'), '-ProcessId', String(pid),
+    '-RequireContent', '-OutPath', destination], { encoding: 'utf8', timeout: 30000, windowsHide: true })
+  if (capture.status !== 0) throw new Error(capture.stderr || capture.stdout || 'Window capture failed')
+  return destination
+}
+
+async function verifyRestoredStartup() {
+  const port = await getFreePort()
+  const child = startElectron(USER_DATA, port)
+  let page
+  try {
+    const deadline = Date.now() + 90000
+    while (!page && Date.now() < deadline) {
+      if (child.exitCode !== null) throw new Error('Desktop closed during workspace restore')
+      const targets = await fetch(`http://127.0.0.1:${port}/json/list`).then(r => r.json()).catch(() => [])
+      const target = targets.find(item => item.type === 'page' && item.url.startsWith('http:'))
+      if (target) page = await Cdp.connect(target.webSocketDebuggerUrl)
+      else await sleep(250)
+    }
+    if (!page) throw new Error('Local workspace did not reopen after restart')
+    await page.waitFor("Boolean(document.querySelector('.desktop-rail'))", 30000, 'restored workspace rail')
+    captureRenderedWindow(child.pid, 'desktop-restored')
+    if (!await page.evaluate("!!document.querySelector('.shell.sidebar-collapsed')")) await clickRail(page, '会话')
+    await page.waitFor("document.querySelector('.sidebar').getBoundingClientRect().width < 1", 5000, 'sidebar fully collapsed')
+    await clickRail(page, '设置')
+    const manager = await settingsView(port, 'overview')
+    try {
+      await page.waitFor("document.querySelector('.sidebar-settings-heading')?.checkVisibility()", 5000, 'settings heading in workspace')
+      const sidebarWidth = await page.evaluate("document.querySelector('.shell-main').getBoundingClientRect().left - document.querySelector('.desktop-rail').getBoundingClientRect().right")
+      await manager.waitFor(`Math.abs(document.querySelector('main').getBoundingClientRect().left - ${sidebarWidth}) < 1 &&
+        !document.querySelector('.settings-sidebar h1').checkVisibility()`, 5000, 'settings sidebar alignment and single heading')
+      record('settings opened from collapsed chat shares the workspace sidebar edge and heading', true)
+      await manager.waitFor("document.querySelector('#web-health')?.dataset.state === 'online'", 15000, 'restored settings show running local Web')
+      captureRenderedWindow(child.pid, 'desktop-restored-settings')
+    } finally { manager.close() }
+    await page.evaluate('setTimeout(() => window.desktopShell.quitApp(), 20); true')
+    if ((await waitForExit(child, 30000)).timedOut) throw new Error('Restored window did not quit')
+    record('persisted local workspace and settings visibly render after restarting', true)
+  } finally {
+    page?.close()
+    if (child.exitCode === null) killTree(child.pid)
+  }
+}
+
+async function clickRail(page, label) {
+  if (label === '服务') return clickControl(page, "document.querySelector('.desktop-rail [data-testid=server-menu]')")
+  if (label === '设置') {
+    await clickControl(page, "document.querySelector('.desktop-rail [data-testid=account-menu]')")
+    return clickControl(page, "document.querySelector('[role=menu] [data-testid=account-settings]')")
+  }
+  return clickControl(page, `[...document.querySelectorAll('.desktop-rail button')].find(item => item.textContent.trim() === ${JSON.stringify(label)})`)
+}
+
+async function clickControl(page, expression) {
+  const point = await page.waitFor(`(() => {
+    const button = ${expression}
+    if (!button?.checkVisibility() || button.disabled) return null
+    const box = button.getBoundingClientRect()
+    const x = box.x + box.width / 2, y = box.y + box.height / 2
+    return button.contains(document.elementFromPoint(x, y)) ? { x, y } : null
+  })()`, 5000, 'clickable control ' + expression)
+  for (const type of ['mousePressed', 'mouseReleased']) {
+    await page.send('Input.dispatchMouseEvent', { type, ...point, button: 'left', clickCount: 1 })
+  }
+}
+
+async function verifyTitleNavigation(page, debugPort, pid) {
+  const button = id => `document.querySelector('[data-testid="desktop-${id}"]')`
+  record('title strip contains sidebar, history and four application menus', await page.evaluate(`(() => {
+    const strip = document.querySelector('.desktop-menu-bar')
+    return strip && ['sidebar-toggle','desktop-back','desktop-forward','desktop-menu-file',
+      'desktop-menu-edit','desktop-menu-view','desktop-menu-help'].every(id => strip.querySelector('[data-testid="'+id+'"]')?.checkVisibility())
+  })()`))
+  // A native popup is outside the renderer. Select its item through Windows
+  // accessibility, scoped to windows belonging to this test's Electron process.
+  const selectFileSettings = () => ps(`$ErrorActionPreference='Stop'
+    Add-Type -AssemblyName UIAutomationClient
+    $root=[Windows.Automation.AutomationElement]::RootElement
+    $owned=[Windows.Automation.PropertyCondition]::new([Windows.Automation.AutomationElement]::ProcessIdProperty,[int]${pid})
+    $menuItem=[Windows.Automation.PropertyCondition]::new([Windows.Automation.AutomationElement]::ControlTypeProperty,[Windows.Automation.ControlType]::MenuItem)
+    $limit=[DateTime]::UtcNow.AddSeconds(5)
+    do {
+      foreach ($window in $root.FindAll([Windows.Automation.TreeScope]::Children,$owned)) {
+        foreach ($item in $window.FindAll([Windows.Automation.TreeScope]::Descendants,$menuItem)) {
+          if ($item.Current.Name -like '设置*' -and -not $item.Current.IsOffscreen) {
+            $item.GetCurrentPattern([Windows.Automation.InvokePattern]::Pattern).Invoke()
+            exit 0
+          }
+        }
+      }
+      Start-Sleep -Milliseconds 150
+    } while ([DateTime]::UtcNow -lt $limit)
+    throw 'Native Settings menu item did not appear'`)
+  // Windows dismisses native popups when another window takes focus.
+  let selection
+  for (let attempt = 0; attempt < 3; attempt++) {
+    await page.send('Page.bringToFront')
+    await clickControl(page, button('menu-file'))
+    selection = selectFileSettings()
+    if (selection.status === 0) break
+  }
+  if (selection.status !== 0) throw new Error(selection.stderr || 'Native menu selection failed')
+  const manager = await settingsView(debugPort, 'overview')
+  record('native File menu opens the local settings overview', true)
+  try {
+    await manager.evaluate("document.querySelector('[data-page=network]').click()")
+    await page.waitFor(`!${button('back')}.disabled && Boolean(document.querySelector('.desktop-rail [data-testid=server-menu][aria-current=page]'))`, 5000, 'network visit recorded')
+    await clickControl(page, button('back'))
+    await manager.waitFor("!!document.querySelector('[data-page=overview][aria-current]')", 5000, 'Back returns to overview')
+    await clickControl(page, button('forward'))
+    await manager.waitFor("!!document.querySelector('[data-page=network][aria-current]')", 5000, 'Forward returns to network')
+  } finally { manager.close() }
+  await clickRail(page, '会话')
+  await page.waitFor("document.querySelector('.desktop-rail [aria-current=page]')?.textContent.trim() === '会话'", 5000, 'chat after navigation')
+  record('titlebar Back and Forward restore visited settings pages', true)
+}
+
+async function verifyWorkspaceSwitches(page, debugPort, pid) {
+  await page.waitFor("Boolean(document.querySelector('#composer-input:not(:disabled)'))", 15000, 'connected composer')
+  await page.evaluate(`(() => {
+    const input = document.querySelector('#composer-input')
+    const toolbar = document.querySelector('.topbar')
+    const rail = document.querySelector('.desktop-rail')
+    window.verifyWorkspace = {
+      input, toolbar, rail, client: window.__dshClient, originalDraft: input.value,
+      bounds: [toolbar, rail].map(el => JSON.stringify(el.getBoundingClientRect()))
+    }
+    input.focus()
+    input.select()
+  })()`)
+  const draft = '未发送的会话草稿'
+  await page.send('Input.insertText', { text: draft })
+  await page.evaluate("document.querySelector('#composer-input').setSelectionRange(2, 5)")
+  await page.evaluate("window.desktopSettings.open().then(() => window.desktopSettings.close())")
+  const targets = await page.send('Target.getTargets')
+  record('closing settings during its initial load disposes the pending surface',
+    !targets.targetInfos.some(target => target.url.includes('/server-manager.html')))
+  const stableWorkspace = `(() => {
+    const saved = window.verifyWorkspace
+    return saved && saved.client === window.__dshClient && saved.client.getState() === 'connected' &&
+      saved.input === document.querySelector('#composer-input') &&
+      saved.input.value === ${JSON.stringify(draft)} && saved.input.selectionStart === 2 && saved.input.selectionEnd === 5 &&
+      [document.querySelector('.topbar'), document.querySelector('.desktop-rail')].every((el, index) =>
+        el === [saved.toolbar, saved.rail][index] && JSON.stringify(el.getBoundingClientRect()) === saved.bounds[index])
+  })()`
+  for (const [label, section] of [['设置', 'overview'], ['服务', 'network'], ['会话', null], ['服务', 'network'], ['设置', 'overview'], ['会话', null]]) {
+    await clickRail(page, label)
+    const pageActive = label === '服务' ? "Boolean(document.querySelector('.desktop-rail [data-testid=server-menu][aria-current=page]'))"
+      : label === '设置' ? "Boolean(document.querySelector('.desktop-rail [data-testid=account-menu][aria-current=page]'))"
+      : `document.querySelector('.desktop-rail [aria-current=page]')?.textContent.trim() === ${JSON.stringify(label)}`
+    await page.waitFor(pageActive, 5000, 'active rail item ' + label)
+    if (section) {
+      const view = await settingsView(debugPort, section)
+      try {
+        await view.waitFor("!document.querySelector('.workspace-rail').checkVisibility()", 5000, 'settings shares workspace rail')
+        if (label === '设置' && section === 'overview') {
+          const expected = await page.evaluate(`({
+            width: innerWidth - document.querySelector('.desktop-rail').getBoundingClientRect().right,
+            height: innerHeight - document.querySelector('.topbar').getBoundingClientRect().bottom
+          })`)
+          await view.waitFor(`Math.abs(innerWidth - ${expected.width}) <= 1 && Math.abs(innerHeight - ${expected.height}) <= 1`, 3000, 'view ends at shared toolbar and rail')
+          const nextTheme = await page.evaluate(`(() => {
+            const next = document.documentElement.dataset.theme === 'dark' ? 'light' : 'dark'
+            document.querySelector('[data-testid=theme-toggle]').click()
+            return next
+          })()`)
+          await view.waitFor(`document.documentElement.dataset.theme === ${JSON.stringify(nextTheme)}`, 5000, 'embedded theme follows workspace')
+          if (nextTheme === 'light') captureRenderedWindow(pid, 'desktop-light-settings')
+        }
+      } finally { view.close() }
+    }
+    await page.waitFor(stableWorkspace, 3000, 'stable connected workspace and titlebar on ' + label)
+  }
+  record('repeated settings, service and chat clicks keep the same toolbar, rail, client, draft and selection', true)
+  await page.evaluate(`(() => {
+    const {input, originalDraft} = window.verifyWorkspace
+    Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value').set.call(input, originalDraft)
+    input.dispatchEvent(new Event('input', {bubbles:true}))
+    delete window.verifyWorkspace
+  })()`)
+}
+
+// ---------------------------------------------------------------------------
+// Main
+// ---------------------------------------------------------------------------
+async function main() {
+  const result = { startedAt: new Date().toISOString(), checks, artifacts: {} }
+  result.sandboxMode = process.env.DSH_DESKTOP_VERIFY_SANDBOX === '1' ? 'chromium sandbox' : '--no-sandbox (agent low-integrity sandbox workaround)'
+  let electronChild = null
+  let cdp = null
+  try {
+    // 0) preconditions
+    for (const required of [
+      ELECTRON,
+      path.join(RESOURCES, 'server', 'dist', 'main.js'),
+      path.join(RESOURCES, 'web', 'index.html'),
+      path.join(RESOURCES, 'web-server.mjs'),
+      path.join(RESOURCES, 'host', 'stub-host.mjs'),
+    ]) {
+      if (!fs.existsSync(required)) {
+        record(`precondition: ${path.relative(ROOT, required)} exists`, false, 'run "npm run prepare" first')
+        throw new Error(`missing ${required}`)
+      }
+    }
+    const hostManifest = await readJson(path.join(RESOURCES, 'host', 'host.json'))
+    if (!hostManifest?.entry) {
+      record('host resources prepared (host.json)', false, 'run "npm run prepare" first')
+      throw new Error('missing resources/host/host.json')
+    }
+    const hostEntryPath = path.join(RESOURCES, 'host', hostManifest.entry)
+    record(
+      'host resources prepared (host.json)',
+      fs.existsSync(hostEntryPath),
+      `mode=${hostManifest.mode} entry=${hostManifest.entry}`,
+    )
+    result.hostManifest = { mode: hostManifest.mode, entry: hostManifest.entry }
+    record('precondition: Electron + prepared resources', true)
+    if (process.platform === 'win32' && (PACKAGED_EXE || !process.env.DSH_DESKTOP_VERIFY_ELECTRON)) {
+      const icon = path.join(ROOT, 'assets', 'icon.ico')
+      const sizes = checkWindowsExecutableIcon(ELECTRON, icon)
+      record('Windows taskbar executable embeds every application icon size', true, sizes.join(', '))
+      if (PACKAGED_EXE) {
+        const looseIcon = path.join(path.dirname(ELECTRON), 'resources', 'app.asar.unpacked', 'assets', 'icon.ico')
+        record('native window icon matches release artwork', fs.readFileSync(looseIcon).equals(fs.readFileSync(icon)))
+      }
+    }
+
+    // fresh profile so this is a real first launch
+    fs.rmSync(USER_DATA, { recursive: true, force: true })
+    fs.mkdirSync(USER_DATA, { recursive: true })
+
+    if (process.env.DSH_DESKTOP_VERIFY_LAN) fs.writeFileSync(path.join(USER_DATA, 'network.json'), JSON.stringify({enabled:true,address:process.env.DSH_DESKTOP_VERIFY_LAN,port:18089}))
+
+    // 1) launch
+    const debugPort = await getFreePort()
+    electronChild = startElectron(USER_DATA, debugPort)
+    result.electronPid = electronChild.pid
+
+    const statusFile = path.join(USER_DATA, 'desktop-status.json')
+    let setupTarget
+    const setupDeadline = Date.now() + 30000
+    while (!setupTarget && Date.now() < setupDeadline) {
+      const targets = await fetch(`http://127.0.0.1:${debugPort}/json/list`).then(r => r.json()).catch(() => [])
+      setupTarget = targets.find(target => target.url.startsWith('file:') && target.url.endsWith('/index.html'))
+      if (!setupTarget) await sleep(200)
+    }
+    if (!setupTarget) throw new Error('Desktop home did not open')
+    const setup = await Cdp.connect(setupTarget.webSocketDebuggerUrl)
+    await setup.waitFor("Boolean(document.querySelector('[data-testid=account-menu]'))", 15000, 'home loaded')
+    captureRenderedWindow(electronChild.pid, 'desktop-fresh')
+    record('fresh profile visibly renders a usable client window', true)
+    await verifyTitleNavigation(setup, debugPort, electronChild.pid)
+    record('home connects through Server without direct DSH history access', await setup.evaluate(
+      "!!document.querySelector('[data-testid=app-shell]') && !document.getElementById('login-server') && typeof window.desktopShell.listDshHistory === 'undefined'"
+    ))
+    const hostButton = 'document.querySelector("[data-testid=host-menu]")'
+    const nativeViewport = await setup.evaluate('[innerWidth, innerHeight, devicePixelRatio]')
+    await setup.send('Emulation.setDeviceMetricsOverride', {width:719,height:800,deviceScaleFactor:1,mobile:false})
+    await setup.waitFor(hostButton + '?.closest(".topbar") && !document.querySelector("[data-testid=chips]")', 5000, 'mobile host selector in toolbar')
+    await setup.send('Emulation.setDeviceMetricsOverride', {width:720,height:800,deviceScaleFactor:1,mobile:false})
+    const railOrder = '.rail-bottom > [data-testid="host-menu"] + .rail-server:has([data-testid="server-menu"]) + .rail-account:last-child [data-testid="account-menu"]'
+    await setup.waitFor(`Boolean(document.querySelector(${JSON.stringify(railOrder)})) && !document.querySelector('.desktop-rail #settings')`, 5000, 'desktop host, service and account appear in order')
+    await setup.send('Emulation.clearDeviceMetricsOverride')
+    await setup.waitFor(`innerWidth === ${nativeViewport[0]} && innerHeight === ${nativeViewport[1]} && devicePixelRatio === ${nativeViewport[2]} && ` +
+      'Boolean(' + hostButton + '?.closest(".desktop-rail"))', 5000, 'native desktop viewport restored')
+    record('host selector moves between the mobile toolbar and desktop navigation at the breakpoint', true)
+    record('desktop utilities occupy the rail and search occupies the session sidebar', await setup.evaluate(`(() => {
+      const rail = document.querySelector('.desktop-rail')
+      const bar = document.querySelector('.topbar')
+      const controls = ['server-menu','connection-state','theme-toggle','account-menu','host-connection-state']
+      return controls.every(id => {
+        const selector = '[data-testid="' + id + '"]'
+        return rail?.querySelector(selector)?.checkVisibility() && !bar?.querySelector(selector)
+      }) && !rail?.querySelector('[data-testid="search-toggle"]') &&
+        !!document.querySelector('.sidebar-list-head [data-testid="session-search"]') &&
+        !document.querySelector('.sidebar-foot')?.checkVisibility()
+    })()`))
+    const remotePort = await getFreePort()
+    await setup.evaluate("document.querySelector('[data-testid=host-menu]').click()")
+    await setup.waitFor("Boolean(document.getElementById('login-server')?.value)", 15000, 'prefilled desktop server address')
+    const measureDropdown = `(() => {
+      const panel = document.querySelector('dialog[open].server-connect-dropdown')
+      const trigger = document.querySelector('[data-testid=host-menu]')
+      const rail = trigger?.closest('.desktop-rail')
+      if (!panel || !rail) return {ready:false, panel:!!panel, rail:!!rail}
+      const box = panel.getBoundingClientRect()
+      const button = trigger.getBoundingClientRect()
+      const edge = rail.getBoundingClientRect().right
+      const bounds = visualViewport
+      const viewport = {left:bounds.offsetLeft,top:bounds.offsetTop,width:bounds.width,height:bounds.height}
+      const expectedTop = Math.max(viewport.top + 8, button.bottom - box.height)
+      return {
+        ready: !panel.matches(':modal') && box.width > 0 && box.height > 0 &&
+          Math.abs(box.left - (edge + 8)) <= 1 && Math.abs(box.top - expectedTop) <= 1 &&
+          box.left >= button.right - 1 && box.left - button.right <= 20 && box.bottom >= button.top &&
+          box.top >= viewport.top && box.right <= viewport.left + viewport.width + 1 && box.bottom <= viewport.top + viewport.height + 1,
+        viewport, scale:devicePixelRatio, railRight:edge, button:button.toJSON(), box:box.toJSON(), inline:panel.getAttribute('style')
+      }
+    })()`
+    let previousDropdown
+    let dropdown
+    let dropdownStable = false
+    const dropdownDeadline = Date.now() + 5000
+    while (!dropdownStable && Date.now() < dropdownDeadline) {
+      // A background or occluded native window can report the CSS fallback rect
+      // until Chromium actually composites its newly-opened dialog.
+      await setup.send('Page.captureScreenshot', {format:'jpeg', quality:30, captureBeyondViewport:false})
+      dropdown = await setup.evaluate(measureDropdown)
+      dropdownStable = dropdown.ready && previousDropdown?.ready &&
+        Math.abs(dropdown.box.top - previousDropdown.box.top) <= 1 && Math.abs(dropdown.box.left - previousDropdown.box.left) <= 1
+      previousDropdown = dropdown
+      if (!dropdownStable) await sleep(80)
+    }
+    record('server dropdown opens beside the host control without clipping', dropdownStable, dropdownStable ? undefined : JSON.stringify(dropdown))
+    const remoteOrigin = 'http://127.0.0.1:' + remotePort
+    const submitAddress = () => setup.evaluate(`(() => {
+      const input = document.querySelector('dialog[open] #login-server')
+      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype,'value').set.call(input,${JSON.stringify(remoteOrigin)})
+      input.dispatchEvent(new Event('input',{bubbles:true}))
+      document.querySelector('dialog button[type=submit]').click()
+    })()`)
+    await submitAddress()
+    await setup.waitFor("Boolean(document.querySelector('dialog[open] [role=alert]'))", 10000, 'failed connection stays in dialog')
+    await setup.evaluate("document.querySelector('dialog button.link-btn').click()")
+    await setup.waitFor("!document.querySelector('dialog') && !!document.querySelector('[data-testid=app-shell]')", 5000, 'cancel returns to workspace')
+    record('server dialog preserves workspace on failure and cancellation', true)
+    await setup.evaluate("document.querySelector('[data-testid=host-menu]').click()")
+    await setup.waitFor("Boolean(document.querySelector('dialog[open] #login-server')?.value)", 5000, 'connection dialog reopened')
+    const remotePassword = crypto.randomUUID()
+    const remote = spawn(process.execPath, [path.join(ROOT, 'resources/server/dist/main.js')], {
+      env: { ...process.env, DSH_SERVER_PORT: String(remotePort), DSH_SERVER_HOST: '127.0.0.1',
+        DSH_SERVER_PUBLIC_URL: remoteOrigin, DSH_SERVER_ACCOUNT: 'verify@example.com', DSH_SERVER_PASSWORD: remotePassword,
+        DSH_SERVER_DATA_FILE: path.join(USER_DATA, 'remote-test.json') }, stdio: 'ignore', windowsHide: true
+    })
+    try {
+      for (let attempt = 0; attempt < 60; attempt++) {
+        if (await fetch(remoteOrigin + '/healthz').then(r => r.ok).catch(() => false)) break
+        await sleep(100)
+      }
+      await submitAddress()
+      await setup.waitFor("Boolean(document.querySelector('dialog[open] #login-email'))", 15000, 'remote login screen')
+      const login = await setup.evaluate(`fetch('/api/v1/auth/login',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({email:'verify@example.com',password:${JSON.stringify(remotePassword)}})}).then(r=>r.status)`)
+      record('remote Relay login with embedded services stopped', login === 200 && (await readJson(statusFile)).phase === 'stopped')
+      await setup.send('Page.navigate', { url: setupTarget.url })
+      await setup.waitFor(`location.href === ${JSON.stringify(setupTarget.url)} && Boolean(document.querySelector('[data-testid=account-menu]'))`, 15000, 'client home')
+    } finally { remote.kill() }
+    await clickRail(setup, '设置')
+    let manager = await settingsView(debugPort, 'overview')
+    await manager.waitFor("document.getElementById('web-health')?.dataset.state === 'idle'", 15000, 'stopped Web probe')
+    const searchSettings = query => manager.evaluate(`(() => {
+      const input = document.getElementById('settings-search')
+      input.value = ${JSON.stringify(query)}
+      input.dispatchEvent(new Event('input', { bubbles: true }))
+    })()`)
+    await searchSettings('设备配对')
+    record('settings search filters categories', await manager.evaluate(
+      "document.querySelector('[data-page=pairing]').checkVisibility() && !document.querySelector('[data-page=tools]').checkVisibility()"
+    ))
+    await searchSettings('无匹配分类123')
+    record('empty settings search reports no matches', await manager.evaluate("document.getElementById('no-results').checkVisibility()"))
+    await searchSettings('')
+    await manager.evaluate("document.querySelector('[data-page=about]').click()")
+    const version = JSON.parse(fs.readFileSync(path.join(ROOT, 'package.json'), 'utf8')).version
+    await manager.waitFor(`document.getElementById('about-version').textContent === ${JSON.stringify('v' + version)}`, 5000, 'current application version')
+    await manager.evaluate("document.querySelector('.about-license summary').click()")
+    record('About shows the installed version, application icon and MIT license', await manager.evaluate(
+      "document.querySelector('[data-panel=about]').checkVisibility() && document.querySelector('.about-product img').naturalWidth > 0 && document.getElementById('about-license-text').checkVisibility() && document.getElementById('about-license-text').textContent.includes('Permission is hereby granted')"
+    ))
+    await manager.evaluate("document.querySelector('[data-page=tools]').click()")
+    record('maintenance navigation exposes guide, logs and session service tools', await manager.evaluate(
+      "['setup-guide', 'logs', 'host-log', 'retry-host'].every(id => document.getElementById(id).checkVisibility())"
+    ))
+    await manager.evaluate("setTimeout(() => document.getElementById('setup-guide').click(), 20); true")
+    manager.close()
+    await setup.waitFor("Boolean(document.getElementById('skip-guide'))", 15000, 'guide reopened from settings')
+    await setup.evaluate("document.getElementById('skip-guide').click()")
+    await setup.waitFor("Boolean(document.querySelector('[data-testid=account-menu]'))", 15000, 'workspace after guide')
+    await clickRail(setup, '设置')
+    manager = await settingsView(debugPort, 'overview')
+    await clickRail(setup, '会话')
+    await setup.waitFor("document.querySelector('.desktop-rail [aria-current=page]')?.textContent.trim() === '会话'", 10000, 'home after returning')
+    manager.close()
+    record('can return home before starting services', (await readJson(statusFile)).phase === 'stopped')
+    await clickRail(setup, '设置')
+    manager = await settingsView(debugPort, 'overview')
+    await manager.waitFor("Boolean(window.desktopShell && document.getElementById('save'))", 15000, 'settings loaded')
+    const initial = await manager.evaluate('window.desktopShell.getServerInfo()')
+    captureRenderedWindow(electronChild.pid, 'desktop-settings')
+    record('captured the composite settings window with its workspace toolbar', true)
+    record('first launch waits for configuration', initial.phase === 'stopped' && !initial.url && !initial.passwordSet)
+    const port = await getFreePort()
+    try {
+      const busy = net.createServer()
+      await new Promise(resolve => busy.listen(0, '127.0.0.1', resolve))
+      try {
+        const conflict = await manager.evaluate(`window.desktopShell.configureServer({enabled:false,address:'',port:${busy.address().port},password:'local-verification-only'}).then(()=>'',error=>error.message)`)
+        record('occupied port gives actionable error', conflict.includes('已被占用') && conflict.includes('空闲端口'))
+      } finally { await new Promise(resolve => busy.close(resolve)) }
+      await manager.evaluate("document.querySelector('[data-page=network]').click()")
+      await manager.waitFor("document.getElementById('server-switch')?.checkVisibility()", 5000, 'visible server switch')
+      await manager.evaluate(`document.getElementById('port').value = ${port}; document.getElementById('server-switch').click()`)
+      const enabledConsole = `document.getElementById('server-switch')?.checked &&
+        !document.getElementById('server-switch').disabled && !document.getElementById('console').disabled &&
+        Number(document.getElementById('port').value) === ${port}`
+      try {
+        await manager.waitFor(enabledConsole, 60000, 'manual server start')
+      } catch (error) {
+        if (manager.ws.readyState === WebSocket.OPEN) throw error
+        // The native settings document can disappear while the workspace opens
+        // the newly started service. Inspect the current document for the same
+        // enabled switch and port without submitting a second start.
+        await setup.waitFor("Boolean(window.desktopSettings && document.querySelector('.desktop-rail'))", 15000, 'workspace after service startup')
+        await setup.evaluate("window.desktopSettings.open('network')")
+        manager = await settingsView(debugPort, 'network')
+        await manager.waitFor(enabledConsole, 60000, 'manual server start in reopened settings')
+      }
+      const generated = await manager.evaluate('window.desktopShell.getServerPassword()')
+      const health = await manager.evaluate('window.desktopShell.serviceHealth()')
+      record('settings probes Web and Server independently', health.web === true && health.server === true)
+      record('switch creates a random password', generated.length >= 32)
+      await manager.evaluate('window.desktopShell.toggleServer(false)')
+      await manager.evaluate('window.desktopShell.toggleServer(true)')
+      const restarted = await manager.evaluate('window.desktopShell.getServerInfo()')
+      record('switch preserves password and fixed port', restarted.network.port === port && generated === await manager.evaluate('window.desktopShell.getServerPassword()'))
+      const replacement = 'changed-' + (await import('node:crypto')).randomUUID()
+      await manager.evaluate("document.querySelector('[data-page=network]').click(); document.getElementById('change-password').click()")
+      record('change password focuses editable field', await manager.evaluate("document.activeElement.id === 'new-password'"))
+      await manager.evaluate(`document.getElementById('new-password').value=${JSON.stringify(replacement)};document.getElementById('save').click()`)
+      await manager.waitFor("document.getElementById('message').textContent.includes('密码已保存')",60000,'password rotation completes')
+      const authenticate = async password => (await fetch(restarted.url + '/api/v1/auth/login', {
+        method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({email:initial.account,password}),
+      })).status
+      record('new password works and previous password is rejected', await authenticate(replacement) === 200 && await authenticate(generated) === 401)
+      await clickRail(setup, '会话')
+      await setup.waitFor("location.protocol === 'http:' && !!document.querySelector('[data-testid=app-shell]')", 30000, 'connected workspace after setup')
+      record('return after setup opens local workspace without login', await setup.evaluate("!document.getElementById('login-email')"))
+    } finally { manager.close(); setup.close() }
+    const deadline = Date.now() + 90_000
+    let status
+    while (Date.now() < deadline) {
+      status = await readJson(statusFile)
+      if (status?.phase === 'ready' && status.url) break
+      if (status?.phase === 'error') throw new Error(`desktop reported error: ${status.lastError}`)
+      if (electronChild.exitCode !== null) throw new Error(`Electron exited early (code ${electronChild.exitCode})`)
+      await sleep(300)
+    }
+    if (!status || status.phase !== 'ready') throw new Error('desktop did not become ready (see verify/.userdata/logs)')
+    result.status = status
+    record('embedded Server + Web started (phase=ready)', true, `${status.url} (server :${status.serverPort}, web :${status.webPort})`)
+    record('server/web child pids recorded', Boolean(status.serverPid) && Boolean(status.webPid), `server=${status.serverPid} web=${status.webPid}`)
+
+    // 2) health
+    const serverHealth = await fetchOk(`http://127.0.0.1:${status.serverPort}/healthz`)
+    record('GET server /healthz = 200', serverHealth.ok && serverHealth.status === 200, serverHealth.status)
+    const webHealth = await fetchOk(`${status.url}/healthz`)
+    record('GET web /healthz = 200 (proxy)', webHealth.ok && webHealth.status === 200, webHealth.status)
+    const spa = await fetch(status.url, { signal: AbortSignal.timeout(3000) })
+    const spaText = await spa.text()
+    record('GET / returns built SPA', spa.ok && spaText.includes('<div id="root">'), `HTTP ${spa.status}`)
+
+    // 2b) Embedded Host ("本机 Agent") lifecycle (M5 Phase 2a)
+    let hostStatus = status
+    const hostDeadline = Date.now() + 60_000
+    while (Date.now() < hostDeadline) {
+      hostStatus = (await readJson(statusFile)) ?? hostStatus
+      if (hostStatus.hostStatus && hostStatus.hostStatus !== 'starting') break
+      if (electronChild.exitCode !== null) throw new Error('Electron exited while waiting for host')
+      await sleep(300)
+    }
+    result.hostStatus = {
+      hostStatus: hostStatus.hostStatus,
+      hostMode: hostStatus.hostMode,
+      hostPid: hostStatus.hostPid,
+      hostHealthPort: hostStatus.hostHealthPort,
+      hostBackends: hostStatus.hostBackends,
+    }
+    record('embedded Host process spawned', Boolean(hostStatus.hostPid), `pid=${hostStatus.hostPid}`)
+    record(
+      'embedded Host status ready',
+      hostStatus.hostStatus === 'ready',
+      `status=${hostStatus.hostStatus} mode=${hostStatus.hostMode}`,
+    )
+    record(
+      'host mode matches prepared manifest',
+      hostStatus.hostMode === hostManifest.mode,
+      `runtime=${hostStatus.hostMode} manifest=${hostManifest.mode}`,
+    )
+    let hostHealth
+    if (hostStatus.hostHealthPort) {
+      hostHealth = await fetchOk(`http://127.0.0.1:${hostStatus.hostHealthPort}/health`)
+      record('GET host /health = 200', hostHealth.ok, `HTTP ${hostHealth.status}`)
+      const backends = Array.isArray(hostHealth.body?.backends) ? hostHealth.body.backends : []
+      record('host health reports backends', backends.length > 0, `${backends.length} backend(s)`)
+      if (hostManifest.mode === 'stub') {
+        record(
+          'stub host proves embedded Server reachable',
+          hostHealth.body?.serverReachable !== false,
+          `serverReachable=${String(hostHealth.body?.serverReachable)}`,
+        )
+      }
+      if (hostManifest.mode === 'real') {
+        const backendIds = backends.map(backend => backend.backend)
+        record('host online on embedded Relay Server', hostHealth.body?.online === true, `online=${String(hostHealth.body?.online)}`)
+        record('host backends include codex', backendIds.includes('codex'), backendIds.join(','))
+        record(
+          'proprietary Anthropic SDK is not bundled',
+          !fs.existsSync(path.join(RESOURCES, 'host', 'agent-runtime', 'node_modules', '@anthropic-ai', 'claude-agent-sdk')),
+          'no @anthropic-ai/claude-agent-sdk under resources/host',
+        )
+        record(
+          'Claude adapter is user-installed (not bundled)',
+          hostManifest.adapter?.bundled === false,
+          hostManifest.adapter?.reason ?? 'missing manifest adapter.bundled flag',
+        )
+        if (backendIds.includes('claude')) {
+          record('Claude backend available via user adapter', true, backendIds.join(','))
+        }
+      }
+    }
+    const hostLogFile = path.join(USER_DATA, 'logs', 'host.log')
+    const appLogFile = path.join(USER_DATA, 'logs', 'app.log')
+    const appLogText = fs.existsSync(appLogFile) ? fs.readFileSync(appLogFile, 'utf8') : ''
+    record('host.log written', fs.existsSync(hostLogFile), hostLogFile)
+    record('app.log records host ready', /embedded host ready \((stub|real)\)/u.test(appLogText), 'embedded host ready (stub|real)')
+
+    // 3) generated credentials
+    const credentialsFile = path.join(USER_DATA, 'credentials.json')
+    const credentials = await readJson(credentialsFile)
+    const credentialsMode = (() => {
+      try {
+        return (fs.statSync(credentialsFile).mode & 0o777).toString(8)
+      } catch {
+        return 'n/a'
+      }
+    })()
+    record('credentials.json generated', Boolean(credentials?.account && credentials?.password), `account=${credentials?.account}`)
+    record('generated password is 12+ chars', (credentials?.password?.length ?? 0) >= 12, `${credentials?.password?.length ?? 0} chars`)
+    record('credentials.json mode (POSIX bits)', true, `mode=${credentialsMode} (Windows: protected by user profile ACL)`)
+
+    // 4) CDP: page + prefill
+    let pageTarget
+    const cdpDeadline = Date.now() + 30_000
+    while (Date.now() < cdpDeadline && !pageTarget) {
+      try {
+        const response = await fetch(`http://127.0.0.1:${debugPort}/json/list`, { signal: AbortSignal.timeout(2000) })
+        const targets = await response.json()
+        pageTarget = targets.find(t => t.type === 'page' && typeof t.url === 'string' && t.url.startsWith('http://'))
+      } catch {
+        /* devtools endpoint not up yet */
+      }
+      if (!pageTarget) await sleep(250)
+    }
+    if (!pageTarget) throw new Error('no CDP page target for the BrowserWindow')
+    record('BrowserWindow page target exposed via CDP', true, pageTarget.url)
+    cdp = await Cdp.connect(pageTarget.webSocketDebuggerUrl)
+
+    if (hostManifest.mode === 'real') {
+      try {
+        await cdp.waitFor("window.__dshClient?.getState() === 'connected' && !!document.querySelector('[data-testid=host-menu]')", 30000, 'automatic local Host connection')
+      } catch (error) {
+        result.connectionFailure = await cdp.evaluate(`(async () => ({
+          state: window.__dshClient?.getState(),
+          online: (await window.__dshClient?.listHosts())?.map(host => host.online),
+          error: document.querySelector('[role=alert]')?.textContent
+        }))()`)
+        captureRenderedWindow(electronChild.pid, 'desktop-connection-failure')
+        throw new Error(error.message + ' ' + JSON.stringify(result.connectionFailure))
+      }
+      record('local Host connects automatically', !await cdp.evaluate("!!document.querySelector('[data-testid=host-picker]')"))
+      await verifyWorkspaceSwitches(cdp, debugPort, electronChild.pid)
+      await cdp.evaluate("document.querySelector('[data-testid=host-menu]').click()")
+    }
+    const afterLogin = await cdp.waitFor(
+      `(() => {
+        if (document.querySelector('[data-testid="host-picker"]')) return { ok: true };
+        const err = document.querySelector('[data-testid="login-error"]');
+        if (err) return { ok: false, error: err.textContent };
+        return null;
+      })()`,
+      40_000,
+      'post-login host picker',
+    )
+    record('host switcher opens above workspace', await cdp.evaluate("!!document.querySelector('[role=dialog].host-picker-dropdown') && !!document.querySelector('[data-testid=app-shell]')"))
+    record('login succeeded (host picker visible)', afterLogin.ok === true, afterLogin.error ?? '')
+    if (hostManifest.mode === 'real') {
+      await cdp
+        .waitFor(`Boolean(document.querySelector('[data-testid="host-item"][data-online="true"]'))`, 45_000, 'local host in host picker')
+        .catch(() => undefined)
+    }
+    const picker = await cdp.evaluate(`(() => ({
+      items: [...document.querySelectorAll('[data-testid="host-item"]')].map(el => ({
+        id: el.dataset.hostId,
+        name: el.querySelector('.host-name')?.textContent.trim(),
+        online: el.dataset.online,
+      })),
+      body: document.body.innerText.slice(0, 400),
+    }))()`)
+    result.hostPicker = picker
+    result.bodyText = String(picker.body ?? '').slice(0, 600)
+    if (hostManifest.mode === 'real') {
+      record(
+        'host picker lists local Agent online',
+        picker.items.some(item => item.online === 'true' && item.id === hostStatus.hostDeviceId && item.name === os.hostname()),
+        JSON.stringify(picker.items),
+      )
+    } else {
+      record('host picker empty state shown (stub mode has no real Host)', /还没有可用主机|选择主机/u.test(result.bodyText))
+    }
+    if (process.env.DSH_VERIFY_EXISTING_CATALOG === '1') {
+      const counts = await cdp.evaluate(`(async () => {
+        const client = window.__dshClient
+        const host = (await client.listHosts()).find(h => h.deviceId === ${JSON.stringify(hostStatus.hostDeviceId)})
+        await client.connect(host)
+        try {
+          await client.listWorkspaces()
+          const sessions = await client.listSessions()
+          return {dsh:sessions.filter(s => (s.backend ?? 'harness') === 'harness').length,
+            codex:sessions.filter(s => s.backend === 'codex').length}
+        } finally { await client.disconnect() }
+      })()`)
+      record('Local Web lists existing DSH and Codex sessions together', counts.dsh > 0 && counts.codex > 0, JSON.stringify(counts))
+    }
+    const sidebarOnly = process.env.DSH_VERIFY_SIDEBAR_ONLY === '1'
+    if (!sidebarOnly && process.env.DSH_VERIFY_COMBINED_CHAT === '1') {
+      const {verifyDshConversation} = await import('./plugin-chat.mjs')
+      await verifyDshConversation({cdp,hostId:hostStatus.hostDeviceId,home:process.env.DSH_HOME})
+      record('Embedded Host provides interactive DSH sessions without a separately installed plugin', true)
+    }
+    if (!sidebarOnly && process.env.DSH_VERIFY_PLUGIN_CHAT === '1') {
+      const { verifyPluginChat } = await import('./plugin-chat.mjs')
+      await verifyPluginChat({home:path.join(USER_DATA,'plugin-home'), serverUrl:'http://127.0.0.1:'+status.serverPort, credentials, port:await getFreePort(), cdp})
+      record('Web sends through original DSH plugin and reopens persisted reply', true)
+    }
+    // Opt-in because this creates one new conversation and uses the configured model.
+    if (sidebarOnly) {
+      if (!process.env.DSH_VERIFY_EXTERNAL_THREAD || !process.env.DSH_VERIFY_PEER_BROWSER) {
+        throw new Error('Run the sidebar check through chat-roundtrip.mjs with DSH_VERIFY_PEER_BROWSER set.')
+      }
+      const {verifySharedCodex} = await import('./shared-codex.mjs')
+      const target = {hostId:hostStatus.hostDeviceId, sessionId:'codex:' + process.env.DSH_VERIFY_EXTERNAL_THREAD}
+      await verifySharedCodex({desktop:cdp, target, credentials, Cdp, sidebarOnly})
+      record('Idle sidebar reflects native Codex creation, renaming, activity and completion, and peer DSH creation with draft intact', true)
+    } else if (process.env.DSH_VERIFY_CODEX_CHAT === '1') {
+      const target = await cdp.evaluate(`(async () => {
+        const client = window.__dshClient
+        const host = (await client.listHosts()).find(item => item.online && item.deviceId === ${JSON.stringify(hostStatus.hostDeviceId)})
+        await client.connect(host)
+        const workspace = (await client.listWorkspaces()).find(item => item.backend === 'codex' && item.path)
+        if (!workspace) throw new Error('No Codex workspace advertised by Host')
+        const session = await client.createSession({ backend: 'codex', workspaceId: workspace.workspaceId, cwd: workspace.path })
+        const id = session.sessionId
+        await client.openSession(id)
+        let reply = ''
+        let done = false
+        const stop = client.onEvent(event => {
+          if (event.sessionId !== id) return
+          if (event.message?.role === 'assistant' && event.message.text) reply = event.message.text
+          if (event.type === 'assistant/done') done = true
+        })
+        try {
+          await client.prompt(id, 'Respond with just REMOTE_CHAT_OK. Do not use tools.')
+          const deadline = Date.now() + 90000
+          while (!done && Date.now() < deadline) await new Promise(resolve => setTimeout(resolve, 200))
+          if (!done || !reply.includes('REMOTE_CHAT_OK')) throw new Error('Codex live reply missing')
+          await client.closeSession()
+          await client.openSession(id)
+          const history = await client.history(id)
+          if (!history.some(m => m.role === 'assistant' && m.text.includes('REMOTE_CHAT_OK'))) throw new Error('Codex reply missing after reopen')
+        } finally { stop(); await client.disconnect() }
+        return {hostId:host.deviceId,sessionId:id}
+      })()`)
+      const {verifyComposer} = await import('./chat-composer.mjs')
+      await verifyComposer(cdp,target,'REMOTE_CHAT_OK')
+      record('Web sends to real Codex and reopens persisted reply', true)
+      if (process.env.DSH_VERIFY_PEER_BROWSER && process.env.DSH_VERIFY_COMBINED_CHAT === '1') {
+        const { verifySharedCodex } = await import('./shared-codex.mjs')
+        await verifySharedCodex({desktop:cdp, target, credentials, Cdp})
+        record('Two independent Remote devices watch and take turns writing the same Codex thread', true)
+      }
+    }
+    const pageShot = await cdp.send('Page.captureScreenshot', { format: 'png' })
+    fs.writeFileSync(path.join(VERIFY_DIR, 'desktop-page.png'), Buffer.from(pageShot.data, 'base64'))
+    result.artifacts.pageScreenshot = 'verify/desktop-page.png'
+
+    // 6) real window: prove the OS-level window exists (FindWindow + rect), then take
+    //    the content screenshot through Electron's capturePage. On a locked or
+    //    disconnected interactive desktop, Win32 screen capture returns black pixels,
+    //    so capturePage is the reliable image source (both are allowed by the task).
+    const windowCheck = spawnSync(
+      'powershell.exe',
+      [
+        '-NoProfile',
+        '-ExecutionPolicy',
+        'Bypass',
+        '-File',
+        path.join(VERIFY_DIR, 'capture-window.ps1'),
+        '-OutPath',
+        path.join(VERIFY_DIR, 'desktop-window.png'),
+        '-Title',
+        await cdp.evaluate('document.title'),
+        '-CheckOnly',
+      ],
+      { encoding: 'utf8', timeout: 60000 },
+    )
+    const windowInfo = `${windowCheck.stdout ?? ''}${windowCheck.stderr ?? ''}`.trim()
+    record('real Windows top-level window exists', windowCheck.status === 0, windowInfo)
+    result.windowInfo = windowInfo
+
+    const capture = await cdp.evaluate('window.desktopShell.captureWindow()')
+    const windowShot = path.join(VERIFY_DIR, 'desktop-window.png')
+    if (capture?.path && fs.existsSync(capture.path)) fs.copyFileSync(capture.path, windowShot)
+    const windowSize = fs.existsSync(windowShot) ? fs.statSync(windowShot).size : 0
+    record(
+      'window content screenshot (Electron capturePage)',
+      windowSize > 10_000,
+      `${capture?.width ?? '?'}x${capture?.height ?? '?'} (${windowSize} bytes)`,
+    )
+    result.artifacts.windowScreenshot = 'verify/desktop-window.png'
+    result.artifacts.windowCapture = capture
+
+    // 6b) management access and pairing
+    const denied = await cdp.evaluate('window.desktopShell.getServerPassword().then(()=>false,()=>true)')
+    record('web console cannot retrieve management password', denied)
+    await cdp.evaluate('setTimeout(() => window.desktopShell.openSettingsMenu(), 50); true')
+    const managerCdp = await settingsView(debugPort, 'overview')
+    record('account settings open in the workspace with a separate local management document',
+      setupTarget.id === pageTarget.id && await cdp.evaluate("!!document.querySelector('.shell') && location.protocol === 'http:'") &&
+      await managerCdp.evaluate("location.protocol === 'file:' && !document.querySelector('.workspace-rail').checkVisibility()"))
+    try {
+      const info = await managerCdp.evaluate('window.desktopShell.getServerInfo()')
+      record('server manager reports account and address', info.account === credentials.account && Boolean(info.url))
+      const passwordMatches = await managerCdp.evaluate(`window.desktopShell.getServerPassword().then(value => value === ${JSON.stringify(credentials.password)})`)
+      record('server manager can reveal local credentials', passwordMatches)
+      await managerCdp.evaluate('setTimeout(() => window.desktopShell.openConsole(), 50); true')
+    } finally { managerCdp.close() }
+    await cdp.waitFor("location.protocol === 'http:' && document.querySelector('.desktop-rail [aria-current=page]')?.textContent.trim() === '会话'", 15000, 'return to console')
+
+    await cdp.evaluate('setTimeout(() => window.desktopShell.openPairingWindow(), 30); true')
+    const pairing = await settingsView(debugPort, 'pairing')
+    await pairing.waitFor("document.querySelector('[data-page=pairing][aria-current]') && document.querySelector('#share-help').textContent",15000,'tray opens device pairing in settings')
+    record('loopback pairing offers network setup', await pairing.evaluate("document.querySelector('#qr').hidden && document.querySelector('#pair-network').checkVisibility()"))
+    const qrAddress = 'http://192.168.1.10:18081'
+    const qrImage = await (await import('qrcode')).default.toDataURL(qrAddress + '/#account=verify%40example.com')
+    await pairing.evaluate(`(async () => {
+      const blob = await (await fetch(${JSON.stringify(qrImage)})).blob()
+      const data = new DataTransfer()
+      data.items.add(new File([blob], 'device.png', {type:'image/png'}))
+      const input = document.querySelector('#qr-file')
+      input.files = data.files
+      input.dispatchEvent(new Event('change'))
+    })()`)
+    await pairing.waitFor("document.querySelector('#connect-scan')?.checkVisibility()",5000,'decoded QR can be confirmed')
+    record('QR scan previews address before connecting', await pairing.evaluate("document.querySelector('#scan-address').textContent") === qrAddress)
+    await pairing.evaluate("document.querySelector('#pair-network').click()")
+    record('pairing links to LAN and account settings', await pairing.evaluate("document.querySelector('#enabled').checkVisibility() && document.querySelector('#copy-password').checkVisibility()"))
+    record('removed backend category and panel are absent', await pairing.evaluate(
+      "!document.querySelector('[data-page=agents], [data-panel=agents]')"
+    ))
+    await cdp.evaluate("window.desktopSettings.open('agents')")
+    await pairing.waitFor("document.querySelector('[data-panel=overview]').checkVisibility()", 5000, 'legacy backend shortcut opens overview')
+    record('old backend shortcut falls back to overview', true)
+    pairing.close()
+    await clickRail(cdp, '会话')
+
+    // 7) single-instance lock
+    const secondPort = await getFreePort()
+    const second = startElectron(USER_DATA, secondPort)
+    const secondExit = await waitForExit(second, 20_000)
+    if (secondExit.timedOut) killTree(second.pid)
+    record('second instance exits (single-instance lock)', !secondExit.timedOut, secondExit.timedOut ? 'still running, killed' : `exit code ${secondExit.code}`)
+    const firstStillAlive = electronChild.exitCode === null
+    record('first instance still running after second launch', firstStillAlive)
+
+    // 8) graceful quit via the preload bridge
+    const { serverPid, webPid } = status
+    try {
+      await cdp.evaluate('window.desktopShell.quitApp()')
+    } catch {
+      /* the page may close before the IPC reply arrives */
+    }
+    const quit = await waitForExit(electronChild, 30_000)
+    electronChild = quit.timedOut ? electronChild : null
+    if (quit.timedOut) killTree(result.electronPid)
+    record('app quit cleanly', !quit.timedOut, quit.timedOut ? 'timeout, killed' : `exit code ${quit.code}`)
+    await sleep(1500)
+
+    record('embedded Server process exited', !isProcessAlive(serverPid), `pid ${serverPid}`)
+    record('embedded Web process exited', !isProcessAlive(webPid), `pid ${webPid}`)
+    const leftovers = ps(
+      `Get-CimInstance Win32_Process -Filter "ParentProcessId=${result.electronPid}" | Select-Object ProcessId,ExecutablePath | ConvertTo-Json -Compress`,
+    )
+    const leftoverList = leftovers.stdout && leftovers.stdout !== 'null' ? leftovers.stdout : ''
+    record('no leftover Electron processes', leftoverList === '', leftoverList || 'none')
+
+    const finalStatus = await readJson(statusFile)
+    record('status file marks stopped', finalStatus?.phase === 'stopped', finalStatus?.phase ?? 'missing')
+    record(
+      'embedded Host process exited',
+      !isProcessAlive(hostStatus.hostPid),
+      `pid ${hostStatus.hostPid}`,
+    )
+    const leftoverHosts = ps(
+      `Get-CimInstance Win32_Process -Filter "ParentProcessId=${result.electronPid}" | Where-Object { $_.CommandLine -like '*stub-host.mjs*' -or $_.CommandLine -like '*standalone.mjs*' } | Select-Object ProcessId | ConvertTo-Json -Compress`,
+    )
+    const leftoverHostList = leftoverHosts.stdout && leftoverHosts.stdout !== 'null' ? leftoverHosts.stdout : ''
+    record('no leftover host processes', leftoverHostList === '', leftoverHostList || 'none')
+    record(
+      'status file marks host stopped',
+      ['stopped', 'missing'].includes(finalStatus?.hostStatus ?? ''),
+      `hostStatus=${finalStatus?.hostStatus ?? 'missing'} hostPid=${finalStatus?.hostPid ?? '?'}`,
+    )
+    result.finalStatus = finalStatus
+
+    // 9) logs + state
+    const logsDir = path.join(USER_DATA, 'logs')
+    const logFiles = fs.existsSync(logsDir) ? fs.readdirSync(logsDir) : []
+    const expectedLogs = ['app.log', 'server.log', 'web.log']
+    if (hostManifest.mode !== 'missing') expectedLogs.push('host.log')
+    record(
+      `logs written (${expectedLogs.join('/')})`,
+      expectedLogs.every(name => logFiles.includes(name)),
+      logFiles.join(','),
+    )
+    record('server state file created', fs.existsSync(path.join(USER_DATA, 'state.json')))
+    result.artifacts.userData = path.relative(ROOT, USER_DATA)
+    result.logTail = {
+      server: readTail(path.join(logsDir, 'server.log'), 20),
+      web: readTail(path.join(logsDir, 'web.log'), 20),
+      host: readTail(path.join(logsDir, 'host.log'), 20),
+    }
+    await verifyRestoredStartup()
+  } catch (error) {
+    record('verification completed without fatal error', false, error.message)
+    result.error = `${error.stack ?? error}`
+    if (electronChild && electronChild.exitCode === null) killTree(electronChild.pid)
+  } finally {
+    cdp?.close()
+    if (electronChild && electronChild.exitCode === null) killTree(electronChild.pid)
+  }
+
+  result.finishedAt = new Date().toISOString()
+  result.pass = checks.every(check => check.ok)
+  fs.writeFileSync(RESULT_FILE, JSON.stringify(result, null, 2))
+  console.log(`\n${result.pass ? 'VERIFY PASSED' : 'VERIFY FAILED'} — ${checks.filter(c => c.ok).length}/${checks.length} checks`)
+  console.log(`result: ${path.relative(ROOT, RESULT_FILE)}`)
+  process.exit(result.pass ? 0 : 1)
+}
+
+function readTail(file, lines) {
+  try {
+    return fs.readFileSync(file, 'utf8').split(/\r?\n/u).slice(-lines).join('\n')
+  } catch {
+    return ''
+  }
+}
+
+main()

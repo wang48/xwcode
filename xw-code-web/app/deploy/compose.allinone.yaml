@@ -1,0 +1,27 @@
+# All-in-one deployment: ONE container = Server + Web client (same origin).
+#
+#   cd app/deploy
+#   cp .env.allinone.example .env.allinone   # then edit account/password
+#   docker compose -f compose.allinone.yaml up -d --build
+#   open http://localhost:8080
+#
+# The browser origin must equal DSH_SERVER_PUBLIC_URL. Put an HTTPS reverse proxy
+# in front of :8080 and set DSH_SERVER_PUBLIC_URL to that https origin.
+name: dsh-remote-allinone
+
+services:
+  remote:
+    image: xw-code-web:allinone
+    build:
+      context: ..
+      dockerfile: deploy/Dockerfile.allinone
+    ports:
+      - "8080:8080"
+    env_file:
+      - .env.allinone
+    volumes:
+      - remote-state:/data
+    restart: unless-stopped
+
+volumes:
+  remote-state:

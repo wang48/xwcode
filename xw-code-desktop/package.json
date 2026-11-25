@@ -1,0 +1,124 @@
+{
+  "name": "xw-code-desktop",
+  "productName": "XW Code",
+  "version": "0.1.0-rc.1",
+  "description": "Desktop workspace for managing local and remote coding agent sessions.",
+  "private": true,
+  "license": "MIT",
+  "author": "XW Code contributors",
+  "main": "main.js",
+  "engines": {
+    "node": ">=22.18.0"
+  },
+  "scripts": {
+    "prepare": "node scripts/prepare-server.mjs",
+    "postinstall": "node scripts/install-electron.mjs",
+    "start": "node scripts/start-dev.mjs",
+    "dev": "node scripts/prepare-server.mjs --build-web && node scripts/start-dev.mjs",
+    "dev:fast": "node scripts/start-dev.mjs",
+    "pack": "electron-builder --win dir portable --publish never --config.electronDist=node_modules/electron/dist",
+    "pack:dir": "electron-builder --win dir --publish never --config.electronDist=node_modules/electron/dist",
+    "pack:nsis": "electron-builder --win nsis --publish never --config.electronDist=node_modules/electron/dist",
+    "pack:all": "electron-builder --win dir portable nsis --publish never --config.electronDist=node_modules/electron/dist",
+    "pack:mac": "electron-builder --mac zip --publish never",
+    "verify": "node verify/run-verify.mjs",
+    "e2e:local-agent": "node verify/run-local-agent-e2e.mjs",
+    "audit:distribution": "node scripts/audit-distribution.mjs",
+    "test": "node --test verify/*.test.cjs"
+  },
+  "devDependencies": {
+    "@electron/asar": "3.4.1",
+    "electron": "43.8.13",
+    "electron-builder": "26.18.0",
+    "resedit": "1.7.2"
+  },
+  "build": {
+    "beforePack": "./scripts/audit-distribution.mjs",
+    "appId": "com.deepseek.dsh.remote.desktop",
+    "productName": "XW Code",
+    "copyright": "Copyright © 2026 XW Code contributors and upstream contributors",
+    "directories": {
+      "output": "release"
+    },
+    "files": [
+      "main.js",
+      "preload.js",
+      "src/**/*",
+      "assets/**/*",
+      "package.json"
+    ],
+    "extraResources": [
+      {
+        "from": "resources",
+        "to": "resources",
+        "filter": [
+          "**/*",
+          "!.prepared.json",
+          "!server/node_modules/**/@roamhq{,/**}",
+          "!server/node_modules/.pnpm/@roamhq+*{,/**}",
+          "!server/node_modules/.pnpm/node_modules/@dsh-remote/server{,/**}"
+        ]
+      },
+      {
+        "from": "LICENSE",
+        "to": "licenses/LICENSE"
+      },
+      {
+        "from": "THIRD-PARTY-NOTICES.md",
+        "to": "licenses/THIRD-PARTY-NOTICES.md"
+      },
+      {
+        "from": "../xw-code-host/vendor/ds-harness-remote/LICENSE",
+        "to": "licenses/ds-harness-remote-LICENSE"
+      }
+    ],
+    "asar": true,
+    "asarUnpack": [
+      "assets/icon.ico"
+    ],
+    "npmRebuild": false,
+    "win": {
+      "target": [
+        "portable",
+        "dir"
+      ],
+      "icon": "assets/icon.ico"
+    },
+    "portable": {
+      "artifactName": "XW-Code-${version}-win-${arch}-portable.${ext}"
+    },
+    "nsis": {
+      "oneClick": false,
+      "perMachine": false,
+      "allowElevation": true,
+      "allowToChangeInstallationDirectory": true,
+      "createDesktopShortcut": true,
+      "createStartMenuShortcut": true,
+      "shortcutName": "XW Code",
+      "artifactName": "XW-Code-Setup-${version}-${arch}.${ext}",
+      "deleteAppDataOnUninstall": false
+    },
+    "mac": {
+      "target": "zip",
+      "artifactName": "XW-Code-${version}-mac-${arch}.${ext}",
+      "identity": null,
+      "notarize": false,
+      "category": "public.app-category.developer-tools",
+      "icon": "assets/icon.icns"
+    },
+    "linux": {
+      "target": [
+        "dir"
+      ],
+      "category": "Development",
+      "icon": "assets/icon.png"
+    }
+  },
+  "dependencies": {
+    "jsqr": "1.4.0",
+    "qrcode": "1.5.4"
+  },
+  "overrides": {
+    "minimatch@>=7 <11.0.1": "11.0.1"
+  }
+}

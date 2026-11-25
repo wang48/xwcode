@@ -1,0 +1,550 @@
+/**
+ * `RemoteClient` implementation (the frozen UI contract in `types.ts`).
+ *
+ * Lifecycle:
+ *   restore() -> (login() | already signed in) -> listHosts() -> connect(host)
+ *   -> listWorkspaces()/listSessions() -> openSession(id) -> history(id)
+ *   -> prompt(id, text) -> live events through onEvent()
+ *
+ * Everything network-facing is lazy: importing this module and constructing a
+ * client performs no I/O, so the UI can render the login screen immediately.
+ */
+import { ServerApi, ServerApiError, defaultServerUrl, normalizeServerUrl, type AccountLogin } from './server-api.js'
+import {
+  accessTokenExpiresSoon,
+  browserDeviceName,
+  clearLocalSession,
+  generateDeviceIdentity,
+  loadCredentials,
+  loadIdentity,
+  refreshTokenExpired,
+  saveCredentials,
+  saveIdentity,
+  toAccountInfo,
+  type DeviceIdentity,
+  type StoredCredentials,
+} from './identity.js'
+import { RemoteConnection } from './connection.js'
+import { toReadableError } from './errors.js'
+import type {
+  AccountInfo,
+  AgentBackend,
+  AgentBackendStatus,
+  ChatEvent,
+  ChatMessage,
+  CodexWriteControlResult,
+  CommandResult,
+  ConnectionState,
+  ConnectOptions,
+  ContextBreakdown,
+  CreateSessionOptions,
+  HistoryStats,
+  HostFileRead,
+  LoginInput,
+  ModelSelection,
+  PermissionPreset,
+  PromptImage,
+  ImageReference,
+  ReadFileOptions,
+  RemoteClient,
+  RemoteHostInfo,
+  RemoteUsage,
+  SessionInfo,
+  SessionModels,
+  WorkspaceEntry,
+  WorkspaceInfo,
+} from './types.js'
+
+export type * from './types.js'
+export { identityFingerprint } from './identity.js'
+export { MAX_HOST_FILE_READ_BYTES } from './host-files.js'
+export { defaultServerUrl, normalizeServerUrl } from './server-api.js'
+
+class BrowserRemoteClient implements RemoteClient {
+  private readonly options: ConnectOptions
+  private state: ConnectionState = 'idle'
+  private account?: AccountInfo
+  private identity?: DeviceIdentity
+  private credentials?: StoredCredentials
+  private connection?: RemoteConnection
+  /**
+   * Serializes connection switches. Two `connect()` calls (or a `connect()` and
+   * a `disconnect()`) on the same client must not interleave: the second host
+   * switch would otherwise race the first Noise/Relay handshake and could leak
+   * a half-open transport or publish stale connection state.
+   */
+  private switchTail: Promise<void> = Promise.resolve()
+  private refreshInFlight?: Promise<StoredCredentials | undefined>
+  private readonly eventHandlers = new Set<(event: ChatEvent) => void>()
+  private readonly stateHandlers = new Set<(state: ConnectionState, error?: Error) => void>()
+  private disposed = false
+
+  constructor(options: ConnectOptions = {}) {
+    this.options = { ...options }
+  }
+
+  getState(): ConnectionState {
+    return this.state
+  }
+
+  getAccount(): AccountInfo | undefined {
+    return this.account
+  }
+
+  /**
+   * Restore a persisted device session. No network is used unless the stored
+   * access token is about to expire and must be rotated. A rejected refresh
+   * (401) clears the session; a network failure keeps it so an offline page can
+   * still show the cached account and retry later.
+   */
+  async restore(): Promise<AccountInfo | undefined> {
+    if (this.disposed) return undefined
+    const identity = loadIdentity()
+    const stored = loadCredentials()
+    if (identity === undefined || stored === undefined) return undefined
+    if (stored.deviceId !== identity.deviceId) {
+      // The key pair and the registered device must stay paired.
+      clearLocalSession()
+      return undefined
+    }
+    let serverUrl: string
+    try {
+      serverUrl = normalizeServerUrl(this.options.serverUrl ?? stored.serverUrl)
+    } catch {
+      clearLocalSession()
+      return undefined
+    }
+    if (serverUrl !== stored.serverUrl) {
+      // A different Server was requested: the stored session does not apply.
+      return undefined
+    }
+    this.identity = identity
+    this.credentials = stored
+    if (refreshTokenExpired(stored)) {
+      this.clearSession()
+      return undefined
+    }
+    if (accessTokenExpiresSoon(stored)) {
+      try {
+        const refreshed = await this.refreshCredentials()
+        if (refreshed === undefined) return undefined
+      } catch {
+        // Offline or Server unreachable: keep the session for a later retry.
+      }
+    }
+    this.account = toAccountInfo(this.credentials ?? stored)
+    this.publishState('idle')
+    return this.account
+  }
+
+  async login(input: LoginInput): Promise<AccountInfo> {
+    const serverUrl = normalizeServerUrl(input.serverUrl ?? this.options.serverUrl ?? defaultServerUrl())
+    const api = new ServerApi(serverUrl)
+    let login: AccountLogin
+    try {
+      login = await api.login(input.email, input.password)
+    } catch (error) {
+      if (error instanceof ServerApiError) {
+        if (error.status === 401) throw new Error('邮箱或密码不正确，请重新输入。')
+        if (error.status === 403) throw new Error('服务器拒绝从此地址登录。请打开电脑上显示的服务地址。')
+        if (error.status === 429) throw new Error('登录尝试过于频繁，请稍后重试。')
+        if (error.status >= 500) throw new Error('服务器暂时无法登录，请稍后重试。')
+      }
+      throw toReadableError(error)
+    }
+    return this.registerLogin(serverUrl, login)
+  }
+
+  async loginLocal(): Promise<AccountInfo | undefined> {
+    const authorize = (window as Window & { desktopLocalLogin?: () => Promise<AccountLogin> }).desktopLocalLogin
+    if (!authorize) return undefined
+    return this.registerLogin(location.origin, await authorize())
+  }
+
+  private async registerLogin(serverUrl: string, login: AccountLogin): Promise<AccountInfo> {
+    const api = new ServerApi(serverUrl)
+    // Reuse the browser identity whenever one exists: a Server forbids the same
+    // deviceId from presenting a different identity key, and reusing the key
+    // keeps the device entry stable across logins.
+    const identity = this.identity ?? loadIdentity() ?? generateDeviceIdentity(browserDeviceName())
+    saveIdentity(identity)
+    let pair
+    try {
+      pair = await api.registerClient(
+        { deviceId: identity.deviceId, name: identity.name, platform: 'web', identityKey: identity.publicKey },
+        login.token,
+      )
+    } catch (error) {
+      throw toReadableError(error)
+    }
+    const credentials: StoredCredentials = { serverUrl, deviceId: identity.deviceId, account: login.account, ...pair }
+    saveCredentials(credentials)
+    this.identity = identity
+    this.credentials = credentials
+    this.account = toAccountInfo(credentials)
+    this.publishState('idle')
+    return this.account
+  }
+
+  async logout(): Promise<void> {
+    const connection = this.connection
+    this.connection = undefined
+    await connection?.close().catch(() => undefined)
+    const credentials = this.credentials
+    if (credentials !== undefined) {
+      try {
+        await new ServerApi(credentials.serverUrl, credentials.accessToken).removeSelf()
+      } catch {
+        // Best effort: the local session is cleared even if the Server cannot be
+        // reached or the token already expired.
+      }
+    }
+    clearLocalSession()
+    this.credentials = undefined
+    this.identity = undefined
+    this.account = undefined
+    this.publishState('idle')
+  }
+
+  async listHosts(): Promise<RemoteHostInfo[]> {
+    return this.authorized(api => api.hosts())
+  }
+
+  async connect(host: RemoteHostInfo): Promise<void> {
+    // Queue the switch behind any in-flight connect/disconnect (multi-host
+    // quick switching: host A must be fully closed before host B starts).
+    const run = this.switchTail.then(() => this.connectNow(host))
+    this.switchTail = run.catch(() => undefined)
+    return run
+  }
+
+  private async connectNow(host: RemoteHostInfo): Promise<void> {
+    if (host.identityKey.length === 0) throw new Error('This Host has no published identity key and cannot be connected safely.')
+    if (this.disposed) throw new Error('The remote client was disposed.')
+    if (this.connection !== undefined) {
+      const previous = this.connection
+      this.connection = undefined
+      // `RemoteConnection.close()` marks the close as intentional, so the old
+      // connection does not publish a spurious "disconnected" state here.
+      await previous.close().catch(() => undefined)
+    }
+    const credentials = await this.ensureCredentials()
+    const identity = this.identity ?? loadIdentity()
+    if (identity === undefined) throw new Error('The device identity is missing. Sign in again.')
+    this.identity = identity
+    const connection = new RemoteConnection({
+      serverUrl: credentials.serverUrl,
+      identity,
+      host,
+      accessToken: credentials.accessToken,
+      refreshAccessToken: async () => {
+        const next = await this.refreshCredentials()
+        if (next === undefined) throw new Error('Your session expired. Sign in again.')
+        return next.accessToken
+      },
+      onEvent: event => this.emitEvent(event),
+      onState: (state, detail) => this.publishState(state, detail),
+    })
+    this.connection = connection
+    if (this.disposed) {
+      // The page was disposed while the token/identity was being prepared.
+      this.connection = undefined
+      await connection.close().catch(() => undefined)
+      throw new Error('The remote client was disposed.')
+    }
+    try {
+      await connection.connect()
+    } catch (error) {
+      // Leave the client reconnectable: drop the failed connection so the next
+      // `connect()` starts from a clean slate.
+      if (this.connection === connection) this.connection = undefined
+      await connection.close().catch(() => undefined)
+      throw toReadableError(error)
+    }
+  }
+
+  async disconnect(): Promise<void> {
+    const run = this.switchTail.then(async () => {
+      const connection = this.connection
+      this.connection = undefined
+      await connection?.close().catch(() => undefined)
+      this.publishState('disconnected')
+    })
+    this.switchTail = run.catch(() => undefined)
+    return run
+  }
+
+  async listCodexCatalog() {
+    return this.listBackendCatalog('codex')
+  }
+
+  async listBackendCatalog(backend: AgentBackend) {
+    return this.guard(() => this.requireConnection().listBackendCatalog(backend))
+  }
+
+  async listWorkspaces(): Promise<WorkspaceInfo[]> {
+    return this.guard(() => this.requireConnection().listWorkspaces())
+  }
+
+  async listSessions(): Promise<SessionInfo[]> {
+    return this.guard(() => this.requireConnection().listSessions())
+  }
+
+  async agentBackends(): Promise<AgentBackendStatus[]> {
+    return this.guard(() => this.requireConnection().agentBackends())
+  }
+
+  async history(sessionId: string, options?: { limit?: number }): Promise<ChatMessage[]> {
+    return this.guard(() => this.requireConnection().history(sessionId, options))
+  }
+
+  async openSession(sessionId: string): Promise<void> {
+    return this.guard(() => this.requireConnection().openSession(sessionId))
+  }
+
+  async closeSession(): Promise<void> {
+    return this.guard(() => this.requireConnection().closeSession())
+  }
+
+  async prompt(sessionId: string, text: string, images?: PromptImage[]): Promise<void> {
+    return this.guard(() => this.requireConnection().prompt(sessionId, text, images))
+  }
+
+  async cancel(sessionId: string): Promise<void> {
+    return this.guard(() => this.requireConnection().cancel(sessionId))
+  }
+
+  async clipboardImage(sessionId: string, name: string): Promise<string> {
+    return this.guard(() => this.requireConnection().clipboardImage(sessionId, name))
+  }
+
+  async sessionImage(sessionId: string, reference: ImageReference): Promise<string> {
+    return this.guard(() => this.requireConnection().sessionImage(sessionId, reference))
+  }
+
+  async forkSession(sessionId: string): Promise<string> {
+    return this.guard(() => this.requireConnection().forkSession(sessionId))
+  }
+
+  async controlCodexSession(sessionId: string, action: 'acquire' | 'release', expectedTurnId?: string): Promise<CodexWriteControlResult> {
+    return this.guard(() => this.requireConnection().controlCodexSession(sessionId, action, expectedTurnId))
+  }
+
+  async createSession(options?: CreateSessionOptions): Promise<SessionInfo> {
+    return this.guard(() => this.requireConnection().createSession(options ?? {}))
+  }
+
+  async sessionModels(sessionId: string): Promise<SessionModels> {
+    return this.guard(() => this.requireConnection().sessionModels(sessionId))
+  }
+
+  async selectModel(sessionId: string, selection: ModelSelection): Promise<ModelSelection> {
+    // Validate before touching the connection so an obviously invalid UI state
+    // produces a clear local error instead of a Host round trip.
+    if (typeof selection?.provider !== 'string' || selection.provider.length === 0
+      || typeof selection.model !== 'string' || selection.model.length === 0) {
+      throw new Error('Invalid model selection.')
+    }
+    return this.guard(() => this.requireConnection().selectModel(sessionId, selection))
+  }
+
+  async selectPermission(sessionId: string, preset: PermissionPreset): Promise<void> {
+    if (typeof preset !== 'string' || preset.trim().length === 0) throw new Error('Invalid permission preset.')
+    return this.guard(() => this.requireConnection().selectPermission(sessionId, preset))
+  }
+
+  async sessionUsage(sessionId: string): Promise<RemoteUsage> {
+    if (typeof sessionId !== 'string' || sessionId.trim().length === 0) {
+      throw new Error('A session id is required to read its usage.')
+    }
+    return this.guard(() => this.requireConnection().sessionUsage(sessionId))
+  }
+
+  async readFile(sessionId: string, path: string, options?: ReadFileOptions): Promise<HostFileRead> {
+    return this.guard(() => this.requireConnection().readFile(sessionId, path, options))
+  }
+
+  async listDir(sessionId: string, path?: string): Promise<WorkspaceEntry[]> {
+    return this.guard(() => this.requireConnection().listDir(sessionId, path))
+  }
+
+  async historyStats(sessionId: string): Promise<HistoryStats> {
+    return this.guard(() => this.requireConnection().historyStats(sessionId))
+  }
+
+  async contextBreakdown(sessionId: string): Promise<ContextBreakdown | undefined> {
+    return this.guard(() => this.requireConnection().contextBreakdown(sessionId))
+  }
+
+  async sessionProjections(sessionId: string): Promise<Record<string, unknown>> {
+    return this.guard(() => this.requireConnection().sessionProjections(sessionId))
+  }
+
+  async setMessageFeedback(
+    sessionId: string,
+    messageId: string,
+    rating: 'positive' | 'negative',
+  ): Promise<void> {
+    return this.guard(() => this.requireConnection().setMessageFeedback(sessionId, messageId, rating))
+  }
+
+  async executeCommand(sessionId: string, line: string): Promise<CommandResult> {
+    // Validate locally first: an empty command must not consume an RPC.
+    if (typeof sessionId !== 'string' || sessionId.trim().length === 0) {
+      throw new Error('A session id is required to run a command.')
+    }
+    if (typeof line !== 'string' || line.trim().length === 0) {
+      throw new Error('Cannot run an empty command.')
+    }
+    return this.guard(() => this.requireConnection().executeCommand(sessionId, line))
+  }
+
+  onEvent(handler: (event: ChatEvent) => void): () => void {
+    this.eventHandlers.add(handler)
+    return () => this.eventHandlers.delete(handler)
+  }
+
+  onState(handler: (state: ConnectionState, error?: Error) => void): () => void {
+    this.stateHandlers.add(handler)
+    return () => this.stateHandlers.delete(handler)
+  }
+
+  dispose(): void {
+    if (this.disposed) return
+    this.disposed = true
+    const connection = this.connection
+    this.connection = undefined
+    void connection?.close().catch(() => undefined)
+    this.eventHandlers.clear()
+    this.stateHandlers.clear()
+  }
+
+  // --- internals -------------------------------------------------------------
+
+  private requireConnection(): RemoteConnection {
+    if (this.connection === undefined) throw new Error('尚未连接主机，请先连接后再试。')
+    return this.connection
+  }
+
+  private async guard<T>(work: () => Promise<T>): Promise<T> {
+    try {
+      return await work()
+    } catch (error) {
+      throw toReadableError(error)
+    }
+  }
+
+  private async ensureCredentials(): Promise<StoredCredentials> {
+    const credentials = this.credentials
+    if (credentials === undefined) throw new Error('Sign in first.')
+    if (!accessTokenExpiresSoon(credentials)) return credentials
+    if (refreshTokenExpired(credentials)) {
+      this.clearSession()
+      throw new Error('Your session expired. Sign in again.')
+    }
+    const next = await this.refreshCredentials()
+    if (next === undefined) throw new Error('Your session expired. Sign in again.')
+    return next
+  }
+
+  /**
+   * Run one authenticated REST operation, rotating the token pair once if the
+   * Server rejects the bearer token (read-only retry only; mutations are never
+   * retried automatically).
+   */
+  private async authorized<T>(operation: (api: ServerApi) => Promise<T>): Promise<T> {
+    let credentials: StoredCredentials
+    try {
+      credentials = await this.ensureCredentials()
+    } catch (error) {
+      throw toReadableError(error)
+    }
+    try {
+      return await operation(new ServerApi(credentials.serverUrl, credentials.accessToken))
+    } catch (error) {
+      if (error instanceof ServerApiError && error.isUnauthorized) {
+        let refreshed: StoredCredentials | undefined
+        try {
+          refreshed = await this.refreshCredentials()
+        } catch (refreshError) {
+          throw toReadableError(refreshError)
+        }
+        if (refreshed !== undefined) {
+          try {
+            return await operation(new ServerApi(refreshed.serverUrl, refreshed.accessToken))
+          } catch (retryError) {
+            throw toReadableError(retryError)
+          }
+        }
+      }
+      throw toReadableError(error)
+    }
+  }
+
+  /** Rotate the device token pair; `undefined` means the session was revoked. */
+  private refreshCredentials(): Promise<StoredCredentials | undefined> {
+    if (this.refreshInFlight !== undefined) return this.refreshInFlight
+    const credentials = this.credentials
+    if (credentials === undefined) return Promise.resolve(undefined)
+    const run = (async (): Promise<StoredCredentials | undefined> => {
+      try {
+        const pair = await new ServerApi(credentials.serverUrl, credentials.accessToken)
+          .refresh(credentials.deviceId, credentials.refreshToken)
+        const next: StoredCredentials = { ...credentials, ...pair }
+        this.credentials = next
+        this.account = toAccountInfo(next)
+        saveCredentials(next)
+        return next
+      } catch (error) {
+        if (error instanceof ServerApiError && error.isUnauthorized) {
+          // The refresh token itself was rejected: the session is dead.
+          this.clearSession()
+          return undefined
+        }
+        throw error
+      } finally {
+        this.refreshInFlight = undefined
+      }
+    })()
+    this.refreshInFlight = run
+    return run
+  }
+
+  private clearSession(): void {
+    clearLocalSession()
+    this.credentials = undefined
+    this.identity = undefined
+    this.account = undefined
+    const connection = this.connection
+    this.connection = undefined
+    void connection?.close().catch(() => undefined)
+    this.publishState('idle')
+  }
+
+  private emitEvent(event: ChatEvent): void {
+    for (const handler of [...this.eventHandlers]) {
+      try {
+        handler(event)
+      } catch {
+        // A broken UI listener must not affect the other listeners.
+      }
+    }
+  }
+
+  private publishState(state: ConnectionState, error?: Error): void {
+    this.state = state
+    for (const handler of [...this.stateHandlers]) {
+      try {
+        handler(state, error)
+      } catch {
+        // ignore listener failures
+      }
+    }
+    this.emitEvent({ type: 'state', state, ...(error === undefined ? {} : { detail: error.message }) })
+  }
+}
+
+/** Build a `RemoteClient`. Performs no I/O until `restore()`/`login()` is called. */
+export function createRemoteClient(options?: ConnectOptions): RemoteClient {
+  return new BrowserRemoteClient(options)
+}

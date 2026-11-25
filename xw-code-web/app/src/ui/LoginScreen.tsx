@@ -1,0 +1,292 @@
+import { ConnectionCheck } from './ConnectionCheck'
+import { hostMenuButton, useHostPopoverPosition } from './useHostPopoverPosition'
+import { useEffect, useRef, useState, type FormEvent } from 'react'
+import type { LoginInput } from '../lib/types.js'
+import type { Theme } from './theme'
+import {
+  IconAlertCircle,
+  IconEye,
+  IconEyeOff,
+  IconLock,
+  IconMail,
+  IconMoon,
+  IconServer,
+  IconSun,
+} from './icons'
+
+export interface LoginScreenProps {
+  suspended?: boolean
+  loading: boolean
+  error?: string
+  isMock: boolean
+  theme: Theme
+  onToggleTheme: () => void
+  onDismiss?: () => void
+  onLogin: (input: LoginInput) => void
+}
+
+function initialServer(): string {
+  try {
+    const param = new URLSearchParams(window.location.search).get('server')
+    if (param !== null && param.trim() !== '') return param
+  } catch {
+    // ignore malformed URLs
+  }
+  return window.location.origin
+}
+
+export function LoginScreen({
+  suspended = false,
+  loading,
+  error,
+  isMock,
+  theme,
+  onToggleTheme,
+  onLogin,
+  onDismiss,
+}: LoginScreenProps) {
+  const client = (window as Window & { desktopClient?: { connect(address: string): Promise<void>; settings(): Promise<void>; status(): Promise<{ defaultAddress: string }> } }).desktopClient
+  const guideOpen = location.hash === '#setup'
+  const modal = !(client && guideOpen)
+  const dialog = useRef<HTMLDialogElement>(null)
+  useHostPopoverPosition(dialog, Boolean(client && modal))
+  const serverInput = useRef<HTMLInputElement>(null)
+  const emailInput = useRef<HTMLInputElement>(null)
+  const passwordInput = useRef<HTMLInputElement>(null)
+  const [connecting, setConnecting] = useState(false)
+  useEffect(() => {
+    if (client && modal && !suspended) serverInput.current?.focus({ preventScroll: true })
+  }, [client, modal, suspended])
+  useEffect(() => {
+    const element = dialog.current
+    if (suspended || !modal || client || !element) return
+    element.showModal()
+    if (emailInput.current?.value) passwordInput.current?.focus()
+    else emailInput.current?.focus()
+    return () => element.close()
+  }, [modal, client, suspended])
+  const [server, setServer] = useState(() => client ? '' : initialServer())
+  useEffect(() => {
+    if (!client) return
+    let active = true
+    void client.status().then(info => { if (active) setServer(current => current || info.defaultAddress) }).catch(() => {})
+    return () => { active = false }
+  }, [client])
+  const [email, setEmail] = useState(() => {
+    const hint = new URLSearchParams(location.hash.slice(1)).get('account') ?? ''
+    return !client && hint.length <= 254 && /^[^\s@]+@[^\s@]+$/.test(hint) ? hint : ''
+  })
+  const [password, setPassword] = useState('')
+  const [showPassword, setShowPassword] = useState(false)
+  const [localError, setLocalError] = useState<string | undefined>(undefined)
+
+  useEffect(() => {
+    if (!client || !modal || connecting) return
+    const outside = (event: PointerEvent) => {
+      if (event.target instanceof Node && !dialog.current?.contains(event.target) && !hostMenuButton()?.contains(event.target)) onDismiss?.()
+    }
+    const escape = (event: KeyboardEvent) => {
+      if (event.key === 'Escape') { onDismiss?.(); hostMenuButton()?.focus({ preventScroll: true }) }
+    }
+    document.addEventListener('pointerdown', outside)
+    document.addEventListener('keydown', escape)
+    return () => {
+      document.removeEventListener('pointerdown', outside)
+      document.removeEventListener('keydown', escape)
+    }
+  }, [client, modal, connecting, onDismiss])
+
+  const message = localError ?? error
+
+  const handleSubmit = (event: FormEvent<HTMLFormElement>): void => {
+    event.preventDefault()
+    if (loading || connecting) return
+    const address = server.trim() || (client ? '' : window.location.origin)
+    let url: URL | undefined
+    try { url = new URL(address) } catch { /* Show the same field error for a missing or incomplete address. */ }
+    if (!url || !['https:', 'http:'].includes(url.protocol) || url.username || url.password
+        || (client && (url.pathname !== '/' || url.search || url.hash))) {
+      serverInput.current?.focus()
+      setLocalError('请输入完整的服务器地址，例如 http://192.168.1.10:18080')
+      return
+    }
+    if (client) {
+      setLocalError(undefined)
+      setConnecting(true)
+      void client.connect(address).catch(() => {
+        setLocalError('无法连接。请核对电脑上显示的服务地址和端口，并确认服务已启动。')
+        setConnecting(false)
+      })
+      return
+    }
+    if (email.trim() === '') {
+      emailInput.current?.focus()
+      setLocalError('请输入邮箱地址')
+      return
+    }
+    if (emailInput.current?.validity.typeMismatch) {
+      emailInput.current.focus()
+      setLocalError('请填写完整的邮箱地址，例如 name@example.com')
+      return
+    }
+    if (password === '') {
+      passwordInput.current?.focus()
+      setLocalError('请输入密码')
+      return
+    }
+    setLocalError(undefined)
+    onLogin({
+      email: email.trim(),
+      password,
+      serverUrl: address,
+    })
+  }
+
+  const form = (
+    <form className="auth-card" onSubmit={handleSubmit} onChange={() => setLocalError(undefined)} noValidate>
+        <div className="auth-brand">
+          <h1 id="login-title">{client ? '连接已有服务器' : '登录服务器'}</h1>
+          <p>{client ? '服务地址可在那台电脑的「Web 与 Server」中查看。' : '使用这台服务器的账号和密码登录。'}</p>
+        </div>
+
+        <div className="field">
+          <label className="field-label" htmlFor="login-server">服务器地址</label>
+          <div className="input-wrap">
+            <IconServer size={15} />
+            <input
+              id="login-server"
+              data-testid="login-server"
+              type="text"
+              ref={serverInput}
+              disabled={connecting}
+              inputMode="url"
+              autoComplete="url"
+              spellCheck={false}
+              value={server}
+              placeholder="http://192.168.1.10:18080"
+              onChange={event => setServer(event.target.value)}
+            />
+          </div>
+        </div>
+
+        {!client && !isMock && <ConnectionCheck server={server} />}
+        {!client && <>
+        <div className="field">
+          <label className="field-label" htmlFor="login-email">
+            邮箱
+          </label>
+          <div className="input-wrap">
+            <IconMail size={15} />
+            <input
+              id="login-email"
+              data-testid="login-email"
+              type="email"
+              inputMode="email"
+              autoComplete="username"
+              spellCheck={false}
+              ref={emailInput}
+              value={email}
+              placeholder="you@example.com"
+              disabled={loading}
+              onChange={event => setEmail(event.target.value)}
+            />
+          </div>
+        </div>
+
+        <div className="field">
+          <label className="field-label" htmlFor="login-password">
+            密码
+          </label>
+          <div className="input-wrap">
+            <IconLock size={15} />
+            <input
+              ref={passwordInput}
+              id="login-password"
+              data-testid="login-password"
+              type={showPassword ? 'text' : 'password'}
+              autoComplete="current-password"
+              value={password}
+              placeholder="••••••••"
+              disabled={loading}
+              onChange={event => setPassword(event.target.value)}
+            />
+            <button
+              type="button"
+              className="input-action"
+              title={showPassword ? '隐藏密码' : '显示密码'}
+              aria-label={showPassword ? '隐藏密码' : '显示密码'}
+              onClick={() => setShowPassword(current => !current)}
+            >
+              {showPassword ? <IconEyeOff size={15} /> : <IconEye size={15} />}
+            </button>
+          </div>
+        </div>
+
+        </>}
+        {message !== undefined && message !== '' ? (
+          <div className="form-error" role="alert" data-testid="login-error">
+            <IconAlertCircle size={15} />
+            <span>{message}</span>
+          </div>
+        ) : null}
+
+        <button type="submit" className="btn-primary" data-testid="login-submit" disabled={loading || connecting}>
+          {loading || connecting ? (
+            <>
+              <span className="spinner on-accent" aria-hidden="true" />
+              {connecting ? '正在连接…' : '登录中…'}
+            </>
+          ) : (
+            client ? '连接服务器' : '登录'
+          )}
+        </button>
+
+        {isMock ? (
+          <div className="demo-hint">
+            演示模式：任意邮箱 + 非空密码即可登录；密码填 <strong>wrong</strong> 可预览错误状态。
+          </div>
+        ) : null}
+
+        {onDismiss && <button type="button" className="link-btn" disabled={connecting || loading} onClick={onDismiss}>取消</button>}
+      </form>
+  )
+  if (modal) return (
+    <dialog data-testid="login-screen" ref={dialog} open={client ? true : undefined} className={client ? 'server-connect-dropdown' : 'server-connect-dialog'} aria-labelledby="login-title" onCancel={event => {
+      event.preventDefault()
+      if (!connecting && !loading) onDismiss?.()
+    }}>{form}</dialog>
+  )
+
+  return (
+    <div className="auth-page" data-testid="login-screen">
+      <div className="auth-topbar">
+        <div className="brand">
+          <span className="brand-text">
+            <span className="brand-name">XW Code</span>
+          </span>
+        </div>
+        <button
+          type="button"
+          className="icon-btn"
+          title={theme === 'dark' ? '切换到浅色' : '切换到深色'}
+          aria-label={theme === 'dark' ? '切换到浅色主题' : '切换到深色主题'}
+          onClick={onToggleTheme}
+        >
+          {theme === 'dark' ? <IconSun size={17} /> : <IconMoon size={17} />}
+        </button>
+      </div>
+
+      {client && guideOpen ? (
+        <section className="auth-card" aria-labelledby="guide-title">
+          <div className="auth-brand">
+            <h1 id="guide-title">连接到工作区</h1>
+            <p>要从手机访问这台电脑，请先配置本机服务。已有服务器也可以直接连接。</p>
+          </div>
+          <button type="button" className="btn-primary" onClick={() => void client.settings()}>配置本机服务</button>
+          <button type="button" className="settings-entry" onClick={() => { location.hash = 'connect' }}>连接已有服务器</button>
+          <button id="skip-guide" type="button" className="link-btn" onClick={() => { location.hash = '' }}>跳过，进入主页</button>
+        </section>
+      ) : form}
+    </div>
+  )
+}

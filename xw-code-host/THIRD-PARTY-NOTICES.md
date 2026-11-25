@@ -1,0 +1,5 @@
+# Third-party notices — XW Code Host
+
+- **ds-harness-remote**. The synchronization script downloads the MIT-licensed Host runtime from npm at version 0.6.4. The build also includes protocol, crypto, WebRTC/Relay transport and client-core code from this upstream, with local client and transport adaptations. Copyright (c) 2026 DSH Remote contributors. [Upstream repository](https://github.com/liguobao/ds-harness-remote) · [License text](vendor/ds-harness-remote/LICENSE)
+- **Supporting packages**. @noble/ciphers, @noble/curves, @noble/hashes, @lukeburns/clatterjs, zod, ws, qrcode, @xterm/headless and @xterm/addon-serialize use MIT licenses. The build tool esbuild uses MIT. The standalone build emits `dist/THIRD-PARTY-LICENSES.txt` alongside the Host bundle.
+- **User-installed agents**. The Host can launch a local Codex CLI and compatible ACP adapter. Claude Code, the Anthropic SDK, the Claude ACP adapter and DeepSeek Harness are provisioned separately. Their individual licenses and service terms apply.

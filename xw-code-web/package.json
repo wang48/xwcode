@@ -1,0 +1,12 @@
+{
+  "name": "xw-code-browser-tests",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "verify": "node scripts/e2e-session-folds.mjs",
+    "e2e": "node scripts/e2e-app.mjs"
+  },
+  "dependencies": {
+    "puppeteer-core": "25.17.0"
+  }
+}

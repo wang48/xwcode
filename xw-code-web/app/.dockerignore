@@ -1,0 +1,11 @@
+node_modules
+.npm-cache
+verify-ui
+npm-install.log
+.tmp
+.git
+verify-e2e
+.env
+.env.*
+**/.env
+**/.env.*

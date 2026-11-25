@@ -1,0 +1,200 @@
+import { useEffect, useMemo, useState, type ReactNode } from 'react'
+import type { ChatMessage } from '../lib/types.js'
+import { useFileContext, useFilePreview } from './file-context'
+import {
+  blobUrlFromBase64,
+  extractImagePathsFromBody,
+  extractImagePathsFromMessage,
+  fileName,
+  isExternalUrl,
+  isImagePath,
+  mimeForPath,
+  readFileWithCandidates,
+} from './file-client'
+import { IconFileText } from './icons'
+
+interface LocalImageProps {
+  path: string
+  alt?: string
+  variant?: 'inline' | 'thumb' | 'body'
+  preferredPaths?: string[]
+}
+
+type ImageState =
+  | { status: 'loading' }
+  | { status: 'ready'; url: string; external: boolean }
+  | { status: 'error'; message: string }
+
+const IMAGE_TIMEOUT_MS = 15_000
+
+/** Inline image rendered from the Host file reader as a Blob URL. */
+export function LocalImage({ path, alt, variant = 'inline', preferredPaths }: LocalImageProps) {
+  const { client, sessionId, workspacePath, cwd } = useFileContext()
+  const { openPreview } = useFilePreview()
+  const [state, setState] = useState<ImageState>({ status: 'loading' })
+  const [attempt, setAttempt] = useState(0)
+  const preferredKey = preferredPaths?.join('|') ?? ''
+
+  useEffect(() => {
+    let cancelled = false
+    let objectUrl: string | undefined
+    let timeout: number | undefined
+
+    if (isExternalUrl(path)) {
+      setState({ status: 'ready', url: path, external: true })
+      return undefined
+    }
+
+    if (client === undefined || sessionId === undefined) {
+      setState({ status: 'error', message: '当前没有可用的 Host 连接' })
+      return undefined
+    }
+
+    setState({ status: 'loading' })
+    timeout = window.setTimeout(() => {
+      if (!cancelled) setState({ status: 'error', message: '图片加载超时' })
+    }, IMAGE_TIMEOUT_MS)
+    const run = async (): Promise<void> => {
+      try {
+        const { file, path: resolved } = await readFileWithCandidates(client, sessionId, path, {
+          workspacePath,
+          cwd,
+          preferredPaths,
+        })
+        if (cancelled) return
+        const url = blobUrlFromBase64(file.data, mimeForPath(file.absolutePath ?? resolved))
+        if (url === undefined) throw new Error('图片数据无法解析')
+        objectUrl = url
+        if (!cancelled) {
+          if (timeout !== undefined) window.clearTimeout(timeout)
+          setState({ status: 'ready', url, external: false })
+        }
+      } catch (error) {
+        if (!cancelled) {
+          if (timeout !== undefined) window.clearTimeout(timeout)
+          setState({ status: 'error', message: error instanceof Error ? error.message : '无法加载图片' })
+        }
+      }
+    }
+    void run()
+    return () => {
+      cancelled = true
+      if (timeout !== undefined) window.clearTimeout(timeout)
+      if (objectUrl !== undefined) URL.revokeObjectURL(objectUrl)
+    }
+  }, [attempt, client, cwd, path, preferredKey, sessionId, workspacePath])
+
+  const variantClass = variant === 'inline' ? '' : ` local-image-${variant}`
+
+  if (state.status === 'loading') {
+    return (
+      <span className={`local-image local-image-loading${variantClass}`} data-testid="local-image-loading">
+        <span className="spinner" aria-hidden="true" />
+      </span>
+    )
+  }
+
+  if (state.status === 'error') {
+    return (
+      <span
+        className={`local-image-error${variantClass}`}
+        data-testid="local-image-error"
+        data-path={path}
+        title={`${state.message} · ${path}`}
+      >
+        <IconFileText size={14} />
+        <span className="local-image-error-text">图片加载失败 · {fileName(path)}</span>
+        <button
+          type="button"
+          className="local-image-retry"
+          data-testid="local-image-retry"
+          onClick={() => setAttempt(value => value + 1)}
+        >
+          重试
+        </button>
+      </span>
+    )
+  }
+
+  if (state.external) {
+    return <img className={`local-image-external${variantClass}`} src={state.url} alt={alt ?? fileName(path)} />
+  }
+
+  return (
+    <button
+      type="button"
+      className={`local-image local-image-ready${variantClass}`}
+      data-testid="local-image"
+      data-path={path}
+      title={`预览图片 · ${path}`}
+      onClick={() => openPreview(path)}
+    >
+      <img src={state.url} alt={alt ?? fileName(path)} loading="lazy" />
+    </button>
+  )
+}
+
+export function FileRef({ path, label }: { path: string; label?: ReactNode }) {
+  const { openPreview } = useFilePreview()
+  return (
+    <button
+      type="button"
+      className="file-ref"
+      data-testid="file-ref"
+      data-path={path}
+      title={path}
+      onClick={() => openPreview(path)}
+    >
+      <IconFileText size={13} />
+      <span className="file-ref-name">{label ?? fileName(path)}</span>
+    </button>
+  )
+}
+
+/** Body image references (plain text / inline code) rendered as blob cards. */
+export function MessageImageGallery({ text, streaming = false }: { text: string; streaming?: boolean }) {
+  const paths = useMemo(() => extractImagePathsFromBody(text), [text])
+  const items = useMemo(() => {
+    const directories = [
+      ...new Set(
+        paths
+          .filter(path => path.includes('/') && !/^[A-Za-z]:\//.test(path))
+          .map(path => path.slice(0, path.lastIndexOf('/'))),
+      ),
+    ]
+    return paths.map(path => ({
+      path,
+      preferredPaths:
+        path.includes('/') || directories.length === 0
+          ? undefined
+          : directories.map(directory => `${directory}/${path}`),
+    }))
+  }, [paths])
+  if (streaming || items.length === 0) return null
+  return (
+    <div className="message-image-gallery" data-testid="message-image-gallery">
+      {items.map(item => (
+        <LocalImage
+          key={item.path}
+          path={item.path}
+          alt={fileName(item.path)}
+          variant="body"
+          preferredPaths={item.preferredPaths}
+        />
+      ))}
+    </div>
+  )
+}
+
+/** Thumbnail grid for images mentioned by a tool call. */
+export function ImageGallery({ message }: { message: Pick<ChatMessage, 'toolInput' | 'toolOutput' | 'toolCard' | 'toolDetail' | 'text'> }) {
+  const paths = extractImagePathsFromMessage(message).filter(path => isImagePath(path))
+  if (paths.length === 0) return null
+  return (
+    <div className="image-gallery" data-testid="image-gallery">
+      {paths.map(path => (
+        <LocalImage key={path} path={path} variant="thumb" alt={fileName(path)} />
+      ))}
+    </div>
+  )
+}

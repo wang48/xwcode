@@ -1,0 +1,24 @@
+{
+  "compilerOptions": {
+    "target": "ES2022",
+    "lib": ["ES2022", "DOM", "DOM.Iterable"],
+    "module": "ESNext",
+    "moduleResolution": "bundler",
+    "jsx": "react-jsx",
+    "strict": true,
+    "noEmit": true,
+    "skipLibCheck": true,
+    "resolveJsonModule": true,
+    "allowSyntheticDefaultImports": true,
+    "useDefineForClassFields": true,
+    "noUnusedLocals": false,
+    "baseUrl": ".",
+    "paths": {
+      "@dsh-remote/protocol": ["src/vendor/protocol/index.ts"],
+      "@dsh-remote/crypto": ["src/vendor/crypto/index.ts"],
+      "@dsh-remote/webrtc": ["src/vendor/webrtc/index.ts"],
+      "@dsh-remote/client-core": ["src/vendor/client-core/index.ts"]
+    }
+  },
+  "include": ["src"]
+}

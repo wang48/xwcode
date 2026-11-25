@@ -1,0 +1,77 @@
+import { MAX_PROMPT_IMAGES, MAX_PROMPT_IMAGE_BYTES, MAX_PROMPT_TOTAL_BYTES, PROMPT_IMAGE_TYPES, type PromptImage } from '../lib/types'
+
+interface DraftValue {
+  text: string
+  images: PromptImage[]
+  reading: boolean
+  sending: boolean
+  imageError: string
+}
+
+export class PromptDraft {
+  private value: DraftValue = { text: '', images: [], reading: false, sending: false, imageError: '' }
+  private listeners = new Set<() => void>()
+  snapshot = () => this.value
+  subscribe = (listener: () => void) => {
+    this.listeners.add(listener)
+    return () => { this.listeners.delete(listener) }
+  }
+  update(change: Partial<DraftValue>) {
+    this.value = { ...this.value, ...change }
+    this.listeners.forEach(listener => listener())
+  }
+
+  async addFiles(files: File[]) {
+    if (files.length === 0 || this.value.reading || this.value.sending) return
+    this.update({ reading: true, imageError: '' })
+    try {
+      const existing = this.value.images
+      if (existing.length + files.length > MAX_PROMPT_IMAGES) throw new Error(`每条消息最多添加 ${MAX_PROMPT_IMAGES} 张图片`)
+      if (files.some(file => !(PROMPT_IMAGE_TYPES as readonly string[]).includes(file.type))) {
+        throw new Error('请选择 PNG、JPEG、WebP 或 GIF 图片')
+      }
+      if (files.some(file => !file.size || file.size > MAX_PROMPT_IMAGE_BYTES)) {
+        throw new Error(`请选择非空且不超过 ${MAX_PROMPT_IMAGE_BYTES / 1048576} MB 的图片`)
+      }
+      const bytes = existing.reduce((sum, {data}) => sum + data.length * 3 / 4 - (data.match(/=*$/)?.[0].length ?? 0), 0)
+      if (files.reduce((sum, file) => sum + file.size, bytes) > MAX_PROMPT_TOTAL_BYTES) {
+        throw new Error(`图片合计不能超过 ${MAX_PROMPT_TOTAL_BYTES / 1048576} MB`)
+      }
+      const images = await Promise.all(files.map(readImage))
+      this.update({ images: [...this.value.images, ...images] })
+    } catch (error) {
+      this.update({ imageError: error instanceof Error ? error.message : '读取图片失败，请重新选择' })
+    } finally {
+      this.update({ reading: false })
+    }
+  }
+}
+
+async function readImage(file: File): Promise<PromptImage> {
+  const src = await new Promise<string>((resolve, reject) => {
+    const reader = new FileReader()
+    reader.onload = () => resolve(String(reader.result))
+    reader.onerror = reader.onabort = () => reject(new Error('读取图片失败，请重新选择'))
+    reader.readAsDataURL(file)
+  })
+  return { name: file.name || '粘贴的图片', mediaType: file.type, data: src.slice(src.indexOf(',') + 1) }
+}
+
+// One store per signed-in account. Files stay in memory only.
+export class PromptDrafts {
+  private drafts = new Map<string, PromptDraft>()
+  get(hostId?: string, sessionId?: string) {
+    const key = JSON.stringify([hostId, sessionId])
+    let draft = this.drafts.get(key)
+    if (!draft) {
+      draft = new PromptDraft()
+      this.drafts.set(key, draft)
+    }
+    return draft
+  }
+  moveToBranch(hostId: string | undefined, source: string, destination: string) {
+    const draft = this.get(hostId, source)
+    this.drafts.set(JSON.stringify([hostId, destination]), draft)
+    this.drafts.delete(JSON.stringify([hostId, source]))
+  }
+}

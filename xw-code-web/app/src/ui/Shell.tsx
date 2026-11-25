@@ -1,0 +1,1387 @@
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import type {
+  AccountInfo,
+  AgentBackend,
+  AgentBackendStatus,
+  ChatMessage,
+  CodexWriteControl,
+  CodexWriteControlResult,
+  ConnectionState,
+  ModelSelection,
+  PromptImage,
+  RemoteClient,
+  RemoteHostInfo,
+  RemoteUsage,
+  SessionInfo,
+  SessionModels,
+  WorkspaceInfo,
+} from '../lib/types.js'
+import { backendLabel, backendOf, isHarnessBackend } from './backend.js'
+import { sessionBackendFromId } from '../lib/agent-backends.js'
+import { isBackgroundBrowserTab } from '../lib/page-visibility.js'
+import { sessionWriteConflict } from '../lib/errors.js'
+import { ChatView } from './ChatView'
+import { readCatalogPreview, saveCatalogPreview } from './catalog-preview'
+import type { LiveSessionStatus } from './SessionList'
+import { echoesPrompt, outgoingTurn, reconcileOutgoingSnapshot, withOutgoingUser, type OutgoingTurn } from './outgoing-turn'
+import { DesktopMenuBar } from './DesktopMenuBar'
+import { HostMenuButton } from './HostMenuButton'
+import type { ComposerProps } from './Composer'
+import { errorMessage } from './errors'
+import { buildSessionMarkdown, downloadMarkdown } from './export-logs.js'
+import { IconAlertCircle, IconX } from './icons'
+import { SessionsScreen } from './SessionsScreen'
+import { buildSessionGroups, sessionWorkspace, type CatalogSnapshot, type HostFilter } from './session-groups.js'
+import { Sidebar } from './Sidebar'
+import { SessionSearch } from './SessionSearch'
+import { AccountMenu, ThemeToggle } from './WorkspaceTools'
+import { ServerConnectionStatus } from './ServerConnectionStatus'
+import type { ServerHealth } from './useServerHealth'
+import { Topbar } from './Topbar'
+import { useMediaQuery } from './useMediaQuery.js'
+import { IconServer, IconMessageSquare } from './icons'
+import type { Theme } from './theme.js'
+
+const CODEX_HISTORY_UNAVAILABLE = '暂时无法读取这段 Codex 会话的历史。请在会话列表里重新选择它再试一次。'
+
+import type { PromptDrafts } from './prompt-draft'
+import type { SessionHistoryCache } from './session-history-cache.js'
+
+export interface ShellProps {
+  settingsSection: string | null
+  drafts: PromptDrafts
+  historyCache: SessionHistoryCache | undefined
+  pickerOpen: boolean
+  client: RemoteClient
+  account: AccountInfo | undefined
+  host: RemoteHostInfo | undefined
+  hosts: RemoteHostInfo[]
+  connection: ConnectionState
+  serverHealth: ServerHealth
+  onReconnectHost: (() => void) | undefined
+  reconnectError: string | null
+  theme: Theme
+  isMock: boolean
+  visibleSources: import('../lib/types.js').AgentBackend[]
+  catalogs: Record<string, CatalogSnapshot>
+  hostFilter: HostFilter
+  switchingHostId: string | undefined
+  switchError: string | undefined
+  pendingSessionId: string | undefined
+  onToggleTheme: () => void
+  onOpenSessionOnHost: (host: RemoteHostInfo, sessionId: string) => void
+  onCatalogLoaded: (snapshot: CatalogSnapshot) => void
+  onConsumePendingSession: () => void
+  onDismissSwitchError: () => void
+  onOpenHostPicker: (mode?: 'session-scope') => void
+  onDisconnect: () => void
+  onLogout: () => void
+}
+
+type MobileScreen = 'sessions' | 'chat'
+
+function replaceCatalogSource<T extends { backend?: AgentBackend }>(previous: T[], source: AgentBackend, incoming: T[]): T[] {
+  const current = previous.filter(item => backendOf(item) === source)
+  if (JSON.stringify(current) === JSON.stringify(incoming)) return previous
+  const first = previous.findIndex(item => backendOf(item) === source)
+  if (first < 0) return [...previous, ...incoming]
+  return [...previous.slice(0, first), ...incoming, ...previous.slice(first).filter(item => backendOf(item) !== source)]
+}
+
+function upsertMessage(list: ChatMessage[], message: ChatMessage): ChatMessage[] {
+  const index = list.findIndex(item => item.id === message.id)
+  if (index < 0) return [...list, message]
+  const next = [...list]
+  next[index] = { ...message }
+  return next
+}
+
+/**
+ * Append a streaming delta to an assistant message. `kind === 'reasoning'`
+ * fills the thinking block, otherwise the visible answer text. The id is
+ * resolved by the caller so this updater stays pure (StrictMode-safe).
+ */
+function applyAssistantDelta(
+  list: ChatMessage[],
+  id: string,
+  kind: 'text' | 'reasoning',
+  delta: string,
+): ChatMessage[] {
+  const index = list.findIndex(message => message.id === id)
+  if (index < 0) {
+    return [
+      ...list,
+      {
+        id,
+        role: 'assistant',
+        text: kind === 'text' ? delta : '',
+        ...(kind === 'reasoning' ? { reasoning: delta } : {}),
+        createdAt: Date.now(),
+      },
+    ]
+  }
+  const target = list[index]
+  const next = [...list]
+  next[index] =
+    kind === 'reasoning'
+      ? { ...target, reasoning: (target.reasoning ?? '') + delta }
+      : { ...target, text: target.text + delta }
+  return next
+}
+
+export function Shell({
+  settingsSection,
+  drafts,
+  historyCache,
+  pickerOpen,
+  client,
+  account,
+  host,
+  hosts,
+  connection,
+  serverHealth,
+  onReconnectHost,
+  reconnectError,
+  theme,
+  isMock,
+  catalogs,
+  visibleSources,
+  hostFilter,
+  switchingHostId,
+  switchError,
+  pendingSessionId,
+  onToggleTheme,
+  onOpenSessionOnHost,
+  onCatalogLoaded,
+  onConsumePendingSession,
+  onDismissSwitchError,
+  onOpenHostPicker,
+  onDisconnect,
+  onLogout,
+}: ShellProps) {
+  const isMobile = useMediaQuery('(max-width: 719px)')
+
+  const [preview] = useState(() => host && historyCache ? readCatalogPreview(historyCache, host) : undefined)
+  const [allWorkspaces, setWorkspaces] = useState<WorkspaceInfo[]>(preview?.workspaces ?? [])
+  const [allSessions, setSessions] = useState<SessionInfo[]>(preview?.sessions ?? [])
+  const receivedCatalog = useRef(false)
+  const workspaces = useMemo(() => allWorkspaces.filter(item => visibleSources.includes(item.backend ?? 'harness')), [allWorkspaces, visibleSources])
+  const sessions = useMemo(() => allSessions.filter(item => visibleSources.includes(item.backend ?? 'harness')), [allSessions, visibleSources])
+  const [catalogLoading, setCatalogLoading] = useState(true)
+  const [harnessCatalogState, setHarnessCatalogState] = useState<'pending' | 'ready' | 'failed'>('pending')
+  const [selectedId, setSelectedId] = useState<string | undefined>(undefined)
+  const [messages, setMessages] = useState<ChatMessage[]>([])
+  const latestMessages = useRef(messages)
+  latestMessages.current = messages
+  const [awaitingSync, setAwaitingSync] = useState<false | 'pending' | 'active'>(false)
+  const [historyLoading, setHistoryLoading] = useState(false)
+  const [cachedPreview, setCachedPreview] = useState(false)
+  const loadedHistory = useRef<string | undefined>(undefined)
+  const transcriptVersion = useRef(0)
+  const openingBaseline = useRef<Set<ChatMessage> | undefined>(undefined)
+  const deviceId = host?.deviceId
+  const [outgoing, setOutgoing] = useState<OutgoingTurn>()
+  const [observedState, setObservedState] = useState<NonNullable<ComposerProps['observedState']>>('unknown')
+  const [sendError, setSendError] = useState<string | undefined>(undefined)
+  const [writeConflict, setWriteConflict] = useState<ReturnType<typeof sessionWriteConflict>>()
+  const [writeControl, setWriteControl] = useState<CodexWriteControl>()
+  const [shellError, setShellError] = useState<string | undefined>(undefined)
+  const [creatingSession, setCreatingSession] = useState(false)
+  const [models, setModels] = useState<SessionModels | undefined>(undefined)
+  const [modelsLoading, setModelsLoading] = useState(false)
+  const [modelsError, setModelsError] = useState<string | undefined>(undefined)
+  const [permission, setPermission] = useState('')
+  const [modelReload, setModelReload] = useState(0)
+  const [usage, setUsage] = useState<RemoteUsage | undefined>(undefined)
+  const [query, setQuery] = useState('')
+  const [searchOpen, setSearchOpen] = useState(false)
+  const [searchFolds, setSearchFolds] = useState<Record<string, boolean>>({})
+  const [drawerOpen, setDrawerOpen] = useState(false)
+  const [collapsedGroups, setCollapsedGroups] = useState<Record<string, boolean>>({})
+  const [sidebarCollapsed, setSidebarCollapsed] = useState(false)
+  const [mobileScreen, setMobileScreen] = useState<MobileScreen>('sessions')
+  const [chromeHidden, setChromeHidden] = useState(false)
+  const shellViewport = useRef<HTMLDivElement>(null)
+  const holdChrome = useRef(false)
+  useEffect(() => {
+    if (!drawerOpen || !isMobile) return
+    const previousFocus = document.activeElement
+    shellViewport.current?.querySelector<HTMLButtonElement>('.sidebar-close')?.focus()
+    const closeOnEscape = (event: KeyboardEvent) => {
+      if (event.key === 'Escape') setDrawerOpen(false)
+    }
+    document.addEventListener('keydown', closeOnEscape)
+    return () => {
+      document.removeEventListener('keydown', closeOnEscape)
+      if (previousFocus instanceof HTMLElement && previousFocus.isConnected) previousFocus.focus({ preventScroll: true })
+    }
+  }, [drawerOpen, isMobile])
+  useEffect(() => {
+    const viewport = window.visualViewport
+    const shell = shellViewport.current
+    if (!viewport || !shell || navigator.maxTouchPoints === 0) return
+    let frame = 0
+    let restoreTimer = 0
+    const isEditor = (el: EventTarget | null) => el instanceof HTMLElement &&
+      (el.isContentEditable || el instanceof HTMLTextAreaElement ||
+        (el instanceof HTMLInputElement && ['text', 'email', 'search', 'tel', 'url', 'number', 'password'].includes(el.type)))
+    const sync = () => {
+      cancelAnimationFrame(frame)
+      frame = requestAnimationFrame(() => {
+        // WebKit can retain keyboard-sized VisualViewport metrics after Done.
+        // Let CSS track the browser chrome again as soon as editing ends.
+        const keyboardShrankViewport = isEditor(document.activeElement) && viewport.height < window.innerHeight - 1
+        if ((keyboardShrankViewport || viewport.scale !== 1) && viewport.height > 0) {
+          shell.style.setProperty('--visible-height', viewport.height + 'px')
+          shell.style.setProperty('--visible-top', viewport.offsetTop + 'px')
+        } else {
+          shell.style.removeProperty('--visible-height')
+          shell.style.removeProperty('--visible-top')
+        }
+      })
+    }
+    const restore = () => {
+      sync()
+      // iOS also pans the document to reveal an editor. Only reset the outer
+      // document; the conversation and drawer keep their own scroll positions.
+      if (!isEditor(document.activeElement) && viewport.scale === 1 && window.scrollY !== 0) window.scrollTo(0, 0)
+    }
+    const endEditing = (event: FocusEvent) => {
+      if (!isEditor(event.target)) return
+      restore()
+      clearTimeout(restoreTimer)
+      restoreTimer = window.setTimeout(restore, 400)
+    }
+    const resized = () => {
+      holdChrome.current = true
+      setChromeHidden(false)
+      sync()
+    }
+    const allowScrollHide = () => { holdChrome.current = false }
+    const onTouchMove = (event: TouchEvent) => {
+      if (event.touches.length === 1 && viewport.scale === 1) allowScrollHide()
+    }
+    sync()
+    shell.addEventListener('touchmove', onTouchMove, { passive: true })
+    shell.addEventListener('wheel', allowScrollHide, { passive: true })
+    viewport.addEventListener('resize', resized)
+    viewport.addEventListener('scroll', sync)
+    document.addEventListener('focusin', sync)
+    document.addEventListener('focusout', endEditing)
+    window.addEventListener('resize', resized)
+    window.addEventListener('pageshow', resized)
+    return () => {
+      cancelAnimationFrame(frame)
+      clearTimeout(restoreTimer)
+      shell.removeEventListener('touchmove', onTouchMove)
+      shell.removeEventListener('wheel', allowScrollHide)
+      viewport.removeEventListener('resize', resized)
+      viewport.removeEventListener('scroll', sync)
+      document.removeEventListener('focusin', sync)
+      document.removeEventListener('focusout', endEditing)
+      window.removeEventListener('resize', resized)
+      window.removeEventListener('pageshow', resized)
+      shell.style.removeProperty('--visible-height')
+      shell.style.removeProperty('--visible-top')
+    }
+  }, [])
+
+  const [backendStatuses, setBackendStatuses] = useState<AgentBackendStatus[]>([])
+
+  const selectedRef = useRef<string | undefined>(undefined)
+  const outgoingBySession = useRef(new Map<string, OutgoingTurn>())
+  const publishOutgoing = useCallback((id: string, turn: OutgoingTurn | undefined) => {
+    if (turn) outgoingBySession.current.set(id, turn)
+    else outgoingBySession.current.delete(id)
+    if (selectedRef.current === id) setOutgoing(turn)
+  }, [])
+  const finishOutgoing = useCallback((id: string) => {
+    const turn = outgoingBySession.current.get(id)
+    if (turn && !turn.finished) publishOutgoing(id, turn.echo ? undefined : { ...turn, finished: true })
+  }, [publishOutgoing])
+  const observeMessages = useCallback((id: string, items: ChatMessage[]) => {
+    const turn = outgoingBySession.current.get(id)
+    if (!turn) return
+    const index = items.findIndex(message => echoesPrompt(turn, message))
+    const echo = index >= 0 ? items[index] : turn.echo
+    const complete = index >= 0 && items.slice(index + 1).some(message => message.turnCompletedAt !== undefined)
+    const started = turn.started || items.some(message =>
+      !turn.historyIds.has(message.id) && (message.role === 'assistant' || message.role === 'tool'))
+    if ((turn.finished || complete) && echo) publishOutgoing(id, undefined)
+    else if (echo !== turn.echo || started !== turn.started) publishOutgoing(id, { ...turn, echo, started })
+  }, [publishOutgoing])
+  const streamIdRef = useRef<string | null>(null)
+  const requestRef = useRef(0)
+  const catalogTokenRef = useRef(0)
+  const readingCatalog = useRef(false)
+  const catalogLiveUpdates = useRef(new Map<AgentBackend, Set<string>>())
+  const usageCacheRef = useRef(new Map<string, RemoteUsage>())
+  const usageTokenRef = useRef(0)
+
+  const refreshCatalog = useCallback(async (): Promise<{ workspaces: WorkspaceInfo[]; sessions: SessionInfo[] } | undefined> => {
+    if (client.getState() !== 'connected') return
+    const token = catalogTokenRef.current + 1
+    catalogTokenRef.current = token
+    readingCatalog.current = true
+    try {
+      const [nextWorkspaces, nextSessions] = await Promise.all([
+        client.listWorkspaces(),
+        client.listSessions(),
+      ])
+      if (catalogTokenRef.current !== token || host === undefined) return undefined
+      receivedCatalog.current = true
+      // A backend can briefly disappear from the first directory read after
+      // reconnecting. Keep the open conversation while its history is restored.
+      setSessions(previous => {
+        const open = previous.find(item => item.sessionId === selectedRef.current)
+        return open && !nextSessions.some(item => item.sessionId === open.sessionId) ? [open, ...nextSessions] : nextSessions
+      })
+      setWorkspaces(nextWorkspaces)
+      setHarnessCatalogState('ready')
+      return { workspaces: nextWorkspaces, sessions: nextSessions }
+    } catch (error) {
+      if (catalogTokenRef.current === token) setShellError(errorMessage(error))
+      return undefined
+    } finally {
+      if (catalogTokenRef.current === token) {
+        readingCatalog.current = false
+        setCatalogLoading(false)
+      }
+    }
+  }, [client, host])
+
+  // Initial catalog load for the connected host.
+  useEffect(() => {
+    if (!host || connection !== 'connected') { setCatalogLoading(false); return }
+    setShellError(undefined)
+    setCatalogLoading(true)
+    void refreshCatalog()
+    return () => {
+      catalogTokenRef.current += 1
+    }
+  }, [refreshCatalog, host, connection])
+
+  useEffect(() => {
+    if (host && (!catalogLoading || allSessions.length > 0)) onCatalogLoaded({host, workspaces:allWorkspaces, sessions:allSessions})
+  }, [host, catalogLoading, allWorkspaces, allSessions, onCatalogLoaded])
+
+  useEffect(() => {
+    if (historyCache && host && connection === 'connected' && !catalogLoading && receivedCatalog.current) {
+      saveCatalogPreview(historyCache, host, { workspaces: allWorkspaces, sessions: allSessions })
+    }
+  }, [historyCache, host, connection, catalogLoading, allWorkspaces, allSessions])
+
+  useEffect(() => {
+    if (!host || connection !== 'connected' || switchingHostId || catalogLoading) return
+    const sources = visibleSources.filter(source => backendStatuses.some(status => status.backend === source && status.available))
+    if (sources.length === 0) return
+    let stopped = false
+    const inFlight = new Set<AgentBackend>()
+    const sync = async (source: AgentBackend) => {
+      if (stopped || inFlight.has(source) || isBackgroundBrowserTab() || readingCatalog.current) return
+      inFlight.add(source)
+      const version = catalogTokenRef.current
+      const liveUpdates = new Set<string>()
+      catalogLiveUpdates.current.set(source, liveUpdates)
+      try {
+        const catalog = await client.listBackendCatalog(source)
+        if (stopped || catalogTokenRef.current !== version) return
+        if (source === 'harness') setHarnessCatalogState('ready')
+        setWorkspaces(previous => replaceCatalogSource(previous, source, catalog.workspaces))
+        setSessions(previous => {
+          const current = previous.find(item => item.sessionId === selectedRef.current && backendOf(item) === source)
+          let incoming = catalog.sessions
+          if (liveUpdates.size) {
+            // Keep rows updated by the live stream while this snapshot was in flight.
+            const newer = new Map(previous.filter(item => liveUpdates.has(item.sessionId)).map(item => [item.sessionId, item]))
+            incoming = incoming.map(item => newer.get(item.sessionId) ?? item)
+          }
+          if (current) {
+            // The selected Codex thread has a live status subscription. A native
+            // thread may also be missing from the index until its first turn.
+            if (!incoming.some(item => item.sessionId === current.sessionId)) incoming = [...incoming, current]
+            else if (source === 'codex') incoming = incoming.map(item => item.sessionId === current.sessionId
+              ? { ...item, running: current.running } : item)
+          }
+          return replaceCatalogSource(previous, source, incoming)
+        })
+      } catch {
+        // Retry this source on its own schedule, keeping its last good rows.
+        if (source === 'harness' && !stopped && catalogTokenRef.current === version) setHarnessCatalogState('failed')
+      } finally {
+        inFlight.delete(source)
+        if (catalogLiveUpdates.current.get(source) === liveUpdates) catalogLiveUpdates.current.delete(source)
+      }
+    }
+    const syncVisible = () => { for (const source of sources) void sync(source) }
+    const timers = sources.map(source => window.setInterval(() => void sync(source),
+      source === 'harness' || source === 'codex' ? 5000 : 30000))
+    syncVisible()
+    window.addEventListener('focus', syncVisible)
+    window.addEventListener('pageshow', syncVisible)
+    document.addEventListener('visibilitychange', syncVisible)
+    return () => {
+      stopped = true
+      timers.forEach(timer => window.clearInterval(timer))
+      window.removeEventListener('focus', syncVisible)
+      window.removeEventListener('pageshow', syncVisible)
+      document.removeEventListener('visibilitychange', syncVisible)
+    }
+  }, [backendStatuses, catalogLoading, client, connection, host, switchingHostId, visibleSources])
+
+  // Agent capabilities of the connected Host (native Harness + Codex/ACP).
+  useEffect(() => {
+    let cancelled = false
+    setBackendStatuses([])
+    if (connection !== 'connected' || host === undefined) return undefined
+    if (typeof client.agentBackends !== 'function') {
+      setBackendStatuses([{ backend: 'harness', available: true }])
+      return undefined
+    }
+    void client
+      .agentBackends()
+      .then(statuses => {
+        if (!cancelled) setBackendStatuses(statuses)
+      })
+      .catch(() => {
+        if (!cancelled) setBackendStatuses([{ backend: 'harness', available: true }])
+      })
+    return () => {
+      cancelled = true
+    }
+  }, [client, connection, host?.deviceId])
+
+  const selectSession = useCallback(
+    async (sessionId: string, resume = false): Promise<void> => {
+      const same = selectedRef.current === sessionId
+      const initial = same ? latestMessages.current : deviceId ? historyCache?.read(deviceId, sessionId) ?? [] : []
+      openingBaseline.current = new Set(initial)
+      if (selectedRef.current !== sessionId) setModels(undefined)
+      selectedRef.current = sessionId
+      setWriteControl(undefined)
+      streamIdRef.current = null
+      setOutgoing(outgoingBySession.current.get(sessionId))
+      setObservedState('unknown')
+      setSelectedId(sessionId)
+      if (!same) {
+        loadedHistory.current = undefined
+        setMessages(initial)
+        setCachedPreview(initial.length > 0)
+      }
+      setAwaitingSync(false)
+      setHistoryLoading(true)
+      setSendError(undefined)
+      setWriteConflict(undefined)
+
+      const token = requestRef.current + 1
+      requestRef.current = token
+      if (client.getState() !== 'connected') {
+        setHistoryLoading(false)
+        return
+      }
+
+      try {
+        if (!resume) await client.closeSession()
+        if (requestRef.current !== token || client.getState() !== 'connected') return
+        await client.openSession(sessionId)
+        if (requestRef.current !== token || client.getState() !== 'connected') return
+        const version = transcriptVersion.current
+        const history = await client.history(sessionId, { limit: 200 })
+        if (requestRef.current !== token || transcriptVersion.current !== version) return
+        loadedHistory.current = sessionId
+        setCachedPreview(false)
+        observeMessages(sessionId, history)
+        // Fresh history replaces cached rows. Keep only events delivered while
+        // this particular read was in flight, including streaming updates.
+        const baseline = openingBaseline.current
+        setMessages(previous => previous.filter(item => !baseline?.has(item)).reduce(upsertMessage, history))
+      } catch (error) {
+        if (requestRef.current === token) {
+          const message = errorMessage(error)
+          const code = (error as {code?: string} | null)?.code
+          if (/^(?:FORBIDDEN|UNAUTHORIZED|ACCESS_DENIED|SESSION_NOT_FOUND|WORKSPACE_NOT_FOUND|CODEX_THREAD_NOT_ALLOWED|CODEX_THREAD_UNAVAILABLE|ACP_WORKSPACE_UNAVAILABLE)$/i.test(String(code)) ||
+              /not authorized|outside (?:the )?workspace|session not found|thread not found|not available through this remote host/i.test(message)) {
+            loadedHistory.current = undefined
+            setCachedPreview(false)
+            setMessages([])
+            if (deviceId) historyCache?.write(deviceId, sessionId, [], Date.now())
+          }
+          const upstreamFailure = /^(?:CODEX_UPSTREAM_ERROR|Codex App Server (?:rejected|could not complete) the request)\.?$/i.test(message)
+          setSendError(sessionId.startsWith('codex:') && upstreamFailure ? CODEX_HISTORY_UNAVAILABLE : message)
+        }
+      } finally {
+        if (requestRef.current === token) {
+          openingBaseline.current = undefined
+          setHistoryLoading(false)
+        }
+      }
+    },
+    [client, deviceId, historyCache, observeMessages],
+  )
+
+  useEffect(() => {
+    if (!selectedId || selectedId !== loadedHistory.current || !deviceId || !historyCache) return
+    const observedAt = Date.now()
+    let saved = false
+    const flush = () => {
+      if (!saved) historyCache.write(deviceId, selectedId, messages, observedAt)
+      saved = true
+    }
+    const onHidden = () => { if (document.hidden) flush() }
+    const timer = setTimeout(flush, 400)
+    document.addEventListener('visibilitychange', onHidden)
+    window.addEventListener('pagehide', flush)
+    return () => {
+      clearTimeout(timer)
+      document.removeEventListener('visibilitychange', onHidden)
+      window.removeEventListener('pagehide', flush)
+      if (selectedRef.current !== selectedId) flush()
+    }
+  }, [messages, deviceId, historyCache, selectedId])
+
+  const previousConnection = useRef(connection)
+  useEffect(() => {
+    const wasConnected = previousConnection.current === 'connected'
+    previousConnection.current = connection
+    if (!wasConnected && connection === 'connected' && selectedRef.current) {
+      void selectSession(selectedRef.current, true)
+    } else if (connection !== 'connected') {
+      ++requestRef.current
+      setHistoryLoading(false)
+    }
+  }, [connection, selectSession])
+
+  const clearSession = useCallback(() => {
+    loadedHistory.current = undefined
+    setCachedPreview(false)
+    ++requestRef.current
+    selectedRef.current = undefined
+    setWriteControl(undefined)
+    setSelectedId(undefined)
+    setMessages([])
+    setOutgoing(undefined)
+    setObservedState('unknown')
+    setHistoryLoading(false)
+    setAwaitingSync(false)
+    setSendError(undefined)
+    setWriteConflict(undefined)
+    setMobileScreen('sessions')
+    if (client.getState() === 'connected') void client.closeSession().catch(() => undefined)
+  }, [client])
+
+  useEffect(() => {
+    const active = allSessions.find(item => item.sessionId === selectedId)
+    if (active && !visibleSources.includes(active.backend ?? 'harness')) clearSession()
+  }, [allSessions, selectedId, visibleSources, clearSession])
+
+  // Consume a cross-host pending session once the new host catalog is loaded.
+  useEffect(() => {
+    if (pendingSessionId === undefined) return
+    if (!sessions.some(session => session.sessionId === pendingSessionId)) return
+    onConsumePendingSession()
+    setMobileScreen('chat')
+    void selectSession(pendingSessionId)
+  }, [onConsumePendingSession, pendingSessionId, selectSession, sessions])
+
+  const selectedSession = useMemo(
+    () => sessions.find(session => session.sessionId === selectedId),
+    [selectedId, sessions],
+  )
+  const selectedWorkspace = useMemo(
+    () => selectedSession && sessionWorkspace(selectedSession, allWorkspaces),
+    [selectedSession, allWorkspaces],
+  )
+
+  useEffect(() => {
+    if (connection !== 'connected') {
+      setModelsLoading(false)
+      return
+    }
+    setPermission('')
+    setModels(undefined)
+    if (selectedSession === undefined || (!isHarnessBackend(backendOf(selectedSession)) && backendOf(selectedSession) !== 'codex')) {
+      setModels(undefined)
+      setModelsError(undefined)
+      setModelsLoading(false)
+      return
+    }
+    let cancelled = false
+    const sessionId = selectedSession.sessionId
+    setModelsLoading(true)
+    setModelsError(undefined)
+    void client
+      .sessionModels(sessionId)
+      .then(result => {
+        if (!cancelled) { setModels(result); setPermission(result.permissionPreset ?? '') }
+      })
+      .catch(error => {
+        if (!cancelled) {
+          setModels(undefined)
+          setModelsError(errorMessage(error, '无法读取模型列表'))
+        }
+      })
+      .finally(() => {
+        if (!cancelled) setModelsLoading(false)
+      })
+    return () => {
+      cancelled = true
+    }
+  }, [client, connection, selectedSession?.sessionId, modelReload])
+
+  // Footer usage: load on session open, keep a per-session cache, poll as a
+  // fallback and let usage/updated events arrive live.
+  const loadUsage = useCallback(
+    async (sessionId: string): Promise<void> => {
+      if (client.getState() !== 'connected') return
+      const token = usageTokenRef.current + 1
+      usageTokenRef.current = token
+      try {
+        if (typeof client.sessionUsage !== 'function') return
+        const next = await client.sessionUsage(sessionId)
+        if (selectedRef.current !== sessionId || usageTokenRef.current !== token) return
+        usageCacheRef.current.set(sessionId, next)
+        setUsage(next)
+      } catch {
+        // Host/lib may not provide usage yet — keep the cached value or hide stats.
+      }
+    },
+    [client],
+  )
+
+  useEffect(() => {
+    if (selectedId === undefined) {
+      setUsage(undefined)
+      return undefined
+    }
+    setUsage(usageCacheRef.current.get(selectedId))
+    if (connection !== 'connected') return
+    void loadUsage(selectedId)
+    const timer = window.setInterval(() => {
+      void loadUsage(selectedId)
+    }, 20_000)
+    return () => {
+      window.clearInterval(timer)
+    }
+  }, [connection, loadUsage, selectedId])
+
+  // Live updates for the open session + session list metadata.
+  useEffect(() => {
+    const unsubscribe = client.onEvent(event => {
+      switch (event.type) {
+        case 'assistant/delta': {
+          if (event.sessionId !== selectedRef.current) return
+          const turn = outgoingBySession.current.get(event.sessionId)
+          if (turn && !turn.started) publishOutgoing(event.sessionId, { ...turn, started: true })
+          const kind = event.kind ?? 'text'
+          const delta = event.text
+          // Capture the stream id in the event callback: state updaters run
+          // later (and may run twice under StrictMode), so they stay pure.
+          let streamId = streamIdRef.current
+          if (streamId === null) {
+            streamId = `stream-${event.sessionId}-${Date.now()}`
+            streamIdRef.current = streamId
+          }
+          const targetId = streamId
+          setMessages(previous => applyAssistantDelta(previous, targetId, kind, delta))
+          break
+        }
+        case 'assistant/done': {
+          if (event.sessionId === selectedRef.current) {
+            streamIdRef.current = null
+            void loadUsage(event.sessionId)
+            if (event.turnCompletedAt !== undefined) setMessages(previous => {
+              for (let index = previous.length - 1; index >= 0; index--) {
+                const message = previous[index]
+                if (message.role === 'user') break
+                if (message.role === 'notice') continue
+                const next = [...previous]
+                next[index] = { ...message, turnCompletedAt: event.turnCompletedAt,
+                  ...(event.turnStartedAt === undefined ? {} : { turnStartedAt: event.turnStartedAt }) }
+                return next
+              }
+              return previous
+            })
+          }
+          // Harness also emits assistant/done for intermediate model messages.
+          // Its turn/end provides a duration or the separate running:false event.
+          const turn = outgoingBySession.current.get(event.sessionId)
+          if ((turn?.started || turn?.acknowledged || turn?.echo) &&
+              (event.sessionId.startsWith('codex:') || event.turnCompletedAt !== undefined)) finishOutgoing(event.sessionId)
+          break
+        }
+        case 'session/writeControl': {
+          if (event.sessionId === selectedRef.current) setWriteControl(event.control)
+          break
+        }
+        case 'session/observed': {
+          if (event.sessionId === selectedRef.current) setObservedState(event.state)
+          const turn = outgoingBySession.current.get(event.sessionId)
+          if (turn?.acknowledged && turn.started && event.state === 'idle') finishOutgoing(event.sessionId)
+          break
+        }
+        case 'session/transcript': {
+          if (event.sessionId === selectedRef.current) {
+            transcriptVersion.current++
+            if (openingBaseline.current) openingBaseline.current = new Set(event.messages)
+            loadedHistory.current = event.sessionId
+            setCachedPreview(false)
+            const turn = outgoingBySession.current.get(event.sessionId)
+            observeMessages(event.sessionId, event.messages)
+            setAwaitingSync(event.awaitingSync)
+            setMessages(previous => reconcileOutgoingSnapshot(previous, event.messages, turn))
+            setSendError(previous => previous === CODEX_HISTORY_UNAVAILABLE ? undefined : previous)
+          }
+          break
+        }
+        case 'message/added':
+        case 'message/updated': {
+          if (event.sessionId !== selectedRef.current) return
+          const message = { ...event.message }
+          const turn = outgoingBySession.current.get(event.sessionId)
+          const isEcho = turn && echoesPrompt(turn, message)
+          observeMessages(event.sessionId, [message])
+          if (message.role === 'assistant' && message.text === '') {
+            streamIdRef.current = message.id
+          }
+          setMessages(previous => {
+            const next = upsertMessage(previous, message)
+            return isEcho ? withOutgoingUser(next, turn) : next
+          })
+          break
+        }
+        case 'session/updated': {
+          const source = sessionBackendFromId(event.sessionId)
+          catalogLiveUpdates.current.get(source)?.add(event.sessionId)
+          setSessions(previous =>
+            previous.map(session =>
+              session.sessionId === event.sessionId
+                ? {
+                    ...session,
+                    title: event.title ?? session.title,
+                    running: event.running ?? session.running,
+                    updatedAt: event.updatedAt ?? session.updatedAt,
+                  }
+                : session,
+            ),
+          )
+          if (event.sessionId === selectedRef.current && event.running === false) {
+            setWriteConflict(previous => previous === 'remote-turn' ? undefined : previous)
+          }
+          const turn = outgoingBySession.current.get(event.sessionId)
+          if (turn && event.running === true && !turn.started) publishOutgoing(event.sessionId, { ...turn, started: true })
+          if (turn?.started && event.running === false) finishOutgoing(event.sessionId)
+          break
+        }
+        case 'usage/updated': {
+          usageCacheRef.current.set(event.sessionId, event.usage)
+          if (event.sessionId === selectedRef.current) {
+            // A snapshot requested before this event may still be in flight.
+            usageTokenRef.current++
+            setUsage(event.usage)
+          }
+          break
+        }
+        case 'state': {
+          if (event.state === 'disconnected' || event.state === 'error') {
+            setWriteControl(undefined)
+            setObservedState('unknown')
+            outgoingBySession.current.clear()
+            setOutgoing(undefined)
+          }
+          break
+        }
+        case 'error': {
+          setSendError(event.message)
+          break
+        }
+        default:
+          break
+      }
+    })
+    return unsubscribe
+  }, [client, loadUsage, finishOutgoing, publishOutgoing, observeMessages])
+
+  // Release the open session when the shell unmounts.
+  useEffect(() => {
+    return () => {
+      ++requestRef.current
+      const wasSelected = selectedRef.current !== undefined
+      selectedRef.current = undefined
+      if (wasSelected && client.getState() === 'connected') void client.closeSession().catch(() => undefined)
+    }
+  }, [client])
+
+  // Mobile: close the drawer when returning to desktop.
+  useEffect(() => {
+    if (!isMobile) setDrawerOpen(false)
+  }, [isMobile])
+
+  useEffect(() => {
+    if (drawerOpen && isMobile) {
+      const handleKeyDown = (event: KeyboardEvent): void => {
+        if (event.key === 'Escape') setDrawerOpen(false)
+      }
+      document.addEventListener('keydown', handleKeyDown)
+      return () => document.removeEventListener('keydown', handleKeyDown)
+    }
+    return undefined
+  }, [drawerOpen, isMobile])
+
+  useEffect(() => {
+    document.title =
+      selectedSession !== undefined
+        ? `${selectedSession.title} · XW Code`
+        : 'XW Code'
+  }, [selectedSession?.title])
+
+  useEffect(() => {
+    return () => {
+      document.title = 'XW Code'
+    }
+  }, [])
+
+  const sending = outgoing !== undefined && !outgoing.finished
+  const externalActive = observedState === 'active' || observedState === 'waitingApproval' || observedState === 'waitingInput'
+  const remoteRunning = externalActive || (observedState === 'unknown' && (selectedSession?.running === true || awaitingSync === 'active'))
+  const running = sending || remoteRunning
+  const liveState = observedState === 'waitingApproval' || observedState === 'waitingInput'
+    ? observedState : running ? 'running' : 'idle'
+  const liveSession: LiveSessionStatus | undefined = host && selectedId && (running || observedState === 'idle')
+    ? { hostId: host.deviceId, sessionId: selectedId, state: liveState } : undefined
+  const visibleMessages = useMemo(() => withOutgoingUser(messages, outgoing), [messages, outgoing])
+  const busyCatalog = (catalogLoading && !allSessions.length) || switchingHostId !== undefined
+
+  const groups = useMemo(
+    () => buildSessionGroups(catalogs, hostFilter, query, host?.deviceId),
+    [catalogs, host?.deviceId, hostFilter, query],
+  )
+  const cachedHosts = useMemo(
+    () => Object.values(catalogs).filter(snapshot => snapshot.sessions.length > 0).length,
+    [catalogs],
+  )
+  const showHostLabel = hostFilter === 'all' && cachedHosts > 1
+  const searchTerm = query.trim()
+  const searchEmptyText = searchTerm ? `没有与「${searchTerm}」匹配的会话` : undefined
+  let harnessNotice: string | undefined
+  if (host && connection === 'connected' && !searchTerm && (hostFilter === 'all' || hostFilter === host.deviceId)
+      && !sessions.some(item => backendOf(item) === 'harness')) {
+    const available = backendStatuses.find(item => item.backend === 'harness')?.available
+    const prefix = hostFilter === 'all' && Object.keys(catalogs).some(id => id !== host.deviceId) ? host.name + ' · ' : ''
+    if (available === false) harnessNotice = prefix + '主机未提供接入'
+    else if (available && harnessCatalogState === 'ready') harnessNotice = prefix + '暂无会话'
+    else if (available && harnessCatalogState === 'failed') harnessNotice = prefix + '暂时无法读取，正在重试'
+  }
+  const screen: MobileScreen =
+    isMobile && mobileScreen === 'chat' && selectedSession !== undefined ? 'chat' : 'sessions'
+
+  const handleSelectGroupSession = useCallback(
+    (group: { hostId: string }, session: SessionInfo): void => {
+      if (group.hostId !== host?.deviceId) {
+        const target = hosts.find(item => item.deviceId === group.hostId)
+        if (target !== undefined) onOpenSessionOnHost(target, session.sessionId)
+        return
+      }
+      setMobileScreen('chat')
+      setDrawerOpen(false)
+      void selectSession(session.sessionId)
+    },
+    [host?.deviceId, hosts, onOpenSessionOnHost, selectSession],
+  )
+
+  const handleNewSession = useCallback(async (): Promise<void> => {
+    if (!host) { onOpenHostPicker(); return }
+    if (client.getState() !== 'connected') { onReconnectHost?.(); return }
+    if (creatingSession) return
+    setCreatingSession(true)
+    setShellError(undefined)
+    try {
+      const workspace = selectedSession?.workspaceId === undefined ? workspaces[0] : selectedWorkspace
+      const workspaceId = selectedSession?.workspaceId ?? workspace?.workspaceId
+      const created = await client.createSession(
+        workspaceId === undefined ? undefined : { workspaceId, cwd: workspace?.path },
+      )
+      await refreshCatalog()
+      // Some Hosts omit a new thread from the catalog until its first turn.
+      setSessions(previous => previous.some(item => item.sessionId === created.sessionId) ? previous : [created, ...previous])
+      setMobileScreen('chat')
+      await selectSession(created.sessionId)
+    } catch (error) {
+      setShellError(errorMessage(error, '新建会话失败'))
+      throw error
+    } finally {
+      setCreatingSession(false)
+    }
+  }, [client, creatingSession, host, onOpenHostPicker, onReconnectHost, refreshCatalog, selectedSession?.workspaceId, selectedWorkspace, selectSession, workspaces])
+
+  const interrupt = useCallback(async (sessionId: string, turn: OutgoingTurn | undefined) => {
+    const selection = requestRef.current
+    try {
+      await client.cancel(sessionId)
+      if (turn && outgoingBySession.current.get(sessionId)?.user.id !== turn.user.id) return
+      finishOutgoing(sessionId)
+      setSessions(previous => previous.map(session => session.sessionId === sessionId ? { ...session, running: false } : session))
+    } catch (error) {
+      const current = outgoingBySession.current.get(sessionId)
+      if (turn && current?.user.id !== turn.user.id) return
+      if (current) publishOutgoing(sessionId, { ...current, stopping: false })
+      if (requestRef.current === selection && selectedRef.current === sessionId) setSendError(errorMessage(error))
+    }
+  }, [client, finishOutgoing, publishOutgoing])
+
+  const handleSend = useCallback(
+    async (text: string, images?: PromptImage[]): Promise<boolean> => {
+      const sessionId = selectedRef.current
+      if (!sessionId || historyLoading || cachedPreview || client.getState() !== 'connected') return false
+      const existing = outgoingBySession.current.get(sessionId)
+      if (existing && !existing.finished) return false
+      const turn = outgoingTurn(messages, text, images)
+      publishOutgoing(sessionId, turn)
+      setWriteConflict(undefined)
+      setSendError(undefined)
+      try {
+        await client.prompt(sessionId, text, images)
+        const current = outgoingBySession.current.get(sessionId)
+        if (current?.user.id === turn.user.id && !current.finished) {
+          publishOutgoing(sessionId, { ...current, acknowledged: true })
+          if (current.stopping) void interrupt(sessionId, current)
+        }
+        return true
+      } catch (error) {
+        const current = outgoingBySession.current.get(sessionId)
+        if (current && current.user.id !== turn.user.id) return false
+        publishOutgoing(sessionId, undefined)
+        if (selectedRef.current === sessionId) {
+          const conflict = sessionWriteConflict(error)
+          setWriteConflict(conflict)
+          if (!conflict) setSendError(errorMessage(error))
+        }
+        return false
+      }
+    },
+    [client, historyLoading, cachedPreview, messages, publishOutgoing, interrupt],
+  )
+
+  const handleCancel = useCallback(async (): Promise<void> => {
+    const sessionId = selectedRef.current
+    if (sessionId === undefined) return
+    const turn = outgoingBySession.current.get(sessionId)
+    if (turn) {
+      if (turn.stopping || turn.finished) return
+      publishOutgoing(sessionId, { ...turn, stopping: true })
+      if (!turn.acknowledged) return
+    }
+    await interrupt(sessionId, turn)
+  }, [interrupt, publishOutgoing])
+
+  const handleSelectModel = useCallback(
+    async (selection: ModelSelection): Promise<void> => {
+      const sessionId = selectedRef.current
+      if (sessionId === undefined) throw new Error('尚未选择会话')
+      const next = await client.selectModel(sessionId, selection)
+      if (selectedRef.current !== sessionId) return
+      setModels(previous => (previous === undefined ? previous : { ...previous, current: next, usesDefault:false }))
+    },
+    [client],
+  )
+
+  const handleSelectPermission = useCallback(
+    async (preset: string): Promise<void> => {
+      const sessionId = selectedRef.current
+      if (sessionId === undefined) throw new Error('尚未选择会话')
+      await client.selectPermission(sessionId, preset)
+      if (selectedRef.current === sessionId) setPermission(preset)
+    },
+    [client],
+  )
+
+  const handleReloadModels = useCallback((): void => {
+    setModelReload(attempt => attempt + 1)
+  }, [])
+
+  const handleExecuteCommand = useCallback(
+    async (command: string): Promise<string> => {
+      const sessionId = selectedRef.current
+      if (sessionId === undefined) throw new Error('尚未选择会话')
+      const result = await client.executeCommand(sessionId, command)
+      if (result.kind === 'error') {
+        throw new Error(result.text !== undefined && result.text !== '' ? result.text : `${command} 执行失败`)
+      }
+      return result.text !== undefined && result.text !== '' ? result.text : `${command} 已执行`
+    },
+    [client],
+  )
+
+  const handleDownloadLogs = useCallback(async (): Promise<string> => {
+    if (selectedSession === undefined) throw new Error('尚未选择会话')
+    const markdown = buildSessionMarkdown({ session: selectedSession, host, workspace: selectedWorkspace, messages })
+    downloadMarkdown(selectedSession.title, markdown)
+    return '当前会话已导出为 Markdown'
+  }, [host, messages, selectedSession, selectedWorkspace])
+
+  const handleChromeAutoHide = useCallback((hidden: boolean): void => {
+    setChromeHidden(hidden && !holdChrome.current)
+  }, [])
+
+  // Switching session / screen always restores the expanded chrome.
+  useEffect(() => {
+    setChromeHidden(false)
+  }, [selectedId])
+
+  useEffect(() => {
+    setChromeHidden(false)
+  }, [mobileScreen])
+
+  async function closeSettings() {
+    try {
+      await window.desktopSettings?.close()
+      return true
+    } catch (error) {
+      setShellError(errorMessage(error))
+      return false
+    }
+  }
+
+  function changeQuery(value: string) {
+    setQuery(value)
+    if (!value.trim()) setSearchFolds({})
+  }
+
+  const mobileSearchOpen = searchOpen || query.length > 0
+  async function toggleSearch() {
+    if (settingsSection !== null) {
+      if (!await closeSettings()) return
+    } else if (mobileSearchOpen) {
+      changeQuery('')
+      setSearchOpen(false)
+      return
+    }
+    setChromeHidden(false)
+    setSearchOpen(true)
+  }
+
+  const toggleSidebar = (): void => {
+    if (isMobile) setDrawerOpen(current => !current)
+    else setSidebarCollapsed(current => !current)
+  }
+
+  const shellClass = [
+    'shell',
+    window.desktopChrome ? 'with-desktop-menu' : '',
+    !isMobile && sidebarCollapsed && settingsSection === null ? 'sidebar-collapsed' : '',
+    isMobile && drawerOpen ? 'drawer-open' : '',
+  ]
+    .filter(Boolean)
+    .join(' ')
+
+  const selectedBackend: AgentBackend = backendOf(selectedSession)
+  const selectedReadOnly = selectedSession !== undefined && !isHarnessBackend(selectedBackend) && selectedBackend !== 'codex'
+  const readOnlyReason = selectedReadOnly
+    ? `${backendLabel(selectedBackend)} 会话仅支持查看历史`
+    : undefined
+
+  const writeLocked = writeConflict === 'writer-held'
+  const canBranch = writeLocked || (selectedBackend === 'codex' && !sending && (remoteRunning || writeConflict === 'remote-turn'))
+  const composerNotice = writeConflict === 'remote-turn' ? '草稿已保留，可在本轮结束后发送。'
+    : writeLocked ? `消息尚未发送。退出占用此会话的 ${selectedBackend === 'codex' ? 'Codex' : 'DSH'} 客户端后，可在这里重试。` : undefined
+  const composerProps: ComposerProps = {
+    draft: drafts.get(host?.deviceId, selectedId),
+    backend: selectedBackend,
+    connected: connection === 'connected',
+    hasSession: selectedSession !== undefined,
+    canSend:
+      connection === 'connected' && selectedSession !== undefined && !selectedReadOnly && !historyLoading && !cachedPreview,
+    disabledReason: selectedReadOnly
+      ? readOnlyReason
+      : connection !== 'connected'
+        ? connection === 'connecting'
+          ? '正在建立连接…'
+          : reconnectError || '主机未连接，连接后可继续发送。'
+        : undefined,
+    readOnly: selectedReadOnly,
+    readOnlyReason,
+    running,
+    observedState,
+    observingTurn: selectedBackend === 'codex' && !sending && remoteRunning,
+    error: sendError,
+    notice: composerNotice,
+    retrySend: writeLocked,
+    writeControl,
+    onControlSession: selectedBackend === 'codex' && client.controlCodexSession
+      ? async (action, turnId): Promise<CodexWriteControlResult> => {
+        const id = selectedRef.current
+        const selection = requestRef.current
+        if (!id || !client.controlCodexSession || cachedPreview || historyLoading || client.getState() !== 'connected') {
+          throw new Error('请等待会话同步完成后再试。')
+        }
+        const result = await client.controlCodexSession(id, action, turnId)
+        if (requestRef.current !== selection || selectedRef.current !== id || client.getState() !== 'connected') return result
+        setWriteControl(result)
+        if (result.status === 'stopping') {
+          const turn = outgoingBySession.current.get(id)
+          if (turn && !turn.finished) publishOutgoing(id, { ...turn, stopping: true })
+        }
+        if (result.status === 'ready' || result.status === 'released') {
+          setWriteConflict(undefined)
+          setSendError(undefined)
+          setAwaitingSync(false)
+          setObservedState('idle')
+          finishOutgoing(id)
+          setSessions(previous => previous.map(item => item.sessionId === id ? { ...item, running: false } : item))
+        }
+        return result
+      } : undefined,
+    onForkLockedSession: canBranch && client.forkSession ? async () => {
+      const source = selectedRef.current
+      const selection = requestRef.current
+      if (!source || !client.forkSession) return
+      const fork = await client.forkSession(source)
+      if (requestRef.current !== selection) return
+      await refreshCatalog()
+      if (requestRef.current === selection) {
+        // The fork can exist before the next catalog snapshot includes it.
+        if (selectedSession) setSessions(previous => previous.some(item => item.sessionId === fork) ? previous : [
+          { ...selectedSession, sessionId: fork, running: false, updatedAt: Date.now() }, ...previous,
+        ])
+        drafts.moveToBranch(host?.deviceId, source, fork)
+        await selectSession(fork)
+      }
+    } : undefined,
+    models,
+    modelsLoading,
+    modelsError,
+    onReloadModels: handleReloadModels,
+    permission,
+    onSend: handleSend,
+    onCancel: () => {
+      void handleCancel()
+    },
+    onSelectModel: handleSelectModel,
+    onSelectPermission: handleSelectPermission,
+    onNewSession: handleNewSession,
+    newSessionBusy: creatingSession,
+    onExecuteCommand: handleExecuteCommand,
+    onDownloadLogs: handleDownloadLogs,
+    turnCount: messages.filter(message => message.role === 'user').length,
+    stepCount: messages.filter(message => message.role === 'tool').length,
+    usage,
+    client,
+    sessionId: selectedSession?.sessionId,
+    messages,
+  }
+
+  const settings = window.desktopSettings
+  const settingsVisible = settingsSection !== null
+  const hideToolbar = chromeHidden && connection === 'connected' && !settingsVisible && !pickerOpen
+  async function openHostPicker(mode?: 'session-scope') {
+    setChromeHidden(false)
+    setDrawerOpen(false)
+    if (settingsVisible && settings) {
+      if (!await closeSettings()) return
+      if (pickerOpen) {
+        requestAnimationFrame(() => document.querySelector<HTMLElement>('.host-picker-dropdown, .server-connect-dropdown input')?.focus({ preventScroll: true }))
+        return
+      }
+    }
+    onOpenHostPicker(mode)
+  }
+  const setFolds = searchTerm ? setSearchFolds : setCollapsedGroups
+  const listFolds = {
+    collapsed: searchTerm ? searchFolds : collapsedGroups,
+    toggle: (key: string) => setFolds(current => ({ ...current, [key]: !current[key] })),
+  }
+  const sidebar = (
+    <Sidebar
+      showSettingsHeading={settingsVisible && !isMobile}
+      showConnectionFooter={isMobile}
+      searchField={!isMobile && !settingsVisible
+        ? <SessionSearch query={query} onQueryChange={changeQuery} /> : undefined}
+      inert={isMobile ? settingsVisible || !drawerOpen : !settingsVisible && sidebarCollapsed}
+      folds={listFolds}
+      harnessNotice={harnessNotice}
+      searchEmptyText={searchEmptyText}
+      host={host}
+      connection={connection}
+      onReconnectHost={onReconnectHost}
+      isMock={isMock}
+      groups={groups}
+      loading={busyCatalog}
+      selectedSessionId={selectedId}
+      liveSession={liveSession}
+      showHost={showHostLabel}
+      creatingSession={creatingSession}
+      onSelectSession={handleSelectGroupSession}
+      onNewSession={() => {
+        setDrawerOpen(false)
+        void handleNewSession().catch(() => undefined)
+      }}
+      onCloseDrawer={() => setDrawerOpen(false)}
+    />
+  )
+
+  return (
+    <div ref={shellViewport} className={shellClass} data-testid="app-shell" data-mock={isMock ? 'true' : 'false'} data-settings-visible={settingsVisible || undefined}>
+      {window.desktopChrome && <DesktopMenuBar
+        section={settingsSection}
+        sessionId={isMobile && screen === 'sessions' ? undefined : selectedId}
+        sessions={sessions}
+        sidebarExpanded={isMobile ? drawerOpen : settingsVisible || !sidebarCollapsed}
+        toggleSidebar={() => { if (settingsVisible) void settings?.close(); toggleSidebar() }}
+        showSession={id => {
+          if (id === undefined) {
+            if (isMobile) setMobileScreen('sessions')
+            else if (selectedRef.current !== undefined) clearSession()
+          } else {
+            setMobileScreen('chat')
+            if (id !== selectedRef.current) void selectSession(id)
+          }
+        }}
+        onError={error => setShellError(errorMessage(error))}
+      />}
+      {(settings || !isMobile) && <nav className="desktop-rail" aria-label="工作区功能">
+        <button type="button" aria-current={!settingsVisible ? 'page' : undefined}
+          data-testid={!isMobile && !window.desktopChrome ? 'sidebar-toggle' : undefined}
+          title={settingsVisible ? '返回会话' : (isMobile ? drawerOpen : !sidebarCollapsed) ? '收起会话列表' : '展开会话列表'}
+          onClick={() => { if (settingsVisible) void settings?.close(); else toggleSidebar() }}>
+          <IconMessageSquare size={19}/><span className="sr-only">会话</span>
+        </button>
+        <div className="rail-bottom">
+          {!isMobile && <>
+            <ThemeToggle theme={theme} onToggleTheme={onToggleTheme} />
+            <HostMenuButton placement="rail" label="主机" connection={host || onReconnectHost ? connection : 'idle'}
+              description={host ? '切换主机，当前主机：' + host.name : account ? '选择主机' : '连接服务器'}
+              open={pickerOpen && !settingsVisible} busy={switchingHostId !== undefined} onClick={() => void openHostPicker()} />
+            <ServerConnectionStatus health={serverHealth}
+              serviceSelected={settingsSection === 'network'} onOpenService={settings ? () => void settings.open('network') : undefined} />
+          </>}
+          {isMobile && settings && <button type="button" title="服务" aria-current={settingsSection === 'network' ? 'page' : undefined}
+            onClick={() => void settings.open('network')}>
+            <IconServer size={19}/><span className="sr-only">服务</span>
+          </button>}
+          <AccountMenu placement="rail" account={account} theme={theme} host={host} isMock={isMock}
+            settingsSelected={settingsVisible && settingsSection !== 'network'} beforeOpen={settingsVisible ? closeSettings : undefined}
+            onOpenHostPicker={openHostPicker} onToggleTheme={onToggleTheme} onDisconnect={onDisconnect} onLogout={onLogout} />
+        </div>
+      </nav>}
+      {sidebar}
+      {isMobile ? <div className="scrim" aria-hidden="true" onClick={() => setDrawerOpen(false)} /> : null}
+
+      <div className="shell-main" inert={isMobile && drawerOpen && !settingsVisible}>
+        <div
+          className={hideToolbar ? 'topbar-wrap autohide-hidden' : 'topbar-wrap'}
+          data-testid={isMobile && screen === 'sessions' ? 'sessions-topbar-autohide' : 'header-autohide'}
+          data-hidden={hideToolbar ? 'true' : 'false'}
+          onClickCapture={event => {
+            const target = event.target
+            if (settingsVisible && target instanceof Element && target.closest('button, input') && !target.closest('.theme-btn, [data-testid=host-menu]')) void settings?.close()
+          }}
+        >
+          <Topbar
+            settingsVisible={settingsVisible}
+            isMobile={isMobile}
+            screen={screen}
+            host={host}
+            pickerOpen={pickerOpen}
+            connection={connection}
+            serverHealth={serverHealth}
+            session={selectedSession}
+            workspace={selectedWorkspace}
+            account={account}
+            theme={theme}
+            isMock={isMock}
+            switchingHostId={switchingHostId}
+            searchOpen={mobileSearchOpen}
+            query={query}
+            onToggleSidebar={toggleSidebar}
+            onBack={() => setMobileScreen('sessions')}
+            onToggleSearch={() => void toggleSearch()}
+            onQueryChange={value => {
+              setSearchOpen(true)
+              changeQuery(value)
+            }}
+            scopeLabel={hostFilter === 'all' ? '全部主机' : host?.name}
+            onOpenHostPicker={openHostPicker}
+            onToggleTheme={onToggleTheme}
+            onDisconnect={onDisconnect}
+            onLogout={onLogout}
+          />
+        </div>
+
+        {switchError !== undefined ? (
+          <div className="banner-error banner-dismissable" role="alert" data-testid="switch-error">
+            <IconAlertCircle size={15} />
+            <span>{switchError}</span>
+            <button
+              type="button"
+              className="banner-dismiss"
+              title="关闭"
+              aria-label="关闭提示"
+              onClick={onDismissSwitchError}
+            >
+              <IconX size={14} />
+            </button>
+          </div>
+        ) : null}
+
+        {shellError !== undefined ? (
+          <div className="banner-error banner-dismissable" role="alert" data-testid="shell-error">
+            <IconAlertCircle size={15} />
+            <span>{shellError}</span>
+            <button
+              type="button"
+              className="banner-dismiss"
+              title="关闭"
+              aria-label="关闭提示"
+              onClick={() => setShellError(undefined)}
+            >
+              <IconX size={14} />
+            </button>
+          </div>
+        ) : null}
+
+        {isMobile && screen === 'sessions' ? (
+          <SessionsScreen
+            folds={listFolds}
+            harnessNotice={harnessNotice}
+            groups={groups}
+            loading={busyCatalog}
+            selectedSessionId={selectedId}
+            liveSession={liveSession}
+            showHost={showHostLabel}
+            searchEmptyText={searchEmptyText}
+            creatingSession={creatingSession}
+            onChromeAutoHide={handleChromeAutoHide}
+            onSelect={handleSelectGroupSession}
+            onNewSession={() => {
+              if (!host) onOpenHostPicker()
+        else void handleNewSession().catch(() => undefined)
+            }}
+          />
+        ) : (
+          <section className="chat-screen" data-testid="chat-screen">
+            <ChatView
+              client={client}
+              session={selectedSession}
+              backend={selectedBackend}
+              workspace={selectedWorkspace}
+              messages={visibleMessages}
+              outgoing={sending ? outgoing : undefined}
+              awaitingSync={!sending && observedState === 'unknown' && awaitingSync}
+              historyLoading={historyLoading}
+              cachedPreview={cachedPreview}
+              onRetryHistory={() => { if (selectedId) void selectSession(selectedId) }}
+              running={running}
+              connection={connection}
+              sendError={sendError}
+              composer={composerProps}
+              onChromeAutoHide={handleChromeAutoHide}
+              onSend={handleSend}
+              onCancel={() => {
+                void handleCancel()
+              }}
+            />
+          </section>
+        )}
+      </div>
+    </div>
+  )
+}

@@ -1,0 +1,44 @@
+/* Electron's Windows caption buttons occupy the right end of the first row.
+   All sizes are device-independent; Chromium reports the available title area. */
+:root {
+  --caption-h: env(titlebar-area-height, 32px);
+  --caption-buttons: calc(100vw - env(titlebar-area-x, 0px) - env(titlebar-area-width, calc(100vw - 144px)));
+}
+
+.shell .topbar-wrap.autohide-hidden {
+  margin-top: 0;
+  transform: none;
+  opacity: 1;
+  pointer-events: auto;
+}
+.shell:not(.with-desktop-menu) .topbar {
+  padding-right: calc(max(138px, var(--caption-buttons)) + 8px);
+  background: var(--bg);
+  -webkit-app-region: drag;
+}
+.shell .topbar :is(button, input, .menu-panel, [role="menu"], .topbar-search) { -webkit-app-region: no-drag; }
+.shell:not(.with-desktop-menu) .sidebar .brand { -webkit-app-region: drag; }
+.shell .sidebar .brand button { -webkit-app-region: no-drag; }
+
+/* Setup, settings, history and startup errors have no workspace toolbar. Give
+   these pages their own scrollport below the native system controls. */
+html:not(:has(.shell)) { overflow: hidden; }
+html:not(:has(.shell))::before {
+  content: "";
+  position: fixed;
+  inset: 0 0 auto;
+  height: var(--caption-h);
+  background: var(--caption-surface, var(--page, var(--bg, Canvas)));
+  -webkit-app-region: drag;
+}
+html:not(:has(.shell)) > body {
+  position: absolute;
+  inset: var(--caption-h) 0 0;
+  margin: 0;
+  min-height: 0;
+  overflow: auto;
+}
+html:not(:has(.shell)) :is(.settings-sidebar, .auth-page, .boot-screen, .fatal-screen) {
+  min-height: 0;
+  height: calc(100dvh - var(--caption-h));
+}

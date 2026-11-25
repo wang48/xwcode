@@ -1,0 +1,136 @@
+name: CI
+
+on: [push, pull_request]
+
+permissions:
+  contents: read
+
+jobs:
+  runtime:
+    name: Web, Host and self-hosted Relay
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version-file: .nvmrc
+          cache: npm
+          cache-dependency-path: |
+            xw-code-web/app/package-lock.json
+            xw-code-web/package-lock.json
+            xw-code-host/package-lock.json
+            xw-code-desktop/package-lock.json
+      - name: Check Git publication candidates
+        run: node xw-code-web/scripts/check-secrets.mjs
+      - name: Build and test the Web client
+        working-directory: xw-code-web/app
+        run: |
+          npm ci
+          npm run check
+          npm test
+          npm run build
+      - name: Run desktop and mobile browser tests
+        working-directory: xw-code-web
+        env:
+          CHROME_PATH: /usr/bin/google-chrome
+        run: |
+          npm ci
+          npm run verify
+      - name: Build and test the Host with the pinned upstream runtime
+        working-directory: xw-code-host
+        run: |
+          npm ci
+          npm run sync-plugin-runtime
+          npm run check
+          npm test
+          npm run build:standalone
+      - name: Assemble and audit the desktop resources
+        working-directory: xw-code-desktop
+        run: |
+          npm ci --ignore-scripts
+          node scripts/prepare-server.mjs
+          node scripts/audit-distribution.mjs --require-resources
+      - name: Check out the pull request base as the deployed version
+        if: github.event_name == 'pull_request'
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.base.sha }}
+          path: .tmp/baseline
+          persist-credentials: false
+      - name: Rebuild the base Web, Host and its pinned Relay
+        id: baseline
+        if: github.event_name == 'pull_request'
+        working-directory: .tmp/baseline
+        run: |
+          if [[ ! -f xw-code-web/app/package.json || ! -f xw-code-host/scripts/sync-plugin-runtime.mjs || ! -f xw-code-desktop/scripts/prepare-server.mjs ]]; then
+            echo 'The base predates the XW Code layout; testing recreation of the candidate services.'
+            exit 0
+          fi
+          (cd xw-code-web/app && npm ci && npm run build)
+          (cd xw-code-host && npm ci && npm run sync-plugin-runtime && npm run build:standalone)
+          (cd xw-code-desktop && npm ci --ignore-scripts && node scripts/prepare-server.mjs)
+          echo 'available=true' >> "$GITHUB_OUTPUT"
+      - name: Replace Web and Relay while the paired XW Code Host stays connected
+        env:
+          CHROME_PATH: /usr/bin/google-chrome
+          HAS_BASELINE: ${{ steps.baseline.outputs.available }}
+        run: |
+          if [[ "$HAS_BASELINE" == true ]]; then
+            base="$GITHUB_WORKSPACE/.tmp/baseline"
+            export XW_BASELINE_WEB_DIST="$base/xw-code-web/app/dist"
+            export XW_BASELINE_WEB_SERVER="$base/xw-code-web/app/server/serve.mjs"
+            export XW_BASELINE_RELAY_ENTRY="$base/xw-code-desktop/resources/server/dist/main.js"
+            export XW_BASELINE_HOST_ENTRY="$base/xw-code-host/dist/standalone.cjs"
+          fi
+          node xw-code-web/scripts/e2e-selfhost-upgrade.mjs
+      - name: Connect an upstream plugin Host to the same self-hosted Web and Relay
+        env:
+          CHROME_PATH: /usr/bin/google-chrome
+          XW_BASELINE_HOST_ENTRY: ${{ github.workspace }}/xw-code-web/scripts/fixtures/upstream-plugin-host.cjs
+        run: node xw-code-web/scripts/e2e-selfhost-upgrade.mjs
+      - name: Boot the all-in-one image and check Web and Relay through its public port
+        working-directory: xw-code-web/app
+        env:
+          DSH_SERVER_ACCOUNT: ci@example.test
+          DSH_SERVER_PUBLIC_URL: http://127.0.0.1:18081
+        run: |
+          docker build -f deploy/Dockerfile.allinone -t xw-code-ci:local .
+          export DSH_SERVER_PASSWORD
+          DSH_SERVER_PASSWORD=$(openssl rand -hex 24)
+          docker run -d --name xw-code-ci -p 127.0.0.1:18081:8080 \
+            -e DSH_SERVER_ACCOUNT -e DSH_SERVER_PASSWORD -e DSH_SERVER_PUBLIC_URL xw-code-ci:local
+          trap 'docker rm -fv xw-code-ci >/dev/null' EXIT
+          curl --fail --silent --show-error --retry 15 --retry-all-errors --retry-delay 1 "$DSH_SERVER_PUBLIC_URL/healthz"
+          curl -fsS "$DSH_SERVER_PUBLIC_URL/" | grep -F 'content="XW Code"'
+          curl -fsS -D "$RUNNER_TEMP/web-notices.headers" "$DSH_SERVER_PUBLIC_URL/THIRD-PARTY-LICENSES.txt" -o "$RUNNER_TEMP/web-notices.txt"
+          grep -iq '^content-type: text/plain' "$RUNNER_TEMP/web-notices.headers"
+          grep -q 'DSH Remote contributors' "$RUNNER_TEMP/web-notices.txt"
+          curl -fsS "$DSH_SERVER_PUBLIC_URL/bundled-licenses.md" -o "$RUNNER_TEMP/web-licenses.md"
+          grep -q 'Permission is hereby granted' "$RUNNER_TEMP/web-licenses.md"
+          docker exec xw-code-ci test -s /app/LICENSE.relay
+          docker exec xw-code-ci test ! -e /app/dist/public
+
+  windows:
+    name: Windows desktop checks
+    runs-on: windows-latest
+    timeout-minutes: 15
+    defaults:
+      run:
+        working-directory: xw-code-desktop
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version-file: .nvmrc
+          cache: npm
+          cache-dependency-path: xw-code-desktop/package-lock.json
+      - run: npm ci --ignore-scripts
+      - run: npm test
+      - run: node --check main.js
+      - run: node --check preload.js
+      - run: node --check scripts/prepare-server.mjs

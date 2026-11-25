@@ -1,0 +1,268 @@
+/**
+ * Minimal browser REST client for a self-hosted ds-harness-remote Server.
+ *
+ * Ported from the MIT VS Code client (`apps/vscode/src/server-api.ts`) minus
+ * the QR login / TURN helpers that the self-hosted Server does not expose.
+ * Only the endpoints needed by this app are kept:
+ *
+ *   POST   /api/v1/auth/login          account login (email + password)
+ *   POST   /api/v1/devices/register    register this browser as a client device
+ *   POST   /api/v1/auth/refresh        rotate the device token pair
+ *   GET    /api/v1/devices             device list (hosts + clients, no identityKey)
+ *   GET    /api/v1/devices/:id         full host descriptor (identityKey, membershipId)
+ *   GET    /api/v1/devices/:id/presence authoritative online state
+ *   DELETE /api/v1/devices/self        revoke this browser device
+ */
+import { deviceTokenPairSchema, type DeviceTokenPair } from '@dsh-remote/protocol'
+import type { RemoteHostInfo } from './types.js'
+
+/** Reported as `clientVersion` on device registration; the Server only records it. */
+export const CLIENT_VERSION = '0.5.21-web'
+
+const REQUEST_TIMEOUT_MS = 10_000
+
+export interface AccountLogin {
+  token: string
+  account: string
+}
+
+export interface ClientDeviceRegistration {
+  deviceId: string
+  name: string
+  platform: 'web'
+  identityKey: string
+}
+
+export interface StoredCredentials extends DeviceTokenPair {
+  serverUrl: string
+  deviceId: string
+  account: string
+}
+
+/** Error raised for every non-2xx REST response. */
+export class ServerApiError extends Error {
+  constructor(
+    readonly status: number,
+    readonly code: string | undefined,
+    message: string,
+  ) {
+    super(message)
+    this.name = 'ServerApiError'
+  }
+
+  /** True when the Server rejected the bearer token itself (not a business error). */
+  get isUnauthorized(): boolean {
+    return this.status === 401 || this.code === 'AUTH_REQUIRED' || this.code === 'TOKEN_EXPIRED' || this.code === 'AUTH_INVALID'
+  }
+}
+
+/**
+ * Parse and validate a Server origin. HTTPS is always accepted. Plain HTTP is
+ * accepted only for loopback (`localhost` / `127.0.0.1` / `::1`) or when the
+ * Server origin is exactly the origin this page was loaded from (the
+ * self-hosted Server enforces same-origin, so such a deployment cannot use
+ * mixed content anyway).
+ */
+export function normalizeServerUrl(value: string): string {
+  let url: URL
+  try {
+    url = new URL(value.trim())
+  } catch {
+    throw new Error('请填写完整的 HTTP 或 HTTPS 服务器地址。')
+  }
+  if (url.protocol === 'https:') return url.origin
+  if (url.protocol === 'http:') {
+    const loopback = ['localhost', '127.0.0.1', '[::1]', '::1'].includes(url.hostname)
+    const pageOrigin = typeof location === 'object' && location !== null ? location.origin : undefined
+    if (loopback || pageOrigin === url.origin) return url.origin
+    throw new Error('请直接打开这台服务器的网页，或使用它的 HTTPS 地址。')
+  }
+  throw new Error('请使用 HTTP 或 HTTPS 服务器地址。')
+}
+
+/** Browser origin when the app is served same-origin as the Server. */
+export function defaultServerUrl(): string {
+  if (typeof location === 'object' && location !== null && /^https?:$/.test(location.protocol)) return location.origin
+  return 'http://localhost:8080'
+}
+
+export class ServerApi {
+  readonly baseUrl: string
+
+  constructor(url: string, private readonly token?: string) {
+    this.baseUrl = normalizeServerUrl(url)
+  }
+
+  async login(email: string, password: string): Promise<AccountLogin> {
+    const body = record(await this.request('/api/v1/auth/login', { method: 'POST', body: JSON.stringify({ email: email.trim(), password }) }, false), 'account login')
+    if (typeof body.token !== 'string' || typeof body.account !== 'string') throw new Error('The Server returned an invalid account login response.')
+    return { token: body.token, account: body.account }
+  }
+
+  /**
+   * Register this browser as a client device. The account token returned by
+   * `login()` authorizes the registration; the response is the device token
+   * pair used for every subsequent request.
+   */
+  async registerClient(device: ClientDeviceRegistration, accountToken: string): Promise<DeviceTokenPair> {
+    const body = await this.request('/api/v1/devices/register', {
+      method: 'POST',
+      body: JSON.stringify({
+        v: 1,
+        device: {
+          deviceId: device.deviceId,
+          name: device.name,
+          role: 'client',
+          platform: device.platform,
+          identityKey: device.identityKey,
+          clientVersion: CLIENT_VERSION,
+        },
+      }),
+    }, false, accountToken)
+    return tokenPair(body)
+  }
+
+  async refresh(deviceId: string, refreshToken: string): Promise<DeviceTokenPair> {
+    const body = await this.request('/api/v1/auth/refresh', {
+      method: 'POST',
+      body: JSON.stringify({ deviceId, refreshToken }),
+    }, false)
+    return tokenPair(body)
+  }
+
+  /** Register the opposite-role device with an existing device token (unused). */
+  async registerOwnedRole(device: ClientDeviceRegistration): Promise<DeviceTokenPair> {
+    const body = await this.request('/api/v1/devices/register', {
+      method: 'POST',
+      body: JSON.stringify({
+        v: 1,
+        device: {
+          deviceId: device.deviceId,
+          name: device.name,
+          role: 'client',
+          platform: device.platform,
+          identityKey: device.identityKey,
+          clientVersion: CLIENT_VERSION,
+        },
+      }),
+    })
+    return tokenPair(body)
+  }
+
+  /** Revoke this browser device; the persisted token pair becomes useless. */
+  async removeSelf(): Promise<void> {
+    await this.request('/api/v1/devices/self', { method: 'DELETE' })
+  }
+
+  /**
+   * Online Hosts with their pinned identity key. The device list endpoint
+   * strips `identityKey`, so each host descriptor is fetched separately, then
+   * presence is read from its authoritative endpoint. A failed presence read
+   * is a directory error and must not label an otherwise reachable host offline.
+   */
+  async hosts(): Promise<RemoteHostInfo[]> {
+    const value = record(await this.request('/api/v1/devices'), 'device list')
+    if (!Array.isArray(value.items)) throw new Error('The Server returned an invalid device list.')
+    const hosts: RemoteHostInfo[] = []
+    for (const item of value.items) {
+      if (!isRecord(item) || item.role !== 'host' || typeof item.deviceId !== 'string') continue
+      const descriptor = record(await this.request(`/api/v1/devices/${encodeURIComponent(item.deviceId)}`), 'host descriptor')
+      if (typeof descriptor.identityKey !== 'string' || typeof descriptor.membershipId !== 'string') continue
+      const presence = await this.presence(item.deviceId)
+      hosts.push({
+        deviceId: item.deviceId,
+        name: typeof descriptor.name === 'string' ? descriptor.name : typeof item.name === 'string' ? item.name : item.deviceId,
+        platform: typeof descriptor.platform === 'string' ? descriptor.platform : 'unknown',
+        identityKey: descriptor.identityKey,
+        membershipId: descriptor.membershipId,
+        // Presence is authoritative; descriptor snapshots can keep a stale
+        // online flag after the Host disconnects.
+        online: presence.online,
+        ...(typeof presence.lastSeenAt === 'number'
+          ? { lastSeenAt: presence.lastSeenAt }
+          : typeof descriptor.lastSeenAt === 'number'
+            ? { lastSeenAt: descriptor.lastSeenAt }
+            : {}),
+        ...(typeof descriptor.clientVersion === 'string' ? { clientVersion: descriptor.clientVersion } : {}),
+        ...(typeof descriptor.harnessVersion === 'string' ? { harnessVersion: descriptor.harnessVersion } : {}),
+      })
+    }
+    return hosts
+  }
+
+  async presence(deviceId: string): Promise<{ online: boolean; lastSeenAt?: number }> {
+    const body = record(await this.request(`/api/v1/devices/${encodeURIComponent(deviceId)}/presence`), 'device presence')
+    if (body.deviceId !== deviceId
+      || typeof body.online !== 'boolean'
+      || (body.lastSeenAt !== null && body.lastSeenAt !== undefined && !Number.isSafeInteger(body.lastSeenAt))) {
+      throw new Error('The Server returned an invalid device presence.')
+    }
+    return {
+      online: body.online,
+      ...(typeof body.lastSeenAt === 'number' ? { lastSeenAt: body.lastSeenAt } : {}),
+    }
+  }
+
+  private async request(path: string, init: RequestInit = {}, authenticated = true, overrideToken?: string): Promise<unknown> {
+    const token = overrideToken ?? this.token
+    if (authenticated && token === undefined) throw new ServerApiError(401, 'AUTH_REQUIRED', 'Sign in first.')
+    let response: Response
+    try {
+      response = await fetch(`${this.baseUrl}${path}`, {
+        ...init,
+        headers: {
+          Accept: 'application/json',
+          ...(init.body === undefined ? {} : { 'Content-Type': 'application/json' }),
+          ...(token ? { Authorization: `Bearer ${token}` } : {}),
+        },
+        signal: timeoutSignal(REQUEST_TIMEOUT_MS),
+      })
+    } catch (error) {
+      throw new Error(error instanceof Error && error.name === 'TimeoutError'
+        ? '服务器响应超时，请稍后重试。'
+        : '无法连接服务器，请检查服务地址和网络连接。')
+    }
+    const text = await response.text()
+    let body: unknown
+    if (text) {
+      try {
+        body = JSON.parse(text)
+      } catch {
+        body = undefined
+      }
+    }
+    if (!response.ok) {
+      const error = isRecord(body) && isRecord(body.error) ? body.error : undefined
+      const code = typeof error?.code === 'string' ? error.code : undefined
+      const message = typeof error?.message === 'string'
+        ? error.message
+        : typeof (isRecord(body) ? body.message : undefined) === 'string'
+          ? (body as Record<string, unknown>).message as string
+          : `Server request failed (${response.status}).`
+      throw new ServerApiError(response.status, code, message)
+    }
+    return body
+  }
+}
+
+function tokenPair(input: unknown): DeviceTokenPair {
+  const parsed = deviceTokenPairSchema.safeParse(input)
+  if (!parsed.success) throw new Error('The Server returned invalid device credentials.')
+  return parsed.data
+}
+
+function timeoutSignal(milliseconds: number): AbortSignal {
+  if (typeof AbortSignal !== 'undefined' && typeof AbortSignal.timeout === 'function') return AbortSignal.timeout(milliseconds)
+  const controller = new AbortController()
+  setTimeout(() => controller.abort(new Error('Server request timed out.')), milliseconds)
+  return controller.signal
+}
+
+function record(value: unknown, label: string): Record<string, unknown> {
+  if (!isRecord(value)) throw new Error(`The Server returned an invalid ${label}.`)
+  return value
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value)
+}

@@ -1,0 +1,2 @@
+# Real secrets: never commit the filled-in compose env file.
+.env.allinone

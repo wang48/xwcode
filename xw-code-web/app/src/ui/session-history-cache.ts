@@ -1,0 +1,114 @@
+import type { AccountInfo, ChatMessage } from '../lib/types.js'
+
+const prefix = 'remote.history.v1:'
+const maxEntries = 12
+const maxAge = 7 * 24 * 60 * 60 * 1000
+const maxEntryChars = 48 * 1024
+
+function browserStorage(): Storage | undefined {
+  try { return window.localStorage } catch { return undefined }
+}
+
+// Only a bounded preview of conversation text survives a reload. Tool arguments,
+// attachments, action requests and internal reasoning come from the live host.
+function preview(messages: ChatMessage[]): ChatMessage[] {
+  let remaining = maxEntryChars
+  const rows: ChatMessage[] = []
+  for (let i = messages.length - 1; i >= 0 && rows.length < 48; i--) {
+    const m = messages[i]
+    if ((m.role !== 'user' && m.role !== 'assistant') || !m.text || m.id.length > 400) continue
+    // Omit inline media even when a backend put a data URI directly in Markdown.
+    const text = m.text.slice(0, 8192).replace(/data:[^\s)<>]+/gi, '[内嵌数据]') +
+      (m.text.length > 8192 ? '…' : '')
+    const row: ChatMessage = { id: m.id, role: m.role, text }
+    if (m.assistantPhase === 'commentary' || m.assistantPhase === 'final_answer') row.assistantPhase = m.assistantPhase
+    if (Number.isFinite(m.turn)) row.turn = m.turn
+    if (Number.isFinite(m.createdAt)) row.createdAt = m.createdAt
+    if (Number.isFinite(m.turnCompletedAt)) row.turnCompletedAt = m.turnCompletedAt
+    const size = JSON.stringify(row).length + 1
+    if (size > remaining) break
+    rows.push(row)
+    remaining -= size
+  }
+  return rows.reverse()
+}
+
+export class SessionHistoryCache {
+  readonly scopeKey: string
+  private readonly epochKey: string
+  readonly generation: string
+  private closed = false
+
+  constructor(account: Pick<AccountInfo, 'account' | 'serverUrl'>, mock: boolean, private readonly store = browserStorage()) {
+    this.scopeKey = JSON.stringify([mock ? 'mock' : 'live', account.serverUrl, account.account])
+    this.epochKey = 'remote.cacheEpoch.v1:' + this.scopeKey
+    try { this.generation = store?.getItem(this.epochKey) ?? '' } catch { this.generation = ''; this.closed = true }
+  }
+
+  isCurrent(): boolean {
+    try { return !this.closed && (this.store?.getItem(this.epochKey) ?? '') === this.generation } catch { return false }
+  }
+
+  private key(host: string, session: string): string {
+    return prefix + JSON.stringify([this.scopeKey, this.generation, host, session])
+  }
+
+  read(host: string, session: string): ChatMessage[] {
+    if (!this.isCurrent() || !this.store) return []
+    const key = this.key(host, session)
+    try {
+      const entry = this.store.getItem(key)
+      if (!entry) return []
+      const newline = entry.indexOf('\n')
+      const time = Number(entry.slice(0, newline))
+      if (!Number.isFinite(time) || time < Date.now() - maxAge || entry.length > maxEntryChars + 32) {
+        this.store.removeItem(key)
+        return []
+      }
+      const messages: ChatMessage[] = JSON.parse(entry.slice(newline + 1))
+      if (!Array.isArray(messages) || messages.some(m => !m || typeof m.id !== 'string' || typeof m.text !== 'string')) return []
+      return preview(messages)
+    } catch { return [] }
+  }
+
+  write(host: string, session: string, messages: ChatMessage[], observedAt: number): void {
+    const store = this.store
+    if (!store || !this.isCurrent()) return
+    const key = this.key(host, session)
+    try {
+      const previous = store.getItem(key)
+      if (previous && Number(previous.split('\n', 1)[0]) > observedAt) return
+      const rows = preview(messages)
+      if (!rows.length) { store.removeItem(key); return }
+      const data = JSON.stringify(rows)
+      if (previous?.slice(previous.indexOf('\n') + 1) === data &&
+          observedAt - Number(previous.split('\n', 1)[0]) < 60_000) return
+      if (!previous) {
+        const entries = this.keys().map(id => ({ id, time: Number(store.getItem(id)?.split('\n', 1)[0] ?? 0) }))
+        entries.sort((a, b) => b.time - a.time)
+        for (const entry of entries.slice(maxEntries - 1)) store.removeItem(entry.id)
+      }
+      store.setItem(key, observedAt + '\n' + data)
+    } catch { /* Private browsing and full storage fall back to host history. */ }
+  }
+
+  private keys(): string[] {
+    const keys: string[] = []
+    if (this.store) for (let i = 0; i < this.store.length; i++) {
+      const key = this.store.key(i)
+      if (key?.startsWith(prefix)) keys.push(key)
+    }
+    return keys
+  }
+
+  clear(): void {
+    if (!this.isCurrent()) return
+    this.closed = true
+    if (!this.store) return
+    try {
+      const accountKeys = prefix + '[' + JSON.stringify(this.scopeKey) + ','
+      for (const key of this.keys()) if (key.startsWith(accountKeys)) this.store.removeItem(key)
+      this.store.setItem(this.epochKey, Date.now().toString(36) + Math.random().toString(36).slice(2))
+    } catch { /* Storage is optional. */ }
+  }
+}
