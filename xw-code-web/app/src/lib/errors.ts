@@ -3,6 +3,7 @@
  * the UI can render directly. Raw Error messages from the wire can be cryptic
  * (`RPC_TIMEOUT`, `TRANSPORT_CLOSED`, `FEATURE_NOT_SUPPORTED`) or empty.
  */
+import { usageLimitMessage } from './codex-usage-limit.js'
 import { RemoteClientError as ClientCoreError, RemoteGatewayError } from '@dsh-remote/client-core'
 import { ServerApiError } from './server-api.js'
 
@@ -23,6 +24,7 @@ export function sessionWriteConflict(error: unknown): 'remote-turn' | 'writer-he
 }
 
 export function toReadableError(error: unknown): Error {
+  if (error instanceof Error && 'code' in error && error.code === 'CODEX_USAGE_LIMIT_EXCEEDED') return new Error(usageLimitMessage({}))
   if (error instanceof ConnectionReplacedError) return error
   if (error instanceof Error && 'code' in error && error.code === 'CONNECTION_REPLACED') return new ConnectionReplacedError()
   if (error instanceof Error && sessionWriteConflict(error)) return error

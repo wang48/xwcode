@@ -1,0 +1,114 @@
+import assert from 'node:assert/strict'
+import { mkdtemp, rm } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
+import { join, resolve } from 'node:path'
+import { test } from 'node:test'
+import { pathToFileURL } from 'node:url'
+import { build } from 'esbuild'
+
+test('bundled Codex RPC, live and paged history preserve subscription exhaustion', async t => {
+  const root = resolve(import.meta.dirname, '..')
+  const vendor = resolve(root, '../xw-code-web/app/src/vendor')
+  const directory = await mkdtemp(join(tmpdir(), 'codex-limit-'))
+  t.after(() => rm(directory, { recursive: true, force: true }))
+  const outfile = join(directory, 'quota.cjs')
+  const { codexUsageLimitPlugin } = await import(pathToFileURL(join(root, 'scripts/codex-usage-limit-plugin.mjs')).href)
+  await build({
+    stdin: {
+      resolveDir: join(root, 'vendor/ds-harness-remote/dist/codex'),
+      contents: `export { CodexAppServerClient } from './app-server.js'
+export { projectCodexNativeHistory, paginateCodexNativeHistory } from './virtual-history.js'
+export { CodexLiveProjection } from './virtual-live.js'
+export { CodexRemoteDomain } from '../../../../src/codex-domain.mjs'
+export { RpcError } from '../safe-error.js'`,
+    },
+    bundle: true, outfile, platform: 'node', format: 'cjs', plugins: [codexUsageLimitPlugin],
+    alias: {
+      '@dsh-remote/client-core': join(vendor, 'client-core/codex-client.ts'),
+      '@dsh-remote/protocol': join(vendor, 'protocol/index.ts'),
+    },
+  })
+  const { CodexAppServerClient, projectCodexNativeHistory, paginateCodexNativeHistory, CodexLiveProjection, CodexRemoteDomain, RpcError } =
+    await import(pathToFileURL(outfile).href)
+  const client = new CodexAppServerClient('fixture')
+  let requestId: number
+  client.write = (request: { id: number }) => { requestId = request.id }
+  const rpcError = (error: object) => {
+    const pending = client.request('turn/start', {}, 1000)
+    client.handleLine(Buffer.from(JSON.stringify({ id: requestId, error })))
+    return pending
+  }
+  const message = 'Codex subscription usage limit reached.'
+  const privateDetail = 'private diagnostic'
+  await assert.rejects(rpcError({ code: -1, data: { codexErrorInfo: 'usageLimitExceeded' }, message: privateDetail }),
+    { code: 'CODEX_USAGE_LIMIT_EXCEEDED', message })
+  await assert.rejects(rpcError({ code: -1, message: 'You’ve hit your usage limit. ' + privateDetail }),
+    { code: 'CODEX_USAGE_LIMIT_EXCEEDED', message })
+  await assert.rejects(rpcError({ code: 429, data: { codexErrorInfo: 'rateLimitExceeded' }, message: 'Usage limit reached.' }),
+    { code: 'CODEX_UPSTREAM_ERROR', message: 'Codex App Server rejected the request.' })
+
+  const turn = { id: 't1', status: 'failed', items: [], error: { codexErrorInfo: 'usageLimitExceeded', message: privateDetail } }
+  const expected = { kind: 'error', turnId: 't1', error: { code: 'usageLimitExceeded', message } }
+  const thread = { id: 'thread', turns: [turn] }
+  const page = paginateCodexNativeHistory(projectCodexNativeHistory(thread, 'codex:thread'), {})
+  assert.deepEqual(page.records.at(-1).event.data.reason, expected)
+  const timed = { ...turn, error: { ...turn.error, message: 'You’ve hit your usage limit. ' + privateDetail + '. Try again at Nov 26th, 2026 9:32 PM.' } }
+  const history = projectCodexNativeHistory({ ...thread, turns: [timed] }, 'codex:thread')
+  const timedReason = paginateCodexNativeHistory(history, {}).records.at(-1).event.data.reason
+  assert.deepEqual(timedReason.error, { code: 'usageLimitExceeded', message: message + ' Try again at Nov 26th, 2026 9:32 PM.' })
+  const live = new CodexLiveProjection({
+    emitRemoteEvent() {}, refreshAndPublishWorkspaces() {}, pendingRequestIds: new Map(),
+  })
+  const records: { event: { data: { reason: unknown } } }[] = []
+  live.acceptCodexFrame({ sessionId: 'codex:thread', turn: 1, nextSeq: 0, queue: { push: (r: typeof records[number]) => records.push(r) } },
+    { method: 'turn/completed', params: { threadId: thread.id, turn } })
+  assert.deepEqual(records.at(-1)?.event.data.reason, expected)
+
+  const terminalRecords: typeof records = []
+  const statusEvents: unknown[][] = []
+  const follow = { sessionId: 'codex:thread', threadId: thread.id, turn: 2, nextSeq: 0, activeTurnId: 't2', stepOpen: false,
+    queue: { push: (record: typeof records[number]) => terminalRecords.push(record) } }
+  const terminalLive = new CodexLiveProjection({
+    emitRemoteEvent(event: string, args: unknown[]) { if (event === 'api-session/status') statusEvents.push(args) },
+    refreshAndPublishWorkspaces() {}, pendingRequestIds: new Map([['codex:thread', 'request']]),
+  })
+  terminalLive.acceptCodexFrame(follow,
+    { method: 'error', params: { threadId: thread.id, turnId: 't2', willRetry: false, error: turn.error } })
+  assert.deepEqual(terminalRecords.at(-1)?.event.data.reason, { ...expected, turnId: 't2' })
+  assert.equal(follow.activeTurnId, undefined)
+  assert.deepEqual(statusEvents.at(-1), ['codex:thread', false])
+  const settledRecords = terminalRecords.length
+  terminalLive.acceptCodexFrame(follow,
+    { method: 'turn/completed', params: { threadId: thread.id, turn: { ...turn, id: 't2' } } })
+  assert.equal(terminalRecords.length, settledRecords)
+
+  const domain = new CodexRemoteDomain({ enabled: true }, { warn() {} })
+  const domainCalls: string[] = []
+  let status = 'idle'
+  const materialized = () => ({ id: 'persisted', cwd: directory, status: { type: status }, turns: [{ id: 'old', status: 'completed', items: [] }] })
+  domain.appServer = {
+    isReady: () => true,
+    async call(method: string) {
+      domainCalls.push(method)
+      if (method === 'thread/resume') { status = 'idle'; return { thread: materialized(), model: 'test' } }
+      if (method === 'turn/start') throw new RpcError('CODEX_USAGE_LIMIT_EXCEEDED', message)
+      if (method === 'thread/unsubscribe') {
+        status = 'notLoaded'
+        queueMicrotask(() => domain.handleInbound({ kind: 'notification', method: 'thread/closed', params: { threadId: 'persisted' } }))
+        return { status: 'unsubscribed' }
+      }
+      return { thread: materialized() }
+    },
+  }
+  domain.available = true
+  domain.readKnownThread = async () => ({ thread: materialized(), cwd: directory })
+  domain.assertResultThreadAllowed = async () => {}
+  domain.requireCodexWorkspacePath = async () => directory
+  const peer = domain.createPeer({ connectionId: 'connection', peerDeviceId: 'phone' }, async () => {})
+  await peer.call({ method: 'thread/resume', params: { threadId: 'persisted' } })
+  await assert.rejects(peer.call({ method: 'turn/start', params: { threadId: 'persisted', input: [{ type: 'text', text: 'retry' }] } }),
+    { code: 'CODEX_USAGE_LIMIT_EXCEEDED' })
+  assert.equal(domainCalls.filter(call => call === 'thread/unsubscribe').length, 1)
+  await peer.call({ method: 'thread/resume', params: { threadId: 'persisted' } })
+  assert.equal(domainCalls.filter(call => call === 'thread/resume').length, 2)
+})

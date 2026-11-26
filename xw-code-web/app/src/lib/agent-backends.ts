@@ -18,6 +18,7 @@ import {
   type DisplaySession,
 } from '@dsh-remote/client-core'
 import type { HarnessHistoryEntry } from '@dsh-remote/client-core'
+import { usageLimitMessage } from './codex-usage-limit.js'
 import { foldHistory } from './fold-history.js'
 import type {
   AgentBackend,
@@ -403,6 +404,10 @@ export function codexItemsToMessages(items: readonly DisplayHistoryItem[], sessi
       ...(item.turnStartedAt === undefined ? {} : { turnStartedAt: item.turnStartedAt }),
       ...(item.turnCompletedAt === undefined ? {} : { turnCompletedAt: item.turnCompletedAt }),
       ...(item.turnDurationMs === undefined ? {} : { turnDurationMs: item.turnDurationMs }),
+    }
+    if (item.usageLimit) {
+      messages.push({ id: item.id, role: 'notice', noticeKind: 'codex-usage-limit', text: usageLimitMessage(item.usageLimit), ...timing })
+      continue
     }
     if (item.kind === 'message' && item.role !== undefined) {
       messages.push({

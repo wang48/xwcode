@@ -10,6 +10,7 @@ import { build } from 'esbuild'
 import { existsSync, mkdirSync, copyFileSync, readdirSync, readFileSync, writeFileSync } from 'node:fs'
 import { dirname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
+import { codexUsageLimitPlugin } from './codex-usage-limit-plugin.mjs'
 
 const here = dirname(fileURLToPath(import.meta.url))
 const root = resolve(here, '..')
@@ -54,7 +55,7 @@ const result = await build({
   },
   define: { 'import.meta.url': 'bundleUrl' },
   logLevel: 'info',
-  plugins: [{
+  plugins: [codexUsageLimitPlugin, {
     name: 'config-shim',
     setup(api) {
       // Account for the actual encrypted Host fragment in the shared Relay

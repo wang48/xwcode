@@ -300,7 +300,7 @@ export type ChatEvent =
   | { type: 'session/writeControl'; sessionId: string; control: CodexWriteControl }
   | { type: 'session/observed'; sessionId: string; state: import('@dsh-remote/client-core').CodexObservedState }
   | { type: 'assistant/delta'; sessionId: string; text: string; kind?: AssistantDeltaKind }
-  | { type: 'assistant/done'; sessionId: string; turnStartedAt?: number; turnCompletedAt?: number }
+  | { type: 'assistant/done'; sessionId: string; failed?: true; turnStartedAt?: number; turnCompletedAt?: number }
   | { type: 'session/transcript'; sessionId: string; messages: ChatMessage[]; awaitingSync: false | 'pending' | 'active' }
   | { type: 'message/added'; sessionId: string; message: ChatMessage }
   | { type: 'message/updated'; sessionId: string; message: ChatMessage }

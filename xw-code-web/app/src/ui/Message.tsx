@@ -214,6 +214,9 @@ export function Message({ message, streaming = false }: MessageProps) {
     return <ToolMessage message={message} />
   }
 
+  if (message.role === 'notice' && message.noticeKind === 'codex-usage-limit') {
+    return <p className="codex-turn-error" data-testid="codex-turn-error" data-message-id={message.id}>{message.text}</p>
+  }
   if (message.role === 'notice') {
     const senderId = (message.senderId ?? '').trim()
     const shortId = senderId.length > 8 ? senderId.slice(0, 8) : senderId

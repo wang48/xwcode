@@ -29,9 +29,9 @@ const { turnAnswers, turnTiming } = await import(new URL('turn-presentation.ts',
 const { HostReconnect, connectionIssue } = await import(new URL('../ui/host-reconnect.ts', lib))
 const { toReadableError } = await import(new URL('errors.ts', lib))
 const { ServerApi, ServerApiError } = await import(new URL('server-api.ts', lib))
-const { codexObservedState, createCodexTimelineState, projectCodexHistory, reduceCodexTimelineFrame } = await import(new URL('../vendor/client-core/codex-client.ts', lib))
+const { CodexRemoteClient, codexUsageLimit, codexObservedState, createCodexTimelineState, projectCodexHistory, reduceCodexTimelineFrame } = await import(new URL('../vendor/client-core/codex-client.ts', lib))
 const { MuxFrameMapper } = await import(new URL('events.ts', lib))
-const { createdSessionInfo, toModelSelection, toSessionModels } = await import(new URL('session-models.ts', lib))
+const { createdSessionInfo, toCodexModelOptions, toModelSelection, toSessionModels } = await import(new URL('session-models.ts', lib))
 const { outgoingTurn, echoesPrompt, withOutgoingUser, reconcileOutgoingSnapshot } = await import(new URL('../ui/outgoing-turn.ts', lib))
 const { noticeFields } = await import(new URL('message-fields.ts', lib))
 const { foldHistoryStats, mergeSessionStats, sessionStatsFromHistory } = await import(new URL('history-stats.ts', lib))
@@ -304,6 +304,127 @@ check('DSH keeps legacy multipart answers and omits unknown completion timing', 
   const ended = foldHistory([{event:{type:'turn/start',seq:0,time:900,data:{}}}, ...history,
     {event:{type:'turn/end',seq:8,time:1900,data:{}}}], 's')
   assert.deepEqual(turnTiming(ended,turnAnswers(ended)), {start:900,end:1900,duration:1000})
+})
+
+check('Codex quota produces one safe, durable notice across native and virtual history', () => {
+  const sessionId = 'codex:thread'
+  const error = { codexErrorInfo: 'usageLimitExceeded', message: 'You’ve hit your usage limit. Visit https://private.example/token or try again at Nov 26th, 2026 4:35 PM.' }
+  const turn = { id: 'turn', status: 'failed', error, items: [{ type: 'userMessage', id: 'u', content: [{ type: 'text', text: 'hello' }] }] }
+  const expected = 'Codex 订阅额度已用完。Codex 提示可在 Nov 26th, 2026 4:35 PM 重试。'
+  const history = codexItemsToMessages(projectCodexHistory({ id: 'thread', turns: [turn] }), sessionId)
+  const reason = { kind: 'error', turnId: turn.id, error: { code: 'usageLimitExceeded', message: 'Try again at Nov 26th, 2026 4:35 PM.' } }
+  const event = { type: 'turn/end', seq: 2, time: 42, data: { reason } }
+  const paged = foldHistory([{ event }], sessionId)
+  const mapped = new MuxFrameMapper().map({ rpcId: '', payload: { type: 'session/event', sessionId, event } })
+  for (const notice of [history.at(-1), paged[0], mapped[0].message]) {
+    assert.equal(notice.id, 'codex:thread:turn:usage-limit')
+    assert.equal(notice.role, 'notice')
+    assert.equal(notice.noticeKind, 'codex-usage-limit')
+    assert.equal(notice.text, expected)
+  }
+  assert.equal(mapped.at(-1).failed, true)
+  assert.equal(codexUsageLimit({ codexErrorInfo: 'rateLimitExceeded', message: error.message }), undefined)
+  assert.equal(codexUsageLimit({ message: 'HTTP 429 Too many requests' }), undefined)
+  assert.deepEqual(codexUsageLimit({ message: error.message }), { retryAtText: 'Nov 26th, 2026 4:35 PM' })
+  assert.deepEqual(codexUsageLimit({ ...error, resetsAt: 1780001234 }), { resetsAt: 1780001234000 })
+  assert.deepEqual(codexUsageLimit({ ...error, message: 'arbitrary diagnostics' }), {})
+  assert.match(toReadableError(Object.assign(new Error('private details'), { code: 'CODEX_USAGE_LIMIT_EXCEEDED' })).message,
+    /^Codex 订阅额度已用完。请在额度重置后重试。$/)
+})
+
+await checkAsync('Codex paged-history fallback retains a live quota notice', async () => {
+  const connection = makeConnection()
+  const item = { id: 'codex:thread:turn:usage-limit', sessionId: 'codex:thread', backend: 'codex', kind: 'error',
+    status: 'failed', nativeRef: { threadId: 'thread', turnId: 'turn' }, usageLimit: {} }
+  const snapshot = await connection.readCodexHistory({
+    async history() { throw new Error('legacy read failed') },
+    async request() { return { records: [], nextCursor: null } },
+  }, 'thread', 'codex:thread', 200, [item])
+  assert.equal(snapshot.messages.length, 1)
+  assert.equal(snapshot.messages[0].id, item.id)
+  assert.equal(snapshot.messages[0].noticeKind, 'codex-usage-limit')
+})
+
+await checkAsync('Codex model catalog follows every page for new mobile sessions', async () => {
+  const calls = []
+  const pages = [
+    { data: [{ model: 'gpt-first', displayName: 'First' }], nextCursor: 'page-2' },
+    { data: [
+      { id: 'gpt-second', displayName: 'Second', description: 'Second page', supportedReasoningEfforts: [
+        { reasoningEffort: 'low', description: 'Fast' }, { reasoningEffort: 'high' },
+      ], defaultReasoningEffort: 'high' },
+      { model: 'gpt-first', displayName: 'Duplicate' },
+      { model: 'gpt-hidden', hidden: true },
+    ], nextCursor: null },
+  ]
+  const codex = new CodexRemoteClient({
+    async rpc(method, envelope) {
+      calls.push([method, envelope])
+      return pages.shift()
+    },
+  })
+  const result = await codex.models()
+  assert.deepEqual(toCodexModelOptions(result), [
+    { id: 'gpt-first', name: 'First' },
+    { id: 'gpt-second', name: 'Second', description: 'Second page', reasoning: {
+      efforts: [{ id: 'low', name: 'low', description: 'Fast' }, { id: 'high', name: 'high' }],
+      defaultEffort: 'high',
+    } },
+  ])
+  assert.deepEqual(calls, [
+    ['codex.app.call', { method: 'model/list', params: { limit: 100, includeHidden: false } }],
+    ['codex.app.call', { method: 'model/list', params: { limit: 100, includeHidden: false, cursor: 'page-2' } }],
+  ])
+})
+
+await checkAsync('Codex stream handles a terminal quota before start acknowledgement without interrupting the next turn', async () => {
+  const events = []
+  const connection = makeConnection()
+  connection.options.onEvent = event => events.push(event)
+  const error = { codexErrorInfo: 'usageLimitExceeded', message: 'test limit' }
+  const thread = { id: 'thread', status: { type: 'idle' }, turns: [] }
+  let notify
+  let streamId
+  let prompts = 0
+  const sendFrame = (method, params) => notify({ event: 'codex.app.frame', data: { streamId, frame: { method, params } } })
+  connection.core = {
+    onEvent(callback) { notify = callback; return () => {} },
+    async rpc(method, payload) {
+      if (method === 'codex.app.stream.open') streamId = payload.streamId
+      if (method === 'codex.app.transfer.commit') return { kind: 'inline', response: { thread } }
+      if (payload.method === 'thread/read') return { thread }
+      if (payload.method === 'turn/start') {
+        prompts++
+        const id = 'turn-' + prompts
+        sendFrame('turn/started', { threadId: thread.id, turn: { id, status: 'inProgress', items: [] } })
+        if (prompts === 1) {
+          const params = { threadId: thread.id, turnId: id, error }
+          sendFrame('error', { ...params, willRetry: true })
+          assert.equal(events.some(event => event.message?.noticeKind === 'codex-usage-limit'), false)
+          sendFrame('error', { ...params, willRetry: false })
+        }
+        return { turn: { id } }
+      }
+      return {}
+    },
+  }
+  await connection.openSession('codex:thread')
+  try {
+    await connection.prompt('codex:thread', 'first')
+    assert.equal(events.filter(event => event.type === 'assistant/done' && event.failed).length, 1)
+    assert.equal(events.filter(event => event.type === 'session/observed').at(-1).state, 'idle')
+    assert.equal(connection.codexTurnByThread.has('thread'), false)
+    await connection.prompt('codex:thread', 'manual retry')
+    sendFrame('turn/completed', { threadId: thread.id, turn: { id: 'turn-1', status: 'failed', error } })
+    assert.equal(connection.codexTurnByThread.get('thread'), 'turn-2')
+    assert.equal(events.filter(event => event.type === 'session/observed').at(-1).state, 'active')
+    const notices = events.filter(event => event.message?.noticeKind === 'codex-usage-limit')
+    assert.deepEqual([...new Set(notices.map(event => event.message.id))], ['codex:thread:turn-1:usage-limit'])
+    assert.equal(events.filter(event => event.type === 'error').length, 0)
+    assert.equal(prompts, 2)
+  } finally {
+    await connection.closeSession()
+  }
 })
 
 check('MuxFrameMapper emits reasoning deltas with kind=reasoning and keeps text apart', () => {

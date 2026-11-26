@@ -705,7 +705,7 @@ export function Shell({
           // Harness also emits assistant/done for intermediate model messages.
           // Its turn/end provides a duration or the separate running:false event.
           const turn = outgoingBySession.current.get(event.sessionId)
-          if ((turn?.started || turn?.acknowledged || turn?.echo) &&
+          if ((event.failed || turn?.started || turn?.acknowledged || turn?.echo) &&
               (event.sessionId.startsWith('codex:') || event.turnCompletedAt !== undefined)) finishOutgoing(event.sessionId)
           break
         }

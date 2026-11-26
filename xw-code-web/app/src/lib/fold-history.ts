@@ -32,6 +32,7 @@
  *     row;
  *   - unknown event types are ignored.
  */
+import { projectedLimitNotice } from './codex-usage-limit.js'
 import type { HarnessHistoryEntry, HarnessSessionEvent } from '@dsh-remote/client-core'
 import {
   hostMessageId,
@@ -107,6 +108,8 @@ export function foldHistory(entries: HarnessHistoryEntry[], sessionId = ''): Cha
         if (createdAt.createdAt !== undefined) message.turnCompletedAt = createdAt.createdAt
         break
       }
+      const notice = projectedLimitNotice(sessionId, data.reason)
+      if (notice) messages.push({ ...notice, ...createdAt, turnCompletedAt: createdAt.createdAt })
       turnStartedAt = undefined
       turnFirstRow = messages.length
       continue

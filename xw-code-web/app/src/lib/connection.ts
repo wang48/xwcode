@@ -12,10 +12,12 @@ import {
   AgentAcpClient,
   CodexRemoteClient,
   codexObservedState,
+  codexUsageLimit,
   type CodexObservedState,
   createCodexTimelineState,
   reduceCodexTimelineFrame,
   type CodexStream,
+  type DisplayHistoryItem,
   HarnessAlphaClient,
   RemoteClientCore,
   RemoteTypertGateway,
@@ -43,6 +45,7 @@ import {
   sessionBackendFromId,
   splitAgentSessionId,
 } from './agent-backends.js'
+import { usageLimitMessage } from './codex-usage-limit.js'
 import { executeHostCommand } from './commands.js'
 import { composeContextBreakdown, foldSurfaceEstimate } from './context-estimate.js'
 import { MuxFrameMapper } from './events.js'
@@ -52,7 +55,7 @@ import { executeHostFileRead, executeHostListDir } from './host-files.js'
 import { foldHistoryStats, mergeSessionStats } from './history-stats.js'
 import type { DeviceIdentity } from './identity.js'
 import { SecureTransport } from './secure-transport.js'
-import { createdSessionInfo, toModelSelection, toSessionModels } from './session-models.js'
+import { createdSessionInfo, toCodexModelOptions, toModelSelection, toSessionModels } from './session-models.js'
 import { FRAME_TRANSFER_CAPABILITIES, withFrameTransfers } from './transfer-core.js'
 import {
   codexSessionUsage,
@@ -159,6 +162,7 @@ export class RemoteConnection {
   private observedCodexState?: CodexObservedState
   private writeControlVersion = 0
   private liveTurnVersion = 0
+  private lastTerminalCodexTurn?: { sessionId: string; turnId: string }
   /** Folded history statistics per session (model/tool time, TTFT, breakdown). */
   private readonly historyStatsCache = new Map<string, HistoryStats>()
   /** On-demand context breakdown cache (5 minute TTL, `undefined` included). */
@@ -455,14 +459,31 @@ export class RemoteConnection {
     }
   }
 
-  private async readCodexHistory(codex: CodexRemoteClient, nativeId: string, sessionId: string, limit: number) {
+  private async readCodexHistory(codex: CodexRemoteClient, nativeId: string, sessionId: string, limit: number, liveItems: DisplayHistoryItem[] = []) {
     try {
       const view = await codex.history(nativeId)
+      // Older app-servers can omit a turn's separate error notification from
+      // thread/read. Keep its notice attached to that turn when polling.
+      for (const item of liveItems) {
+        if (!item.usageLimit || view.items.some(row => row.id === item.id)) continue
+        let index = view.items.length - 1
+        while (index >= 0 && view.items[index].nativeRef.turnId !== item.nativeRef.turnId) index--
+        if (index >= 0) view.items.splice(index + 1, 0, item)
+      }
       return { messages: codexItemsToMessages(view.items, sessionId), running: view.running, awaitingSync: view.awaitingSync, observedState: view.observedState }
     } catch {
       const page = await codex.request('dsh/sessionHistory', { threadId: nativeId, maxMessages: limit })
       const messages = foldAgentHistory(codexHistoryEntries(page), sessionId).map(message =>
         message.role === 'user' ? { ...message, ...codexUserContent(message.text) } : message)
+      const messageIds = new Set(messages.map(message => message.id))
+      for (const item of liveItems) {
+        if (!item.usageLimit || messageIds.has(item.id)) continue
+        const notice = codexItemsToMessages([item], sessionId)[0]
+        if (notice) {
+          messages.push(notice)
+          messageIds.add(notice.id)
+        }
+      }
       const running = isRecord(page) && typeof page.activeTurnId === 'string'
       return { messages, awaitingSync: false as const, running, observedState: running ? 'active' as const : codexObservedState(page) }
     }
@@ -528,19 +549,28 @@ export class RemoteConnection {
       observe('unknown')
       const subscribe = () => codex.subscribe(nativeId, frame => {
         if (this.currentSessionId !== sessionId || generation !== this.selectionGeneration) return
+        if (isRecord(frame.params) && typeof frame.params.threadId === 'string' && frame.params.threadId !== nativeId) return
         if (frame.method === 'thread/tokenUsage/updated' && isRecord(frame.params)) {
           publishUsage(frame.params.tokenUsage, true)
           return
         }
         const previous = timeline
         timeline = reduceCodexTimelineFrame(previous, frame)
+        const params = isRecord(frame.params) ? frame.params : {}
+        const turn = isRecord(params.turn) ? params.turn : undefined
+        const completion = frame.method === 'turn/completed'
+        const turnId = completion ? turn?.id : params.turnId
+        const quotaFailure = (completion || (frame.method === 'error' && params.willRetry === false))
+          && typeof turnId === 'string' && timeline.items.some(item => item.usageLimit && item.nativeRef.turnId === turnId)
+        const terminal = (completion || quotaFailure) && !timeline.activeTurnId
+        if (terminal && typeof turnId === 'string') this.lastTerminalCodexTurn = { sessionId, turnId }
         if (frame.method === 'thread/status/changed' && isRecord(frame.params)) {
           const state = codexObservedState({thread: {status: frame.params.status}})
           if (state !== 'unknown') observe(state)
         } else if (frame.method === 'turn/started') {
           ++this.liveTurnVersion
           observe('active')
-        } else if (frame.method === 'turn/completed') observe('idle')
+        } else if (terminal) observe('idle')
         else if (timeline.approval && timeline.approval !== previous.approval) observe('waitingApproval')
         if (timeline === previous) return
         this.historyCache.delete(sessionId)
@@ -549,15 +579,15 @@ export class RemoteConnection {
           this.options.onEvent({ type: 'message/updated', sessionId, message })
         }
         if (timeline.activeTurnId) this.codexTurnByThread.set(nativeId, timeline.activeTurnId)
-        if (frame.method === 'turn/completed' || (previous.activeTurnId && !timeline.activeTurnId)) {
+        if (terminal || (previous.activeTurnId && !timeline.activeTurnId)) {
           this.codexTurnByThread.delete(nativeId)
-          this.options.onEvent({ type: 'assistant/done', sessionId })
+          this.options.onEvent({ type: 'assistant/done', sessionId, ...(quotaFailure && { failed: true as const }) })
         }
-        if (previous.session.status !== timeline.session.status || frame.method === 'turn/completed') {
+        if (previous.session.status !== timeline.session.status || terminal) {
           this.options.onEvent({ type: 'session/updated', sessionId, running: Boolean(timeline.activeTurnId) || timeline.session.status === 'running' || timeline.session.status === 'waiting' })
         }
-        if (frame.method === 'turn/completed' && isRecord(frame.params) && isRecord(frame.params.turn) && frame.params.turn.status === 'failed') {
-          const error = frame.params.turn.error
+        if (terminal && !quotaFailure && turn?.status === 'failed') {
+          const error = turn.error
           this.options.onEvent({ type: 'error', message: isRecord(error) && typeof error.message === 'string' ? error.message : 'Codex 回复失败。' })
         }
       }, undefined, () => {
@@ -619,7 +649,7 @@ export class RemoteConnection {
           if (!initial && this.codexStream && timeline.activeTurnId && metadataState !== 'unknown' && metadataState !== 'idle') return
           if (!initial && metadata === lastMetadata && !lastRunning && !awaitingSync && Date.now() - lastRead < 10000) return
           const limit = Math.max(200, this.historyCache.get(sessionId)?.limit ?? 0)
-          const snapshot = await this.readCodexHistory(codex, nativeId, sessionId, limit)
+          const snapshot = await this.readCodexHistory(codex, nativeId, sessionId, limit, timeline.items)
           if (!selected() || timeline !== before || controlVersion !== this.writeControlVersion) return
           const state = snapshot.observedState === 'unknown' ? metadataState : snapshot.observedState
           observe(state)
@@ -784,8 +814,12 @@ export class RemoteConnection {
         ...(selected ? {model:selected.model, effort:selected.reasoningEffort} : {}),
       })
       this.newCodexThreads.delete(nativeId)
-      const turnId = isRecord(result) && isRecord(result.turn) && typeof result.turn.id === 'string' ? result.turn.id : undefined
-      if (turnId !== undefined) this.codexTurnByThread.set(nativeId, turnId)
+      const turn = isRecord(result) && isRecord(result.turn) ? result.turn : undefined
+      const limit = codexUsageLimit(turn?.error)
+      if (limit) throw new Error(usageLimitMessage(limit))
+      const terminal = this.lastTerminalCodexTurn
+      if (typeof turn?.id === 'string' && this.currentSessionId === sessionId
+        && !(terminal?.sessionId === sessionId && terminal.turnId === turn.id)) this.codexTurnByThread.set(nativeId, turn.id)
       return
     }
     if (backend !== 'harness') {
@@ -856,7 +890,7 @@ export class RemoteConnection {
       const codex = new CodexRemoteClient(this.requireCore())
       const [view, catalog] = await Promise.all([
         codex.history(nativeId).catch(() => undefined),
-        codex.models().catch(() => undefined),
+        codex.models(),
       ])
       const thread = view?.session
       let current = this.codexModels.get(nativeId)
@@ -864,16 +898,7 @@ export class RemoteConnection {
         current = {provider:'codex',model:thread.model,...(thread.reasoningEffort ? {reasoningEffort:thread.reasoningEffort} : {})}
         this.codexModels.set(nativeId,current)
       }
-      const models = isRecord(catalog) && Array.isArray(catalog.data) ? catalog.data.flatMap(row =>
-        isRecord(row) && row.hidden !== true && typeof row.model === 'string' ? [{
-          id: row.model, name: typeof row.displayName === 'string' ? row.displayName : row.model,
-          reasoning: Array.isArray(row.supportedReasoningEfforts) ? {
-            defaultEffort: typeof row.defaultReasoningEffort === 'string' ? row.defaultReasoningEffort : undefined,
-            efforts: row.supportedReasoningEfforts.flatMap(e => isRecord(e) && typeof e.reasoningEffort === 'string'
-              ? [{id: e.reasoningEffort, name: e.reasoningEffort}] : []),
-          } : undefined,
-        }] : []
-      ) : []
+      const models = toCodexModelOptions(catalog)
       return {permissionPreset:view?.permissionPreset,current:current ?? {provider:'codex',model:''},routable:models.length > 0,groups:[{id:'codex',name:'Codex',models}]}
     }
     if (backend !== 'harness') throw new Error('当前后端未提供会话模型。')

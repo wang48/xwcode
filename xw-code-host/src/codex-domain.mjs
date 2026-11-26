@@ -176,7 +176,7 @@ export class CodexRemoteDomain extends UpstreamDomain {
       if (active && !active.id && this.#runningTurns.get(id) === active) this.#runningTurns.delete(id)
       // This point is reached only after the domain authorized the workspace,
       // validated the request and claimed the writer for this connection.
-      if (attempt && error.code === 'CODEX_UPSTREAM_ERROR') this.#rejectedStarts.set(error, attempt)
+      if (attempt && (error.code === 'CODEX_UPSTREAM_ERROR' || error.code === 'CODEX_USAGE_LIMIT_EXCEEDED')) this.#rejectedStarts.set(error, attempt)
       throw error
     }
   }

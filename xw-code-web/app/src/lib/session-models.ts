@@ -45,6 +45,42 @@ export function toSessionModels(raw: HarnessSessionModels): SessionModels {
   return { current, ...(raw.usesDefault ? {usesDefault:true} : {}), routable: raw?.routable === true, groups }
 }
 
+/** Normalize the paged Codex App Server `model/list` result for the picker. */
+export function toCodexModelOptions(raw: unknown): ModelOption[] {
+  if (!isRecord(raw) || !Array.isArray(raw.data)) return []
+  const seen = new Set<string>()
+  const models: ModelOption[] = []
+  for (const value of raw.data) {
+    if (!isRecord(value) || value.hidden === true) continue
+    const id = typeof value.model === 'string' && value.model.length > 0
+      ? value.model
+      : typeof value.id === 'string' && value.id.length > 0 ? value.id : undefined
+    if (id === undefined || seen.has(id)) continue
+    seen.add(id)
+    const model: ModelOption = {
+      id,
+      name: typeof value.displayName === 'string' && value.displayName.length > 0 ? value.displayName : id,
+      ...(typeof value.description === 'string' && value.description.length > 0 ? { description: value.description } : {}),
+    }
+    if (Array.isArray(value.supportedReasoningEfforts)) {
+      const efforts = value.supportedReasoningEfforts.flatMap(effort => {
+        if (!isRecord(effort) || typeof effort.reasoningEffort !== 'string' || effort.reasoningEffort.length === 0) return []
+        return [{
+          id: effort.reasoningEffort,
+          name: effort.reasoningEffort,
+          ...(typeof effort.description === 'string' && effort.description.length > 0 ? { description: effort.description } : {}),
+        }]
+      })
+      if (efforts.length > 0) {
+        const defaultEffort = efforts.find(effort => effort.id === value.defaultReasoningEffort)?.id
+        model.reasoning = defaultEffort === undefined ? { efforts } : { efforts, defaultEffort }
+      }
+    }
+    models.push(model)
+  }
+  return models
+}
+
 /** Validate + normalize a model selection returned by or sent to the Host. */
 export function toModelSelection(raw: unknown): ModelSelection {
   if (!isRecord(raw) || typeof raw.provider !== 'string' || raw.provider.length === 0

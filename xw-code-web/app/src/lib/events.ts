@@ -36,6 +36,7 @@
  * paginated history snapshot, which this app does not do while a session is
  * open.
  */
+import { projectedLimitNotice } from './codex-usage-limit.js'
 import type { HarnessClientFrame, HarnessHistoryEntry, HarnessSessionEvent } from '@dsh-remote/client-core'
 import {
   hostMessageId,
@@ -138,9 +139,11 @@ export class MuxFrameMapper {
         this.clearStream(sessionId)
         const start = this.turnStarts.get(sessionId)
         this.turnStarts.delete(sessionId)
+        const notice = projectedLimitNotice(sessionId, data.reason)
         return [
+          ...(notice ? [{ type: 'message/updated' as const, sessionId, message: notice }] : []),
           { type: 'session/updated', sessionId, running: false, ...(typeof event.time === 'number' ? { updatedAt: event.time } : {}) },
-          { type: 'assistant/done', sessionId, ...(start === undefined ? {} : { turnStartedAt: start }),
+          { type: 'assistant/done', sessionId, ...(notice && { failed: true as const }), ...(start === undefined ? {} : { turnStartedAt: start }),
             ...(typeof event.time === 'number' ? { turnCompletedAt: event.time } : {}) },
         ]
       }

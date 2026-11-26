@@ -67,6 +67,35 @@ export interface DisplayHistoryItem {
     requestHandle?: string
   }
   details?: Record<string, unknown>
+  usageLimit?: CodexUsageLimit
+}
+
+export interface CodexUsageLimit {
+  /** Unix milliseconds when provided as a structured value by the Host. */
+  resetsAt?: number
+  /** Restricted retry date/time text explicitly reported by Codex. */
+  retryAtText?: string
+}
+
+export function codexUsageLimit(error: unknown): CodexUsageLimit | undefined {
+  if (!isRecord(error)) return undefined
+  const code = error.codexErrorInfo ?? error.code
+  const message = typeof error.message === 'string' ? error.message : ''
+  if (code !== 'usageLimitExceeded' && code !== 'CODEX_USAGE_LIMIT_EXCEEDED') {
+    // Some older App Servers only provide the official human-readable message.
+    if (code != null || !/^you(?:['’]ve| have) hit your usage limit\b/i.test(message)) return undefined
+  }
+  const resetsAt = normalizeTimestamp(error.resetsAt)
+  if (resetsAt && Number.isFinite(new Date(resetsAt).getTime())) return { resetsAt }
+  // Never copy arbitrary diagnostics, links, or credentials into the transcript.
+  const retry = /\btry again at ((?:(?:Jan(?:uary)?|Feb(?:ruary)?|Mar(?:ch)?|Apr(?:il)?|May|Jun(?:e)?|Jul(?:y)?|Aug(?:ust)?|Sep(?:tember)?|Oct(?:ober)?|Nov(?:ember)?|Dec(?:ember)?)\s+\d{1,2}(?:st|nd|rd|th)?,\s+\d{4}\s+)?(?:[01]?\d|2[0-3]):[0-5]\d(?:\s*[AP]M)?)\s*[.!]?\s*$/i.exec(message)
+  return retry ? { retryAtText: retry[1].replace(/\s+/g, ' ') } : {}
+}
+
+function quotaItem(threadId: string, turnId: string, usageLimit: CodexUsageLimit): DisplayHistoryItem {
+  const sessionId = `codex:${threadId}`
+  return { id: `${sessionId}:${turnId}:usage-limit`, sessionId, backend: 'codex', kind: 'error',
+    status: 'failed', nativeRef: { threadId, turnId }, usageLimit }
 }
 
 export interface CodexThreadListPage {
@@ -125,6 +154,8 @@ export interface CodexStream {
 }
 
 const MAX_DISPLAY_ITEM_TEXT = 256 * 1024
+const CODEX_MODEL_PAGE_LIMIT = 100
+const MAX_CODEX_MODEL_PAGES = 32
 const CODEX_IMAGE_MEDIA_TYPES = new Set(['image/png', 'image/jpeg', 'image/webp', 'image/gif'])
 const DATA_IMAGE_URL = /^data:(image\/(?:png|jpeg|webp|gif));base64,([A-Za-z0-9+/]+={0,2})$/u
 
@@ -153,7 +184,26 @@ export class CodexRemoteClient {
   }
 
   async models(signal?: AbortSignal): Promise<unknown> {
-    return this.call('model/list', {}, false, signal)
+    const data: unknown[] = []
+    const cursors = new Set<string>()
+    let cursor: string | undefined
+    for (let page = 0; page < MAX_CODEX_MODEL_PAGES; page += 1) {
+      const result = await this.call('model/list', {
+        limit: CODEX_MODEL_PAGE_LIMIT,
+        includeHidden: false,
+        ...(cursor === undefined ? {} : { cursor }),
+      }, false, signal)
+      if (!isRecord(result) || !Array.isArray(result.data)) throw invalidResponse('model list')
+      data.push(...result.data)
+      const nextCursor = typeof result.nextCursor === 'string' && result.nextCursor.length > 0
+        ? result.nextCursor
+        : undefined
+      if (nextCursor === undefined) return { ...result, data }
+      if (cursors.has(nextCursor)) throw invalidResponse('model list pagination')
+      cursors.add(nextCursor)
+      cursor = nextCursor
+    }
+    throw invalidResponse('model list pagination')
   }
 
   async threads(params: Record<string, unknown> = {}, signal?: AbortSignal): Promise<CodexThreadListPage> {
@@ -609,12 +659,25 @@ function reduceCodexFrame(
     }
   }
 
+  if (frame.method === 'error' && params.willRetry === false) {
+    const limit = codexUsageLimit(params.error)
+    const turnId = extractNotificationTurnId(params)
+    if (!limit || !turnId) return state
+    const items = upsertItems(state.items, [quotaItem(state.session.nativeId, turnId, limit)])
+    if (state.activeTurnId && state.activeTurnId !== turnId) return { ...state, items }
+    return { ...state, activeTurnId: undefined, activeTurnStartedAt: undefined, approval: undefined,
+      items: items.map(item => item.nativeRef.turnId === turnId && item.status === 'running' ? { ...item, status: 'failed' } : item),
+      session: { ...state.session, status: 'failed' } }
+  }
+
   if (frame.method === 'turn/completed') {
     const turn = isRecord(params.turn) ? params.turn : undefined
     const failed = turn?.status === 'failed' || turn?.error !== null && turn?.error !== undefined
     let items = state.items
     if (turn && typeof turn.id === 'string') {
       items = upsertItems(items, projectTurn(turn, state.session.nativeId))
+      if (state.activeTurnId && state.activeTurnId !== turn.id) return { ...state, items }
+      if (failed) items = items.map(item => item.nativeRef.turnId === turn.id && item.status === 'running' ? { ...item, status: 'failed' } : item)
       // Some completion notifications omit the items already delivered as live events.
       const timing = projectTurnTiming(turn)
       if (timing.turnStartedAt === undefined && state.activeTurnId === turn.id && state.activeTurnStartedAt) timing.turnStartedAt = state.activeTurnStartedAt
@@ -746,12 +809,15 @@ function projectTurnTiming(turn: Record<string, unknown>) {
 }
 
 function projectTurn(turn: Record<string, unknown>, threadId: string): DisplayHistoryItem[] {
-  if (typeof turn.id !== 'string' || !Array.isArray(turn.items)) return []
+  if (typeof turn.id !== 'string') return []
   const sessionId = `codex:${threadId}`
   const timing = projectTurnTiming(turn)
-  return turn.items.map((item, index) => ({
+  const items: DisplayHistoryItem[] = (Array.isArray(turn.items) ? turn.items : []).map((item, index) => ({
     ...projectCodexItem(item, threadId, turn.id as string, sessionId, index), ...timing,
   }))
+  const limit = codexUsageLimit(turn.error)
+  if (limit) items.push({ ...quotaItem(threadId, turn.id, limit), ...timing })
+  return items
 }
 
 function upsertItems(current: DisplayHistoryItem[], incoming: DisplayHistoryItem[]): DisplayHistoryItem[] {

@@ -236,6 +236,27 @@ async function checkUsageFooter(page, mobile) {
   await openDetail('context', /15%/)
 }
 
+async function checkCodexLimitNotice(page) {
+  const sessionId = 'codex:review-1'
+  const notice = '[data-testid="codex-turn-error"]'
+  await page.evaluate(id => {
+    const client = window.__dshClient
+    const message = { id: id + ':turn-1:usage-limit', role: 'notice', noticeKind: 'codex-usage-limit',
+      text: 'Codex 订阅额度已用完。请在额度重置后重试。' }
+    client.emit({ type: 'session/updated', sessionId: id, running: true })
+    client.emit({ type: 'message/updated', sessionId: id, message })
+    client.emit({ type: 'assistant/done', sessionId: id })
+    client.emit({ type: 'session/updated', sessionId: id, running: false })
+    // Reconnecting can deliver the same failed turn again.
+    client.emit({ type: 'message/updated', sessionId: id, message })
+  }, sessionId)
+  await page.waitForSelector(notice, { visible: true })
+  assert.equal(await page.$$eval(notice, nodes => nodes.length), 1)
+  assert.match(await page.$eval(notice, el => el.innerText), /Codex 订阅额度已用完/)
+  await page.waitForSelector('[data-testid="composer-send"]', { visible: true })
+  assert.equal(await page.$('[data-testid="composer-stop"]'), null)
+}
+
 async function verifyRailPopover(page, selector) {
   const trigger = '[data-testid="host-menu"]'
   await page.waitForSelector(trigger, { visible: true })
@@ -362,6 +383,7 @@ try {
   })
   await check('Desktop / footer metrics open even with counts only and sit on one bottom row', () => checkUsageFooter(page, false))
   await check('Desktop / recover input on the same thread and confirm a turn-specific release', () => checkInputHandoff(page))
+  await check('Desktop / a failed Codex turn shows one quota notice and leaves stop mode', () => checkCodexLimitNotice(page))
   await check('Mobile / reopening shows previous text before delayed history and reconciles live messages', async () => {
     const id = 'codex:review-1'
     await page.evaluate(sessionId => {
@@ -574,6 +596,7 @@ try {
     }
   })
   await check('Mobile / recover input on the same thread and confirm a turn-specific release', () => checkInputHandoff(phoneChat.page))
+  await check('Mobile / a failed Codex turn shows one quota notice and leaves stop mode', () => checkCodexLimitNotice(phoneChat.page))
   await check('Mobile / footer metrics open directly from one compact row', async () => {
     await phoneChat.page.setViewport({ width: 320, height: 700, isMobile: true, hasTouch: true })
     await phoneChat.page.waitForFunction(() => Math.abs(document.querySelector('.shell').offsetHeight - innerHeight) <= 1)

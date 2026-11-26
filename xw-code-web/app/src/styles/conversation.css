@@ -271,6 +271,14 @@
 
 /* ------------------------------------------------- subagent notice card --- */
 
+.codex-turn-error {
+  margin: 0;
+  padding: 10px 14px;
+  border-radius: 8px;
+  background: var(--danger-soft);
+  color: var(--danger);
+}
+
 .msg-notice {
   min-width: 0;
   overflow: hidden;
