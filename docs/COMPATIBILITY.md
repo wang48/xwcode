@@ -26,9 +26,15 @@ XW Code 的支持范围以用户部署的 Relay 为界。Web、桌面和 Host �
 
 ## Codex 写入权
 
-在手机、桌面和原生窗口打开同一会话，可以查看同一段历史。XW Code 发起的任务正常结束后会交还写入权。若准备提前换端，可在发起设备确认「停止并交还」，在目标 XW Code 窗口点「接回输入」，或在原生 Codex 使用重试入口。原生 Codex 正在持有会话时，在其窗口结束当前操作、关闭会话，再回到 XW Code 接回。手动交接使用 XW Code Host 扩展。主机没有该方法时，客户端报告不支持，保留原会话；可在持有端结束操作，或升级 Host。
+手机网页和 XW Code 桌面连接同一台 Host 后，可以同时打开同一条 Codex 会话，各自编写草稿。当前会话的实时连接就绪后即可发送，较早的历史消息可以继续在后台加载。点发送或按 Enter 时，Host 根据会话当时的状态决定如何处理。空闲时开始新一轮，共享会话正在生成时向当前轮次追加指令。打开页面、切换窗口和编辑草稿都不会转移输入权。两端都可以查看新消息、回复片段和任务状态。
+
+**原生 Codex 桌面窗口保持打开时**，输入文字或添加图片后照常发送。若原窗口持有会话，Host 通过 Codex 原生队列提交，收到入队回执后显示「已排队」。原窗口空闲时会开始下一轮，忙碌时等当前轮次结束再处理。执行和审批仍由原窗口负责。该路径需要原生进程支持消息队列。
 
 **需要直接控制同一轮的本机终端**可以与 XW Code 共用一个 Codex App Server。在桌面设置的「网络与访问」开启「与 Codex 终端共享会话」，保存后复制连接命令，在这台电脑的终端运行并选择会话。该命令使用当前服务的本机地址和令牌文件，服务重启后需要重新复制。独立部署的 Host 也可以使用 `XW_CODE_CODEX_ENDPOINT` 和 `XW_CODE_CODEX_TOKEN_FILE` 连接已启动的回环服务。该功能需要支持带认证 WebSocket 的 Codex App Server 和支持 `--remote` 的 Codex CLI。
+
+如需手动交接，可在输入框的「＋ → 输入权与分支」中操作。要从独立原生窗口接回完整写入权，在手机点「接回输入」，再在电脑关闭这条会话。最后一个订阅者退出后，Codex 默认还会等待约 60 秒才卸载空闲会话。保持手机网页在前台，最多等待两分钟，草稿和附件会保留。使用较早的 Codex 版本时，也可以通过「带草稿创建分支」继续处理，或使用已配对的 ChatGPT 手机 App 操作电脑上的会话。[Codex 会话释放说明](https://developers.openai.com/codex/app-server/#unsubscribe-from-a-loaded-thread) · [官方远程连接说明](https://learn.chatgpt.com/docs/remote-connections)
+
+手动交接使用 XW Code Host 扩展。主机不支持该操作时，可在持有端结束操作，或升级 Host 后再接回原会话。
 
 ## 验证入口
 
@@ -39,4 +45,6 @@ XW Code 的支持范围以用户部署的 Relay 为界。Web、桌面和 Host �
 
 [升级回归](../xw-code-web/scripts/e2e-selfhost-upgrade.mjs)在独立账号、临时数据库及浏览器配置中运行。两个场景均使用生产 Web、Relay、WebSocket 和 Noise 传输。常规推送检查同一构建的服务重建；具备基线源码的拉取请求额外使用目标分支旧版本产生的 Web、Relay 与 Host。[CI 配置](../.github/workflows/ci.yml)
 
-[交接测试](../xw-code-host/test/write-control.test.ts)覆盖任务轮次、授权设备和原生写入者的约束。在桌面目录运行 `node verify/chat-roundtrip.mjs` 可验证本地 DSH 和 Codex 的新建、发送、历史重开；需要准备好桌面资源、同步后的原插件运行时和本机 Agent。Codex 指令路径可用 `DSH_HOST_CODEX_BINARY` 指定。实际模型的账号和配额由各 Agent 管理。
+[交接测试](../xw-code-host/test/write-control.test.ts)覆盖任务轮次、授权设备和原生写入者的约束。在桌面目录运行 `node verify/chat-roundtrip.mjs --handoff-only` 会让手机尺寸的浏览器向原会话发送图文，再由独立的 Codex 进程发起下一轮，并检查手机在该轮进行中能否继续发送。它也检查手动接回后图片草稿能否正常发送一次。完整的 `node verify/chat-roundtrip.mjs` 还会验证本地 DSH 和 Codex 的新建、发送和历史重开。运行前需要准备好桌面资源、同步后的原插件运行时和本机 Agent。Codex 指令路径可用 `DSH_HOST_CODEX_BINARY` 指定。
+
+在桌面目录运行 `node verify/chat-roundtrip.mjs --external-queue-only` 可以用两个独立的 Codex 进程验证原窗口空闲和忙碌时的图文排队。将 `DSH_VERIFY_PEER_BROWSER` 设为 Chromium 浏览器的可执行文件路径，运行 `node verify/chat-roundtrip.mjs --shared-control`，可以验证桌面、触屏浏览器和第三个 Codex 客户端接收同一条消息、在回复途中切换设备，以及向原轮次追加指令。测试使用临时配置和本机模拟模型。

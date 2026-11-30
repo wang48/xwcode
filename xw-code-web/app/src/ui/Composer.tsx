@@ -61,9 +61,10 @@ export interface ComposerProps {
   readOnly?: boolean
   readOnlyReason?: string
   running: boolean
+  automaticInput?: boolean
   observingTurn?: boolean
   observedState?: CodexObservedState
-  retrySend?: boolean
+  blockedInput?: 'acquire' | 'retry'
   notice?: string
   error?: string
   placeholder?: string
@@ -75,8 +76,10 @@ export interface ComposerProps {
   permission: string
   onForkLockedSession?: () => Promise<void>
   writeControl?: CodexWriteControl
-  onControlSession?: (action: 'acquire' | 'release', expectedTurnId?: string) => Promise<CodexWriteControlResult>
-  onSend: (text: string, images?: PromptImage[]) => Promise<boolean>
+  onControlSession?: (action: 'acquire' | 'release' | 'takeover', expectedTurnId?: string, signal?: AbortSignal) => Promise<CodexWriteControlResult>
+  onSteer?: (text: string, images?: PromptImage[]) => Promise<boolean>
+  onQueueExternal?: (text: string, images?: PromptImage[]) => Promise<void>
+  onSend: (text: string, images?: PromptImage[]) => Promise<boolean | 'queued'>
   onCancel: () => void
   onSelectModel: (selection: ModelSelection) => Promise<void>
   onSelectPermission: (preset: string) => Promise<void>
@@ -98,7 +101,7 @@ export interface ComposerProps {
   messages: ChatMessage[]
 }
 
-type Menu = 'plus' | 'models' | 'permissions' | null
+type Menu = 'plus' | 'models' | 'permissions' | 'input-control' | null
 type StatsPanelKind = 'session' | 'token' | 'context'
 const CONTEXT_RING_RADIUS = 5.5
 const CONTEXT_RING_CIRCUMFERENCE = 2 * Math.PI * CONTEXT_RING_RADIUS
@@ -206,9 +209,10 @@ export function Composer({
   readOnly = false,
   readOnlyReason,
   running,
+  automaticInput = false,
   observingTurn = false,
   observedState,
-  retrySend = false,
+  blockedInput,
   notice,
   error,
   placeholder = '发消息或创建任务…',
@@ -222,6 +226,8 @@ export function Composer({
   writeControl,
   onControlSession,
   onSend,
+  onSteer,
+  onQueueExternal,
   onCancel,
   onSelectModel,
   onSelectPermission,
@@ -350,16 +356,21 @@ export function Composer({
     toastTimerRef.current = setTimeout(() => setToast(null), TOAST_MS)
   }, [])
 
+  const canSubmit = canSend && !busy && (automaticInput || (blockedInput !== 'acquire' && (!running || !!onSteer)))
   const submit = useCallback(async () => {
     const current = draft.snapshot()
     const text = current.text.trim()
-    if (busy || running || !canSend || current.reading || current.sending || (!text && !current.images.length)) return
+    if (!canSubmit || current.reading || current.sending || (!text && !current.images.length)) return
+    setMenu(null)
     draft.update({ sending: true })
     try {
-      if (!await onSend(text, current.images.length ? current.images : undefined)) return
+      const send = !automaticInput && running && onSteer ? onSteer : onSend
+      const receipt = await send(text, current.images.length ? current.images : undefined)
+      if (!receipt) return
+      if (receipt === 'queued') showToast('success', '已排队，原窗口将处理这条消息。')
       draft.update({
         text: draft.snapshot().text === current.text ? '' : draft.snapshot().text,
-        images: [],
+        images: draft.snapshot().images.filter(image => !current.images.includes(image)),
         imageError: '',
       })
     } finally {
@@ -369,11 +380,11 @@ export function Composer({
       resize()
       if (!window.matchMedia('(pointer: coarse)').matches) textareaRef.current?.focus()
     })
-  }, [busy, canSend, onSend, resize, running, draft])
+  }, [automaticInput, canSubmit, onSend, onSteer, resize, running, draft, showToast])
 
   const handleKeyDown = (event: ReactKeyboardEvent<HTMLTextAreaElement>): void => {
     if (event.key !== 'Enter' || event.shiftKey) return
-    if (event.nativeEvent.isComposing) return
+    if (event.nativeEvent.isComposing || event.nativeEvent.keyCode === 229) return
     event.preventDefault()
     submit()
   }
@@ -515,13 +526,17 @@ export function Composer({
       }
     }
     if (notice) return { text: notice, warn: false }
+    if (running && onSteer) return { text: '可以在本轮追加指令', warn: false }
     if (observingTurn) return { text: '会话正在生成回复，本轮结束后可发送草稿。', warn: false }
     if (running) return { text: '正在生成回复，点击右侧按钮可停止', warn: false }
     return { text: 'Enter 发送 · Shift+Enter 换行', warn: false }
   })()
 
   const popOpen = menu !== null
-  const showWriteNotice = retrySend || Boolean(onForkLockedSession || writeControl?.canRelease || observingTurn)
+  const retrySend = !automaticInput && blockedInput === 'retry'
+  const hasControlOptions = Boolean(blockedInput || onForkLockedSession || writeControl?.canRelease || writeControl?.canTakeOver || writeControl?.canQueue || onQueueExternal || observingTurn)
+  const inlineControl = backend !== 'codex' && hasControlOptions
+  const controlMenuAvailable = backend === 'codex' && hasSession && Boolean(onControlSession || onForkLockedSession || onQueueExternal)
   const stats = buildComposerStats(usage, turnCount, stepCount)
   const hasStats = hasSession && Boolean(stats.sessionDetail || stats.detail || stats.contextDetail)
   const usageItems: { testId: string; className: string; text: string; title?: string }[] = []
@@ -818,6 +833,39 @@ export function Composer({
       ? `${(Math.min(100, contextPercent) / 100) * CONTEXT_RING_CIRCUMFERENCE} ${CONTEXT_RING_CIRCUMFERENCE}`
       : undefined
 
+  const writeOptions = (
+    <SessionWriteNotice visible={inlineControl || menu === 'input-control'}
+      control={writeControl} onControl={onControlSession} onFork={onForkLockedSession}
+      automaticInput={automaticInput}
+      hasDraft={Boolean(value.trim() || images.length)} connected={connected} observed={observedState}
+      onQueue={!automaticInput && onQueueExternal ? async () => {
+        const current = draft.snapshot()
+        if (current.sending || current.reading || (!current.text.trim() && !current.images.length)) return
+        draft.update({ sending: true })
+        try {
+          await onQueueExternal(current.text.trim(), current.images.length ? current.images : undefined)
+          const latest = draft.snapshot()
+          draft.update({ text: latest.text === current.text ? '' : latest.text,
+            images: latest.images.filter(image => !current.images.includes(image)), imageError: '' })
+          closeMenu()
+          showToast('success', '已排队，原窗口将处理这条消息。')
+        } catch (error) {
+          showToast('error', errorMessage(error, '尚未确认是否排队，请核对原会话。草稿已保留。'))
+        } finally { draft.update({ sending: false }) }
+      } : undefined}
+      disabled={busy || reading || sending || !connected || !hasSession || readOnly}
+      busy={busy} setBusy={setBusy} showToast={showToast} />
+  )
+
+  const feedback = toast && (
+    <div className={`composer-toast ${toast.kind}`} data-testid="composer-toast" data-state={toast.kind} role="status">
+      <span className="composer-toast-text">{toast.text}</span>
+      <button type="button" className="composer-toast-close" title="关闭提示" aria-label="关闭提示" onClick={() => setToast(null)}>
+        <IconX size={13} />
+      </button>
+    </div>
+  )
+  const plusOpen = menu === 'plus' || menu === 'input-control'
   const inputForm = (
     <form
       ref={formRef}
@@ -833,25 +881,7 @@ export function Composer({
         submit()
       }}
     >
-      {toast !== null ? (
-        <div
-          className={`composer-toast ${toast.kind}`}
-          data-testid="composer-toast"
-          data-state={toast.kind}
-          role="status"
-        >
-          <span className="composer-toast-text">{toast.text}</span>
-          <button
-            type="button"
-            className="composer-toast-close"
-            title="关闭提示"
-            aria-label="关闭提示"
-            onClick={() => setToast(null)}
-          >
-            <IconX size={13} />
-          </button>
-        </div>
-      ) : null}
+      {!popOpen && feedback}
 
       {canAttach && <input hidden ref={imageInput} type="file" multiple accept={PROMPT_IMAGE_TYPES.join(',')}
         aria-label="选择图片" data-testid="composer-image-input"
@@ -907,13 +937,13 @@ export function Composer({
         <div className="composer-left">
           <button
             type="button"
-            className={menu === 'plus' ? 'composer-plus active' : 'composer-plus'}
+            className={plusOpen ? 'composer-plus active' : 'composer-plus'}
             data-testid="composer-plus"
             title="添加与操作"
             aria-label="添加与操作"
             aria-haspopup="menu"
-            aria-expanded={menu === 'plus'}
-            onClick={() => toggleMenu('plus')}
+            aria-expanded={plusOpen}
+            onClick={() => plusOpen ? closeMenu() : toggleMenu('plus')}
           >
             <IconPlus size={17} />
           </button>
@@ -950,7 +980,7 @@ export function Composer({
             <IconChevronDown size={12} className="composer-model-chevron" />
           </button>)}
 
-          {running && !observingTurn ? (
+          {running && !observingTurn && !((automaticInput || onSteer) && (value.trim() || images.length)) ? (
             <button
               type="button"
               className="send-btn stop"
@@ -967,10 +997,10 @@ export function Composer({
               type="submit"
               className={retrySend ? 'send-btn retry-send' : 'send-btn'}
               data-testid="composer-send"
-              data-state={retrySend ? 'retry' : 'idle'}
-              title={observingTurn ? '等待当前回复完成' : retrySend ? '向原会话重试发送' : '发送'}
-              aria-label={retrySend ? '重试发送' : '发送消息'}
-              disabled={busy || running || !canSend || reading || sending || (!value.trim() && !images.length)}
+              data-state={automaticInput ? 'auto' : running && onSteer ? 'steer' : retrySend ? 'retry' : 'idle'}
+              title={automaticInput ? '发送消息' : running && onSteer ? '追加指令到本轮' : blockedInput === 'acquire' ? '接回输入后可发送' : observingTurn ? '等待当前回复完成' : retrySend ? '向原会话重试发送' : '发送'}
+              aria-label={!automaticInput && running && onSteer ? '追加指令' : retrySend ? '重试发送' : '发送消息'}
+              disabled={!canSubmit || reading || sending || (!value.trim() && !images.length)}
             >
               {retrySend ? '重试发送' : <IconSend size={17} />}
             </button>
@@ -978,13 +1008,8 @@ export function Composer({
         </div>
       </div>
 
-      {(retrySend || onForkLockedSession || onControlSession) && (
-        <SessionWriteNotice visible={showWriteNotice} control={writeControl} onControl={onControlSession} onFork={onForkLockedSession}
-          hasDraft={Boolean(value.trim() || images.length)} connected={connected} observed={observedState}
-          disabled={busy || reading || sending || !connected || !canSend}
-          busy={busy} setBusy={setBusy} showToast={showToast} />
-      )}
-      {(hint.warn || (!showWriteNotice && (notice || !connected))) && (
+      {backend !== 'codex' && (retrySend || onForkLockedSession || onControlSession) && writeOptions}
+      {(hint.warn || !connected || (backend !== 'codex' && !inlineControl && notice)) && (
         <div className={hint.warn ? 'composer-hint warn' : 'composer-hint'} role="status">{hint.text}</div>
       )}
 
@@ -1186,6 +1211,7 @@ export function Composer({
           data-kind={menu}
           role="menu"
         >
+          {feedback}
           {menu === 'plus' ? (
             <>
               <div className="pop-head">
@@ -1222,6 +1248,15 @@ export function Composer({
                     void handleNewSession()
                   }}
                 />
+                {controlMenuAvailable && (
+                  <CommandRow
+                    icon={<IconShield size={15} />}
+                    title="输入权与分支"
+                    description="查看当前输入权和可用操作"
+                    testId="session-control-menu"
+                    onClick={() => setMenu('input-control')}
+                  />
+                )}
               </div>
 
               {isHarness && canConfigure && (<div className="pop-section">
@@ -1305,6 +1340,19 @@ export function Composer({
                   }}
                 />
               </div>
+            </>
+          ) : menu === 'input-control' ? (
+            <>
+              <div className="pop-head">
+                <button type="button" className="icon-btn pop-back" aria-label="返回" onClick={() => setMenu('plus')}>
+                  <IconChevronRight size={16} style={{ transform: 'rotate(180deg)' }} />
+                </button>
+                <span className="pop-title">输入权与分支</span>
+                <button type="button" className="icon-btn pop-close" aria-label="关闭输入权选项" onClick={closeMenu}>
+                  <IconX size={15} />
+                </button>
+              </div>
+              {writeOptions}
             </>
           ) : menu === 'models' ? (
             <>

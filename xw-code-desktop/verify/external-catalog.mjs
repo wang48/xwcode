@@ -4,8 +4,8 @@ import { mkdtemp } from 'node:fs/promises'
 import { dirname, join } from 'node:path'
 import { createInterface } from 'node:readline'
 
-async function withNativeCodex(binary, verify) {
-  const child = spawn(binary, ['app-server'], {stdio:['pipe', 'pipe', 'ignore'], windowsHide:true})
+export async function withNativeCodex(binary, verify, {env = process.env, experimentalApi = true} = {}) {
+  const child = spawn(binary, ['app-server'], {env, stdio:['pipe', 'pipe', 'ignore'], windowsHide:true})
   const lines = createInterface({input:child.stdout})
   const request = (id, method, params) => new Promise((resolve,reject) => {
     const receive = line => {
@@ -21,11 +21,13 @@ async function withNativeCodex(binary, verify) {
     child.stdin.write(JSON.stringify({id,method,params})+'\n')
   })
   try {
-    await request(1,'initialize',{clientInfo:{name:'catalog-test',version:'1'},capabilities:{experimentalApi:true}})
+    await request(1,'initialize',{clientInfo:{name:'catalog-test',version:'1'},capabilities:{experimentalApi}})
     child.stdin.write('{"method":"initialized"}\n')
     return await verify(request, lines)
   } finally {
     lines.close()
+    child.stdin.destroy()
+    child.stdout.destroy()
     child.kill()
   }
 }

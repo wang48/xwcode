@@ -1,4 +1,3 @@
-import {once} from 'node:events'
 import {writeFile} from 'node:fs/promises'
 import path from 'node:path'
 import {chooseFixturePhoto, photoBase64, photoReply, verifyMobileImage} from './mobile-image.mjs'
@@ -64,14 +63,63 @@ async function verifyBranchAnswer(cdp, reply) {
   }
 }
 
-async function tryLockedDraft(cdp, text, withPhoto) {
+async function typeDraft(cdp, text, withPhoto) {
   if (withPhoto) await chooseFixturePhoto(cdp)
   await cdp.evaluate(draftInput + '.focus()')
   await cdp.send('Input.insertText', {text})
-  await cdp.waitFor(sendButton + '?.matches(":enabled")', 10000, 'draft ready')
-  await cdp.evaluate(sendButton + '.click()')
+  await cdp.waitFor(draftMatches(text, withPhoto), 5000, 'text and attachments are ready')
+}
+
+async function openInputOptions(cdp) {
+  if (await cdp.evaluate("Boolean(document.querySelector('[data-testid=writer-notice]')?.checkVisibility())")) return
+  await cdp.evaluate("document.querySelector('[data-testid=composer-plus]').click()")
+  const control = "document.querySelector('[data-testid=session-control-menu]')"
+  await cdp.waitFor(control + '?.checkVisibility()', 5000, 'manual input options in attachment menu')
+  await cdp.evaluate(control + '.click()')
+}
+
+async function tryLockedDraft(cdp, text, withPhoto) {
+  await typeDraft(cdp, text, withPhoto)
+  const notice = "document.querySelector('.fork-session')"
+  await cdp.waitFor(sendButton + '?.matches(":enabled") || Boolean(' + notice + ')', 10000, 'draft ready or known native writer')
+  if (!await cdp.evaluate('Boolean(' + notice + ')')) await cdp.evaluate(sendButton + '.click()')
   await cdp.waitFor("document.querySelector('.fork-session') && " + draftMatches(text, withPhoto), 12000, 'locked draft retained')
   if (await cdp.evaluate(renderedCount('user', text)) !== 0) throw new Error('Rejected draft entered the conversation')
+}
+
+async function openNativeWriter(sourceId) {
+  const { spawn } = await import('node:child_process')
+  const owner = spawn(process.env.DSH_HOST_CODEX_BINARY, ['app-server'], {windowsHide:true,stdio:['pipe','pipe','ignore']})
+  const lines = (await import('node:readline')).createInterface({input:owner.stdout})
+  const request = (id,method,params) => new Promise((resolve,reject) => {
+    const timeout = setTimeout(() => reject(new Error('writer fixture timeout')), 10000)
+    const receive = line => {
+      const response = JSON.parse(line)
+      if (response.id !== id) return
+      lines.off('line',receive)
+      clearTimeout(timeout)
+      if (response.error) reject(new Error(response.error.message))
+      else resolve(response.result)
+    }
+    lines.on('line',receive)
+    owner.stdin.write(JSON.stringify({id,method,params})+'\n')
+  })
+  try {
+    await request(1, 'initialize', {clientInfo:{name:'writer',version:'1'},capabilities:{experimentalApi:true}})
+    owner.stdin.write('{"method":"initialized"}\n')
+    await request(2, 'thread/resume', {threadId:sourceId.slice(6)})
+    let nextId = 3
+    const threadId = sourceId.slice(6)
+    return {
+      process: owner,
+      unsubscribe: () => request(nextId++, 'thread/unsubscribe', {threadId}),
+      startTurn: text => request(nextId++, 'turn/start', {threadId, input:[{type:'text', text}]}),
+      readThread: () => request(nextId++, 'thread/read', {threadId, includeTurns:true}),
+    }
+  } catch (error) {
+    owner.kill()
+    throw error
+  }
 }
 
 async function reloadHostPicker(cdp) {
@@ -81,6 +129,109 @@ async function reloadHostPicker(cdp) {
   await cdp.waitFor("!!document.querySelector('[data-testid=host-picker]') || window.__dshClient?.getState() === 'connected'", 25000, 'workspace restored')
   if (!await cdp.evaluate("!!document.querySelector('[data-testid=host-picker]')")) {
     await cdp.evaluate("document.querySelector('[data-testid=host-menu]').click()")
+  }
+}
+
+async function tapVisibleButton(cdp, selector) {
+  const point = await cdp.evaluate(`(() => {
+    const button = ${selector}, bounds = button.getBoundingClientRect()
+    const x = bounds.x + bounds.width / 2, y = bounds.y + bounds.height / 2
+    if (!button.contains(document.elementFromPoint(x, y))) throw new Error('Phone button is covered')
+    return {x, y}
+  })()`)
+  await cdp.send('Input.dispatchTouchEvent', {type:'touchStart', touchPoints:[point]})
+  await cdp.send('Input.dispatchTouchEvent', {type:'touchEnd', touchPoints:[]})
+}
+
+async function recoverOriginalDraft(cdp, sourceId, owner, {branchText, tap = button => cdp.evaluate(button + '.click()')} = {}) {
+  const retryText = 'Send this image once to the original thread'
+  const answerCount = renderedCount('assistant', photoReply)
+  await typeDraft(cdp, retryText, true)
+  await openInputOptions(cdp)
+  const beforeRetry = await cdp.evaluate(answerCount)
+  const handoff = "document.querySelector('[data-testid=write-control-action]')"
+  await tap(handoff)
+  await cdp.waitFor("document.querySelector('.writer-notice-actions')?.textContent.includes('取消等待')",
+    10000, 'phone waits while the idle native window still owns the thread')
+  await cdp.waitFor("document.querySelector('.writer-notice-copy')?.textContent.includes('会自动接回') && " +
+    draftMatches(retryText, true), 20000, 'Host confirmed the native writer still owns the thread')
+  console.log('PASS  phone waits for native writer with the original image and text intact')
+  const releasedAt = Date.now()
+  const released = await owner.unsubscribe()
+  if (released?.status !== 'unsubscribed') throw new Error('Native fixture did not drop its subscription')
+  // Leave the native process alive through its default unload grace period.
+  try {
+    await cdp.waitFor(sendButton + '?.matches(":enabled") && ' + handoff + '?.textContent === "交还输入权" && '
+      + draftMatches(retryText, true), 115000, 'phone acquired the original thread after native unsubscribe without another click')
+  } catch (error) {
+    const state = await cdp.evaluate(`({visibility:document.visibilityState, notice:document.querySelector('[data-testid=writer-notice]')?.innerText,
+      send:${sendButton}?.dataset.state, disabled:${sendButton}?.disabled, draftOK:${draftMatches(retryText, true)}})`)
+    throw new Error(error.message + ' ' + JSON.stringify(state))
+  }
+  if (owner.process.exitCode !== null || owner.process.signalCode !== null) throw new Error('Native owner process exited before the handoff')
+  if (await cdp.evaluate(renderedCount('user', retryText)) !== 0) throw new Error('Acquiring the writer sent the draft')
+  console.log(`PASS  phone acquired after native unsubscribe in ${Math.round((Date.now() - releasedAt) / 1000)}s; native process alive and draft unsent`)
+  await tap("document.querySelector('.composer-pop[data-kind=input-control] .pop-close')")
+  await tap(sendButton)
+  await cdp.waitFor(answerCount + ' === ' + (beforeRetry + 1), 45000,
+    'original thread received the image after writer release')
+  const history = 'window.__dshClient.history(' + JSON.stringify(sourceId) + ')'
+  await cdp.waitFor(history + '.then(rows => rows.filter(message => message.role === "user" && message.text.includes('
+    + JSON.stringify(retryText) + ')).length === 1)', 15000, 'one copy of the draft in original history')
+  if (branchText && await cdp.evaluate(history + '.then(rows => rows.some(message => message.role === "user" && message.text.includes(' + JSON.stringify(branchText) + ')))')) {
+    throw new Error('Branch draft also entered original history')
+  }
+  console.log('PASS  one explicit send persists one image turn in the original thread')
+}
+
+export async function verifyMobileNativeHandoff(cdp, target) {
+  const sourceId = target.sessionId
+  const host = '[data-testid=host-item][data-host-id="' + target.hostId + '"]'
+  const session = '[data-testid=session-item][data-session-id="' + sourceId + '"]'
+  await cdp.waitFor('!!document.querySelector(' + JSON.stringify(host) + ')', 15000, 'fixture host in picker')
+  await cdp.evaluate('document.querySelector(' + JSON.stringify(host) + ').click()')
+  await cdp.waitFor('!!document.querySelector(' + JSON.stringify(session) + ')', 30000, 'fixture thread listed')
+  const owner = await openNativeWriter(sourceId)
+  try {
+    await cdp.evaluate('document.querySelector(' + JSON.stringify(session) + ').click()')
+    await cdp.waitFor(renderedCount('assistant', 'REMOTE_CHAT_OK') + ' > 0', 20000, 'original native history loaded')
+    await cdp.send('Emulation.setDeviceMetricsOverride', {width:390, height:844, deviceScaleFactor:2, mobile:true})
+    await cdp.send('Emulation.setTouchEmulationEnabled', {enabled:true})
+    await cdp.waitFor('innerWidth === 390 && navigator.maxTouchPoints > 0 && ' + draftInput + '?.checkVisibility()', 5000, 'phone composer visible')
+    const queued = 'Continue from phone in the open native window'
+    const replies = renderedCount('assistant', photoReply)
+    const previous = await cdp.evaluate(replies)
+    await typeDraft(cdp, queued, true)
+    if (await cdp.evaluate("!!document.querySelector('[data-testid=writer-notice]')?.checkVisibility()")) {
+      throw new Error('The composer still shows manual writer controls before opening the menu')
+    }
+    await cdp.waitFor(sendButton + '?.matches(":enabled")', 15000, 'main send available for native-owned thread')
+    await tapVisibleButton(cdp, sendButton)
+    await cdp.waitFor(draftInput + '.value === "" && !' + photoPreview, 12000, 'confirmed queue clears the submitted text and photo')
+    await cdp.waitFor(renderedCount('user', queued) + ' === 1 && ' + replies + ' === ' + (previous + 1), 60000,
+      'phone observes one queued turn completed in the original window')
+    if (owner.process.exitCode !== null || owner.process.signalCode !== null) throw new Error('Native writer exited during queue check')
+    console.log('PASS  queued from touch browser and received the reply in the original thread while the native writer stayed open')
+    const nativePrompt = 'Continue typing in the original native window'
+    const phonePrompt = 'Phone follows up while the original native window is busy'
+    await typeDraft(cdp, phonePrompt, false)
+    const {turn} = await owner.startTurn(nativePrompt)
+    await cdp.waitFor(sendButton + '?.matches(":enabled")', 5000, 'phone can send during the native turn')
+    await tapVisibleButton(cdp, sendButton)
+    await cdp.waitFor(draftInput + '.value === ""', 8000, 'native writer accepts the phone message during its turn')
+    const busy = await owner.readThread()
+    if (!busy.thread.turns.some(item => item.id === turn.id && item.status === 'inProgress')) {
+      throw new Error('The phone message was first accepted after the native turn finished')
+    }
+    for (const text of [nativePrompt, phonePrompt]) {
+      await cdp.waitFor(renderedCount('user', text) + ' === 1', 40000, 'phone displays the original-thread message exactly once')
+    }
+    console.log('PASS  native writer continued after a phone send, then accepted the next phone message while still busy')
+    await recoverOriginalDraft(cdp, sourceId, owner, {tap:button => tapVisibleButton(cdp, button)})
+  } finally {
+    owner.process.kill()
+    await cdp.send('Emulation.setTouchEmulationEnabled', {enabled:false})
+    await cdp.send('Emulation.clearDeviceMetricsOverride')
   }
 }
 
@@ -170,31 +321,25 @@ export async function verifyComposer(cdp, target, marker) {
       sourceId = 'codex:' + process.env.DSH_VERIFY_EXTERNAL_THREAD
       await cdp.evaluate(`document.querySelector('[data-session-id="' + ${JSON.stringify(sourceId)} + '"][data-testid=session-item]').click()`)
       await cdp.waitFor(count+' > 0', 15000, 'external history reopened')
-      const { spawn } = await import('node:child_process')
-      owner = spawn(process.env.DSH_HOST_CODEX_BINARY, ['app-server'], {windowsHide:true,stdio:['pipe','pipe','ignore']})
-      const lines = (await import('node:readline')).createInterface({input:owner.stdout})
-      const request = (id,method,params) => new Promise((resolve,reject) => {
-        const timeout = setTimeout(() => reject(new Error('writer fixture timeout')), 10000)
-        const receive = line => {
-          const response = JSON.parse(line)
-          if (response.id !== id) return
-          lines.off('line',receive)
-          clearTimeout(timeout)
-          if (response.error) reject(new Error(response.error.message))
-          else resolve(response.result)
-        }
-        lines.on('line',receive)
-        owner.stdin.write(JSON.stringify({id,method,params})+'\n')
-      })
-      await request(1,'initialize',{clientInfo:{name:'writer',version:'1'},capabilities:{experimentalApi:true}})
-      await request(2,'thread/resume',{threadId:sourceId.slice(6)})
+      owner = await openNativeWriter(sourceId)
     } else await cdp.evaluate(`(() => {
       const c = window.__dshClient, prompt = c.prompt.bind(c)
       c.prompt = async () => { c.prompt = prompt; throw new Error('already owned by an active write handle') }
     })()`)
     const withPhoto = backend === 'Codex' && Boolean(process.env.DSH_VERIFY_EXTERNAL_THREAD)
     const branchText = 'continue in branch'
-    await tryLockedDraft(cdp, branchText, withPhoto)
+    if (owner) {
+      await typeDraft(cdp, branchText, withPhoto)
+      await openInputOptions(cdp)
+      if (!await cdp.evaluate("Boolean(document.querySelector('.fork-session'))")) {
+        const action = "document.querySelector('[data-testid=write-control-action]')"
+        await cdp.evaluate(action + '.click()')
+        await cdp.waitFor(action + '?.textContent.includes("取消等待") && !!document.querySelector(".fork-session")', 10000, 'can branch from native-owned session')
+        await cdp.evaluate(action + '.click()')
+      }
+    } else {
+      await tryLockedDraft(cdp, branchText, withPhoto)
+    }
     await cdp.evaluate("document.querySelector('.fork-session').click()")
     await cdp.waitFor(selectedSession + ' && ' + selectedSession + ' !== ' + JSON.stringify(sourceId), 15000, 'branch selected')
     await cdp.waitFor(count+' > 0',15000,'branch includes source history')
@@ -217,24 +362,10 @@ export async function verifyComposer(cdp, target, marker) {
       await verifyBranchAnswer(cdp, photoReply)
       await captureConversation(cdp, 'branch-complete')
       const branchId = await cdp.evaluate(selectedSession)
-      const retryText = 'Send this image once to the original thread'
       const sourceRow = '[data-testid=session-item][data-session-id="' + sourceId + '"]'
       await cdp.evaluate('document.querySelector(' + JSON.stringify(sourceRow) + ').click()')
       await cdp.waitFor(selectedSession + ' === ' + JSON.stringify(sourceId) + ' && ' + count + ' > 0', 15000, 'original thread reopened while writer still owns it')
-      await tryLockedDraft(cdp, retryText, true)
-      const beforeRetry = await cdp.evaluate(answerCount)
-      const ownerExited = once(owner, 'exit')
-      owner.kill()
-      await ownerExited
-      owner = undefined
-      await cdp.waitFor(sendButton + '?.matches(":enabled") && ' + sendButton + '.getAttribute("aria-label") === "重试发送" && '
-        + draftMatches(retryText, true), 10000, 'retry is ready on the original thread, text and image intact')
-      await cdp.evaluate(sendButton + '.click()')
-      await cdp.waitFor(selectedSession + ' === ' + JSON.stringify(sourceId) + ' && ' + answerCount + ' === ' + (beforeRetry + 1), 45000,
-        'original thread received the image after writer release')
-      await cdp.waitFor('window.__dshClient.history(' + JSON.stringify(sourceId) + ').then(rows => rows.filter(message => message.role === "user" && message.text.includes('
-        + JSON.stringify(retryText) + ')).length === 1 && !rows.some(message => message.role === "user" && message.text.includes(' + JSON.stringify(branchText) + ')))',
-        15000, 'original history contains the retry once and the branch draft only went to the fork')
+      await recoverOriginalDraft(cdp, sourceId, owner, {branchText})
       console.log('PASS  native writer lock preserves text and image; fork waits for send; released original receives one image turn')
       await reloadHostPicker(cdp)
       await cdp.evaluate('document.querySelector('+host+').click()')
@@ -244,7 +375,7 @@ export async function verifyComposer(cdp, target, marker) {
       await verifyBranchAnswer(cdp, photoReply)
       console.log('PASS  immediate branch progress, foldable process, visible final reply and recorded time, also after reload')
     }
-  } finally { owner?.kill() }
+  } finally { owner?.process.kill() }
   await reloadHostPicker(cdp)
   await cdp.waitFor('Boolean(document.querySelector('+host+'))',20000,'connected Host available after reload')
 }

@@ -1040,7 +1040,7 @@ export class MockRemoteClient implements RemoteClient {
     await sleep(40)
   }
 
-  async controlCodexSession(sessionId: string, action: 'acquire' | 'release', expectedTurnId?: string): Promise<CodexWriteControlResult> {
+  async controlCodexSession(sessionId: string, action: 'acquire' | 'release' | 'takeover', expectedTurnId?: string): Promise<CodexWriteControlResult> {
     const session = this.requireSession(this.requireCatalog(), sessionId)
     const turnId = this.writeTurns.get(sessionId)
     if (session.running) {

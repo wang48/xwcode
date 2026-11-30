@@ -242,7 +242,7 @@ export async function startHost(localGateway?: import('../vendor/ds-harness-remo
       sidebar: { entry: 'standard' as const },
       hostControl: { enabled: true },
       loopback: { ports: [] as number[] },
-      codex: { enabled: options.codexEnabled, binary: options.codexBinary },
+      codex: { enabled: options.codexEnabled, binary: options.codexBinary, dataDir: options.dataDir },
       cursor: { enabled: false, binary: 'agent' },
       acp: { enabled: calls.length > 0, backends: calls },
     }

@@ -430,7 +430,8 @@ select:focus-visible {
 .composer-dock .scroll-bottom-btn:hover { background: var(--workspace-selection); }
 
 .composer {
-  padding: 8px;
+  gap: 2px;
+  padding: 6px 8px;
   border: 1px solid var(--workspace-input-edge);
   border-radius: 22px;
   background: var(--composer-surface);
@@ -443,8 +444,8 @@ select:focus-visible {
 }
 
 .composer textarea {
-  min-height: 40px;
-  padding: 5px 6px;
+  min-height: 28px;
+  padding: 3px 6px;
   color: var(--text);
   font-family: var(--font-sans);
   font-size: 14.5px;
@@ -703,6 +704,7 @@ select:focus-visible {
 }
 
 .composer-pop .pop-item.active { background: var(--workspace-selection); }
+.composer-pop > .composer-toast { position: static; margin-bottom: 4px; }
 .composer-pop[data-kind="models"] {
   display: flex;
   flex-direction: column;
@@ -1150,12 +1152,12 @@ select:focus-visible {
   }
 
   .composer {
-    gap: 4px;
-    padding: 8px;
+    padding: 4px 8px;
     border-radius: var(--radius-xl);
   }
   .composer textarea {
-    padding: 6px 4px;
+    min-height: 36px;
+    padding: 4px;
     font-size: max(16px, var(--type-heading));
   }
   .composer-pill, .composer-model { min-height: 44px; min-width: 44px; }
@@ -1380,15 +1382,23 @@ select:focus-visible {
   display: grid;
   grid-template-columns: auto minmax(0, 1fr) auto;
   align-items: center;
-  gap: 6px 10px;
-  margin-top: 8px;
-  padding: 10px 4px 0;
+  gap: 4px 8px;
+  padding: 2px 4px 0;
   border-top: 1px solid var(--border);
   color: var(--text-secondary);
 }
-.writer-notice-copy { display: grid; gap: 2px; font-size: 12px; line-height: 1.5; }
-.writer-notice-copy strong { color: var(--text); font-size: 13px; font-weight: 600; }
+.writer-notice-copy { display: grid; gap: 2px; font-size: 12px; line-height: 1.4; overflow-wrap: anywhere; }
+.writer-notice-copy strong { color: var(--text-secondary); font-size: 13px; font-weight: 500; }
 .writer-notice-actions { display: flex; align-items: center; flex-wrap: wrap; gap: 4px 10px; }
+.composer-pop[data-kind="input-control"] .composer-writer-notice {
+  grid-template-columns: minmax(0, 1fr);
+  gap: 8px;
+  padding: 8px;
+  margin: 0;
+  border: 0;
+}
+.composer-pop[data-kind="input-control"] .composer-writer-notice > svg { display: none; }
+.composer-pop[data-kind="input-control"] .writer-notice-actions { justify-content: flex-start; }
 .write-control-action {
   min-height: 30px; padding: 4px 10px; border: 0; border-radius: var(--radius-sm);
   color: var(--text); background: var(--bg-hover); font: inherit; font-size: 13px;
@@ -1411,12 +1421,19 @@ select:focus-visible {
   .composer-pill { justify-content: center; }
   .composer-writer-notice {
     grid-template-columns: minmax(0, 1fr) auto;
-    gap: 8px;
+    gap: 4px;
     margin: 0 4px;
-    padding: 6px 0 0;
+    padding: 0;
   }
   .composer-writer-notice > svg { display: none; }
-  .composer-writer-notice:has(.write-control-action) { grid-template-columns: minmax(0, 1fr); }
+  .composer-writer-notice[data-detailed] {
+    grid-template-columns: minmax(0, 1fr);
+    gap: 1px;
+    padding-top: 2px;
+  }
+  .composer-writer-notice[data-detailed] .writer-notice-actions { justify-content: flex-end; }
+  .writer-notice-actions { gap: 2px; }
+  .writer-notice-actions button { padding-inline: 6px; }
   .writer-notice-actions:has(.write-control-action) .fork-session span { background: none; color: var(--text-secondary); }
   .composer-writer-notice .fork-session {
     min-height: 44px;

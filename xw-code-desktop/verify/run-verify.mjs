@@ -506,7 +506,8 @@ async function main() {
     await setup.waitFor("Boolean(document.querySelector('[data-testid=account-menu]'))", 15000, 'home loaded')
     captureRenderedWindow(electronChild.pid, 'desktop-fresh')
     record('fresh profile visibly renders a usable client window', true)
-    await verifyTitleNavigation(setup, debugPort, electronChild.pid)
+    const sharedControl = process.env.DSH_VERIFY_SHARED_CONTROL === '1'
+    if (!sharedControl && process.env.DSH_VERIFY_INPUT_HANDOFF !== '1') await verifyTitleNavigation(setup, debugPort, electronChild.pid)
     record('home connects through Server without direct DSH history access', await setup.evaluate(
       "!!document.querySelector('[data-testid=app-shell]') && !document.getElementById('login-server') && typeof window.desktopShell.listDshHistory === 'undefined'"
     ))
@@ -607,6 +608,7 @@ async function main() {
     } finally { remote.kill() }
     await clickRail(setup, '设置')
     let manager = await settingsView(debugPort, 'overview')
+    let testEndpoint
     await manager.waitFor("document.getElementById('web-health')?.dataset.state === 'idle'", 15000, 'stopped Web probe')
     const searchSettings = query => manager.evaluate(`(() => {
       const input = document.getElementById('settings-search')
@@ -659,6 +661,7 @@ async function main() {
       } finally { await new Promise(resolve => busy.close(resolve)) }
       await manager.evaluate("document.querySelector('[data-page=network]').click()")
       await manager.waitFor("document.getElementById('server-switch')?.checkVisibility()", 5000, 'visible server switch')
+      if (sharedControl) await manager.evaluate("document.getElementById('shared-codex').click()")
       await manager.evaluate(`document.getElementById('port').value = ${port}; document.getElementById('server-switch').click()`)
       const enabledConsole = `document.getElementById('server-switch')?.checked &&
         !document.getElementById('server-switch').disabled && !document.getElementById('console').disabled &&
@@ -688,6 +691,11 @@ async function main() {
       record('change password focuses editable field', await manager.evaluate("document.activeElement.id === 'new-password'"))
       await manager.evaluate(`document.getElementById('new-password').value=${JSON.stringify(replacement)};document.getElementById('save').click()`)
       await manager.waitFor("document.getElementById('message').textContent.includes('密码已保存')",60000,'password rotation completes')
+      if (sharedControl) {
+        const info = await manager.evaluate('window.desktopShell.getServerInfo()')
+        testEndpoint = info.sharedTerminal?.match(/ws:\/\/127\.0\.0\.1:\d+/)?.[0]
+        if (!info.network.sharedCodex || !testEndpoint) throw new Error('Shared Codex setting or terminal connection command missing')
+      }
       const authenticate = async password => (await fetch(restarted.url + '/api/v1/auth/login', {
         method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({email:initial.account,password}),
       })).status
@@ -828,7 +836,9 @@ async function main() {
         throw new Error(error.message + ' ' + JSON.stringify(result.connectionFailure))
       }
       record('local Host connects automatically', !await cdp.evaluate("!!document.querySelector('[data-testid=host-picker]')"))
-      await verifyWorkspaceSwitches(cdp, debugPort, electronChild.pid)
+      if (process.env.DSH_VERIFY_INPUT_HANDOFF !== '1' && !sharedControl) {
+        await verifyWorkspaceSwitches(cdp, debugPort, electronChild.pid)
+      }
       await cdp.evaluate("document.querySelector('[data-testid=host-menu]').click()")
     }
     const afterLogin = await cdp.waitFor(
@@ -901,6 +911,16 @@ async function main() {
       const target = {hostId:hostStatus.hostDeviceId, sessionId:'codex:' + process.env.DSH_VERIFY_EXTERNAL_THREAD}
       await verifySharedCodex({desktop:cdp, target, credentials, Cdp, sidebarOnly})
       record('Idle sidebar reflects native Codex creation, renaming, activity and completion, and peer DSH creation with draft intact', true)
+    } else if (sharedControl) {
+      const {verifySharedCodex} = await import('./shared-codex.mjs')
+      const target = {hostId:hostStatus.hostDeviceId, sessionId:'codex:' + process.env.DSH_VERIFY_EXTERNAL_THREAD}
+      await verifySharedCodex({desktop:cdp, target, credentials, Cdp, shared: {endpoint:testEndpoint, profile:USER_DATA}})
+      record('Two XW devices and an authenticated Codex client stream one thread and switch control', true)
+    } else if (process.env.DSH_VERIFY_INPUT_HANDOFF === '1') {
+      const {verifyMobileNativeHandoff} = await import('./chat-composer.mjs')
+      const target = {hostId:hostStatus.hostDeviceId, sessionId:'codex:' + process.env.DSH_VERIFY_EXTERNAL_THREAD}
+      await verifyMobileNativeHandoff(cdp, target)
+      record('Phone waits for native unsubscribe and sends one image draft to the original thread', true)
     } else if (process.env.DSH_VERIFY_CODEX_CHAT === '1') {
       const target = await cdp.evaluate(`(async () => {
         const client = window.__dshClient

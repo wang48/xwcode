@@ -288,13 +288,18 @@ export type ConnectionState = 'idle' | 'connecting' | 'connected' | 'disconnecte
 
 export interface CodexWriteControl {
   canRelease: boolean
-  /** Only the owner can release an active turn, and must confirm this exact ID. */
+  canTakeOver?: boolean
+  canSteer?: boolean
+  canQueue?: boolean
+  /** The Host checks this exact turn when taking control, steering or stopping. */
   turnId?: string
 }
 
 export interface CodexWriteControlResult extends CodexWriteControl {
   status: 'ready' | 'busy' | 'external' | 'released' | 'stopping' | 'unsupported'
 }
+
+export type CodexInputResult = 'started' | 'steered' | 'queued'
 
 export type ChatEvent =
   | { type: 'session/writeControl'; sessionId: string; control: CodexWriteControl }
@@ -355,7 +360,10 @@ export interface RemoteClient {
   clipboardImage?(sessionId: string, name: string): Promise<string>
   sessionImage?(sessionId: string, reference: ImageReference): Promise<string>
   forkSession?(sessionId: string): Promise<string>
-  controlCodexSession?(sessionId: string, action: 'acquire' | 'release', expectedTurnId?: string): Promise<CodexWriteControlResult>
+  steerCodexTurn?(sessionId: string, expectedTurnId: string, text: string, images?: PromptImage[]): Promise<void>
+  submitCodexInput?(sessionId: string, text: string, images?: PromptImage[]): Promise<CodexInputResult>
+  queueExternalCodexTurn?(sessionId: string, text: string, images?: PromptImage[]): Promise<void>
+  controlCodexSession?(sessionId: string, action: 'acquire' | 'release' | 'takeover', expectedTurnId?: string, signal?: AbortSignal): Promise<CodexWriteControlResult>
   createSession(options?: CreateSessionOptions): Promise<SessionInfo>
 
   /** Model catalog of one session (current selection + routable groups). */

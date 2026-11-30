@@ -49,11 +49,13 @@ import { CodexPromptLimitError, usageLimitMessage } from './codex-usage-limit.js
 import { executeHostCommand } from './commands.js'
 import { composeContextBreakdown, foldSurfaceEstimate } from './context-estimate.js'
 import { MuxFrameMapper } from './events.js'
-import { isSessionUnavailable, toReadableError } from './errors.js'
+import { isSessionUnavailable, sessionWriteConflict, toReadableError } from './errors.js'
 import { foldHistory } from './fold-history.js'
 import { executeHostFileRead, executeHostListDir } from './host-files.js'
 import { foldHistoryStats, mergeSessionStats } from './history-stats.js'
-import type { DeviceIdentity } from './identity.js'
+import { randomUuid, type DeviceIdentity } from './identity.js'
+import { sha256 } from '@noble/hashes/sha256'
+import { bytesToHex } from '@noble/hashes/utils'
 import { SecureTransport } from './secure-transport.js'
 import { createdSessionInfo, toCodexModelOptions, toModelSelection, toSessionModels } from './session-models.js'
 import { FRAME_TRANSFER_CAPABILITIES, withFrameTransfers } from './transfer-core.js'
@@ -72,6 +74,7 @@ import type {
   ChatEvent,
   ChatMessage,
   CodexWriteControl,
+  CodexInputResult,
   CodexWriteControlResult,
   CommandResult,
   ConnectionState,
@@ -165,8 +168,10 @@ export class RemoteConnection {
   private readonly usageContextCache = new Map<string, number>()
   private readonly codexUsage = new Map<string, RemoteUsage>()
   private lastWriteControl?: CodexWriteControl
+  private readonly pendingInputIds = new Map<string, string>()
   private observedCodexState?: CodexObservedState
   private writeControlVersion = 0
+  private pendingWriteControls = new Map<string, Promise<CodexWriteControlResult>>()
   private liveTurnVersion = 0
   private lastTerminalCodexTurn?: { sessionId: string; turnId: string }
   /** Folded history statistics per session (model/tool time, TTFT, breakdown). */
@@ -484,7 +489,7 @@ export class RemoteConnection {
         // persisted items. Keep its notice visible across that empty read.
         view.items.splice(index >= 0 ? index + 1 : view.items.length, 0, item)
       }
-      return { messages: this.withRejectedPrompt(sessionId, codexItemsToMessages(view.items, sessionId)),
+      return { messages: this.withRejectedPrompt(sessionId, codexItemsToMessages(view.items, sessionId)), items: view.items,
         running: view.running, awaitingSync: view.awaitingSync, observedState: view.observedState }
     } catch (nativeError) {
       if (signal?.aborted) throw nativeError
@@ -595,6 +600,14 @@ export class RemoteConnection {
       const subscribe = () => codex.subscribe(nativeId, frame => {
         if (this.currentSessionId !== sessionId || generation !== this.selectionGeneration) return
         if (isRecord(frame.params) && typeof frame.params.threadId === 'string' && frame.params.threadId !== nativeId) return
+        if (frame.method === 'dsh/writeControl/changed' && isRecord(frame.params)) {
+          const control = readWriteControl(frame.params.writeControl)
+          if (control) {
+            ++this.writeControlVersion
+            this.publishWriteControl(sessionId, control)
+          }
+          return
+        }
         if (frame.method === 'thread/tokenUsage/updated' && isRecord(frame.params)) {
           publishUsage(frame.params.tokenUsage, true)
           return
@@ -742,6 +755,14 @@ export class RemoteConnection {
           if (!selected() || timeline !== before || controlVersion !== this.writeControlVersion) return
           const state = snapshot.observedState === 'unknown' ? metadataState : snapshot.observedState
           observe(state)
+          // Joining mid-turn can deliver a text delta without replaying item/started.
+          // Seed the reducer from the same snapshot that the user is about to see.
+          const sharedTurn = this.lastWriteControl?.turnId
+          if (snapshot.running && snapshot.items && sharedTurn && !timeline.activeTurnId &&
+              (this.lastWriteControl?.canTakeOver || this.lastWriteControl?.canSteer)) {
+            const items = snapshot.items.filter(item => item.nativeRef.turnId === sharedTurn)
+            timeline = { ...timeline, items: [...timeline.items.filter(item => item.nativeRef.turnId !== sharedTurn), ...items] }
+          }
           if (state === 'idle' && timeline.activeTurnId) {
             timeline = { ...timeline, activeTurnId: undefined, approval: undefined }
             this.codexTurnByThread.delete(nativeId)
@@ -815,12 +836,25 @@ export class RemoteConnection {
   }
 
   private publishWriteControl(sessionId: string, control: CodexWriteControl): void {
-    if (control.canRelease === this.lastWriteControl?.canRelease && control.turnId === this.lastWriteControl?.turnId) return
+    const previous = this.lastWriteControl
+    if (previous && sameWriteControl(previous, control)) return
     this.lastWriteControl = control
     this.options.onEvent({ type: 'session/writeControl', sessionId, control })
   }
 
-  async controlCodexSession(sessionId: string, action: 'acquire' | 'release', expectedTurnId?: string): Promise<CodexWriteControlResult> {
+  async controlCodexSession(sessionId: string, action: 'acquire' | 'release' | 'takeover', expectedTurnId?: string, signal?: AbortSignal): Promise<CodexWriteControlResult> {
+    // Finish returning a cancelled claim before the next request can acquire it.
+    const previous = this.pendingWriteControls.get(sessionId)
+    const run = () => this.changeCodexWriter(sessionId, action, expectedTurnId, signal)
+    const pending = previous ? previous.then(run, run) : run()
+    this.pendingWriteControls.set(sessionId, pending)
+    try { return await pending } finally {
+      if (this.pendingWriteControls.get(sessionId) === pending) this.pendingWriteControls.delete(sessionId)
+    }
+  }
+
+  private async changeCodexWriter(sessionId: string, action: 'acquire' | 'release' | 'takeover', expectedTurnId?: string, signal?: AbortSignal): Promise<CodexWriteControlResult> {
+    signal?.throwIfAborted()
     const { nativeId, backend } = splitAgentSessionId(sessionId)
     if (backend !== 'codex' || sessionId !== this.currentSessionId) throw new Error('请先打开要交接的 Codex 会话。')
     const generation = this.selectionGeneration
@@ -842,6 +876,16 @@ export class RemoteConnection {
     if (!control || (status !== 'ready' && status !== 'busy' && status !== 'external' && status !== 'released' && status !== 'stopping')) {
       throw new Error('未能确认会话输入权，请重新检查。')
     }
+    if (action === 'acquire' && (signal?.aborted || this.selectionGeneration !== generation || this.currentSessionId !== sessionId)) {
+      // The Host can finish resume after the phone leaves. Use the original
+      // connection and thread. An idle release has no turn ID and cannot stop a turn.
+      if (status === 'ready' && control.canRelease && !control.turnId) {
+        await codex.request('dsh/threadWriteControl', { threadId: nativeId, action: 'release' })
+      }
+      throw new DOMException('已取消接回输入', 'AbortError')
+    }
+    if (this.currentSessionId === sessionId && this.selectionGeneration === generation && this.writeControlVersion !== version && this.lastWriteControl &&
+        !sameWriteControl(this.lastWriteControl, control)) throw new Error('输入权已变化，请查看当前会话状态。')
     if (this.currentSessionId === sessionId && this.selectionGeneration === generation && this.writeControlVersion === version) {
       // A metadata read started before this action finished may describe the previous writer.
       ++this.writeControlVersion
@@ -885,6 +929,149 @@ export class RemoteConnection {
     // otherwise supersede it only on the next open.
     const followControl = alpha as unknown as { closeSessionFollow?: () => Promise<void> }
     await followControl.closeSessionFollow?.().catch(() => undefined)
+  }
+
+  private inputReceipt(namespace: string, nativeId: string, text: string, images: PromptImage[]) {
+    const digest = sha256.create().update(sha256(text))
+    for (const { mediaType, data } of images) digest.update(sha256(mediaType)).update(sha256(data))
+    const key = JSON.stringify([namespace, this.options.serverUrl, this.options.identity.deviceId,
+      this.options.host.membershipId, this.options.host.deviceId, nativeId, bytesToHex(digest.digest())])
+    let previous = this.pendingInputIds.get(key)
+    try { previous ??= globalThis.sessionStorage?.getItem(key) ?? undefined } catch { /* storage may be disabled */ }
+    const [route, priorId] = previous?.split(':') ?? []
+    const id = priorId || previous || randomUuid()
+    const persist = (value: string) => {
+      this.pendingInputIds.set(key, value)
+      try { globalThis.sessionStorage?.setItem(key, value) } catch { /* retain the in-memory ID */ }
+    }
+    if (!previous) persist(id)
+    return { id, retry: Boolean(previous), route: priorId ? route : undefined,
+      markLegacy: (kind: 'legacy' | 'queue') => persist(kind + ':' + id), clear: () => {
+      this.pendingInputIds.delete(key)
+      try { globalThis.sessionStorage?.removeItem(key) } catch { /* storage may be disabled */ }
+    } }
+  }
+
+  async queueExternalCodexTurn(sessionId: string, text: string, images: PromptImage[] = []): Promise<void> {
+    if (!this.lastWriteControl?.canQueue || this.currentSessionId !== sessionId) throw new Error('会话状态已变化，请重新检查原窗口。')
+    const { nativeId, backend } = splitAgentSessionId(sessionId)
+    const input = codexPromptInput(text, images)
+    if (backend !== 'codex' || !input.length) throw new Error('请添加要发送到原窗口的文字或图片。')
+    const receipt = this.inputReceipt('xwCode.queue.v1', nativeId, text, images)
+    await this.dispatchExternalQueue(nativeId, input, receipt.id)
+    receipt.clear()
+  }
+
+  private async dispatchExternalQueue(threadId: string, input: ReturnType<typeof codexPromptInput>, id: string) {
+    const params = { threadId, clientUserMessageId: id, input }
+    let result: unknown
+    try {
+      result = await new CodexRemoteClient(this.requireCore()).request('dsh/queueExternalTurn', params)
+    } catch (error) {
+      if (isRecord(error) && error.code === 'CODEX_QUEUE_UNCONFIRMED') throw new Error('原窗口可能已收到消息，请先核对会话记录。草稿已保留。')
+      throw error
+    }
+    if (!isRecord(result) || result.status !== 'queued' || result.clientUserMessageId !== id) {
+      throw new Error('尚未确认是否排队，请先核对会话记录。草稿已保留。')
+    }
+  }
+
+  async steerCodexTurn(sessionId: string, expectedTurnId: string, text: string, images: PromptImage[] = []): Promise<void> {
+    if (this.currentSessionId !== sessionId || !this.lastWriteControl?.canSteer ||
+        this.lastWriteControl.turnId !== expectedTurnId) throw new Error('会话控制权已变化，草稿已保留。')
+    const { nativeId } = splitAgentSessionId(sessionId)
+    const input = codexPromptInput(text, images)
+    if (!input.length) throw new Error('请添加文字或图片。')
+    await new CodexRemoteClient(this.requireCore()).request('turn/steer', { threadId: nativeId, expectedTurnId, input })
+  }
+
+  async submitCodexInput(sessionId: string, text: string, images: PromptImage[] = []): Promise<CodexInputResult> {
+    text = text.trim()
+    const {nativeId, backend} = splitAgentSessionId(sessionId)
+    if (backend !== 'codex' || this.currentSessionId !== sessionId) throw new Error('请选择要发送的 Codex 会话。')
+    if (!this.codexStream) {
+      if (this.codexSubscriptionNotice) throw new CodexPromptLimitError(this.codexSubscriptionNotice.text)
+      throw new Error('正在重新连接 Codex，草稿已保留。')
+    }
+    const input = codexPromptInput(text, images)
+    if (!input.length) throw new Error('请添加文字或图片。')
+    const generation = this.selectionGeneration
+    const selected = this.codexModels.get(nativeId)
+    const receipt = this.inputReceipt('xwCode.submit.v1', nativeId, text, images)
+    const unconfirmed = '尚未确认消息是否送达，请核对会话记录。草稿已保留。'
+    if (receipt.route === 'legacy') throw new Error('旧版主机尚未确认上次发送的结果。请先核对原会话记录，避免重复发送。')
+    const sendToLegacyQueue = async () => {
+      receipt.markLegacy('queue')
+      await this.dispatchExternalQueue(nativeId, input, receipt.id)
+      receipt.clear()
+      return 'queued' as const
+    }
+    if (receipt.route === 'queue') return sendToLegacyQueue()
+    let result: unknown
+    try {
+      result = await new CodexRemoteClient(this.requireCore()).request('dsh/submitInput', {
+        threadId: nativeId, clientUserMessageId: receipt.id, input,
+        ...(selected ? {model:selected.model, effort:selected.reasoningEffort} : {}),
+      })
+    } catch (error) {
+      const code = isRecord(error) ? error.code : undefined
+      // A timeout or disconnect may follow a successful dispatch. Only an explicit
+      // rejection of the method itself permits a second, legacy protocol request.
+      if (code === 'METHOD_NOT_ALLOWED' || code === 'METHOD_NOT_FOUND' || code === 'FEATURE_NOT_SUPPORTED') {
+        if (this.currentSessionId !== sessionId || this.selectionGeneration !== generation) throw new Error('会话已切换，草稿已保留。')
+        // Legacy turn/start and turn/steer have no idempotency key.
+        if (receipt.retry) throw new Error(unconfirmed)
+        const control = this.newCodexThreads.has(nativeId) ? undefined :
+          await this.legacyInputControl(sessionId).catch(cause => { receipt.clear(); throw cause })
+        if (control?.canQueue) return sendToLegacyQueue()
+        receipt.markLegacy('legacy')
+        try {
+          if (control?.canSteer && control.turnId) {
+            await this.steerCodexTurn(sessionId, control.turnId, text, images)
+            receipt.clear()
+            return 'steered'
+          }
+          await this.prompt(sessionId, text, images)
+        } catch (cause) {
+          const code = isRecord(cause) ? cause.code : undefined
+          if (cause instanceof CodexPromptLimitError || sessionWriteConflict(cause) ||
+              code === 'CODEX_CONTROL_CHANGED' || code === 'INVALID_MESSAGE' || code === 'CODEX_THREAD_NOT_ALLOWED') receipt.clear()
+          throw cause
+        }
+        receipt.clear()
+        return 'started'
+      }
+      if (code === 'CODEX_SUBMIT_UNCONFIRMED' || code === 'TRANSPORT_CLOSED' || code === 'RPC_TIMEOUT' || code === 'CLIENT_CLOSED') throw new Error(unconfirmed)
+      const limit = codexUsageLimit(error)
+      if (limit) {
+        receipt.clear()
+        this.rejectCodexPrompt(sessionId, limit)
+      }
+      throw error
+    }
+    if (!isRecord(result) || result.clientUserMessageId !== receipt.id ||
+        (result.status !== 'started' && result.status !== 'steered' && result.status !== 'queued')) throw new Error(unconfirmed)
+    receipt.clear()
+    if (result.status === 'started') this.newCodexThreads.delete(nativeId)
+    if (this.rejectedCodexPrompts.delete(sessionId)) this.historyCache.delete(sessionId)
+    const terminal = this.lastTerminalCodexTurn
+    if (typeof result.turnId === 'string' && this.currentSessionId === sessionId && this.selectionGeneration === generation &&
+        !(terminal?.sessionId === sessionId && terminal.turnId === result.turnId)) this.codexTurnByThread.set(nativeId, result.turnId)
+    return result.status
+  }
+
+  private async legacyInputControl(sessionId: string): Promise<CodexWriteControlResult> {
+    const generation = this.selectionGeneration
+    let control = await this.controlCodexSession(sessionId, 'acquire')
+    if (this.observedCodexState === 'waitingApproval' || this.observedCodexState === 'waitingInput') {
+      if (!control.canQueue) throw new Error('请先处理当前轮次的批准或输入请求，草稿已保留。')
+    }
+    if (control.canTakeOver) control = await this.controlCodexSession(sessionId, 'takeover', control.turnId)
+    if (this.selectionGeneration !== generation || this.currentSessionId !== sessionId) throw new Error('会话已切换，草稿已保留。')
+    if (!control.canQueue && !control.canSteer && control.status !== 'ready' && control.status !== 'unsupported') {
+      throw new Error('当前主机无法在此会话接收输入，请升级 Host 或在持有会话的窗口交还输入权。草稿已保留。')
+    }
+    return control
   }
 
   private rejectCodexPrompt(sessionId: string, limit: NonNullable<ReturnType<typeof codexUsageLimit>>, turnId = 'rejected-prompt'): never {
@@ -945,10 +1132,12 @@ export class RemoteConnection {
     const backend = sessionBackendFromId(sessionId)
     if (backend === 'codex') {
       const { nativeId } = splitAgentSessionId(sessionId)
-      const turnId = this.codexTurnByThread.get(nativeId)
+      const control = this.currentSessionId === sessionId ? this.lastWriteControl : undefined
+      if (control?.canTakeOver) throw new Error('请先接管本轮，再停止回复。')
+      const turnId = (control?.canRelease && control.turnId) || this.codexTurnByThread.get(nativeId)
       if (turnId === undefined) throw new Error('No running Codex turn to interrupt.')
       await new CodexRemoteClient(this.requireCore()).interrupt(nativeId, turnId)
-      this.codexTurnByThread.delete(nativeId)
+      if (this.codexTurnByThread.get(nativeId) === turnId) this.codexTurnByThread.delete(nativeId)
       return
     }
     if (backend !== 'harness') {
@@ -1544,10 +1733,21 @@ function codexPromptInput(text: string, images: PromptImage[]) {
   ]
 }
 
+function sameWriteControl(a: CodexWriteControl, b: CodexWriteControl): boolean {
+  return a.canRelease === b.canRelease && a.turnId === b.turnId && a.canTakeOver === b.canTakeOver &&
+    a.canSteer === b.canSteer && a.canQueue === b.canQueue
+}
+
 function readWriteControl(value: unknown): CodexWriteControl | undefined {
   if (!isRecord(value) || typeof value.canRelease !== 'boolean') return undefined
   if (value.turnId !== undefined && (typeof value.turnId !== 'string' || !value.turnId)) return undefined
-  return { canRelease: value.canRelease, ...(value.turnId === undefined ? {} : { turnId: value.turnId }) }
+  return {
+    canRelease: value.canRelease,
+    ...(value.canTakeOver === true && { canTakeOver: true }),
+    ...(value.canSteer === true && { canSteer: true }),
+    ...(value.canQueue === true && { canQueue: true }),
+    ...(value.turnId === undefined ? {} : { turnId: value.turnId }),
+  }
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {

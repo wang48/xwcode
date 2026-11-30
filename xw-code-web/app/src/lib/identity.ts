@@ -44,7 +44,7 @@ export { identityFingerprint }
 export function generateDeviceIdentity(name = browserDeviceName()): DeviceIdentity {
   const keys = generateKeyPair()
   return {
-    deviceId: randomDeviceId(),
+    deviceId: randomUuid(),
     name: normalizeDeviceName(name),
     platform: 'web',
     publicKey: keys.publicKey,
@@ -131,11 +131,10 @@ function normalizeDeviceName(value: string): string {
   return trimmed.length > 0 ? trimmed : 'Web browser'
 }
 
-function randomDeviceId(): string {
+export function randomUuid(): string {
   const cryptoApi = globalThis.crypto
   if (typeof cryptoApi?.randomUUID === 'function') return cryptoApi.randomUUID()
-  // Browsers on insecure origins can lack randomUUID; ULID-shaped fallback
-  // from getRandomValues (still cryptographically strong) satisfies the Server.
+  // LAN HTTP browsers can still generate UUID v4 using getRandomValues.
   const bytes = new Uint8Array(16)
   if (typeof cryptoApi?.getRandomValues === 'function') {
     cryptoApi.getRandomValues(bytes)

@@ -710,6 +710,38 @@ await checkAsync('A newly created Codex session keeps its confirmed model and lo
   assert.deepEqual(picker.groups[0].models.map(m => m.id), ['a', 'b', 'c', 'configured'])
 })
 
+await checkAsync('joining a shared turn preserves its partial text and receives live controller changes', async () => {
+  const connection = makeConnection()
+  const events = []
+  const thread = { id: 'thread', status: { type: 'active' }, turns: [
+    { id: 'turn-1', status: 'inProgress', items: [{ id: 'answer', type: 'agentMessage', text: 'first ' }] },
+  ] }
+  const guest = { canRelease: false, canTakeOver: true, turnId: 'turn-1' }
+  const owner = { canRelease: true, canSteer: true, turnId: 'turn-1' }
+  let notify
+  let streamId
+  connection.options.onEvent = event => events.push(event)
+  connection.core = {
+    onEvent(callback) { notify = callback; return () => {} },
+    async rpc(method, payload) {
+      if (method === 'codex.app.stream.open') streamId = payload.streamId
+      if (method === 'codex.app.transfer.commit') return { kind: 'inline', response: { thread } }
+      if (payload.method === 'thread/read') return { thread: { ...thread, turns: [] }, writeControl: guest }
+      return {}
+    },
+  }
+  const send = (method, params) => notify({ event: 'codex.app.frame', data: { streamId, frame: { method, params } } })
+  await connection.openSession('codex:thread')
+  try {
+    send('item/agentMessage/delta', { threadId: 'thread', turnId: 'turn-1', itemId: 'answer', delta: 'second' })
+    assert.equal(events.filter(e => e.type === 'message/updated').at(-1).message.text, 'first second')
+    send('dsh/writeControl/changed', { threadId: 'another-thread', writeControl: owner })
+    assert.deepEqual(connection.lastWriteControl, guest)
+    send('dsh/writeControl/changed', { threadId: 'thread', writeControl: owner })
+    assert.deepEqual(events.filter(e => e.type === 'session/writeControl').at(-1).control, owner)
+  } finally { await connection.closeSession() }
+})
+
 await checkAsync('Codex stream handles a terminal quota before start acknowledgement without interrupting the next turn', async () => {
   const events = []
   const connection = makeConnection()
@@ -2363,6 +2395,171 @@ await checkAsync('Codex handoff acts on the selected thread and never sends a pr
   assert.deepEqual(await connection.controlCodexSession('codex:t1', 'acquire'), { status: 'unsupported', canRelease: false })
   connection.core.rpc = async () => ({ status: 'ready' })
   await assert.rejects(connection.controlCodexSession('codex:t1', 'acquire'), /未能确认/)
+})
+
+await checkAsync('peer takeover keeps the live turn and steers only with its current controller', async () => {
+  const connection = makeConnection()
+  connection.currentSessionId = 'codex:t1'
+  const calls = []
+  connection.core = { rpc: async (method, request) => {
+    if (method === 'codex.app.transfer.chunk') calls.push(JSON.parse(Buffer.from(request.data, 'base64').toString()))
+    if (method === 'codex.app.transfer.commit') return { kind: 'inline', response: {} }
+    if (method === 'codex.app.call') calls.push(request)
+    if (request.method === 'dsh/threadWriteControl') return { status: 'busy', canRelease: true, canSteer: true, turnId: 'turn-1' }
+    return {}
+  } }
+  const session = 'codex:t1'
+  await connection.controlCodexSession(session, 'takeover', 'turn-1')
+  assert.deepEqual(calls, [{ method: 'dsh/threadWriteControl', params: { threadId: 't1', action: 'takeover', expectedTurnId: 'turn-1' } }])
+  await assert.rejects(connection.steerCodexTurn(session, 'old-turn', 'draft'), /草稿/)
+  await connection.steerCodexTurn(session, 'turn-1', 'more', [{ mediaType: 'image/png', data: 'cGl4ZWw=' }])
+  assert.deepEqual(calls[1], { method: 'turn/steer', params: {
+    threadId: 't1', expectedTurnId: 'turn-1', input: [{ type: 'text', text: 'more' }, { type: 'image', mediaType: 'image/png', data: 'cGl4ZWw=' }],
+  } })
+  await connection.cancel(session)
+  assert.deepEqual(calls[2], { method: 'turn/interrupt', params: { threadId: 't1', turnId: 'turn-1' } })
+  connection.publishWriteControl(session, { canRelease: false, canTakeOver: true, turnId: 'turn-1' })
+  await assert.rejects(connection.steerCodexTurn(session, 'turn-1', 'draft'), /草稿/)
+  await assert.rejects(connection.cancel(session), /先接管/)
+  assert.equal(calls.length, 3)
+})
+
+await checkAsync('native window queue retries one request ID and requires its matching receipt', async () => {
+  const connection = makeConnection()
+  const session = 'codex:t1'
+  connection.currentSessionId = session
+  connection.publishWriteControl(session, { canRelease: false, canQueue: true })
+  const requests = []
+  connection.core = { rpc: async (_method, { method, params }) => {
+    assert.equal(method, 'dsh/queueExternalTurn')
+    requests.push(params)
+    if (requests.length === 1) throw Object.assign(new Error(), { code: 'CODEX_QUEUE_UNCONFIRMED' })
+    return { status: 'queued', clientUserMessageId: requests.length === 2 ? 'mismatched' : params.clientUserMessageId }
+  } }
+  await assert.rejects(connection.queueExternalCodexTurn(session, '文字'), /核对会话记录/)
+  await assert.rejects(connection.queueExternalCodexTurn(session, '文字'), /尚未确认/)
+  await connection.queueExternalCodexTurn(session, '文字')
+  assert.deepEqual(requests[0].input, [{ type: 'text', text: '文字' }])
+  const id = requests[0].clientUserMessageId
+  assert.match(id, /^[\da-f-]{36}$/)
+  assert.deepEqual(requests.map(item => item.clientUserMessageId), [id, id, id])
+  await connection.queueExternalCodexTurn(session, '文字')
+  assert.notEqual(requests[3].clientUserMessageId, id)
+  connection.publishWriteControl(session, { canRelease: true })
+  await assert.rejects(connection.queueExternalCodexTurn(session, '文字'), /重新检查/)
+  assert.equal(requests.length, 4)
+})
+
+await checkAsync('automatic Codex submit keeps its ID on an ambiguous receipt and never falls back on timeout', async () => {
+  const connection = makeConnection()
+  const session = 'codex:t1'
+  connection.currentSessionId = session
+  connection.codexStream = {}
+  connection.codexModels.set('t1', {model:'test-model', reasoningEffort:'high'})
+  const calls = []
+  connection.core = { rpc: async (_method, {method, params}) => {
+    assert.equal(method, 'dsh/submitInput')
+    assert.deepEqual(params.input, [{type:'text', text:'same draft'}])
+    assert.equal(params.model, 'test-model')
+    assert.equal(params.effort, 'high')
+    calls.push(params.clientUserMessageId)
+    if (calls.length === 1) throw Object.assign(new Error('lost'), {code:'RPC_TIMEOUT'})
+    return {clientUserMessageId:calls.length === 2 ? 'mismatched' : params.clientUserMessageId, status:'queued'}
+  } }
+  await assert.rejects(connection.submitCodexInput(session, 'same draft'), /核对会话记录/)
+  await assert.rejects(connection.submitCodexInput(session, 'same draft'), /核对会话记录/)
+  assert.equal(await connection.submitCodexInput(session, 'same draft'), 'queued')
+  assert.equal(new Set(calls).size, 1)
+  assert.equal(await connection.submitCodexInput(session, 'same draft'), 'queued')
+  assert.notEqual(calls[0], calls.at(-1))
+})
+
+await checkAsync('automatic submit on last-generation Host takes over and steers once on Send, then queues to independent native window', async () => {
+  const connection = makeConnection()
+  const session = 'codex:t1'
+  connection.currentSessionId = session
+  connection.codexStream = {}
+  const methods = []
+  let native = false
+  connection.core = {rpc: async (_method, {method, params}) => {
+    methods.push(method)
+    if (method === 'dsh/submitInput') throw Object.assign(new Error('older host'), {code:'METHOD_NOT_ALLOWED'})
+    if (method === 'dsh/threadWriteControl') {
+      if (native) return {status:'external', canQueue:true, canRelease:false}
+      if (params.action === 'acquire') return {status:'busy', canRelease:false, canTakeOver:true, turnId:'live'}
+      assert.equal(params.expectedTurnId, 'live')
+      return {status:'busy', canSteer:true, canRelease:true, turnId:'live'}
+    }
+    if (method === 'dsh/queueExternalTurn') return {status:'queued', clientUserMessageId:params.clientUserMessageId}
+    assert.equal(method, 'turn/steer')
+    assert.equal(params.expectedTurnId, 'live')
+    return {}
+  }}
+  assert.equal(await connection.submitCodexInput(session, 'first draft'), 'steered')
+  assert.deepEqual(methods.splice(0), ['dsh/submitInput','dsh/threadWriteControl','dsh/threadWriteControl','turn/steer'])
+  native = true
+  assert.equal(await connection.submitCodexInput(session, 'second draft'), 'queued')
+  assert.deepEqual(methods, ['dsh/submitInput','dsh/threadWriteControl','dsh/queueExternalTurn'])
+})
+
+await checkAsync('legacy in-flight message is not resubmitted across a Host upgrade after a disconnect', async () => {
+  const connection = makeConnection()
+  const session = 'codex:t1'
+  connection.currentSessionId = session
+  connection.codexStream = {}
+  connection.newCodexThreads.add('t1')
+  const methods = []
+  connection.core = {rpc: async (_method, {method}) => {
+    methods.push(method)
+    throw Object.assign(new Error('lost'), {code:method === 'dsh/submitInput' ? 'METHOD_NOT_ALLOWED' : 'TRANSPORT_CLOSED'})
+  }}
+  await assert.rejects(connection.submitCodexInput(session, 'draft'))
+  assert.deepEqual(methods, ['dsh/submitInput','turn/start'])
+  await assert.rejects(connection.submitCodexInput(session, 'draft'), /核对原会话记录/)
+  assert.equal(methods.length, 2)
+})
+
+await checkAsync('retry of an unconfirmed legacy queue submission goes back to that queue with its original ID', async () => {
+  const connection = makeConnection()
+  const session = 'codex:t1'
+  connection.currentSessionId = session
+  connection.codexStream = {}
+  const attempts = []
+  const ids = []
+  connection.core = {rpc: async (_method, {method, params}) => {
+    attempts.push(method)
+    if (method === 'dsh/submitInput') throw Object.assign(new Error('older host'), {code:'METHOD_NOT_ALLOWED'})
+    if (method === 'dsh/threadWriteControl') return {status:'external', canRelease:false, canQueue:true}
+    ids.push(params.clientUserMessageId)
+    if (ids.length === 1) throw Object.assign(new Error('lost'), {code:'RPC_TIMEOUT'})
+    return {status:'queued', clientUserMessageId:params.clientUserMessageId}
+  }}
+  await assert.rejects(connection.submitCodexInput(session, 'queued instruction'))
+  connection.publishWriteControl(session, {canRelease:true})
+  assert.equal(await connection.submitCodexInput(session, 'queued instruction'), 'queued')
+  assert.equal(new Set(ids).size, 1)
+  assert.deepEqual(attempts, ['dsh/submitInput', 'dsh/threadWriteControl', 'dsh/queueExternalTurn', 'dsh/queueExternalTurn'])
+})
+
+await checkAsync('a cancelled handset acquire returns a late idle claim before a new request', async () => {
+  const connection = makeConnection()
+  connection.currentSessionId = 'codex:t1'
+  const calls = []
+  let grant
+  connection.core = { rpc: async (_method, { params }) => {
+    calls.push([params.threadId, params.action])
+    if (calls.length === 1) await new Promise(resolve => { grant = resolve })
+    return params.action === 'acquire' ? { status: 'ready', canRelease: true } : { status: 'released', canRelease: false }
+  } }
+  const controller = new AbortController()
+  const first = connection.controlCodexSession('codex:t1', 'acquire', undefined, controller.signal)
+  controller.abort()
+  const next = connection.controlCodexSession('codex:t1', 'acquire')
+  assert.deepEqual(calls, [['t1', 'acquire']])
+  grant()
+  await assert.rejects(first, { name: 'AbortError' })
+  assert.deepEqual(await next, { status: 'ready', canRelease: true })
+  assert.deepEqual(calls, [['t1', 'acquire'], ['t1', 'release'], ['t1', 'acquire']])
 })
 
 await checkAsync('connection guards agent sessions from Harness-only APIs', async () => {

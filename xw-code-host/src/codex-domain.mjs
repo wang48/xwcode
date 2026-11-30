@@ -1,4 +1,5 @@
 import { open, realpath } from 'node:fs/promises'
+import { randomUUID } from 'node:crypto'
 import { spawn } from 'node:child_process'
 import { basename, dirname, join } from 'node:path'
 import { tmpdir, homedir } from 'node:os'
@@ -7,17 +8,28 @@ import { CodexRemoteDomain as UpstreamDomain, codexBinaryCandidates } from '../v
 import { codexAppServerCandidates } from './util/proc.ts'
 import { CodexAppServerClient } from '../vendor/ds-harness-remote/dist/codex/app-server.js'
 import { CodexPeerBridge } from '../vendor/ds-harness-remote/dist/codex/peer-bridge.js'
+import { parseCodexCall } from '../vendor/ds-harness-remote/dist/codex/method-policy.js'
 import { SharedCodexAppServerClient } from './codex-shared-client.mjs'
 import { RpcError } from '../vendor/ds-harness-remote/dist/safe-error.js'
 import { readCodexRolloutSnapshot } from './codex-usage.mjs'
 import { isRpcUsageLimit } from './codex-usage-limit.mjs'
+import { submissionHash, submitWithReceipt, withQueueReceipts } from './codex-queue-receipts.mjs'
 
 const clipboardName = /^codex-clipboard-[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}\.png$/i
 const pngHeader = Buffer.from([137, 80, 78, 71, 13, 10, 26, 10])
 const id = z.string().min(1).max(256)
+const idleClaimMs = 90_000
 const writeControl = z.object({
   method: z.literal('dsh/threadWriteControl'),
-  params: z.object({ threadId: id, action: z.enum(['acquire', 'release']), expectedTurnId: id.optional() }).strict(),
+  params: z.object({ threadId: id, action: z.enum(['acquire', 'release', 'takeover']), expectedTurnId: id.optional() }).strict(),
+}).strict()
+const externalQueue = z.object({
+  method: z.literal('dsh/queueExternalTurn'),
+  params: z.object({
+    threadId: id,
+    clientUserMessageId: z.string().uuid(),
+    input: z.unknown(),
+  }).strict(),
 }).strict()
 function clipboardPaths(thread) {
   const paths = new Map()
@@ -116,6 +128,16 @@ function observedState(thread, recorded) {
 // Web streams share the Host's single native subscription. Attach it only
 // after the base bridge has authorized and registered this particular stream.
 class WriteControlPeer extends CodexPeerBridge {
+  publishInbound(threadId, frame) {
+    // Cache the sanitized frame on the pending approval itself. Its lifetime
+    // follows the upstream response, expiry, detach and terminal-turn cleanup.
+    const approval = this.domain.approvals.get(frame.params?.requestHandle)
+    if (approval?.connectionId === this.context.connectionId && approval.threadId === threadId && approval.method === frame.method) {
+      approval.frame = frame
+    }
+    return super.publishInbound(threadId, frame)
+  }
+
   async openStream(input) {
     const result = await super.openStream(input)
     if (!this.domain.sharedAppServer) return result
@@ -142,6 +164,7 @@ export class CodexRemoteDomain extends UpstreamDomain {
   #runningTurns = new Map()
   #releases = new Map()
   #resumedBy = new Map()
+  #idleClaims = new Map()
   #rejectedStarts = new WeakMap()
   #usageCache = new Map()
   #writeQueue = new Map()
@@ -149,6 +172,8 @@ export class CodexRemoteDomain extends UpstreamDomain {
   #emptyThreads = new Set()
   #observedThreads = new Set()
   #joiningThreads = new Set()
+  #externalQueues = new Set()
+  #queueReceiptDirectory
 
   constructor(config, logger, createAppServer, restartDelays) {
     const endpoint = process.env.XW_CODE_CODEX_ENDPOINT
@@ -160,6 +185,7 @@ export class CodexRemoteDomain extends UpstreamDomain {
         spawn(command, ['app-server', '-c', 'thread_unload_delay_secs=0'], { stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true }))
     super(config, logger, createAppServer ?? factory, restartDelays)
     this.sharedAppServer = shared
+    this.#queueReceiptDirectory = config.dataDir
   }
 
   async startOnce() {
@@ -193,11 +219,14 @@ export class CodexRemoteDomain extends UpstreamDomain {
         (message.method === 'thread/status/changed' && status?.type !== 'active'))) this.#joiningThreads.delete(threadId)
     if (threadId && message.method === 'thread/closed') {
       this.#releases.get(threadId)?.closed(true)
+      this.#clearIdleClaim(threadId)
       this.#emptyThreads.delete(threadId)
       this.#resumedBy.delete(threadId)
       this.#observedThreads.delete(threadId)
     }
     if (threadId && message.method === 'turn/started' && turn?.id) {
+      this.#externalQueues.delete(threadId)
+      this.#clearIdleClaim(threadId)
       this.#emptyThreads.delete(threadId)
       const active = this.#runningTurns.get(threadId)
       if (active && (!active.id || active.id === turn.id)) active.id = turn.id
@@ -227,6 +256,9 @@ export class CodexRemoteDomain extends UpstreamDomain {
       await this.releaseNativeWriter(threadId)
     }
     await publish
+    if (threadId && (terminal || message.method === 'turn/started' || message.method === 'thread/closed')) {
+      await this.#publishControl(threadId)
+    }
   }
 
   createPeer(context, publish) {
@@ -269,20 +301,23 @@ export class CodexRemoteDomain extends UpstreamDomain {
         await this.#resumeWithLiveTurn(threadId, {threadId, excludeTurns:true}, assertCurrent)
         if (this.appServer === server) {
           this.#observedThreads.add(threadId)
+          this.#externalQueues.delete(threadId)
         }
       } catch (error) {
         // A separately launched desktop may own this thread; its persisted
         // history is still readable. Host-created first drafts are already live.
         if (!['CODEX_THREAD_BUSY','CODEX_THREAD_UNMATERIALIZED'].includes(error.code)) throw error
+        if (error.code === 'CODEX_THREAD_BUSY') await this.#probeExternalQueue(threadId)
       }
       assertCurrent()
+      await this.#publishControl(threadId)
     })
   }
 
   stopObservingSharedThread(threadId) {
     return this.#withWriter(threadId, async () => {
       if (this.hasSubscriber(threadId) || !this.#observedThreads.delete(threadId)) return
-      await this.releaseNativeWriter(threadId)
+      if (!this.#idleClaims.has(threadId)) await this.releaseNativeWriter(threadId)
     })
   }
 
@@ -296,6 +331,7 @@ export class CodexRemoteDomain extends UpstreamDomain {
   async releaseNativeWriter(threadId) {
     if (this.#runningTurns.has(threadId) || this.turnOwners.has(threadId) || this.#emptyThreads.has(threadId)) return false
     if (this.sharedAppServer && this.#observedThreads.has(threadId) && this.hasSubscriber(threadId)) {
+      this.#clearIdleClaim(threadId)
       this.#resumedBy.delete(threadId)
       return true
     }
@@ -314,7 +350,14 @@ export class CodexRemoteDomain extends UpstreamDomain {
       if (response?.status === 'unsubscribed') return this.sharedAppServer || unloaded
       return response?.status === 'notLoaded' || response?.status === 'notSubscribed'
     }).catch(() => { this.logger.warn('Could not release the idle Codex thread'); return false })
-    try { return await release.done } finally {
+    try {
+      const released = await release.done
+      if (released) {
+        this.#clearIdleClaim(threadId)
+        this.#resumedBy.delete(threadId)
+      }
+      return released
+    } finally {
       clearTimeout(timer)
       if (this.#releases.get(threadId) === release) this.#releases.delete(threadId)
     }
@@ -322,6 +365,7 @@ export class CodexRemoteDomain extends UpstreamDomain {
 
   async disposeAppServer(server) {
     if (server === this.appServer) {
+      for (const id of this.#idleClaims.keys()) this.#clearIdleClaim(id)
       this.#runningTurns.clear()
       for (const release of this.#releases.values()) release.closed()
       this.#releases.clear()
@@ -329,13 +373,52 @@ export class CodexRemoteDomain extends UpstreamDomain {
       this.#verifiedIdleTurns.clear()
       this.#emptyThreads.clear()
       this.#observedThreads.clear()
+      this.#externalQueues.clear()
     }
     return super.disposeAppServer(server)
+  }
+
+  #clearIdleClaim(threadId) {
+    const claim = this.#idleClaims.get(threadId)
+    if (claim) {
+      clearTimeout(claim.timer)
+      this.#idleClaims.delete(threadId)
+    }
+  }
+
+  #reserveIdleWriter(threadId, connectionId, peerDeviceId) {
+    this.#clearIdleClaim(threadId)
+    const claim = {connectionId, peerDeviceId}
+    this.#idleClaims.set(threadId, claim)
+    this.#resumedBy.set(threadId, {connectionId, peerDeviceId})
+    this.#scheduleIdleRelease(threadId, claim)
+  }
+
+  #scheduleIdleRelease(threadId, claim) {
+    claim.timer = setTimeout(() => this.#expireIdleClaim(threadId, claim), idleClaimMs).unref()
+  }
+
+  #expireIdleClaim(threadId, claim) {
+    return this.#withWriter(threadId, async () => {
+      if (this.#idleClaims.get(threadId) !== claim) return
+      clearTimeout(claim.timer)
+      // A failed or slow unsubscribe can still leave our native writer loaded.
+      // Keep its owner and allow a later retry until closure is confirmed.
+      if (!await this.releaseNativeWriter(threadId) && this.#idleClaims.get(threadId) === claim) {
+        this.#scheduleIdleRelease(threadId, claim)
+      }
+      await this.#publishControl(threadId)
+    })
   }
 
   async detachPeer(connectionId) {
     const detach = super.detachPeer(connectionId)
     const releases = []
+    for (const [threadId, claim] of this.#idleClaims) {
+      if (claim.connectionId !== connectionId) continue
+      if (this.closed) this.#clearIdleClaim(threadId)
+      else releases.push(this.#expireIdleClaim(threadId, claim))
+    }
     if (this.sharedAppServer && !this.closed) {
       for (const threadId of this.#observedThreads) {
         if (!this.hasSubscriber(threadId)) releases.push(this.stopObservingSharedThread(threadId))
@@ -362,6 +445,7 @@ export class CodexRemoteDomain extends UpstreamDomain {
     try {
       const result = await super.callUpstream(method, params)
       if (active && result?.turn?.id) {
+        this.#clearIdleClaim(id)
         active.id = result.turn.id
         this.#emptyThreads.delete(id)
       }
@@ -388,20 +472,131 @@ export class CodexRemoteDomain extends UpstreamDomain {
   #control(connectionId, threadId, thread) {
     const device = this.peerDeviceIds.get(connectionId)
     const turn = this.#runningTurns.get(threadId)
-    if (turn) return device && turn.id && turn.peerDeviceId === device
-      ? { canRelease: true, turnId: turn.id } : { canRelease: false }
+    if (turn) {
+      if (device && turn.id && turn.peerDeviceId === device) return {canRelease:true, canSteer:true, turnId:turn.id}
+      if (device && turn.id && (turn.peerDeviceId || this.sharedAppServer)) return {canRelease:false, canTakeOver:true, turnId:turn.id}
+      return {canRelease:false}
+    }
+    const claim = this.#idleClaims.get(threadId)
+    if (device && claim && device !== claim.peerDeviceId) return {canRelease:false, canTakeOver:true}
     const canRelease = Boolean(device && this.#resumedBy.get(threadId)?.peerDeviceId === device &&
       thread?.status?.type === 'idle' && !this.turnOwners.has(threadId) && !this.#emptyThreads.has(threadId))
-    return { canRelease }
+    return { canRelease, ...(!canRelease && device && this.#externalQueues.has(threadId) && {canQueue:true}) }
+  }
+
+  async #probeExternalQueue(threadId) {
+    try {
+      const result = await this.callUpstream('thread/queue/list', {threadId})
+      if (Array.isArray(result?.data) && this.#queueReceiptDirectory) {
+        this.#externalQueues.add(threadId)
+        if (this.#externalQueues.size > 512) this.#externalQueues.delete(this.#externalQueues.values().next().value)
+        return true
+      }
+    } catch {
+      // Older App Servers do not implement this experimental queue.
+    }
+    this.#externalQueues.delete(threadId)
+    return false
+  }
+
+  async #queueExternalTurn(connectionId, params, assertCurrent) {
+    const {threadId, clientUserMessageId} = params
+    // Apply exactly the normal Remote turn restrictions (including image types,
+    // sizes and canonical base64). Native localImage paths are never admitted.
+    const validated = parseCodexCall('turn/start', {threadId, input:params.input}).params.input
+    const input = validated.map(block => block.type === 'image'
+      ? {type:'image', url:'data:' + block.mediaType + ';base64,' + block.data}
+      : block)
+    await this.readKnownThread(threadId)
+    assertCurrent()
+    const device = this.peerDeviceIds.get(connectionId)
+    const directory = this.#queueReceiptDirectory
+    if (!directory || !device) throw new RpcError('CODEX_QUEUE_UNAVAILABLE', '此主机无法使用原窗口的发送队列。')
+    const key = submissionHash([device, threadId, clientUserMessageId])
+    const digest = submissionHash(input)
+    const check = await withQueueReceipts(directory, db => {
+      const prior = db.prepare('SELECT accepted, digest FROM submissions WHERE id=?').get(key)
+      if (prior) {
+        if (prior.digest !== digest) throw new RpcError('REQUEST_CONFLICT', '此消息标识已用于不同的内容。')
+        return prior.accepted ? 'accepted' : 'uncertain'
+      }
+      assertCurrent()
+      if (!this.#externalQueues.has(threadId) || this.#runningTurns.has(threadId) || this.#idleClaims.has(threadId)) {
+        throw new RpcError('CODEX_QUEUE_UNAVAILABLE', '请重新检查原窗口的输入状态。')
+      }
+      // Retain receipts through browser reloads and Host restarts. No message
+      // content or account credentials are stored in this file.
+      db.prepare('DELETE FROM submissions WHERE created < ?').run(Date.now() - 90 * 86400_000)
+      if (db.prepare('SELECT count(*) AS n FROM submissions').get().n >= 100000) {
+        throw new RpcError('RATE_LIMITED', '原窗口发送记录已满。')
+      }
+      const claim = db.prepare('INSERT OR IGNORE INTO submissions VALUES(?,?,0,?)').run(key, digest, Date.now())
+      return claim.changes ? 'dispatch' : 'uncertain'
+    })
+    const accepted = {status:'queued', clientUserMessageId}
+    if (check === 'accepted') return accepted
+    const uncertain = () => new RpcError('CODEX_QUEUE_UNCONFIRMED', '这条消息可能已交给原窗口。请在会话记录中核对。')
+    if (check === 'uncertain') {
+      // A visible matching native entry proves acceptance even if its original
+      // acknowledgement was lost. An empty queue may mean it already ran.
+      const response = await this.callUpstream('thread/queue/list', {threadId}).catch(() => null)
+      if (!response?.data?.some(entry => entry.clientUserMessageId === clientUserMessageId &&
+          entry.input?.length === input.length && input.every((block, index) => block.type === entry.input[index]?.type &&
+            (block.type === 'text' ? block.text === entry.input[index].text : block.url === entry.input[index].url)))) throw uncertain()
+    } else {
+      assertCurrent()
+      const response = await this.callUpstream('thread/queue/add', {threadId, clientUserMessageId, input}).catch(() => null)
+      if (response?.queuedSubmission?.clientUserMessageId !== clientUserMessageId) throw uncertain()
+    }
+    await withQueueReceipts(directory, db => db.prepare('UPDATE submissions SET accepted=1 WHERE id=?').run(key))
+    return accepted
+  }
+
+  async #publishControl(threadId) {
+    const notifications = []
+    for (const [connectionId, peer] of this.peers) {
+      if (!peer.hasThreadSubscription(threadId)) continue
+      const writeControl = this.#control(connectionId, threadId, {status:{type:'idle'}})
+      notifications.push(peer.publishInbound(threadId, {
+        method:'dsh/writeControl/changed', params:{threadId, writeControl},
+      }))
+    }
+    await Promise.allSettled(notifications)
+  }
+
+  #moveApprovals(threadId, turnId, connectionId) {
+    const target = this.peers.get(connectionId)
+    const pending = [...this.approvals].filter(([, approval]) => approval.threadId === threadId && approval.connectionId !== connectionId)
+    if (pending.some(([, approval]) => !approval.frame || (approval.frame.params?.turnId && approval.frame.params.turnId !== turnId)) ||
+        (pending.length && !target?.hasThreadSubscription(threadId))) {
+      throw new RpcError('CODEX_CONTROL_CHANGED', '请在已打开的会话中重新接管输入。')
+    }
+    const notices = []
+    for (const [previousHandle, approval] of pending) {
+      const previousPeer = this.peers.get(approval.connectionId)
+      this.approvals.delete(previousHandle)
+      const requestHandle = randomUUID()
+      const frame = {...approval.frame, params:{...approval.frame.params, requestHandle}}
+      this.approvals.set(requestHandle, {...approval, connectionId, frame})
+      if (previousPeer) notices.push(previousPeer.publishInbound(threadId, {
+        method:'serverRequest/resolved', params:{threadId, requestId:approval.upstreamId},
+      }))
+      notices.push(target.publishInbound(threadId, frame))
+    }
+    return Promise.allSettled(notices)
   }
 
   // Use the authority-checked native metadata and an actual native resume.
   // A historical inProgress row alone cannot prove a live writer still exists.
-  async #changeWriter(connectionId, { threadId, action, expectedTurnId }, assertCurrent) {
+  async #changeWriter(connectionId, { threadId, action, expectedTurnId }, assertCurrent, forInput = false) {
     await this.#releases.get(threadId)?.done
     assertCurrent()
     const {thread, cwd} = await this.readKnownThread(threadId)
     assertCurrent()
+    if (forInput && (['waitingApproval','waitingInput'].includes(observedState(thread)) ||
+        [...this.approvals.values()].some(approval => approval.threadId === threadId))) {
+      throw new RpcError('CODEX_INPUT_WAITING', '请先处理当前轮次的审批或输入请求，再发送消息。')
+    }
     const active = this.#runningTurns.get(threadId)
     const indexed = await readCodexIndex(db => latestTurnStatement(db).get(threadId))
     assertCurrent()
@@ -414,7 +609,26 @@ export class CodexRemoteDomain extends UpstreamDomain {
       if (this.turnOwners.get(threadId)?.turnId === active.id) this.turnOwners.delete(threadId)
     }
     const control = this.#control(connectionId, threadId, thread)
-    if (this.#runningTurns.has(threadId) || this.turnOwners.has(threadId) || thread.status?.type === 'active') {
+    const device = this.peerDeviceIds.get(connectionId)
+    const idleClaim = this.#idleClaims.get(threadId)
+    if (action === 'takeover') {
+      const current = this.#runningTurns.get(threadId)
+      // A gesture on an idle reservation cannot take over a newly started turn.
+      if (expectedTurnId !== current?.id) throw new RpcError('CODEX_CONTROL_CHANGED', '会话状态已变化，请重新选择接管输入。')
+      if (current?.id && (current.peerDeviceId || this.sharedAppServer)) {
+        const moved = this.#moveApprovals(threadId, current.id, connectionId)
+        current.peerDeviceId = device
+        this.turnOwners.set(threadId, {connectionId, peerDeviceId:device, turnId:current.id})
+        await moved
+        return {status:'busy', ...this.#control(connectionId, threadId, thread)}
+      }
+      if (idleClaim && thread.status?.type === 'idle') {
+        this.#reserveIdleWriter(threadId, connectionId, device)
+        return {status:'ready', canRelease:true}
+      }
+    }
+    if (idleClaim && idleClaim.peerDeviceId !== device) return {status: 'busy', ...control}
+    if (this.#runningTurns.has(threadId) || this.turnOwners.has(threadId) || (!forInput && thread.status?.type === 'active')) {
       if (action === 'release' && expectedTurnId && control.canRelease && expectedTurnId === control.turnId) {
         await this.callUpstream('turn/interrupt', { threadId, turnId: expectedTurnId })
         return { status: 'stopping', canRelease: false }
@@ -430,12 +644,21 @@ export class CodexRemoteDomain extends UpstreamDomain {
       if (!await this.releaseNativeWriter(threadId)) throw new RpcError('CODEX_THREAD_BUSY', 'Codex has not confirmed release of the idle thread.')
       return { status: 'released', canRelease: false }
     }
+    if (idleClaim && thread.status?.type === 'idle') {
+      this.#reserveIdleWriter(threadId, connectionId, device)
+      return {status: 'ready', canRelease: true}
+    }
     if (this.#emptyThreads.has(threadId) && thread.status?.type === 'idle') return { status: 'ready', canRelease: false }
     let resumed
+    const server = this.appServer
     try {
       resumed = await this.#resumeWithLiveTurn(threadId, { threadId, ...(cwd && {cwd}), excludeTurns: true }, assertCurrent)
     } catch (error) {
-      if (error.code === 'CODEX_THREAD_BUSY') return { status: 'external', canRelease: false }
+      if (error.code === 'CODEX_THREAD_BUSY') {
+        const canQueue = await this.#probeExternalQueue(threadId)
+        assertCurrent()
+        return { status:'external', canRelease:false, ...(canQueue && {canQueue:true}) }
+      }
       // A Host-created first draft already lives in our App Server and would
       // be lost if unsubscribed before its first message creates the rollout.
       if (thread.status?.type === 'idle' && (error.code === 'CODEX_THREAD_UNMATERIALIZED' ||
@@ -444,31 +667,97 @@ export class CodexRemoteDomain extends UpstreamDomain {
       }
       throw error
     }
+    try { assertCurrent() } catch (error) {
+      // A connection can disappear while native resume is pending. Only the
+      // original App Server can own the idle subscription just acquired.
+      if (this.appServer === server && resumed?.thread?.id === threadId && resumed.thread.status?.type === 'idle') {
+        await this.releaseNativeWriter(threadId)
+      }
+      throw error
+    }
     if (resumed?.thread?.id !== threadId) throw new RpcError('CODEX_INVALID_RESPONSE', 'Codex returned a different thread.')
+    this.#externalQueues.delete(threadId)
     if (this.sharedAppServer && this.hasSubscriber(threadId)) this.#observedThreads.add(threadId)
     if (resumed.thread.status?.type === 'active' || this.#runningTurns.has(threadId) || this.turnOwners.has(threadId)) {
       return {status: 'busy', ...this.#control(connectionId, threadId)}
     }
-    // If the subsequent unsubscribe fails, its owner can still retry release.
-    this.#resumedBy.set(threadId, {connectionId, peerDeviceId:this.peerDeviceIds.get(connectionId)})
+    // Closing the native subscription here would let the previous app reclaim
+    // it between this acknowledgement and the phone's subsequent turn/start.
+    this.#reserveIdleWriter(threadId, connectionId, device)
     if (resumed.thread.status?.type === 'idle' && ['inProgress', 'running'].includes(indexed?.status)) {
       this.#verifiedIdleTurns.set(threadId, indexed.id)
       if (this.#verifiedIdleTurns.size > 128) this.#verifiedIdleTurns.delete(this.#verifiedIdleTurns.keys().next().value)
     }
-    if (!await this.releaseNativeWriter(threadId)) throw new RpcError('CODEX_THREAD_BUSY', 'Codex has not confirmed release of the idle thread.')
-    return { status: 'ready', canRelease: false }
+    return { status: 'ready', canRelease: true }
+  }
+
+  async #submitInput(connectionId, params, assertCurrent) {
+    const {clientUserMessageId, ...input} = params ?? {}
+    if (!z.string().uuid().safeParse(clientUserMessageId).success) {
+      throw new RpcError('INVALID_MESSAGE', '发送消息需要有效的请求标识。')
+    }
+    const start = parseCodexCall('turn/start', input)
+    const {threadId} = start.params
+    const directory = this.#queueReceiptDirectory
+    if (!directory) throw new RpcError('METHOD_NOT_ALLOWED', '此 Host 尚未配置自动发送。')
+    return this.#withWriter(threadId, async () => {
+      await this.readKnownThread(threadId)
+      assertCurrent()
+      const key = submissionHash([this.peerDeviceIds.get(connectionId), threadId, clientUserMessageId])
+      return submitWithReceipt(directory, key, submissionHash(start.params), async markDispatched => {
+        let control = await this.#changeWriter(connectionId, {threadId, action:'acquire'}, assertCurrent, true)
+        if (control.canTakeOver) {
+          control = await this.#changeWriter(connectionId, {
+            threadId, action:'takeover', expectedTurnId:control.turnId,
+          }, assertCurrent, true)
+        }
+        assertCurrent()
+        if (control.status === 'external') {
+          if (!control.canQueue) throw new RpcError('CODEX_QUEUE_UNAVAILABLE', '原窗口持有输入权，当前 Codex 版本不支持排队。请关闭原会话后重试。')
+          markDispatched()
+          return this.#queueExternalTurn(connectionId, params, assertCurrent)
+        }
+        if (control.canSteer && control.turnId) {
+          const steer = {method:'turn/steer', params:{threadId, expectedTurnId:control.turnId, input:start.params.input}}
+          markDispatched()
+          await this.#callInternal(connectionId, steer, assertCurrent)
+          await this.#publishControl(threadId)
+          return {status:'steered', clientUserMessageId, turnId:control.turnId}
+        }
+        if (control.status !== 'ready') throw new RpcError('CODEX_THREAD_BUSY', '当前轮次正在切换，请稍后再次发送。')
+        markDispatched()
+        const result = await this.#callInternal(connectionId, start, assertCurrent)
+        if (isRpcUsageLimit(result?.turn?.error)) throw new RpcError('CODEX_USAGE_LIMIT_EXCEEDED', 'Codex subscription usage limit reached.')
+        if (typeof result?.turn?.id !== 'string') throw new RpcError('CODEX_INVALID_RESPONSE', '没有收到 Codex 轮次标识。')
+        return {status:'started', clientUserMessageId, turnId:result.turn.id}
+      })
+    })
   }
 
   async call(connectionId, input) {
-    if (input?.method !== 'dsh/threadWriteControl') return super.call(connectionId, input)
-    const parsed = writeControl.safeParse(input)
-    if (!parsed.success) throw new RpcError('INVALID_MESSAGE', 'The Codex write-control request is invalid.')
+    const queue = input?.method === 'dsh/queueExternalTurn'
+    const submit = input?.method === 'dsh/submitInput'
+    if (!queue && !submit && input?.method !== 'dsh/threadWriteControl') return super.call(connectionId, input)
     if (!this.peers.has(connectionId) || !this.peerDeviceIds.get(connectionId)) {
       throw new RpcError('CODEX_THREAD_NOT_ALLOWED', 'This connection is no longer available.')
     }
     const assertCurrent = this.captureCallScope(connectionId)
+    if (submit) {
+      const result = await this.#submitInput(connectionId, input.params, assertCurrent)
+      assertCurrent()
+      return result
+    }
+    const parsed = (queue ? externalQueue : writeControl).safeParse(input)
+    if (!parsed.success) throw new RpcError('INVALID_MESSAGE', 'The Codex write-control request is invalid.')
     const params = parsed.data.params
-    const result = await this.#withWriter(params.threadId, () => this.#changeWriter(connectionId, params, assertCurrent))
+    const result = await this.#withWriter(params.threadId, async () => {
+      if (queue) return this.#queueExternalTurn(connectionId, params, assertCurrent)
+      const result = await this.#changeWriter(connectionId, params, assertCurrent)
+      if (['ready', 'released'].includes(result.status) || (params.action === 'takeover' && result.canRelease)) {
+        await this.#publishControl(params.threadId)
+      }
+      return result
+    })
     assertCurrent()
     return result
   }
@@ -500,21 +789,41 @@ export class CodexRemoteDomain extends UpstreamDomain {
     if (['turn/start', 'turn/interrupt', 'turn/steer', 'thread/resume', 'thread/unsubscribe'].includes(call.method)) {
       return this.#withWriter(call.params.threadId, async () => {
         assertCurrent()
+        const claim = this.#idleClaims.get(call.params.threadId)
         if (this.sharedAppServer && call.method === 'thread/unsubscribe') {
           const {threadId} = call.params
           await this.readKnownThread(threadId)
           assertCurrent()
           this.peers.get(connectionId)?.removeThreadSubscriptions(threadId)
-          if (!this.hasSubscriber(threadId) && this.#observedThreads.delete(threadId)) {
+          if (!this.hasSubscriber(threadId) && this.#observedThreads.delete(threadId) && !claim) {
             await this.releaseNativeWriter(threadId)
           }
           return {status:'unsubscribed'}
+        }
+        if (claim && claim.peerDeviceId !== this.peerDeviceIds.get(connectionId)) {
+          await this.readKnownThread(call.params.threadId)
+          assertCurrent()
+          if (call.method === 'thread/unsubscribe') {
+            this.peers.get(connectionId)?.removeThreadSubscriptions(call.params.threadId)
+            return {status: 'unsubscribed'}
+          }
+          throw new RpcError('CODEX_THREAD_BUSY', 'Another Remote device has taken input for this thread.')
         }
         const active = this.#runningTurns.get(call.params.threadId)
         if (active && call.method.startsWith('turn/') && active.peerDeviceId !== this.peerDeviceIds.get(connectionId)) {
           throw new RpcError('CODEX_TURN_OWNED', 'Another Remote device owns this turn.')
         }
-        return this.#callInternal(connectionId, call, assertCurrent)
+        try {
+          return await this.#callInternal(connectionId, call, assertCurrent)
+        } catch (error) {
+          if ((call.method === 'thread/resume' || call.method === 'turn/start') && error.code === 'CODEX_THREAD_BUSY' &&
+              !this.#idleClaims.has(call.params.threadId) && !this.#runningTurns.has(call.params.threadId)) {
+            await this.readKnownThread(call.params.threadId)
+            assertCurrent()
+            if (await this.#probeExternalQueue(call.params.threadId)) await this.#publishControl(call.params.threadId)
+          }
+          throw error
+        }
       })
     }
     return this.#callInternal(connectionId, call, assertCurrent)
@@ -585,6 +894,7 @@ export class CodexRemoteDomain extends UpstreamDomain {
       // metadata fallback. It cannot prove this connection acquired a writer.
       if (call.method === 'thread/resume' && result.thread?.id === threadId &&
           (typeof result.model === 'string' || (call.params.permissionPreset && result.thread.status?.type === 'idle'))) {
+        this.#externalQueues.delete(threadId)
         this.#resumedBy.set(threadId, {connectionId, peerDeviceId:this.peerDeviceIds.get(connectionId)})
         if (this.sharedAppServer && this.hasSubscriber(threadId)) this.#observedThreads.add(threadId)
       }

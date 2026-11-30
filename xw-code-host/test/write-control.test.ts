@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict'
+import { randomUUID } from 'node:crypto'
 import { mkdtemp, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
@@ -32,6 +33,199 @@ test('Codex writer recovery respects the precise turn, authenticated device and 
   })
   db.exec('CREATE TABLE thread_turns (thread_id,turn_id,status,rollout_ordinal,started_at,completed_at,duration_ms)')
   const {CodexRemoteDomain} = await import(pathToFileURL(entry).href)
+  await t.test('concurrent sends start then steer, recover their receipts and respect approvals', async () => {
+    const threadId = 'auto-thread'
+    let state = 'idle'
+    let waiting = false
+    let failSteer = false
+    let allowed = true
+    const writes: string[] = []
+    const instance = new CodexRemoteDomain({enabled:true, dataDir:directory}, {warn() {}})
+    const thread = () => ({id:threadId, cwd:directory, status:{type:state, activeFlags:waiting ? ['waitingOnApproval'] : []}})
+    instance.available = true
+    instance.readKnownThread = async () => {
+      if (!allowed) throw Object.assign(new Error('denied'), {code:'CODEX_THREAD_NOT_ALLOWED'})
+      return {thread:thread(), cwd:directory}
+    }
+    instance.appServer = {
+      isReady: () => true,
+      async call(method: string, params: {expectedTurnId?: string}) {
+        if (method === 'thread/resume') return {thread:thread(), model:'test'}
+        writes.push(method)
+        if (method === 'turn/start') {
+          state = 'active'
+          return {turn:{id:'live'}}
+        }
+        assert.equal(method, 'turn/steer')
+        assert.equal(params.expectedTurnId, 'live')
+        if (failSteer) throw new Error('response lost')
+        return {turnId:'live'}
+      },
+    }
+    const phone = instance.createPeer({connectionId:'phone',peerDeviceId:'phone'}, async () => {})
+    const desktop = instance.createPeer({connectionId:'desktop',peerDeviceId:'desktop'}, async () => {})
+    const input = (text: string) => ({method:'dsh/submitInput', params:{threadId, clientUserMessageId:randomUUID(), input:[{type:'text',text}]}})
+    const a = input('first')
+    const b = input('second')
+    const [first, second, retry] = await Promise.all([desktop.call(a), phone.call(b), desktop.call(a)])
+    assert.deepEqual([first.status, second.status], ['started','steered'])
+    assert.deepEqual(first, retry)
+    assert.equal(first.turnId, second.turnId)
+    const control = (peer: typeof phone) => peer.call({method:'thread/read', params:{threadId}})
+    assert.equal((await control(phone)).writeControl.canSteer, true)
+    assert.equal((await control(desktop)).writeControl.canTakeOver, true)
+    waiting = true
+    await assert.rejects(desktop.call(input('wait')), {code:'CODEX_INPUT_WAITING'})
+    assert.equal((await control(phone)).writeControl.canSteer, true)
+    waiting = false
+    allowed = false
+    await assert.rejects(desktop.call(a), {code:'CODEX_THREAD_NOT_ALLOWED'})
+    allowed = true
+    failSteer = true
+    const lost = input('do once')
+    await assert.rejects(phone.call(lost), {code:'CODEX_SUBMIT_UNCONFIRMED'})
+    await assert.rejects(phone.call(lost), {code:'CODEX_SUBMIT_UNCONFIRMED'})
+    await assert.rejects(phone.call({...lost,params:{...lost.params,input:b.params.input}}), {code:'REQUEST_CONFLICT'})
+    assert.deepEqual(writes, ['turn/start','turn/steer','turn/steer'])
+  })
+  await t.test('shared CLI turns reach two subscribers and continue through explicit takeover', async () => {
+    const shared = new CodexRemoteDomain({enabled: true, dataDir: directory}, {warn() {}})
+    const threadId = 'shared-thread'
+    const turnId = 'native-turn'
+    let state = 'active'
+    const thread = () => ({id: threadId, cwd: directory, status: {type: state}, turns: []})
+    const calls: string[] = []
+    const decisions: unknown[] = []
+    shared.sharedAppServer = true
+    shared.available = true
+    shared.readKnownThread = async () => ({thread: thread(), cwd: directory})
+    shared.appServer = {
+      isReady: () => true,
+      async call(method: string) {
+        calls.push(method)
+        if (method === 'thread/turns/list') return {data: [{id: turnId, status: 'inProgress'}]}
+        if (method === 'thread/resume') return {thread: thread(), model:'test'}
+        if (method === 'thread/unsubscribe') return {status:'unsubscribed'}
+        return {}
+      },
+      async respond(...args: unknown[]) { decisions.push(args) },
+    }
+    const frames: {device: string, method: string, params: any}[] = []
+    const connect = (device: string) => shared.createPeer({connectionId:device, peerDeviceId:device}, async (_event: string, data: any) => {
+      if (data.frame) frames.push({device, ...data.frame})
+    })
+    const phone = connect('phone')
+    const desktop = connect('desktop')
+    await phone.openStream({streamId:'p', threadId})
+    await desktop.openStream({streamId:'d', threadId})
+    assert.equal(calls.filter(method => method === 'thread/resume').length, 1)
+    const read = () => phone.call({method:'thread/read', params:{threadId}})
+    assert.deepEqual((await read()).writeControl, {canRelease:false, canTakeOver:true, turnId})
+    await shared.handleInbound({kind:'notification', method:'item/agentMessage/delta', params:{threadId, turnId, delta:'native output'}})
+    assert.deepEqual(frames.filter(frame => frame.method === 'item/agentMessage/delta').map(frame => frame.device).sort(), ['desktop', 'phone'])
+    await shared.handleInbound({kind:'request', id:1, method:'item/commandExecution/requestApproval', params:{threadId, turnId}})
+    assert.deepEqual(decisions, [])
+    await phone.call({method:'dsh/threadWriteControl', params:{threadId, expectedTurnId:turnId, action:'takeover'}})
+    const steer = {method:'turn/steer', params:{threadId, expectedTurnId:turnId, input:[{type:'text', text:'change direction'}]}}
+    await assert.rejects(desktop.call(steer), {code:'CODEX_TURN_OWNED'})
+    await phone.call(steer)
+    state = 'idle'
+    await shared.handleInbound({kind:'notification', method:'turn/completed', params:{threadId, turn:{id:turnId}}})
+    await phone.closeStream({streamId:'p'})
+    assert.equal(calls.includes('thread/unsubscribe'), false)
+    await desktop.closeStream({streamId:'d'})
+    assert.equal(calls.filter(method => method === 'thread/unsubscribe').length, 1)
+  })
+
+  await t.test('a client sending before its shared stream joins discovers the live native turn', async () => {
+    const shared = new CodexRemoteDomain({enabled:true, dataDir:directory}, {warn() {}})
+    const threadId = 'late-shared-client'
+    const turnId = 'already-running'
+    const thread = {id:threadId, cwd:directory, status:{type:'active'}}
+    const writes: string[] = []
+    shared.sharedAppServer = true
+    shared.available = true
+    shared.readKnownThread = async () => ({thread, cwd:directory})
+    shared.appServer = {isReady:() => true, async call(method: string, params: {expectedTurnId?:string}) {
+      if (method === 'thread/resume') return {thread}
+      if (method === 'thread/turns/list') return {data:[{id:turnId, status:'inProgress'}]}
+      assert.equal(method, 'turn/steer')
+      assert.equal(params.expectedTurnId, turnId)
+      writes.push(method)
+      return {turnId}
+    }}
+    const phone = shared.createPeer({connectionId:'late',peerDeviceId:'phone'}, async () => {})
+    const result = await phone.call({method:'dsh/submitInput', params:{threadId,
+      clientUserMessageId:randomUUID(), input:[{type:'text', text:'join'}]}})
+    assert.equal(result.status, 'steered')
+    assert.deepEqual(writes, ['turn/steer'])
+  })
+
+  await t.test('external native queue requires scope, probes support and dispatches at most once across reconnects', async () => {
+    const threadId = 'external'
+    let dispatched = 0
+    let loseResponse = false
+    let queueSupported = true
+    let threadStatus = 'notLoaded'
+    let allowed = true
+    let lastNativeInput: unknown
+    function host() {
+      const native = new CodexRemoteDomain({enabled: true, dataDir:directory}, {warn() {}})
+      native.available = true
+      native.appServer = {isReady: () => true}
+      native.readKnownThread = async (id: string) => {
+        if (!allowed || id !== threadId) throw Object.assign(new Error('unauthorized'), {code:'CODEX_THREAD_NOT_ALLOWED'})
+        return {thread:{id, status:{type:threadStatus}}, cwd:directory}
+      }
+      native.callUpstream = async (method: string, params: {clientUserMessageId?: string, input?: unknown}) => {
+        if (method === 'thread/resume') throw Object.assign(new Error('native writer'), {code:'CODEX_THREAD_BUSY'})
+        if (method === 'thread/queue/list' && queueSupported) return {data:[]}
+        if (method === 'thread/queue/add') {
+          dispatched++
+          lastNativeInput = params.input
+          if (loseResponse) throw new Error('connection lost')
+          return {queuedSubmission:{clientUserMessageId:params.clientUserMessageId}}
+        }
+        throw new Error('unknown method')
+      }
+      return native.createPeer({connectionId:randomUUID(), peerDeviceId:'test-phone'}, async () => {})
+    }
+    const phone = host()
+    const acquire = {method:'dsh/threadWriteControl', params:{threadId, action:'acquire'}}
+    const submit = {method:'dsh/queueExternalTurn', params:{threadId, clientUserMessageId:randomUUID(), input:[{type:'text', text:'queued'}]}}
+    await assert.rejects(phone.call(submit), {code:'CODEX_QUEUE_UNAVAILABLE'})
+    queueSupported = false
+    assert.deepEqual(await phone.call(acquire), {status:'external', canRelease:false})
+    queueSupported = true
+    assert.equal((await phone.call(acquire)).canQueue, true)
+    assert.equal((await phone.call({method:'thread/read',params:{threadId}})).writeControl.canQueue, true)
+    await assert.rejects(phone.call({...submit, params:{...submit.params, input:[{type:'localImage',path:'unexpected'}]}}), {code:'INVALID_MESSAGE'})
+    const [first, duplicate] = await Promise.all([phone.call(submit), phone.call(submit)])
+    assert.equal(first.status, 'queued')
+    assert.deepEqual(duplicate, first)
+    assert.deepEqual(await host().call(submit), first)
+    await assert.rejects(phone.call({...submit, params:{...submit.params, input:[{type:'text',text:'different'}]}}), {code:'REQUEST_CONFLICT'})
+    assert.equal(dispatched, 1)
+    const image = {type:'image', mediaType:'image/png', data:'AQID'}
+    await phone.call({...submit, params:{...submit.params, clientUserMessageId:randomUUID(), input:[...submit.params.input, image]}})
+    assert.deepEqual(lastNativeInput, [...submit.params.input, {type:'image', url:'data:image/png;base64,AQID'}])
+    loseResponse = true
+    submit.params.clientUserMessageId = randomUUID()
+    await assert.rejects(phone.call(submit), {code:'CODEX_QUEUE_UNCONFIRMED'})
+    await assert.rejects(host().call(submit), {code:'CODEX_QUEUE_UNCONFIRMED'})
+    assert.equal(dispatched, 3)
+    loseResponse = false
+    const auto = {method:'dsh/submitInput', params:{threadId, clientUserMessageId:randomUUID(), input:[image]}}
+    threadStatus = 'active'
+    const automatic = await host().call(auto)
+    assert.deepEqual(automatic, {status:'queued',clientUserMessageId:auto.params.clientUserMessageId})
+    queueSupported = false
+    assert.deepEqual(await host().call(auto), automatic)
+    assert.equal(dispatched, 4)
+    allowed = false
+    await assert.rejects(phone.call(submit), {code:'CODEX_THREAD_NOT_ALLOWED'})
+    assert.equal(dispatched, 4)
+  })
   const domain = new CodexRemoteDomain({enabled: true}, {warn() {}})
   let status = 'idle'
   const threadId = 't'
@@ -58,7 +252,10 @@ test('Codex writer recovery respects the precise turn, authenticated device and 
   domain.readKnownThread = async () => ({thread: thread(), cwd: directory})
   domain.assertResultThreadAllowed = async () => {}
   domain.requireCodexWorkspacePath = async () => directory
-  const connect = (connectionId: string, peerDeviceId: string) => domain.createPeer({connectionId, peerDeviceId}, async () => {})
+  const frames: {device: string, method: string, params: any}[] = []
+  const connect = (connectionId: string, peerDeviceId: string) => domain.createPeer({connectionId, peerDeviceId}, async (_event: string, data: any) => {
+    if (data.frame) frames.push({device:peerDeviceId, ...data.frame})
+  })
   const phone = connect('connection-1', 'phone')
   const desktop = connect('connection-2', 'desktop')
   const control = (peer: typeof phone, action: string, expectedTurnId?: string) =>
@@ -71,11 +268,33 @@ test('Codex writer recovery respects the precise turn, authenticated device and 
   await phone.call({method: 'turn/start', params: {threadId, input: [{type: 'text', text: 'fixture'}]}})
   await domain.detachPeer('connection-1')
   const reconnected = connect('connection-3', 'phone')
-  assert.deepEqual((await metadata(reconnected)).writeControl, {canRelease: true, turnId: 'turn-1'})
+  assert.deepEqual((await metadata(reconnected)).writeControl, {canRelease: true, canSteer:true, turnId: 'turn-1'})
   assert.equal((await control(desktop, 'release', 'turn-1')).status, 'busy')
   await assert.rejects(desktop.call({method: 'turn/interrupt', params: {threadId, turnId: 'turn-1'}}), {code: 'CODEX_TURN_OWNED'})
   assert.equal((await control(reconnected, 'release', 'old-turn')).status, 'busy')
   assert.equal(calls.includes('turn/interrupt'), false)
+  await desktop.openStream({streamId:'desktop', threadId})
+  await reconnected.openStream({streamId:'phone', threadId})
+  await assert.rejects(control(desktop, 'takeover', 'old-turn'), {code: 'CODEX_CONTROL_CHANGED'})
+  assert.deepEqual((await metadata(desktop)).writeControl, {canRelease:false, canTakeOver:true, turnId:'turn-1'})
+  await control(reconnected, 'takeover', 'turn-1')
+  domain.appServer.respond = async () => {}
+  await domain.handleInbound({kind:'request', id:91, method:'item/commandExecution/requestApproval', params:{threadId, turnId:'turn-1', command:'review'}})
+  const oldHandle = [...frames].reverse().find(frame => frame.device === 'phone' && frame.method.endsWith('requestApproval'))?.params.requestHandle
+  assert.ok(oldHandle)
+  assert.deepEqual(await control(desktop, 'takeover', 'turn-1'), {status:'busy', canRelease:true, canSteer:true, turnId:'turn-1'})
+  const nextHandle = [...frames].reverse().find(frame => frame.device === 'desktop' && frame.method.endsWith('requestApproval'))?.params.requestHandle
+  assert.ok(nextHandle && nextHandle !== oldHandle)
+  await assert.rejects(reconnected.respond({requestHandle:oldHandle, decision:'accept'}), {code:'CODEX_APPROVAL_NOT_FOUND'})
+  await assert.rejects(reconnected.respond({requestHandle:nextHandle, decision:'accept'}), {code:'CODEX_APPROVAL_NOT_FOUND'})
+  await desktop.respond({requestHandle:nextHandle, decision:'decline'})
+  const steer = {method:'turn/steer', params:{threadId, expectedTurnId:'turn-1', input:[{type:'text',text:'new direction'}]}}
+  await assert.rejects(reconnected.call(steer), {code:'CODEX_TURN_OWNED'})
+  await desktop.call(steer)
+  assert.equal(calls.filter(method => method === 'turn/steer').length, 1)
+  assert.equal(calls.includes('turn/interrupt'), false)
+  assert.equal([...frames].reverse().find(frame => frame.device === 'phone' && frame.method === 'dsh/writeControl/changed')?.params.writeControl.canTakeOver, true)
+  await control(reconnected, 'takeover', 'turn-1')
   assert.equal((await control(reconnected, 'release', 'turn-1')).status, 'stopping')
   await domain.handleInbound({kind: 'notification', method: 'turn/completed', params: {threadId, turn: {id: 'turn-1'}}})
   await desktop.call({method: 'thread/resume', params: {threadId}})
@@ -92,12 +311,32 @@ test('Codex writer recovery respects the precise turn, authenticated device and 
   // A stale journal row loses to native idle proof for this specific turn.
   db.exec("INSERT INTO thread_turns VALUES ('t','stale','inProgress',1,1,null,null)")
   assert.equal((await metadata(desktop)).observedState, 'active')
-  assert.equal((await control(desktop, 'acquire')).status, 'ready')
+  const releases = () => calls.filter(method => method === 'thread/unsubscribe').length
+  const previousReleases = releases()
+  assert.deepEqual(await control(desktop, 'acquire'), {status: 'ready', canRelease: true})
   assert.equal((await metadata(desktop)).observedState, 'idle')
+  assert.deepEqual((await metadata(desktop)).writeControl, {canRelease: true})
+  assert.deepEqual(await control(reconnected, 'acquire'), {status: 'busy', canRelease: false, canTakeOver:true})
+  await assert.rejects(reconnected.call({method: 'turn/start', params: {threadId, input: [{type: 'text', text: 'fixture'}]}}),
+    {code: 'CODEX_THREAD_BUSY'})
+  assert.deepEqual(await control(reconnected, 'takeover'), {status:'ready', canRelease:true})
+  assert.deepEqual(await control(desktop, 'takeover'), {status:'ready', canRelease:true})
+  await reconnected.call({method: 'thread/unsubscribe', params: {threadId}})
+  assert.equal(releases(), previousReleases)
+  await domain.detachPeer('connection-2')
+  assert.equal(releases(), previousReleases + 1)
+
+  t.mock.timers.enable({apis: ['setTimeout']})
+  assert.equal((await control(reconnected, 'acquire')).canRelease, true)
+  t.mock.timers.tick(90_000)
+  await new Promise(resolve => setImmediate(resolve))
+  assert.equal(releases(), previousReleases + 2)
+  assert.deepEqual((await metadata(reconnected)).writeControl, {canRelease: false})
+  t.mock.timers.reset()
   db.exec("INSERT INTO thread_turns VALUES ('t','new','inProgress',2,2,null,null)")
-  assert.equal((await metadata(desktop)).observedState, 'active')
+  assert.equal((await metadata(reconnected)).observedState, 'active')
   domain.readKnownThread = async () => { throw Object.assign(new Error(), {code: 'CODEX_THREAD_NOT_ALLOWED'}) }
   const lastCalls = calls.length
-  await assert.rejects(control(desktop, 'acquire'), {code: 'CODEX_THREAD_NOT_ALLOWED'})
+  await assert.rejects(control(reconnected, 'acquire'), {code: 'CODEX_THREAD_NOT_ALLOWED'})
   assert.equal(calls.length, lastCalls)
 })

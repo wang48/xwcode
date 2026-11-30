@@ -174,6 +174,7 @@ export function Shell({
   latestMessages.current = messages
   const [awaitingSync, setAwaitingSync] = useState<false | 'pending' | 'active'>(false)
   const [historyLoading, setHistoryLoading] = useState(false)
+  const [subscribedInputSession, setSubscribedInputSession] = useState<string>()
   const [historyError, setHistoryError] = useState<string>()
   const [cachedPreview, setCachedPreview] = useState(false)
   const loadedHistory = useRef<string | undefined>(undefined)
@@ -184,7 +185,7 @@ export function Shell({
   const [observedState, setObservedState] = useState<NonNullable<ComposerProps['observedState']>>('unknown')
   const [sendError, setSendError] = useState<string | undefined>(undefined)
   const [writeConflict, setWriteConflict] = useState<ReturnType<typeof sessionWriteConflict>>()
-  const [writeControl, setWriteControl] = useState<CodexWriteControl>()
+  const [writeControl, setWriteControl] = useState<CodexWriteControl & { status?: CodexWriteControlResult['status'] }>()
   const [shellError, setShellError] = useState<string | undefined>(undefined)
   const [creatingSession, setCreatingSession] = useState(false)
   const [models, setModels] = useState<SessionModels | undefined>(undefined)
@@ -458,6 +459,7 @@ export function Shell({
       openingBaseline.current = new Set(initial)
       if (selectedRef.current !== sessionId) setModels(undefined)
       selectedRef.current = sessionId
+      setSubscribedInputSession(undefined)
       setWriteControl(undefined)
       streamIdRef.current = null
       setOutgoing(outgoingBySession.current.get(sessionId))
@@ -501,6 +503,7 @@ export function Shell({
         if (requestRef.current === token) {
           const message = errorMessage(error)
           if (isSessionUnavailable(error)) {
+            setSubscribedInputSession(undefined)
             loadedHistory.current = undefined
             setCachedPreview(false)
             setMessages([])
@@ -560,6 +563,7 @@ export function Shell({
     setHistoryError(undefined)
     ++requestRef.current
     selectedRef.current = undefined
+    setSubscribedInputSession(undefined)
     setWriteControl(undefined)
     setSelectedId(undefined)
     setMessages([])
@@ -715,8 +719,17 @@ export function Shell({
               (event.sessionId.startsWith('codex:') || event.turnCompletedAt !== undefined)) finishOutgoing(event.sessionId)
           break
         }
+        case 'session/inputSubscription': {
+          if (event.sessionId === selectedRef.current) setSubscribedInputSession(event.connected ? event.sessionId : undefined)
+          break
+        }
         case 'session/writeControl': {
-          if (event.sessionId === selectedRef.current) setWriteControl(event.control)
+          if (event.sessionId === selectedRef.current) {
+            setWriteControl(event.control)
+            if (event.control.canRelease || event.control.canTakeOver || event.control.canQueue) {
+              setWriteConflict(previous => previous === 'writer-held' ? undefined : previous)
+            }
+          }
           break
         }
         case 'session/observed': {
@@ -790,6 +803,7 @@ export function Shell({
         }
         case 'state': {
           if (event.state === 'disconnected' || event.state === 'error') {
+            setSubscribedInputSession(undefined)
             setWriteControl(undefined)
             setObservedState('unknown')
             outgoingBySession.current.clear()
@@ -935,49 +949,61 @@ export function Shell({
     }
   }, [client, finishOutgoing, publishOutgoing])
 
+  // The Host validates each submission for this thread. Reading a long
+  // transcript can still be in flight after its live subscription is ready.
+  const inputReady = (!historyLoading && !cachedPreview) ||
+    (selectedId !== undefined && subscribedInputSession === selectedId && !!client.submitCodexInput)
   const handleSend = useCallback(
-    async (text: string, images?: PromptImage[]): Promise<boolean> => {
+    async (text: string, images?: PromptImage[]): Promise<boolean | 'queued'> => {
       const sessionId = selectedRef.current
-      if (!sessionId || historyLoading || cachedPreview || client.getState() !== 'connected') return false
+      if (!sessionId || sessionId !== selectedId || !inputReady || client.getState() !== 'connected') return false
       const existing = outgoingBySession.current.get(sessionId)
-      if (existing && !existing.finished) return false
-      const turn = outgoingTurn(messages, text, images)
-      publishOutgoing(sessionId, turn)
+      const automatic = sessionBackendFromId(sessionId) === 'codex' && !!client.submitCodexInput
+      if (!automatic && existing && !existing.finished) return false
+      const pending = !automatic || (!running && !writeControl?.canQueue && !writeControl?.canTakeOver)
+        ? outgoingTurn(messages, text, images) : undefined
+      if (pending) publishOutgoing(sessionId, pending)
       setWriteConflict(undefined)
       setSendError(undefined)
       try {
-        await client.prompt(sessionId, text, images)
+        const result = automatic
+          ? await client.submitCodexInput!(sessionId, text, images)
+          : await client.prompt(sessionId, text, images)
         const current = outgoingBySession.current.get(sessionId)
-        if (current?.user.id === turn.user.id && !current.finished) {
-          publishOutgoing(sessionId, { ...current, acknowledged: true })
-          if (current.stopping) void interrupt(sessionId, current)
+        if (pending && current?.user.id === pending.user.id) {
+          if (result === 'queued' || result === 'steered') publishOutgoing(sessionId, undefined)
+          else if (!current.finished) {
+            publishOutgoing(sessionId, { ...current, acknowledged: true })
+            if (current.stopping) void interrupt(sessionId, current)
+          }
         }
-        return true
+        return result === 'queued' ? 'queued' : true
       } catch (error) {
         const current = outgoingBySession.current.get(sessionId)
-        if (current && current.user.id !== turn.user.id) return false
-        publishOutgoing(sessionId, undefined)
+        if (pending && current?.user.id === pending.user.id) publishOutgoing(sessionId, undefined)
         if (selectedRef.current === sessionId) {
           const conflict = sessionWriteConflict(error)
           setWriteConflict(conflict)
-          if (!conflict && !(error instanceof CodexPromptLimitError)) setSendError(errorMessage(error))
+          if (conflict && !automatic && sessionBackendFromId(sessionId) === 'codex') {
+            setSendError('消息尚未发送。可在「＋」里的「输入权与分支」继续操作。')
+          } else if ((!conflict || automatic) && !(error instanceof CodexPromptLimitError)) setSendError(errorMessage(error))
         }
         return false
       }
     },
-    [client, historyLoading, cachedPreview, messages, publishOutgoing, interrupt],
+    [client, selectedId, inputReady, messages, running, writeControl, publishOutgoing, interrupt],
   )
 
   const handleCancel = useCallback(async (): Promise<void> => {
     const sessionId = selectedRef.current
     if (sessionId === undefined) return
     const turn = outgoingBySession.current.get(sessionId)
-    if (turn) {
-      if (turn.stopping || turn.finished) return
+    if (turn && !turn.finished) {
+      if (turn.stopping) return
       publishOutgoing(sessionId, { ...turn, stopping: true })
       if (!turn.acknowledged) return
     }
-    await interrupt(sessionId, turn)
+    await interrupt(sessionId, turn?.finished ? undefined : turn)
   }, [interrupt, publishOutgoing])
 
   const handleSelectModel = useCallback(
@@ -1086,17 +1112,19 @@ export function Shell({
     ? `${backendLabel(selectedBackend)} 会话仅支持查看历史`
     : undefined
 
-  const writeLocked = writeConflict === 'writer-held'
+  const writeLocked = writeConflict === 'writer-held' || writeControl?.canTakeOver === true || writeControl?.canQueue === true
+  const hasWriteControl = selectedBackend === 'codex' && !!client.controlCodexSession
   const canBranch = writeLocked || (selectedBackend === 'codex' && !sending && (remoteRunning || writeConflict === 'remote-turn'))
   const composerNotice = writeConflict === 'remote-turn' ? '草稿已保留，可在本轮结束后发送。'
-    : writeLocked ? `消息尚未发送。退出占用此会话的 ${selectedBackend === 'codex' ? 'Codex' : 'DSH'} 客户端后，可在这里重试。` : undefined
+    : writeLocked && !writeControl?.canTakeOver && !writeControl?.canQueue ? `消息尚未发送。退出占用此会话的 ${selectedBackend === 'codex' ? 'Codex' : 'DSH'} 客户端后，可在这里重试。` : undefined
   const composerProps: ComposerProps = {
     draft: drafts.get(host?.deviceId, selectedId),
     backend: selectedBackend,
+    automaticInput: selectedBackend === 'codex' && !!client.submitCodexInput,
     connected: connection === 'connected',
     hasSession: selectedSession !== undefined,
     canSend:
-      connection === 'connected' && selectedSession !== undefined && !selectedReadOnly && !historyLoading && !cachedPreview,
+      connection === 'connected' && selectedSession !== undefined && !selectedReadOnly && inputReady,
     disabledReason: selectedReadOnly
       ? readOnlyReason
       : connection !== 'connected'
@@ -1108,21 +1136,46 @@ export function Shell({
     readOnlyReason,
     running,
     observedState,
-    observingTurn: selectedBackend === 'codex' && !sending && remoteRunning,
+    onQueueExternal: writeControl?.canQueue && client.queueExternalCodexTurn && selectedId
+      ? async (text, images) => {
+        if (selectedRef.current !== selectedId) throw new Error('请选择原会话。')
+        await client.queueExternalCodexTurn!(selectedId, text, images)
+        if (selectedRef.current === selectedId) setSendError(undefined)
+      } : undefined,
+    observingTurn: selectedBackend === 'codex' && running && (writeControl?.canTakeOver === true || (!sending && !writeControl?.canRelease)),
+    onSteer: writeControl?.canSteer && writeControl.turnId && observedState !== 'waitingApproval' && observedState !== 'waitingInput' && client.steerCodexTurn
+      ? async (text, images) => {
+        if (!selectedId || selectedRef.current !== selectedId || !writeControl.turnId || !client.steerCodexTurn) return false
+        try {
+          await client.steerCodexTurn(selectedId, writeControl.turnId, text, images)
+          return true
+        } catch (error) {
+          if (selectedRef.current === selectedId) setSendError(errorMessage(error, '追加失败，草稿已保留。'))
+          return false
+        }
+      } : undefined,
     error: sendError,
     notice: composerNotice,
-    retrySend: writeLocked,
+    blockedInput: writeLocked ? (hasWriteControl && writeControl?.status !== 'unsupported' ? 'acquire' : 'retry') : undefined,
     writeControl,
-    onControlSession: selectedBackend === 'codex' && client.controlCodexSession
-      ? async (action, turnId): Promise<CodexWriteControlResult> => {
-        const id = selectedRef.current
+    onControlSession: hasWriteControl && settingsSection === null && !(isMobile && drawerOpen) && !selectedReadOnly
+      ? async (action, turnId, signal): Promise<CodexWriteControlResult> => {
+        const id = selectedId
         const selection = requestRef.current
-        if (!id || !client.controlCodexSession || cachedPreview || historyLoading || client.getState() !== 'connected') {
-          throw new Error('请等待会话同步完成后再试。')
+        if (!id || selectedRef.current !== id || !client.controlCodexSession || client.getState() !== 'connected') {
+          throw new Error('主机连接已断开，请重连后再试。')
         }
-        const result = await client.controlCodexSession(id, action, turnId)
+        const result = await client.controlCodexSession(id, action, turnId, signal)
+        signal?.throwIfAborted()
         if (requestRef.current !== selection || selectedRef.current !== id || client.getState() !== 'connected') return result
         setWriteControl(result)
+        if (result.canRelease) {
+          setWriteConflict(undefined)
+          setSendError(undefined)
+        }
+        if ((result.status === 'external' || result.status === 'busy') && !result.canRelease && !result.canQueue && !result.canTakeOver) {
+          setWriteConflict('writer-held')
+        }
         if (result.status === 'stopping') {
           const turn = outgoingBySession.current.get(id)
           if (turn && !turn.finished) publishOutgoing(id, { ...turn, stopping: true })

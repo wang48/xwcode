@@ -124,6 +124,22 @@ async function check(name, run) {
   }
 }
 
+async function openInputControls(page) {
+  assert.equal(await page.$('[data-testid="writer-notice"]'), null)
+  const before = await page.$eval('.composer', el => el.getBoundingClientRect().height)
+  await page.click('[data-testid="composer-plus"]')
+  await page.click('[data-testid="session-control-menu"]')
+  const panel = '.composer-pop[data-kind="input-control"]'
+  await page.waitForSelector(panel + ' [data-testid="writer-notice"]', {visible: true})
+  await page.$eval(panel, el => Promise.all(el.getAnimations().map(animation => animation.finished)))
+  const bounds = await page.$eval(panel, el => {
+    const rect = el.getBoundingClientRect()
+    const composer = el.closest('.composer').getBoundingClientRect()
+    return { height: composer.height, above: rect.bottom <= composer.top, left: rect.left, right: rect.right, width: innerWidth }
+  })
+  assert.ok(Math.abs(bounds.height - before) < 1 && bounds.above && bounds.left >= 0 && bounds.right <= bounds.width + 1, JSON.stringify(bounds))
+}
+
 async function checkInputHandoff(page) {
   const sessionId = 'codex:review-1'
   const input = '[data-testid="composer-input"]'
@@ -131,22 +147,90 @@ async function checkInputHandoff(page) {
   await page.evaluate(id => {
     const client = window.__dshClient
     window.handoffCalls = []
+    window.handoffPrompts = []
+    window.originalPrompt = client.prompt
+    client.prompt = async (sessionId, text, images) => {
+      window.handoffPrompts.push([sessionId, text, images?.[0]?.name])
+      throw Object.assign(new Error('Writer held'), { code: 'CODEX_THREAD_BUSY' })
+    }
     window.handoffResult = { status: 'external', canRelease: false }
     client.controlCodexSession = async (sessionId, action, turnId) => {
       window.handoffCalls.push([sessionId, action, turnId ?? null])
+      if (window.delayHandoff) {
+        window.delayHandoff = false
+        await new Promise(resolve => { window.completeHandoff = resolve })
+      }
       return window.handoffResult
     }
-    client.emit({ type: 'session/observed', sessionId: id, state: 'active' })
+    client.emit({ type: 'session/observed', sessionId: id, state: 'idle' })
   }, sessionId)
   await page.type(input, '交接草稿')
   const draft = await page.$eval(input, el => el.value)
+  const attachImage = () => page.$eval('[data-testid="composer-image-input"]', el => {
+    const transfer = new DataTransfer()
+    const pixel = Uint8Array.from(atob('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jRZkAAAAASUVORK5CYII='), c => c.charCodeAt(0))
+    transfer.items.add(new File([pixel], 'draft.png', { type: 'image/png' }))
+    el.files = transfer.files
+    el.dispatchEvent(new Event('change', { bubbles: true }))
+  })
+  await attachImage()
+  await page.waitForSelector('[data-testid="composer-image-preview"]')
+  await page.click('[data-testid="composer-send"]')
+  await openInputControls(page)
+  await page.waitForSelector(button, { visible: true })
+  await page.evaluate(() => { window.delayHandoff = true })
   await page.click(button)
-  await page.waitForFunction(() => document.querySelector('.writer-notice-copy')?.textContent.includes('另一个 Codex 客户端'))
+  await page.waitForFunction(() => document.querySelector('[data-testid="write-control-action"]')?.textContent === '取消等待')
+  assert.match(await page.$eval('.writer-notice-copy', el => el.textContent), /正在检查输入权/)
+  await page.click(button)
+  await page.evaluate(() => window.completeHandoff())
+  await page.waitForFunction(() => document.querySelector('[data-testid="write-control-action"]')?.textContent === '接回输入')
+  await page.click(button)
+  await page.waitForFunction(() => document.querySelector('.writer-notice-copy')?.textContent.includes('原生 Codex'))
+  assert.match(await page.$eval('.writer-notice-copy', el => el.textContent), /原生 Codex/)
+  const otherTab = await page.browserContext().newPage()
+  try {
+    await otherTab.bringToFront()
+    await page.waitForFunction(() => document.querySelector('.writer-notice-copy')?.textContent.includes('切到后台后已取消等待'), { polling: 100 })
+    await page.bringToFront()
+  } finally {
+    await otherTab.close()
+  }
+  await page.waitForFunction(() => document.querySelector('[data-testid="write-control-action"]')?.textContent === '接回输入')
   assert.ok(await page.$eval('[data-testid="composer-send"]', el => el.disabled))
-  await page.evaluate(() => { window.handoffResult = { status: 'ready', canRelease: false } })
+  await page.focus(input)
+  await page.keyboard.press('Enter')
+  if (await page.evaluate(() => matchMedia('(pointer: coarse)').matches)) {
+    for (const width of [320, 393, 430]) {
+      await page.setViewport({ width, height: 820, isMobile: true, hasTouch: true, deviceScaleFactor: 2 })
+      const fits = await page.evaluate(() => {
+        const box = selector => document.querySelector(selector).getBoundingClientRect()
+        const copy = box('.writer-notice-copy'), actions = box('.writer-notice-actions')
+        return copy.bottom <= actions.top && copy.width >= 160 && actions.right <= innerWidth
+          && box('.fork-session').right <= innerWidth && box('.write-control-action').height >= 44
+      })
+      assert.ok(fits, 'Handoff instructions and actions must fit at width ' + width)
+    }
+  }
+  await page.evaluate(() => { window.handoffResult = { status: 'busy', canRelease: false } })
+  // Cancelling before the first retry must not acquire a lock while the user edits.
+  await new Promise(resolve => setTimeout(resolve, 2200))
+  assert.equal(await page.evaluate(() => window.handoffCalls.length), 2)
   await page.click(button)
-  await page.waitForFunction(() => !document.querySelector('[data-testid="composer-send"]').disabled)
+  await page.waitForFunction(() => document.querySelector('.writer-notice-copy')?.textContent.includes('正在等待接回输入'))
+  await page.evaluate(() => { window.handoffResult = { status: 'unsupported', canRelease: false } })
+  await page.waitForFunction(() => document.querySelector('[data-testid="composer-send"]').dataset.state === 'retry')
+  // The owner releases the original thread while this page is waiting.
+  await page.evaluate(() => { window.handoffResult = { status: 'external', canRelease: false } })
+  await page.click(button)
+  await page.waitForFunction(() => document.querySelector('[data-testid="write-control-action"]')?.textContent === '取消等待')
+  await page.evaluate(() => { window.handoffResult = { status: 'ready', canRelease: true } })
+  await page.waitForFunction(() => !document.querySelector('[data-testid="composer-send"]').disabled
+    && document.querySelector('[data-testid="write-control-action"]')?.textContent === '交还输入权')
+  assert.deepEqual(await page.evaluate(() => window.handoffPrompts), [[sessionId, draft, 'draft.png']])
   assert.equal(await page.$eval(input, el => el.value), draft)
+  await page.click('[data-testid="remove-image"]')
+  await page.evaluate(() => { window.__dshClient.prompt = window.originalPrompt })
   const owner = turnId => page.evaluate((id, turnId) => {
     const client = window.__dshClient
     client.emit({ type: 'session/observed', sessionId: id, state: 'active' })
@@ -154,6 +238,7 @@ async function checkInputHandoff(page) {
   }, sessionId, turnId)
   await owner('turn-1')
   await page.waitForSelector(button, { visible: true })
+  assert.ok(await page.$('.composer-pop[data-kind="input-control"] ' + button))
   await page.click(button)
   await page.waitForFunction(() => document.querySelector('[data-testid="write-control-action"]')?.textContent === '停止并交还')
   await page.click('.writer-notice-actions .link-btn')
@@ -162,28 +247,105 @@ async function checkInputHandoff(page) {
   await owner('turn-2')
   await page.waitForFunction(() => document.querySelector('[data-testid="write-control-action"]')?.textContent === '交还输入权')
   await page.click(button)
-  assert.equal(await page.evaluate(() => window.handoffCalls.length), 2)
+  assert.equal(await page.evaluate(() => window.handoffCalls.length), 6)
   await page.evaluate(() => { window.handoffResult = { status: 'stopping', canRelease: false } })
   await page.click(button)
   await page.waitForFunction(() => document.querySelector('.writer-notice-copy')?.textContent.includes('正在停止本轮'))
   assert.deepEqual(await page.evaluate(() => window.handoffCalls), [
-    [sessionId, 'acquire', null], [sessionId, 'acquire', null], [sessionId, 'release', 'turn-2'],
+    ...Array(6).fill([sessionId, 'acquire', null]), [sessionId, 'release', 'turn-2'],
   ])
   await page.evaluate(id => {
     window.__dshClient.emit({ type: 'session/writeControl', sessionId: id, control: { canRelease: false } })
     window.__dshClient.emit({ type: 'session/observed', sessionId: id, state: 'idle' })
   }, sessionId)
+  await page.keyboard.press('Escape')
   await page.waitForSelector(button, { hidden: true })
   // An idle, materialized writer can be yielded without stopping a turn.
   await page.evaluate(id => {
     window.handoffResult = { status: 'released', canRelease: false }
     window.__dshClient.emit({ type: 'session/writeControl', sessionId: id, control: { canRelease: true } })
   }, sessionId)
-  await page.waitForSelector(button, { visible: true })
+  await openInputControls(page)
   await page.click(button)
+  await page.waitForFunction(() => {
+    const last = window.handoffCalls.at(-1)
+    return last?.[1] === 'release' && last[2] === null
+  })
+  await page.keyboard.press('Escape')
   await page.waitForSelector(button, { hidden: true })
   assert.deepEqual(await page.evaluate(() => window.handoffCalls.at(-1)), [sessionId, 'release', null])
   assert.equal(await page.$eval(input, el => el.value), draft)
+  await page.evaluate(id => {
+    const client = window.__dshClient
+    window.autoSubmissions = []
+    client.submitCodexInput = async (sessionId, text) => {
+      window.autoSubmissions.push([sessionId, text])
+      return 'steered'
+    }
+    client.emit({ type: 'session/observed', sessionId: id, state: 'active' })
+    client.emit({ type: 'session/writeControl', sessionId: id, control: { canRelease: false, canTakeOver: true, turnId: 'peer-turn' } })
+  }, sessionId)
+  const send = '[data-testid="composer-send"]:enabled'
+  await page.waitForSelector(send)
+  assert.equal(await page.$(button), null)
+  await page.$eval(input, el => el.dispatchEvent(new KeyboardEvent('keydown', {key:'Enter', isComposing:true, bubbles:true, cancelable:true})))
+  assert.deepEqual(await page.evaluate(() => window.autoSubmissions), [])
+  await page.focus(input)
+  await page.keyboard.press('Enter')
+  await page.waitForFunction(() => document.querySelector('[data-testid="composer-input"]').value === '')
+  assert.deepEqual(await page.evaluate(() => window.autoSubmissions), [[sessionId, draft]])
+  assert.deepEqual(await page.evaluate(() => window.handoffCalls.at(-1)), [sessionId, 'release', null])
+  await page.evaluate(id => {
+    const client = window.__dshClient
+    window.externalQueue = []
+    window.handoffResult = { status: 'external', canRelease: false, canQueue: true }
+    client.submitCodexInput = async (sessionId, text, images) => {
+      window.externalQueue.push([sessionId, text, images?.[0]?.name])
+      if (window.externalQueue.length === 1) throw new Error('未确认是否排队')
+      if (window.delayQueue) await new Promise(resolve => { window.finishQueue = resolve })
+      return 'queued'
+    }
+    client.emit({ type: 'session/observed', sessionId: id, state: 'idle' })
+    client.emit({ type: 'session/writeControl', sessionId: id, control: { canRelease: false, canQueue: true } })
+  }, sessionId)
+  await page.type(input, '原窗口处理')
+  await page.waitForSelector(send)
+  await attachImage()
+  await page.waitForSelector('[data-testid="composer-image-preview"]')
+  assert.equal(await page.$('[data-testid="queue-to-original"]'), null)
+  await openInputControls(page)
+  await page.click(button)
+  await page.waitForFunction(() => document.querySelector('[data-testid="write-control-action"]')?.textContent === '取消等待')
+  const backgroundTab = await page.browserContext().newPage()
+  try {
+    await backgroundTab.bringToFront()
+    await page.waitForFunction(() => document.querySelector('.writer-notice-copy')?.textContent.includes('切到后台后已取消等待'), {polling:100})
+    await page.bringToFront()
+  } finally {
+    await backgroundTab.close()
+  }
+  await page.waitForSelector(send)
+  assert.deepEqual(await page.evaluate(() => window.externalQueue), [])
+  await page.click(send)
+  await page.waitForFunction(() => document.querySelector('.composer')?.textContent.includes('未确认'))
+  assert.equal(await page.$eval(input, el => el.value), '原窗口处理')
+  assert.ok(await page.$('[data-testid="composer-image-preview"]'))
+  await page.click(send)
+  await page.waitForFunction(() => document.querySelector('[data-testid="composer-input"]').value === '')
+  assert.deepEqual(await page.evaluate(() => window.externalQueue), Array(2).fill([sessionId, '原窗口处理', 'draft.png']))
+  assert.equal(await page.$('[data-testid="composer-image-preview"]'), null)
+  await attachImage()
+  await page.waitForSelector(send)
+  await page.evaluate(() => { window.delayQueue = true })
+  await page.click(send)
+  await page.waitForFunction(() => typeof window.finishQueue === 'function')
+  await page.type(input, '下一条')
+  await page.evaluate(() => window.finishQueue())
+  await page.waitForSelector('[data-testid="composer-image-preview"]', { hidden: true })
+  assert.deepEqual(await page.evaluate(() => window.externalQueue.at(-1)), [sessionId, '', 'draft.png'])
+  assert.equal(await page.$eval(input, el => el.value), '下一条')
+  assert.equal(await page.$('[data-testid="composer-stop"]'), null)
+  await page.evaluate(id => window.__dshClient.emit({ type: 'session/writeControl', sessionId: id, control: { canRelease: false } }), sessionId)
 }
 
 async function checkUsageFooter(page, mobile) {
@@ -384,7 +546,7 @@ try {
     assert.deepEqual(await measure(), before)
   })
   await check('Desktop / footer metrics open even with counts only and sit on one bottom row', () => checkUsageFooter(page, false))
-  await check('Desktop / recover input on the same thread and confirm a turn-specific release', () => checkInputHandoff(page))
+  await check('Desktop / automatic Enter, image queue receipts and manual release on the original thread', () => checkInputHandoff(page))
   await check('Desktop / a failed Codex turn shows one quota notice and leaves stop mode', () => checkCodexLimitNotice(page))
   await check('Mobile / reopening shows previous text before delayed history and reconciles live messages', async () => {
     const id = 'codex:review-1'
@@ -401,6 +563,11 @@ try {
       await reopened.waitForFunction(() => Boolean(window.__dshClient))
       await reopened.evaluate(installFixture, 'ready')
       await reopened.evaluate(() => {
+        window.syncingSubmissions = []
+        window.__dshClient.submitCodexInput = async (sessionId, text) => {
+          window.syncingSubmissions.push([sessionId, text])
+          return 'queued'
+        }
         window.__dshClient.history = () => new Promise((resolve, reject) => {
           window.finishHistory = resolve
           window.failHistory = () => reject(new Error('Temporary read failure'))
@@ -412,6 +579,16 @@ try {
       await reopened.waitForSelector('[data-testid="history-preview-status"]', {visible: true})
       assert.match(await reopened.$eval('[data-testid="message-list"]', el => el.innerText), /Previous conversation preview/)
       await reopened.waitForFunction(() => typeof window.finishHistory === 'function')
+      await reopened.type('[data-testid="composer-input"]', 'continue during sync')
+      const send = '[data-testid="composer-send"]'
+      const subscription = sessionId => window.__dshClient.emit({ type: 'session/inputSubscription', sessionId, connected: true })
+      await reopened.evaluate(subscription, 'codex:other')
+      assert.ok(await reopened.$eval(send, el => el.disabled), 'a different thread cannot enable this composer')
+      await reopened.evaluate(subscription, id)
+      await reopened.waitForFunction(selector => !document.querySelector(selector).disabled, {}, send)
+      await reopened.click(send)
+      await reopened.waitForFunction(() => window.syncingSubmissions.length === 1)
+      assert.deepEqual(await reopened.evaluate(() => window.syncingSubmissions), [[id, 'continue during sync']])
       await reopened.evaluate(sessionId => {
         window.failHistory()
         window.finishHistory = undefined
@@ -617,7 +794,7 @@ try {
   await modelPhone.ctx.close()
 
   const phoneChat = await prepare(browser, true)
-  await check('Mobile / a locked conversation keeps the draft, controls and notice aligned', async () => {
+  await check('Mobile / locked conversation options stay above the composer at all widths', async () => {
     const { page, root } = phoneChat
     const sessionId = 'codex:review-1'
     await page.evaluate(() => { window.__dshClient.forkSession = async () => 'codex:branch' })
@@ -631,7 +808,7 @@ try {
       } })
       client.emit({ type: 'session/observed', sessionId, state: 'active' })
     }, sessionId)
-    await page.waitForSelector('.fork-session', { visible: true })
+    await openInputControls(page)
     assert.equal(await page.$eval('.fork-session', el => el.textContent), '创建分支')
     await page.type('[data-testid="composer-input"]', '保留草稿')
     assert.equal(await page.$eval('.fork-session', el => el.textContent), '带草稿创建分支')
@@ -646,8 +823,8 @@ try {
         const text = document.querySelector('[data-message-id="attachment-with-blank-lines"] .user-message-text')
         return {
           draft: input.value, renderedText: text.textContent,
-          inset: Math.abs(copy.left - box('.composer textarea').left - parseFloat(getComputedStyle(input).paddingLeft)),
-          fits: copy.bottom <= action.top && action.right <= card.right && card.right <= innerWidth,
+          fits: copy.bottom <= action.top && action.right <= card.right && card.right <= innerWidth
+            && action.bottom < card.top,
           actionHeight: action.height, plus: box('.composer-plus').width, send: box('.send-btn').width,
           radius: getComputedStyle(document.querySelector('.composer')).borderRadius,
           bubbleRadius: getComputedStyle(text.parentElement).borderRadius,
@@ -655,12 +832,13 @@ try {
       })
       assert.equal(geometry.draft, '保留草稿')
       assert.equal(geometry.renderedText, '段落一\n\n段落二')
-      assert.ok(geometry.inset <= 1 && geometry.fits && geometry.actionHeight >= 44, JSON.stringify(geometry))
+      assert.ok(geometry.fits && geometry.actionHeight >= 44, JSON.stringify(geometry))
       assert.equal(geometry.plus, geometry.send)
       assert.equal(geometry.radius, geometry.bubbleRadius)
     }
+    await page.keyboard.press('Escape')
   })
-  await check('Mobile / recover input on the same thread and confirm a turn-specific release', () => checkInputHandoff(phoneChat.page))
+  await check('Mobile / automatic Enter, image queue receipts and manual release on the original thread', () => checkInputHandoff(phoneChat.page))
   await check('Mobile / a failed Codex turn shows one quota notice and leaves stop mode', () => checkCodexLimitNotice(phoneChat.page))
   await check('Mobile / footer metrics open directly from one compact row', async () => {
     await phoneChat.page.setViewport({ width: 320, height: 700, isMobile: true, hasTouch: true })

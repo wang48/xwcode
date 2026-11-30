@@ -335,8 +335,20 @@ class BrowserRemoteClient implements RemoteClient {
     return this.guard(() => this.requireConnection().forkSession(sessionId))
   }
 
-  async controlCodexSession(sessionId: string, action: 'acquire' | 'release', expectedTurnId?: string): Promise<CodexWriteControlResult> {
-    return this.guard(() => this.requireConnection().controlCodexSession(sessionId, action, expectedTurnId))
+  async queueExternalCodexTurn(sessionId: string, text: string, images?: PromptImage[]): Promise<void> {
+    return this.guard(() => this.requireConnection().queueExternalCodexTurn(sessionId, text, images))
+  }
+
+  async submitCodexInput(sessionId: string, text: string, images?: PromptImage[]) {
+    return this.guard(() => this.requireConnection().submitCodexInput(sessionId, text, images))
+  }
+
+  async steerCodexTurn(sessionId: string, expectedTurnId: string, text: string, images?: PromptImage[]): Promise<void> {
+    return this.guard(() => this.requireConnection().steerCodexTurn(sessionId, expectedTurnId, text, images))
+  }
+
+  async controlCodexSession(sessionId: string, action: 'acquire' | 'release' | 'takeover', expectedTurnId?: string, signal?: AbortSignal): Promise<CodexWriteControlResult> {
+    return this.guard(() => this.requireConnection().controlCodexSession(sessionId, action, expectedTurnId, signal))
   }
 
   async createSession(options?: CreateSessionOptions): Promise<SessionInfo> {

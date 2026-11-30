@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import type { CodexObservedState } from '@dsh-remote/client-core'
 import type { CodexWriteControl, CodexWriteControlResult } from '../lib/types'
 import { errorMessage } from './errors'
@@ -6,6 +6,7 @@ import { IconLock } from './icons'
 
 interface Props {
   visible: boolean
+  automaticInput?: boolean
   control?: CodexWriteControl
   observed?: CodexObservedState
   connected: boolean
@@ -13,15 +14,48 @@ interface Props {
   busy: boolean
   setBusy: (busy: boolean) => void
   hasDraft: boolean
-  onControl?: (action: 'acquire' | 'release', expectedTurnId?: string) => Promise<CodexWriteControlResult>
+  onQueue?: () => Promise<void>
+  onControl?: (action: 'acquire' | 'release' | 'takeover', expectedTurnId?: string, signal?: AbortSignal) => Promise<CodexWriteControlResult>
   onFork?: () => Promise<void>
   showToast: (kind: 'success' | 'error', text: string) => void
 }
 
-export function SessionWriteNotice({ visible, control, observed, connected, disabled, busy, setBusy, hasDraft, onControl, onFork, showToast }: Props) {
+const waitLimitMs = 120_000
+
+function waitForNextCheck(delay: number, signal: AbortSignal): Promise<void> {
+  return new Promise(resolve => {
+    const finish = () => {
+      window.clearTimeout(timer)
+      signal.removeEventListener('abort', finish)
+      resolve()
+    }
+    const timer = window.setTimeout(finish, delay)
+    signal.addEventListener('abort', finish, { once: true })
+    if (signal.aborted) finish()
+  })
+}
+
+export function SessionWriteNotice({ visible, automaticInput, control, observed, connected, disabled, busy, setBusy, hasDraft, onQueue, onControl, onFork, showToast }: Props) {
   const [confirmTurn, setConfirmTurn] = useState<string>()
   const [feedback, setFeedback] = useState<CodexWriteControlResult>()
+  const [waitState, setWaitState] = useState<'checking' | 'waiting' | 'expired' | 'backgrounded'>()
+  const acquire = useRef<AbortController | null>(null)
+  const acquiring = waitState === 'checking' || waitState === 'waiting'
+  const available = connected && !!onControl
+  useEffect(() => {
+    const cancel = () => acquire.current?.abort()
+    const background = () => acquire.current?.abort('backgrounded')
+    const hide = () => { if (document.hidden) background() }
+    document.addEventListener('visibilitychange', hide)
+    window.addEventListener('pagehide', background)
+    return () => {
+      cancel()
+      document.removeEventListener('visibilitychange', hide)
+      window.removeEventListener('pagehide', background)
+    }
+  }, [available])
   const canRelease = Boolean(onControl && control?.canRelease)
+  const canTakeOver = Boolean(onControl && control?.canTakeOver)
   const activeTurn = canRelease ? control?.turnId : undefined
   const confirming = activeTurn !== undefined && confirmTurn === activeTurn
   const stopping = feedback?.status === 'stopping' && observed !== 'idle' && (!activeTurn || feedback.turnId === activeTurn)
@@ -34,26 +68,51 @@ export function SessionWriteNotice({ visible, control, observed, connected, disa
       setFeedback(previous => previous?.status === 'stopping' ? undefined : previous)
     }
   }, [connected, visible, stopping, observed, activeTurn, feedback?.turnId])
-  if (!visible && !stopping) return null
+  if (!visible && !stopping && !acquiring) return null
 
-  let title = working ? '本轮正在进行' : '会话输入权'
-  let description = onControl ? '可以在这里接回输入，继续同一段对话。' : '请在占用会话的窗口释放后重试。'
-  if (observed === 'waitingApproval') title = '本轮正在等待批准'
-  if (observed === 'waitingInput') title = '本轮正在等待输入'
+  let title = automaticInput ? '会话输入权' : working ? '其他窗口处理中，结束后可发送' : '输入权在其他窗口'
+  let description = ''
+  if (observed === 'waitingApproval') title = '其他窗口等待批准'
+  if (observed === 'waitingInput') title = '其他窗口等待输入'
   if (canRelease) {
-    title = activeTurn ? '本设备可以交还本轮输入权' : '本设备持有输入权'
-    description = activeTurn ? '本轮结束后自动交还，也可以提前停止。' : '交还后，其他窗口可继续此会话。'
+    title = activeTurn ? (control?.canSteer ? '本设备控制本轮' : '本轮结束后自动交还') : '输入权在本设备'
+  } else if (canTakeOver) {
+    title = '其他设备持有输入权'
+    description = automaticInput ? '发送时会自动接续。' : control?.turnId ? '接管后可在本轮追加指令。' : '接管后即可在这里发送。'
+  } else if (onQueue || control?.canQueue) {
+    title = '原生 Codex 持有输入权'
+    description = '发送后由原窗口在同一会话继续处理。'
   } else if (feedback?.status === 'external') {
     title = '另一个 Codex 客户端持有输入权'
-    description = '在那个客户端关闭此会话后，再点「接回输入」。'
+    description = '在原生 Codex 中关闭会话即可释放。只有手机时，可带草稿创建分支。'
   } else if (feedback?.status === 'unsupported') {
-    description = '当前主机版本未提供手动交接。请更新 Remote 主机，或在占用窗口释放后重试发送。'
-  } else if (working || feedback?.status === 'busy') {
-    description = '本轮结束后可继续发送。如需提前交还，请在发起本轮的设备上操作。'
+    description = '请在占用窗口释放输入权，或更新主机后重试。'
+  } else if (feedback?.status === 'busy') {
+    title = working ? '其他设备正在处理本轮' : '输入权在其他设备'
+    description = working ? '等本轮结束，或在发起设备交还后再试。' : '在持有输入权的设备点「交还输入权」，或稍后再试。'
+  } else if (!onControl && !working) {
+    title = '等待其他窗口释放输入权'
+  }
+  if (waitState === 'checking') {
+    title = '正在检查输入权'
+    description = '请保持本页在前台。'
+  } else if (waitState === 'waiting') {
+    title = working ? '正在等待本轮结束并接回输入' : '正在等待接回输入'
+    description = automaticInput && (control?.canQueue || feedback?.canQueue) ? '原窗口释放后会自动接回，也可以直接发送草稿。'
+      : onQueue ? '原窗口释放后会自动接回。也可取消等待，把草稿发送到原窗口。' : feedback?.status === 'external'
+      ? '原生 Codex 关闭此会话后会自动接回。只有手机时，可取消等待并创建分支。'
+      : working ? '请等发起端结束本轮并交还输入权。' : '请在持有端交还输入权。'
+    description += '请保持本页在前台，最多等待 2 分钟。'
+  } else if (waitState === 'backgrounded' && !canRelease) {
+    title = '切到后台后已取消等待'
+    description = automaticInput ? '草稿已保留，可以直接发送。' : '草稿已保留，点「接回输入」可继续等待。'
+  } else if (waitState === 'expired' && !canRelease) {
+    title = '两分钟内未能接回输入'
+    description = '草稿已保留。请在持有端关闭会话或交还输入权，再点接回。'
   }
   if (stopping) {
-    title = '正在停止本轮'
-    description = '停止完成后会自动交还输入权。'
+    title = '正在停止本轮并交还输入权'
+    description = ''
   } else if (confirming) {
     title = '停止本轮并交还输入权？'
     description = '已产生的回复和当前草稿都会保留。'
@@ -61,22 +120,57 @@ export function SessionWriteNotice({ visible, control, observed, connected, disa
   if (!connected) description = '连接已断开，草稿保留在这里。'
 
   async function handleControl() {
+    if (acquiring) { acquire.current?.abort(); return }
     if (!onControl || disabled || stopping) return
     if (activeTurn && !confirming) {
       setConfirmTurn(activeTurn)
       return
     }
-    setBusy(true)
+    const attempt = canRelease || canTakeOver ? undefined : new AbortController()
+    const blocksSend = !attempt || !automaticInput
+    acquire.current = attempt ?? null
+    const deadline = Date.now() + waitLimitMs
+    const cancelled = () => {
+      const reason = attempt?.signal.reason
+      setWaitState(reason === 'expired' || reason === 'backgrounded' ? reason : undefined)
+      if (blocksSend) setBusy(false)
+    }
+    attempt?.signal.addEventListener('abort', cancelled, { once: true })
+    const expiry = attempt && window.setTimeout(() => attempt.abort('expired'), waitLimitMs)
+    setWaitState(attempt ? 'checking' : undefined)
+    if (blocksSend) setBusy(true)
     setConfirmTurn(undefined)
     try {
-      const result = await onControl(canRelease ? 'release' : 'acquire', activeTurn)
+      let delay = 2000
+      let result = await onControl(canTakeOver ? 'takeover' : canRelease ? 'release' : 'acquire', canTakeOver ? control?.turnId : activeTurn, attempt?.signal)
+      while (attempt && !attempt.signal.aborted && !result.canRelease && !result.canTakeOver && (result.status === 'external' || result.status === 'busy')) {
+        setFeedback(result)
+        setWaitState('waiting')
+        await waitForNextCheck(delay, attempt.signal)
+        if (Date.now() >= deadline) attempt.abort('expired')
+        if (document.hidden) attempt.abort('backgrounded')
+        attempt.signal.throwIfAborted()
+        result = await onControl('acquire', undefined, attempt.signal)
+        delay = Math.min(10_000, delay * 2)
+      }
+      attempt?.signal.throwIfAborted()
+      setWaitState(undefined)
       setFeedback(result.status === 'stopping' ? { ...result, turnId: activeTurn } : result)
-      if (result.status === 'ready') showToast('success', '可以在这里发送，草稿已保留。')
+      if (canTakeOver && result.canSteer) showToast('success', '已接管本轮，可以追加指令。')
+      if (result.status === 'ready') showToast('success', '已接回输入，草稿已保留。')
       if (result.status === 'released') showToast('success', '已交还输入权，可在其他窗口继续。')
     } catch (cause) {
-      showToast('error', errorMessage(cause, '暂时无法交接输入权，请重试。'))
+      if (!attempt?.signal.aborted) {
+        setWaitState(undefined)
+        showToast('error', errorMessage(cause, '暂时无法交接输入权，请重试。'))
+      }
     } finally {
-      setBusy(false)
+      window.clearTimeout(expiry)
+      attempt?.signal.removeEventListener('abort', cancelled)
+      if (!attempt || acquire.current === attempt) {
+        acquire.current = null
+        if (blocksSend && !attempt?.signal.aborted) setBusy(false)
+      }
     }
   }
 
@@ -88,19 +182,21 @@ export function SessionWriteNotice({ visible, control, observed, connected, disa
     finally { setBusy(false) }
   }
 
-  const label = stopping ? '正在交还…' : confirming ? '停止并交还' : canRelease ? '交还输入权' : '接回输入'
+  const label = stopping ? '正在交还…' : confirming ? '停止并交还' : canTakeOver ? '接管输入' : canRelease ? '交还输入权' : '接回输入'
   return (
-    <div className="composer-writer-notice" data-testid="writer-notice">
+    <div className="composer-writer-notice" data-testid="writer-notice" data-detailed={description ? true : undefined}>
       <IconLock size={16} />
       <div role="status" className="writer-notice-copy">
         <strong>{title}</strong>
-        <span>{description}</span>
+        {description && <span>{description}</span>}
       </div>
       <div className="writer-notice-actions">
+        {onQueue && <button type="button" className="write-control-action" data-testid="queue-to-original"
+          disabled={disabled || !hasDraft || acquiring} onClick={() => void onQueue()}>发送到原窗口</button>}
         {onControl && <button type="button" className="write-control-action" data-testid="write-control-action"
-          disabled={disabled || stopping} onClick={() => void handleControl()}>{busy ? '请稍候…' : label}</button>}
+          disabled={!acquiring && (disabled || stopping)} onClick={() => void handleControl()}>{acquiring ? '取消等待' : busy ? '请稍候…' : label}</button>}
         {confirming && <button type="button" className="link-btn" disabled={disabled} onClick={() => setConfirmTurn(undefined)}>取消</button>}
-        {!confirming && onFork && <button type="button" className="link-btn fork-session" disabled={disabled}
+        {!confirming && onFork && <button type="button" className="link-btn fork-session" disabled={disabled || acquiring}
           title="保留历史和当前草稿，在分支中继续" onClick={() => void fork()}>
           <span>{hasDraft ? '带草稿创建分支' : '创建分支'}</span>
         </button>}

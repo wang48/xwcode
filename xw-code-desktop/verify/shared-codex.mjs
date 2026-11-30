@@ -1,5 +1,5 @@
 import {spawn} from 'node:child_process'
-import {readFile} from 'node:fs/promises'
+import {readFile, readdir} from 'node:fs/promises'
 import path from 'node:path'
 import {setTimeout as sleep} from 'node:timers/promises'
 
@@ -28,14 +28,20 @@ async function sendDraft(page) {
   await page.evaluate(sendButton + '.click()')
 }
 
+async function pressEnter(page) {
+  await page.evaluate(input + '.focus()')
+  const enter = {key:'Enter', code:'Enter', windowsVirtualKeyCode:13}
+  await page.send('Input.dispatchKeyEvent', {type:'rawKeyDown', ...enter})
+  await page.send('Input.dispatchKeyEvent', {type:'keyUp', ...enter})
+}
+
 async function verifySharedTurns(desktop, phone) {
   const baseline = await desktop.evaluate(assistantCount)
   await typeMessage(phone, testText[1])
   await typeMessage(desktop, testText[0])
   await sendDraft(desktop)
-  // The loopback model delays this turn. The observing device retains its
-  // draft and has neither a send action nor the initiating device's stop action.
-  await phone.waitFor(sendButton + '?.disabled && ' + input + '.value === ' + JSON.stringify(testText[1])
+  // Watching an active turn and typing a draft must not take it over.
+  await phone.waitFor(sendButton + '?.matches(":enabled") && ' + input + '.value === ' + JSON.stringify(testText[1])
     + " && !document.querySelector('[data-testid=composer-stop]')", 10000, 'phone observes desktop turn with draft intact')
   await phone.waitFor(assistantCount + ' > ' + baseline, 25000, 'desktop reply delivered to phone')
   await sendDraft(phone)
@@ -47,7 +53,88 @@ async function verifySharedTurns(desktop, phone) {
   }
 }
 
-export async function verifySharedCodex({desktop, target, credentials, Cdp, sidebarOnly = false}) {
+async function verifySharedControl(desktop, phone, target, {endpoint, profile}) {
+  const {default: WebSocket} = await import('../resources/server/node_modules/ws/wrapper.mjs')
+  const directories = (await readdir(profile)).filter(name => name.startsWith('codex-control-'))
+  if (directories.length !== 1) throw new Error('Expected a single live shared Codex service')
+  const token = (await readFile(path.join(profile, directories[0], 'token'), 'utf8')).trim()
+  const terminal = new WebSocket(endpoint, {headers:{authorization:'Bearer ' + token}})
+  const threadId = target.sessionId.slice('codex:'.length)
+  const events = []
+  let seq = 0
+  async function rpc(method, params) {
+    const id = ++seq
+    return new Promise((resolve, reject) => {
+      const timer = setTimeout(() => { terminal.off('message', receive); reject(new Error(method + ' timeout')) }, 10000)
+      function receive(data) {
+        const value = JSON.parse(data)
+        if (value.id !== id) return
+        clearTimeout(timer)
+        terminal.off('message', receive)
+        if (value.error) reject(new Error(method + ': ' + value.error.message))
+        else resolve(value.result)
+      }
+      terminal.on('message', receive)
+      terminal.send(JSON.stringify({id, method, params}))
+    })
+  }
+  const once = text => `[...document.querySelectorAll('[data-role=user]')].filter(e => e.textContent.includes(${JSON.stringify(text)})).length === 1`
+  const partial = `(() => {
+    const latest = [...document.querySelectorAll('[data-role=assistant]')].at(-1)?.textContent || ''
+    return latest.includes('SHARED_PARTIAL') && !latest.includes('REMOTE_CHAT_OK')
+  })()`
+  function startedTurns() {
+    return new Set(events.filter(e => e.method === 'turn/started' && e.params.threadId === threadId).map(e => e.params.turn.id))
+  }
+  async function waitForCompletion(id) {
+    const deadline = Date.now() + 45000
+    while (!events.some(e => e.method === 'turn/completed' && e.params.turn.id === id)) {
+      if (Date.now() > deadline) throw new Error('Timed out waiting for native completion: ' + id)
+      await sleep(100)
+    }
+  }
+  async function assertSavedInTurn(turnId, prompts) {
+    const {thread} = await rpc('thread/read', {threadId,includeTurns:true})
+    for (const prompt of prompts) {
+      const matching = thread.turns.flatMap(t => t.items.filter(item => item.type === 'userMessage' &&
+        item.content?.some(entry => entry.text === prompt)).map(() => t.id))
+      if (matching.length !== 1 || matching[0] !== turnId) {
+        throw new Error('Expected exactly one native user message in the same turn: ' + prompt + ' ' + JSON.stringify(matching))
+      }
+    }
+  }
+  try {
+    await new Promise((resolve,reject) => { terminal.once('open',resolve); terminal.once('error',reject) })
+    terminal.on('message', frame => { const value = JSON.parse(frame); if (value.method) events.push(value) })
+    await rpc('initialize', {clientInfo:{name:'terminal-probe',version:'1'},capabilities:{experimentalApi:true}})
+    terminal.send(JSON.stringify({method:'initialized'}))
+    await rpc('thread/resume',{threadId,excludeTurns:true})
+    await Promise.all([typeMessage(phone, testText[1]), typeMessage(desktop, testText[0])])
+    if (startedTurns().size !== 0) throw new Error('Typing started a native turn')
+    await Promise.all([desktop, phone].map(page => page.waitFor(sendButton + '?.matches(":enabled")', 10000, 'both drafts ready')))
+    await Promise.all([pressEnter(desktop), phone.evaluate(sendButton + '.click()')])
+    for (const page of [desktop, phone]) {
+      for (const prompt of testText) await page.waitFor(once(prompt), 45000, 'simultaneous submissions rendered once: ' + prompt)
+    }
+    const first = [...startedTurns()]
+    if (first.length !== 1) throw new Error('Concurrent sends started ' + first.length + ' native turns')
+    await waitForCompletion(first[0])
+    await assertSavedInTurn(first[0], testText)
+    const prompt = 'Shared turn from terminal'
+    const {turn} = await rpc('turn/start', {threadId,input:[{type:'text',text:prompt}]})
+    await Promise.all([desktop, phone].map(page => page.waitFor(once(prompt) + ' && ' + partial, 16000, 'live terminal turn reaches each XW screen')))
+    const additional = 'Additional instruction from phone during terminal turn'
+    await typeMessage(phone, additional)
+    await sendDraft(phone)
+    await Promise.all([desktop, phone].map(page => page.waitFor(once(additional), 30000, 'steering message appears once on each XW screen')))
+    await waitForCompletion(turn.id)
+    await assertSavedInTurn(turn.id, [prompt, additional])
+    if (startedTurns().size !== 2) throw new Error('Steering started another native turn')
+    console.log('PASS  concurrent desktop Enter and phone Send were saved exactly once in one turn; phone also steered the live terminal turn using Send')
+  } finally { terminal.close() }
+}
+
+export async function verifySharedCodex({desktop, target, credentials, Cdp, sidebarOnly = false, shared}) {
   const url = await desktop.evaluate('location.origin')
   const profile = path.join(path.dirname(process.env.CODEX_HOME), 'second-browser')
   const child = spawn(process.env.DSH_VERIFY_PEER_BROWSER, [
@@ -71,12 +158,14 @@ export async function verifySharedCodex({desktop, target, credentials, Cdp, side
     }
     if (!phone) throw new Error('Second browser did not open the verification console')
     await phone.send('Emulation.setDeviceMetricsOverride', {width:390, height:844, deviceScaleFactor:2, mobile:true})
+    await phone.send('Emulation.setTouchEmulationEnabled', {enabled:true})
     await phone.waitFor('!!window.__dshClient', 10000, 'phone client loaded')
     await phone.evaluate('window.__dshClient.login(' + JSON.stringify({email:credentials.account, password:credentials.password}) + ').then(() => true)')
     await phone.send('Page.reload')
     await Promise.all([selectThread(desktop, target), selectThread(phone, target)])
     const device = "JSON.parse(localStorage.getItem('dshRemote.identity.v1')).deviceId"
     if (await phone.evaluate(device) === await desktop.evaluate(device)) throw new Error('Devices must have independent identities')
+    if (shared) return await verifySharedControl(desktop, phone, target, shared)
     if (sidebarOnly) {
       const {verifyExternalCatalog} = await import('./external-catalog.mjs')
       await verifyExternalCatalog(desktop, target.sessionId)
