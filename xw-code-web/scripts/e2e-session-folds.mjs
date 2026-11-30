@@ -253,6 +253,8 @@ async function checkCodexLimitNotice(page) {
   await page.waitForSelector(notice, { visible: true })
   assert.equal(await page.$$eval(notice, nodes => nodes.length), 1)
   assert.match(await page.$eval(notice, el => el.innerText), /Codex 订阅额度已用完/)
+  assert.deepEqual(await page.$eval(notice + ' a', el => [el.href, el.target, el.relList.contains('noopener')]),
+    ['https://chatgpt.com/codex/settings/usage', '_blank', true])
   await page.waitForSelector('[data-testid="composer-send"]', { visible: true })
   assert.equal(await page.$('[data-testid="composer-stop"]'), null)
 }

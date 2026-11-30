@@ -215,7 +215,10 @@ export function Message({ message, streaming = false }: MessageProps) {
   }
 
   if (message.role === 'notice' && message.noticeKind === 'codex-usage-limit') {
-    return <p className="codex-turn-error" data-testid="codex-turn-error" data-message-id={message.id}>{message.text}</p>
+    return <p className="codex-turn-error" data-testid="codex-turn-error" data-message-id={message.id}>
+      {message.text}{' '}
+      <a href="https://chatgpt.com/codex/settings/usage" target="_blank" rel="noopener noreferrer">查看 Codex 用量</a>
+    </p>
   }
   if (message.role === 'notice') {
     const senderId = (message.senderId ?? '').trim()

@@ -79,16 +79,21 @@ export interface CodexUsageLimit {
 
 export function codexUsageLimit(error: unknown): CodexUsageLimit | undefined {
   if (!isRecord(error)) return undefined
-  const code = error.codexErrorInfo ?? error.code
-  const message = typeof error.message === 'string' ? error.message : ''
-  if (code !== 'usageLimitExceeded' && code !== 'CODEX_USAGE_LIMIT_EXCEEDED') {
-    // Some older App Servers only provide the official human-readable message.
-    if (code != null || !/^you(?:['’]ve| have) hit your usage limit\b/i.test(message)) return undefined
-  }
-  const resetsAt = normalizeTimestamp(error.resetsAt)
+  // TurnError, JSON-RPC error.data and the underlying HTTP error body use
+  // different envelopes. A numeric JSON-RPC/HTTP code alone is ambiguous.
+  const data = isRecord(error.data) ? error.data : undefined
+  const details = [data?.error, data, error.error, error].filter(isRecord)
+  const codes = details.flatMap(row => [row.codexErrorInfo, row.codex_error_info, row.code, row.type])
+    .filter(code => code != null && typeof code !== 'number')
+  const messages = details.map(row => row.message).filter((value): value is string => typeof value === 'string')
+  const classified = codes.some(code => typeof code === 'string' &&
+    /^(?:usageLimitExceeded|usage_limit_(?:reached|exceeded)|CODEX_USAGE_LIMIT_EXCEEDED)$/i.test(code))
+  if (!classified && (codes.length || !messages.some(message => /^you(?:['’]ve| have) hit your usage limit\b/i.test(message.trim())))) return undefined
+  const resetsAt = details.map(row => normalizeTimestamp(row.resetsAt ?? row.resets_at)).find(time => time > 0)
   if (resetsAt && Number.isFinite(new Date(resetsAt).getTime())) return { resetsAt }
   // Never copy arbitrary diagnostics, links, or credentials into the transcript.
-  const retry = /\btry again at ((?:(?:Jan(?:uary)?|Feb(?:ruary)?|Mar(?:ch)?|Apr(?:il)?|May|Jun(?:e)?|Jul(?:y)?|Aug(?:ust)?|Sep(?:tember)?|Oct(?:ober)?|Nov(?:ember)?|Dec(?:ember)?)\s+\d{1,2}(?:st|nd|rd|th)?,\s+\d{4}\s+)?(?:[01]?\d|2[0-3]):[0-5]\d(?:\s*[AP]M)?)\s*[.!]?\s*$/i.exec(message)
+  const retryPattern = /\btry again at ((?:(?:Jan(?:uary)?|Feb(?:ruary)?|Mar(?:ch)?|Apr(?:il)?|May|Jun(?:e)?|Jul(?:y)?|Aug(?:ust)?|Sep(?:tember)?|Oct(?:ober)?|Nov(?:ember)?|Dec(?:ember)?)\s+\d{1,2}(?:st|nd|rd|th)?,\s+\d{4}\s+)?(?:[01]?\d|2[0-3]):[0-5]\d(?:\s*[AP]M)?)\s*[.!]?\s*$/i
+  const retry = messages.map(message => retryPattern.exec(message)).find(match => match !== null)
   return retry ? { retryAtText: retry[1].replace(/\s+/g, ' ') } : {}
 }
 

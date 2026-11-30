@@ -45,7 +45,7 @@ import {
   sessionBackendFromId,
   splitAgentSessionId,
 } from './agent-backends.js'
-import { usageLimitMessage } from './codex-usage-limit.js'
+import { CodexPromptLimitError, usageLimitMessage } from './codex-usage-limit.js'
 import { executeHostCommand } from './commands.js'
 import { composeContextBreakdown, foldSurfaceEstimate } from './context-estimate.js'
 import { MuxFrameMapper } from './events.js'
@@ -148,7 +148,11 @@ export class RemoteConnection {
   private state: ConnectionState = 'idle'
   private closedByUser = false
   private codexStream?: CodexStream
+  private codexSubscriptionNotice?: ChatMessage
   private readonly codexModels = new Map<string, ModelSelection>()
+  // An RPC can reject a prompt before Codex records a turn. Keep that
+  // attempt's notice until a subsequent prompt is accepted on this host.
+  private readonly rejectedCodexPrompts = new Map<string, ChatMessage>()
   private readonly newCodexThreads = new Set<string>()
   private selectionGeneration = 0
   private currentSessionId?: string
@@ -277,6 +281,7 @@ export class RemoteConnection {
     this.catalogRequests.clear()
     this.codexCatalogCache = undefined
     this.newCodexThreads.clear()
+    this.rejectedCodexPrompts.clear()
     this.codexModels.clear()
     this.codexTurnByThread.clear()
     this.hiddenSessionIds.clear()
@@ -468,11 +473,20 @@ export class RemoteConnection {
         if (!item.usageLimit || view.items.some(row => row.id === item.id)) continue
         let index = view.items.length - 1
         while (index >= 0 && view.items[index].nativeRef.turnId !== item.nativeRef.turnId) index--
-        if (index >= 0) view.items.splice(index + 1, 0, item)
+        // An immediate rejection can arrive before the turn has any
+        // persisted items. Keep its notice visible across that empty read.
+        view.items.splice(index >= 0 ? index + 1 : view.items.length, 0, item)
       }
-      return { messages: codexItemsToMessages(view.items, sessionId), running: view.running, awaitingSync: view.awaitingSync, observedState: view.observedState }
-    } catch {
-      const page = await codex.request('dsh/sessionHistory', { threadId: nativeId, maxMessages: limit })
+      return { messages: this.withRejectedPrompt(sessionId, codexItemsToMessages(view.items, sessionId)),
+        running: view.running, awaitingSync: view.awaitingSync, observedState: view.observedState }
+    } catch (nativeError) {
+      const quota = codexUsageLimit(nativeError)
+      const page = await codex.request('dsh/sessionHistory', { threadId: nativeId, maxMessages: limit }).catch(fallbackError => {
+        // A legacy fallback may report a generic read failure after the
+        // native request already identified the actionable quota error.
+        if (quota && isRecord(fallbackError) && fallbackError.code === 'CODEX_UPSTREAM_ERROR') throw nativeError
+        throw fallbackError
+      })
       const messages = foldAgentHistory(codexHistoryEntries(page), sessionId).map(message =>
         message.role === 'user' ? { ...message, ...codexUserContent(message.text) } : message)
       const messageIds = new Set(messages.map(message => message.id))
@@ -485,15 +499,25 @@ export class RemoteConnection {
         }
       }
       const running = isRecord(page) && typeof page.activeTurnId === 'string'
-      return { messages, awaitingSync: false as const, running, observedState: running ? 'active' as const : codexObservedState(page) }
+      const transcript = this.withRejectedPrompt(sessionId, messages)
+      if (quota && transcript.at(-1)?.noticeKind !== 'codex-usage-limit') {
+        transcript.push({ id: `${sessionId}:history-read:usage-limit`, role: 'notice', noticeKind: 'codex-usage-limit', text: usageLimitMessage(quota) })
+      }
+      return { messages: transcript, awaitingSync: false as const, running, observedState: running ? 'active' as const : codexObservedState(page) }
     }
+  }
+
+  private withRejectedPrompt(sessionId: string, messages: ChatMessage[]): ChatMessage[] {
+    const notice = this.rejectedCodexPrompts.get(sessionId) ?? (sessionId === this.currentSessionId ? this.codexSubscriptionNotice : undefined)
+    return notice && messages.at(-1)?.noticeKind !== 'codex-usage-limit' && !messages.some(message => message.id === notice.id)
+      ? [...messages, notice] : messages
   }
 
   private async agentHistory(sessionId: string, backend: AgentBackend, limit: number): Promise<ChatMessage[]> {
     const cached = this.historyCache.get(sessionId)
     if (cached !== undefined && cached.limit >= limit) return cached.messages.map(message => ({ ...message }))
     const { nativeId } = splitAgentSessionId(sessionId)
-    if (nativeId.length === 0 || (backend === 'codex' && this.newCodexThreads.has(nativeId))) return []
+    if (nativeId.length === 0 || (backend === 'codex' && this.newCodexThreads.has(nativeId))) return this.withRejectedPrompt(sessionId, [])
     let messages: ChatMessage[] = []
     if (backend === 'codex') {
       const codex = new CodexRemoteClient(this.requireCore())
@@ -518,6 +542,7 @@ export class RemoteConnection {
     if (this.currentSessionId === sessionId) return
     this.mapper.reset(sessionId)
     this.currentSessionId = sessionId
+    this.codexSubscriptionNotice = undefined
     this.lastWriteControl = undefined
     this.observedCodexState = undefined
     if (this.hiddenSessionIds.has(sessionId)) return
@@ -562,7 +587,8 @@ export class RemoteConnection {
         const turnId = completion ? turn?.id : params.turnId
         const quotaFailure = (completion || (frame.method === 'error' && params.willRetry === false))
           && typeof turnId === 'string' && timeline.items.some(item => item.usageLimit && item.nativeRef.turnId === turnId)
-        const terminal = (completion || quotaFailure) && !timeline.activeTurnId
+        const alreadyEnded = this.lastTerminalCodexTurn?.sessionId === sessionId && this.lastTerminalCodexTurn.turnId === turnId
+        const terminal = (completion || quotaFailure) && !timeline.activeTurnId && !alreadyEnded
         if (terminal && typeof turnId === 'string') this.lastTerminalCodexTurn = { sessionId, turnId }
         if (frame.method === 'thread/status/changed' && isRecord(frame.params)) {
           const state = codexObservedState({thread: {status: frame.params.status}})
@@ -593,6 +619,7 @@ export class RemoteConnection {
       }, undefined, () => {
         if (generation !== this.selectionGeneration || this.currentSessionId !== sessionId) return
         this.codexStream = undefined
+        this.options.onEvent({ type: 'session/inputSubscription', sessionId, connected: false })
         observe('unknown')
         timeline = createCodexTimelineState({ id: nativeId, turns: [] })!
         this.codexTurnByThread.delete(nativeId)
@@ -602,9 +629,31 @@ export class RemoteConnection {
         lastSubscribe = Date.now()
         try {
           const stream = await subscribe()
-          if (selected()) this.codexStream = stream
+          if (selected()) {
+            this.codexStream = stream
+            this.options.onEvent({ type: 'session/inputSubscription', sessionId, connected: true })
+            if (this.codexSubscriptionNotice) {
+              this.codexSubscriptionNotice = undefined
+              this.historyCache.delete(sessionId)
+            }
+          }
           else await stream.close()
         } catch (error) {
+          // The Codex stream can be denied independently of the Host link
+          // and of history reads. Keep the selection and retry the stream.
+          const quota = codexUsageLimit(error)
+          if (quota) {
+            if (selected()) {
+              const text = usageLimitMessage(quota)
+              if (this.codexSubscriptionNotice?.text !== text) {
+                const notice: ChatMessage = { id: `${sessionId}:rejected-prompt:usage-limit`, role: 'notice', noticeKind: 'codex-usage-limit', text }
+                this.codexSubscriptionNotice = notice
+                this.historyCache.delete(sessionId)
+                this.options.onEvent({ type: 'message/updated', sessionId, message: notice })
+              }
+            }
+            return
+          }
           // Some Codex versions reject the summary read used to open a stream.
           // Stored history has its own authorization and compatible read paths.
           if (!isRecord(error) || !['CODEX_UPSTREAM_ERROR', 'CODEX_THREAD_UNMATERIALIZED'].includes(String(error.code))) throw error
@@ -793,6 +842,15 @@ export class RemoteConnection {
     await followControl.closeSessionFollow?.().catch(() => undefined)
   }
 
+  private rejectCodexPrompt(sessionId: string, limit: NonNullable<ReturnType<typeof codexUsageLimit>>, turnId = 'rejected-prompt'): never {
+    const notice: ChatMessage = { id: `${sessionId}:${turnId}:usage-limit`,
+      role: 'notice', noticeKind: 'codex-usage-limit', text: usageLimitMessage(limit) }
+    this.rejectedCodexPrompts.set(sessionId, notice)
+    this.historyCache.delete(sessionId)
+    this.options.onEvent({ type: 'message/updated', sessionId, message: notice })
+    throw new CodexPromptLimitError(notice.text)
+  }
+
   async prompt(sessionId: string, text: string, images: PromptImage[] = []): Promise<void> {
     const trimmed = text.trim()
     if (trimmed.length === 0 && images.length === 0) throw new Error('请添加文字或图片。')
@@ -800,23 +858,30 @@ export class RemoteConnection {
     if (backend === 'codex') {
       const { nativeId } = splitAgentSessionId(sessionId)
       if (this.currentSessionId !== sessionId) throw new Error('请重新打开 Codex 会话后发送。')
-      if (!this.codexStream) throw new Error('正在重新连接 Codex。草稿已保留，请稍后重试发送。')
+      if (!this.codexStream) {
+        if (this.codexSubscriptionNotice) throw new CodexPromptLimitError(this.codexSubscriptionNotice.text)
+        throw new Error('正在重新连接 Codex。草稿已保留，请稍后重试发送。')
+      }
       const codex = new CodexRemoteClient(this.requireCore())
       const selected = this.codexModels.get(nativeId)
-      if (!this.newCodexThreads.has(nativeId)) {
-        await codex.request('thread/resume', {threadId:nativeId, ...(selected ? {model:selected.model} : {})})
+      let turn: Record<string, unknown> | undefined
+      try {
+        if (!this.newCodexThreads.has(nativeId)) {
+          await codex.request('thread/resume', {threadId:nativeId, ...(selected ? {model:selected.model} : {})})
+        }
+        const result = await codex.request('turn/start', {
+          threadId:nativeId, input:codexPromptInput(text, images),
+          ...(selected ? {model:selected.model, effort:selected.reasoningEffort} : {}),
+        })
+        this.newCodexThreads.delete(nativeId)
+        turn = isRecord(result) && isRecord(result.turn) ? result.turn : undefined
+        if (turn && codexUsageLimit(turn.error)) throw turn.error
+      } catch (error) {
+        const limit = codexUsageLimit(error)
+        if (!limit) throw error
+        this.rejectCodexPrompt(sessionId, limit, typeof turn?.id === 'string' ? turn.id : undefined)
       }
-      const result = await codex.request('turn/start', {
-        threadId:nativeId, input:[
-          ...(trimmed ? [{type:'text', text}] : []),
-          ...images.map(({mediaType, data}) => ({type:'image', mediaType, data})),
-        ],
-        ...(selected ? {model:selected.model, effort:selected.reasoningEffort} : {}),
-      })
-      this.newCodexThreads.delete(nativeId)
-      const turn = isRecord(result) && isRecord(result.turn) ? result.turn : undefined
-      const limit = codexUsageLimit(turn?.error)
-      if (limit) throw new Error(usageLimitMessage(limit))
+      if (this.rejectedCodexPrompts.delete(sessionId)) this.historyCache.delete(sessionId)
       const terminal = this.lastTerminalCodexTurn
       if (typeof turn?.id === 'string' && this.currentSessionId === sessionId
         && !(terminal?.sessionId === sessionId && terminal.turnId === turn.id)) this.codexTurnByThread.set(nativeId, turn.id)
@@ -1350,6 +1415,7 @@ export class RemoteConnection {
     this.catalogRequests.clear()
     this.codexCatalogCache = undefined
     this.newCodexThreads.clear()
+    this.rejectedCodexPrompts.clear()
     this.codexModels.clear()
     this.codexTurnByThread.clear()
     this.hiddenSessionIds.clear()
@@ -1417,6 +1483,13 @@ function maxEventSeq(entries: HarnessHistoryEntry[]): number | undefined {
 function eventSeq(entry: HarnessHistoryEntry | undefined): number | undefined {
   const seq = entry?.event?.seq
   return typeof seq === 'number' && Number.isFinite(seq) ? seq : undefined
+}
+
+function codexPromptInput(text: string, images: PromptImage[]) {
+  return [
+    ...(text.trim() ? [{ type: 'text', text }] : []),
+    ...images.map(({ mediaType, data }) => ({ type: 'image', mediaType, data })),
+  ]
 }
 
 function readWriteControl(value: unknown): CodexWriteControl | undefined {

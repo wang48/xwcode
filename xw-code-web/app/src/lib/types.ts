@@ -298,6 +298,7 @@ export interface CodexWriteControlResult extends CodexWriteControl {
 
 export type ChatEvent =
   | { type: 'session/writeControl'; sessionId: string; control: CodexWriteControl }
+  | { type: 'session/inputSubscription'; sessionId: string; connected: boolean }
   | { type: 'session/observed'; sessionId: string; state: import('@dsh-remote/client-core').CodexObservedState }
   | { type: 'assistant/delta'; sessionId: string; text: string; kind?: AssistantDeltaKind }
   | { type: 'assistant/done'; sessionId: string; failed?: true; turnStartedAt?: number; turnCompletedAt?: number }

@@ -4,9 +4,7 @@ import { codexUsageLimit } from '@dsh-remote/client-core'
 export const usageLimitMessage = 'Codex subscription usage limit reached.'
 
 export function isRpcUsageLimit(error) {
-  const kind = error?.data?.codexErrorInfo ?? error?.codexErrorInfo
-  const usageCode = error?.data?.code === 'usage_limit_reached' || error?.data?.type === 'usage_limit_reached'
-  return codexUsageLimit({ codexErrorInfo: kind ?? (usageCode ? 'usageLimitExceeded' : undefined), message: error?.message }) !== undefined
+  return codexUsageLimit(error) !== undefined
 }
 
 export function usageLimitEndReason(turn) {

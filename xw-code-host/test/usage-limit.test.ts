@@ -44,6 +44,9 @@ export { RpcError } from '../safe-error.js'`,
     { code: 'CODEX_USAGE_LIMIT_EXCEEDED', message })
   await assert.rejects(rpcError({ code: -1, message: 'You’ve hit your usage limit. ' + privateDetail }),
     { code: 'CODEX_USAGE_LIMIT_EXCEEDED', message })
+  await assert.rejects(rpcError({ code: -32000, message: 'upstream rejected request', data: {
+    error: { type: 'usage_limit_reached', message: privateDetail, resets_at: 1780001234 },
+  } }), { code: 'CODEX_USAGE_LIMIT_EXCEEDED', message })
   await assert.rejects(rpcError({ code: 429, data: { codexErrorInfo: 'rateLimitExceeded' }, message: 'Usage limit reached.' }),
     { code: 'CODEX_UPSTREAM_ERROR', message: 'Codex App Server rejected the request.' })
 
@@ -84,6 +87,7 @@ export { RpcError } from '../safe-error.js'`,
 
   const domain = new CodexRemoteDomain({ enabled: true }, { warn() {} })
   const domainCalls: string[] = []
+  let onStart = async (): Promise<unknown> => { throw new RpcError('CODEX_USAGE_LIMIT_EXCEEDED', message) }
   let status = 'idle'
   const materialized = () => ({ id: 'persisted', cwd: directory, status: { type: status }, turns: [{ id: 'old', status: 'completed', items: [] }] })
   domain.appServer = {
@@ -91,7 +95,7 @@ export { RpcError } from '../safe-error.js'`,
     async call(method: string) {
       domainCalls.push(method)
       if (method === 'thread/resume') { status = 'idle'; return { thread: materialized(), model: 'test' } }
-      if (method === 'turn/start') throw new RpcError('CODEX_USAGE_LIMIT_EXCEEDED', message)
+      if (method === 'turn/start') return onStart()
       if (method === 'thread/unsubscribe') {
         status = 'notLoaded'
         queueMicrotask(() => domain.handleInbound({ kind: 'notification', method: 'thread/closed', params: { threadId: 'persisted' } }))
@@ -111,4 +115,28 @@ export { RpcError } from '../safe-error.js'`,
   assert.equal(domainCalls.filter(call => call === 'thread/unsubscribe').length, 1)
   await peer.call({ method: 'thread/resume', params: { threadId: 'persisted' } })
   assert.equal(domainCalls.filter(call => call === 'thread/resume').length, 2)
+  const start = () => peer.call({ method: 'turn/start', params: { threadId: 'persisted', input: [{ type: 'text', text: 'retry' }] } })
+  const terminal = (id: string, willRetry: boolean) => domain.handleInbound({ kind: 'notification', method: 'error',
+    params: { threadId: 'persisted', turnId: id, willRetry, error: turn.error } })
+  onStart = async () => ({ turn: { id: 'notification-only' } })
+  await start()
+  await terminal('old', false)
+  await terminal('notification-only', true)
+  assert.equal(domain.turnOwners.get('persisted')?.turnId, 'notification-only')
+  await terminal('notification-only', false)
+  assert.equal(domain.turnOwners.has('persisted'), false)
+  onStart = async () => {
+    await terminal('early', false)
+    return { turn: { id: 'early' } }
+  }
+  await start()
+  assert.equal(domain.turnOwners.has('persisted'), false)
+  onStart = async () => ({ turn: { ...turn, id: 'immediate-failure' } })
+  await start()
+  assert.equal(domain.turnOwners.has('persisted'), false)
+  onStart = async () => ({ turn: { id: 'next' } })
+  await start()
+  await domain.handleInbound({ kind: 'notification', method: 'turn/completed',
+    params: { threadId: 'persisted', turn: { ...turn, id: 'early' } } })
+  assert.equal(domain.turnOwners.get('persisted')?.turnId, 'next')
 })

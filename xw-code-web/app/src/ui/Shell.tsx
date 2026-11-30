@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { CodexPromptLimitError } from '../lib/codex-usage-limit.js'
 import type {
   AccountInfo,
   AgentBackend,
@@ -953,7 +954,7 @@ export function Shell({
         if (selectedRef.current === sessionId) {
           const conflict = sessionWriteConflict(error)
           setWriteConflict(conflict)
-          if (!conflict) setSendError(errorMessage(error))
+          if (!conflict && !(error instanceof CodexPromptLimitError)) setSendError(errorMessage(error))
         }
         return false
       }

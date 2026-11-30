@@ -1,6 +1,9 @@
 import { codexUsageLimit, type CodexUsageLimit } from '@dsh-remote/client-core'
 import type { ChatMessage } from './types.js'
 
+/** A rejected send whose quota notice is already visible in its transcript. */
+export class CodexPromptLimitError extends Error {}
+
 export function usageLimitMessage(limit: CodexUsageLimit): string {
   const reset = limit.resetsAt !== undefined
     ? new Date(limit.resetsAt).toLocaleString('zh-CN', { timeZoneName: 'short' })

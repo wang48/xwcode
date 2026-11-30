@@ -389,6 +389,9 @@ check('Codex quota produces one safe, durable notice across native and virtual h
   assert.equal(codexUsageLimit({ message: 'HTTP 429 Too many requests' }), undefined)
   assert.deepEqual(codexUsageLimit({ message: error.message }), { retryAtText: 'Nov 26th, 2026 4:35 PM' })
   assert.deepEqual(codexUsageLimit({ ...error, resetsAt: 1780001234 }), { resetsAt: 1780001234000 })
+  assert.deepEqual(codexUsageLimit({ code: -32000, data: { error: { type: 'usage_limit_reached', resets_at: 1780001234 } } }),
+    { resetsAt: 1780001234000 })
+  assert.deepEqual(codexUsageLimit({ codex_error_info: 'usage_limit_exceeded' }), {})
   assert.deepEqual(codexUsageLimit({ ...error, message: 'arbitrary diagnostics' }), {})
   assert.match(toReadableError(Object.assign(new Error('private details'), { code: 'CODEX_USAGE_LIMIT_EXCEEDED' })).message,
     /^Codex 订阅额度已用完。请在额度重置后重试。$/)
@@ -405,6 +408,107 @@ await checkAsync('Codex paged-history fallback retains a live quota notice', asy
   assert.equal(snapshot.messages.length, 1)
   assert.equal(snapshot.messages[0].id, item.id)
   assert.equal(snapshot.messages[0].noticeKind, 'codex-usage-limit')
+  const native = await connection.readCodexHistory({
+    async history() { return { items: [], running: false } },
+  }, 'thread', 'codex:thread', 200, [item])
+  assert.deepEqual(native.messages.map(row => row.id), [item.id])
+  const quota = Object.assign(new Error('quota'), { code: 'CODEX_USAGE_LIMIT_EXCEEDED' })
+  const recovered = await connection.readCodexHistory({
+    async history() { throw quota },
+    async request() { return { records: [] } },
+  }, 'thread', 'codex:thread', 200)
+  assert.deepEqual(recovered.messages.map(message => message.noticeKind), ['codex-usage-limit'])
+  await assert.rejects(connection.readCodexHistory({
+    async history() { throw quota },
+    async request() { throw Object.assign(new Error('legacy read failed'), { code: 'CODEX_UPSTREAM_ERROR' }) },
+  }, 'thread', 'codex:thread', 200), error => error === quota)
+})
+
+await checkAsync('a quota error while subscribing keeps readable history and retries the selected Codex stream', async () => {
+  const connection = makeConnection()
+  const events = []
+  const calls = []
+  const sessionId = 'codex:thread'
+  const thread = { id: 'thread', status: { type: 'idle' }, turns: [{
+    id: 'old', status: 'completed', items: [{ type: 'agentMessage', id: 'answer', text: 'previous answer' }],
+  }] }
+  let quota = true
+  connection.options.onEvent = event => events.push(event)
+  connection.core = {
+    onEvent() { return () => {} },
+    async rpc(method, payload) {
+      calls.push(payload.method ?? method)
+      if (method === 'codex.app.stream.open' && quota) throw Object.assign(new Error('limit'), { code: 'CODEX_USAGE_LIMIT_EXCEEDED' })
+      if (method === 'codex.app.transfer.commit') return { kind: 'inline', response: { thread } }
+      if (payload.method === 'thread/read') return { thread }
+      if (payload.method === 'turn/start') return { turn: { id: 'next' } }
+      return {}
+    },
+  }
+  const originalNow = Date.now
+  const originalTimeout = globalThis.setTimeout
+  const previousDocument = globalThis.document
+  globalThis.document = { hidden: false }
+  let clock = originalNow()
+  let refresh
+  Date.now = () => clock
+  globalThis.setTimeout = (callback, delay, ...args) => {
+    if (delay !== 2500) return originalTimeout(callback, delay, ...args)
+    refresh = callback
+  }
+  try {
+    await connection.openSession(sessionId)
+    const history = await connection.history(sessionId)
+    assert.deepEqual(history.map(row => row.role), ['assistant', 'notice'])
+    assert.equal(history[0].text, 'previous answer')
+    await assert.rejects(connection.prompt(sessionId, 'draft'), /订阅额度已用完/)
+    assert.equal(calls.includes('turn/start'), false)
+    assert.equal(connection.currentSessionId, sessionId)
+    assert.equal(events.filter(event => event.type === 'message/updated' && event.message.noticeKind === 'codex-usage-limit').length, 1)
+    assert.equal(events.some(event => event.type === 'session/inputSubscription' && event.connected), false)
+    quota = false
+    clock += 11000
+    refresh()
+    await new Promise(resolve => setImmediate(resolve))
+    assert.deepEqual((await connection.history(sessionId)).map(row => row.role), ['assistant'])
+    assert.deepEqual(events.filter(event => event.type === 'session/inputSubscription'), [
+      { type: 'session/inputSubscription', sessionId, connected: true },
+    ])
+    await connection.prompt(sessionId, 'draft')
+    assert.equal(calls.filter(call => call === 'turn/start').length, 1)
+  } finally {
+    Date.now = originalNow
+    globalThis.setTimeout = originalTimeout
+    if (previousDocument === undefined) delete globalThis.document
+    else globalThis.document = previousDocument
+    await connection.closeSession()
+  }
+})
+
+await checkAsync('rejected Codex prompt keeps one session notice and the connection can retry', async () => {
+  const events = []
+  const connection = makeConnection()
+  const session = 'codex:draft'
+  connection.currentSessionId = session
+  connection.newCodexThreads.add('draft')
+  connection.codexStream = {}
+  connection.options.onEvent = event => events.push(event)
+  let reject = true
+  connection.core = { async rpc(_, request) {
+    assert.equal(request.method, 'turn/start')
+    if (reject) throw Object.assign(new Error('private'), { code: 'CODEX_USAGE_LIMIT_EXCEEDED' })
+    return { turn: { id: 'new-turn' } }
+  } }
+  for (let attempt = 0; attempt < 2; attempt++) await assert.rejects(connection.prompt(session, 'draft'), /订阅额度已用完/)
+  const messages = await connection.history(session)
+  assert.equal(messages.length, 1)
+  assert.equal(messages[0].noticeKind, 'codex-usage-limit')
+  assert.equal(events.at(-1).message.id, messages[0].id)
+  assert.deepEqual(connection.withRejectedPrompt('codex:other', []), [])
+  reject = false
+  await connection.prompt(session, 'draft')
+  assert.deepEqual(connection.withRejectedPrompt(session, []), [])
+  assert.equal(connection.codexTurnByThread.get('draft'), 'new-turn')
 })
 
 await checkAsync('Codex model catalog follows every page for new mobile sessions', async () => {
@@ -476,6 +580,8 @@ await checkAsync('Codex stream handles a terminal quota before start acknowledge
     assert.equal(events.filter(event => event.type === 'assistant/done' && event.failed).length, 1)
     assert.equal(events.filter(event => event.type === 'session/observed').at(-1).state, 'idle')
     assert.equal(connection.codexTurnByThread.has('thread'), false)
+    sendFrame('turn/completed', { threadId: thread.id, turn: { id: 'turn-1', status: 'failed', error } })
+    assert.equal(events.filter(event => event.type === 'assistant/done' && event.failed).length, 1)
     await connection.prompt('codex:thread', 'manual retry')
     sendFrame('turn/completed', { threadId: thread.id, turn: { id: 'turn-1', status: 'failed', error } })
     assert.equal(connection.codexTurnByThread.get('thread'), 'turn-2')

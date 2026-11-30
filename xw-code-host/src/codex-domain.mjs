@@ -8,6 +8,7 @@ import { codexAppServerCandidates } from './util/proc.ts'
 import { CodexAppServerClient } from '../vendor/ds-harness-remote/dist/codex/app-server.js'
 import { RpcError } from '../vendor/ds-harness-remote/dist/safe-error.js'
 import { readCodexUsage } from './codex-usage.mjs'
+import { isRpcUsageLimit } from './codex-usage-limit.mjs'
 
 const clipboardName = /^codex-clipboard-[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}\.png$/i
 const pngHeader = Buffer.from([137, 80, 78, 71, 13, 10, 26, 10])
@@ -121,12 +122,26 @@ export class CodexRemoteDomain extends UpstreamDomain {
       else this.#runningTurns.set(threadId, {id: turn.id})
       this.#verifiedIdleTurns.delete(threadId)
     }
-    const activeId = this.#runningTurns.get(threadId)?.id
+    const active = this.#runningTurns.get(threadId)
+    const activeId = active?.id
+    const quotaTurn = message.method === 'error' && message.params?.willRetry === false &&
+      isRpcUsageLimit(message.params.error) ? message.params.turnId : undefined
+    // Some App Servers emit only a terminal error. Wait for the start reply
+    // to identify its turn if the notification won the race with the reply.
+    if (active && !activeId && typeof quotaTurn === 'string') active.pendingQuotaTurn = quotaTurn
+    const quotaEnded = activeId && quotaTurn === activeId
     const terminal = activeId && ((message.method === 'turn/completed' && turn?.id === activeId)
+      || quotaEnded
       || (message.method === 'thread/status/changed' && (status?.type === 'idle' || status?.type === 'systemError')))
+    const owner = this.turnOwners.get(threadId)
     const publish = super.handleInbound(message)
+    // Upstream clears ownership for any completion, even a late completion
+    // from the rejected turn arriving during the user's next attempt.
+    if (owner && activeId && message.method === 'turn/completed' && turn?.id && turn.id !== activeId)
+      this.turnOwners.set(threadId, owner)
     if (terminal) {
       this.#runningTurns.delete(threadId)
+      if (quotaEnded && owner && (!owner.turnId || owner.turnId === activeId)) this.turnOwners.delete(threadId)
       await this.releaseNativeWriter(threadId)
     }
     await publish
@@ -353,6 +368,13 @@ export class CodexRemoteDomain extends UpstreamDomain {
       if (call.method === 'turn/start') {
         try {
           result = await super.callInternal(connectionId, call, assertCurrent)
+          const active = this.#runningTurns.get(threadId)
+          const id = result?.turn?.id
+          if (active && id && active.id === id && (active.pendingQuotaTurn === id || isRpcUsageLimit(result.turn.error))) {
+            this.#runningTurns.delete(threadId)
+            if (this.turnOwners.get(threadId)?.turnId === id) this.turnOwners.delete(threadId)
+            await this.releaseNativeWriter(threadId)
+          }
         } catch (error) {
           // A rejected start may leave a successful resume's idle writer open.
           // An unmaterialized first draft cannot be resumed after an unload.
