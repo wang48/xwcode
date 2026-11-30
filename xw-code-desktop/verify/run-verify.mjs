@@ -328,6 +328,12 @@ async function verifyTitleNavigation(page, debugPort, pid) {
     return strip && ['sidebar-toggle','desktop-back','desktop-forward','desktop-menu-file',
       'desktop-menu-edit','desktop-menu-view','desktop-menu-help'].every(id => strip.querySelector('[data-testid="'+id+'"]')?.checkVisibility())
   })()`))
+  const sidebarToggle = "document.querySelector('.desktop-menu-bar [data-testid=sidebar-toggle]')"
+  await clickControl(page, sidebarToggle)
+  await page.waitFor(sidebarToggle + ".getAttribute('aria-expanded') === 'false' && !!document.querySelector('.shell.sidebar-collapsed')", 5000, 'hide session sidebar')
+  await clickControl(page, sidebarToggle)
+  await page.waitFor(sidebarToggle + ".getAttribute('aria-expanded') === 'true' && !document.querySelector('.shell.sidebar-collapsed')", 5000, 'show session sidebar')
+  record('title strip folds and reopens the session list', true)
   // A native popup is outside the renderer. Select its item through Windows
   // accessibility, scoped to windows belonging to this test's Electron process.
   const selectFileSettings = () => ps(`$ErrorActionPreference='Stop'

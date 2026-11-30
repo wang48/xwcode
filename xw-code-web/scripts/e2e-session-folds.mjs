@@ -704,6 +704,28 @@ try {
   })
   await check('Desktop / source order persists across a reload and keeps the selected chat and folds', () => checkSourceOrder(browser, false))
   await check('Mobile / moving conversation sources updates the drawer and persists across a reload', () => checkSourceOrder(browser, true))
+  await check('Mac title strip follows the workspace theme, clears the traffic lights and folds the sidebar', async () => {
+    const { ctx, page } = await prepare(browser, false)
+    try {
+      await page.evaluate(() => { window.desktopChrome = { platform: 'darwin' } })
+      const theme = '.desktop-rail .theme-btn'
+      const toggle = '.desktop-menu-bar [data-testid=sidebar-toggle]'
+      for (let i = 0; i < 2; i++) {
+        await page.click(theme)
+        await page.waitForSelector(toggle, {visible:true})
+        assert.equal(await page.$eval(toggle, button => {
+          const strip = button.parentElement
+          return button.getBoundingClientRect().left >= 84 &&
+            getComputedStyle(strip).backgroundColor === getComputedStyle(document.querySelector('.shell')).backgroundColor &&
+            getComputedStyle(strip).webkitAppRegion === 'drag' && getComputedStyle(button).webkitAppRegion === 'no-drag' &&
+            !strip.querySelector('[aria-haspopup=menu]')
+        }), true)
+        await page.click(toggle)
+        await page.waitForFunction(expanded => document.querySelector('.desktop-menu-bar button').getAttribute('aria-expanded') === String(expanded) &&
+          document.querySelector('.shell').classList.contains('sidebar-collapsed') !== expanded, {}, i === 1)
+      }
+    } finally { await ctx.close() }
+  })
   await check('Desktop / rail buttons share hover bounds and show filled icons for open controls', async () => {
     const { ctx, page } = await prepare(browser, false)
     try {

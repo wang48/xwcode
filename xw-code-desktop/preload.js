@@ -49,6 +49,7 @@ let reportWorkspaceLayout
 if (process.isMainFrame) {
   window.addEventListener('DOMContentLoaded', () => {
     const root = document.documentElement
+    root.dataset.desktopPlatform = process.platform
     if (process.argv.includes('--xw-preview')) root.dataset.xwPreview = 'true'
     if (root.hasAttribute('data-embedded')) return
     const appRoot = document.getElementById('root')
@@ -120,13 +121,17 @@ function openSettings(section) {
   reportWorkspaceLayout?.()
   return ipcRenderer.invoke('desktop:open-server-manager', section)
 }
-if (process.platform === 'win32' && process.isMainFrame && !settingsDocument && supportsWorkspaceSettings) {
-  contextBridge.exposeInMainWorld('desktopChrome', {
+if (process.isMainFrame && !settingsDocument && supportsWorkspaceSettings) {
+  if (process.platform === 'win32') contextBridge.exposeInMainWorld('desktopChrome', {
+    platform: 'win32',
     openMenu: (name, x, y) => {
       reportWorkspaceLayout?.()
       return ipcRenderer.invoke('desktop:open-menu', name, x, y)
     },
   })
+  if (process.platform === 'darwin' && process.argv.includes('--xw-mac-titlebar')) {
+    contextBridge.exposeInMainWorld('desktopChrome', { platform: 'darwin' })
+  }
 }
 if (process.isMainFrame) contextBridge.exposeInMainWorld('desktopSettings', {
   open: openSettings,

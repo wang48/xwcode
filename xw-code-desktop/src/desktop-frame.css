@@ -1,5 +1,4 @@
-/* Electron's Windows caption buttons occupy the right end of the first row.
-   All sizes are device-independent; Chromium reports the available title area. */
+/* Chromium reports the space available alongside the native window controls. */
 :root {
   --caption-h: env(titlebar-area-height, 32px);
   --caption-buttons: calc(100vw - env(titlebar-area-x, 0px) - env(titlebar-area-width, calc(100vw - 144px)));
@@ -45,6 +44,9 @@ html[data-xw-preview] .desktop-menu-bar::after {
   padding-inline: 12px;
   font: 12px/1.2 system-ui, sans-serif;
   color: var(--text-muted, GrayText);
+}
+html[data-desktop-platform=darwin]:not(:has(.shell))::before {
+  padding-left: max(84px, env(titlebar-area-x, 0px));
 }
 html:not(:has(.shell)) :is(.settings-sidebar, .auth-page, .boot-screen, .fatal-screen) {
   min-height: 0;

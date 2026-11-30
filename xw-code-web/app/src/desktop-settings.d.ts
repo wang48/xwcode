@@ -5,7 +5,8 @@ interface Window {
   }
   desktopAppearance?: { theme: 'light' | 'dark' | null }
   desktopChrome?: {
-    openMenu(menu: 'file' | 'edit' | 'view' | 'help', x: number, y: number): Promise<void>
+    platform?: 'win32' | 'darwin'
+    openMenu?(menu: 'file' | 'edit' | 'view' | 'help', x: number, y: number): Promise<void>
   }
   desktopSettings?: {
     open(section?: string): Promise<void>

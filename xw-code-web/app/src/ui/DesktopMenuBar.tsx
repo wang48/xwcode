@@ -67,20 +67,22 @@ export function DesktopMenuBar({ section, sessionId, sessions, sidebarExpanded, 
 
   const back = reachable(-1)
   const forward = reachable(1)
+  const toggleLabel = sidebarExpanded ? '收起会话列表' : '展开会话列表'
+  const openMenu = window.desktopChrome?.openMenu
   return (
-    <div className="desktop-menu-bar" role="toolbar" aria-label="应用菜单与导航">
-      <button type="button" data-testid="sidebar-toggle" title="收起或展开侧栏" aria-label="收起或展开侧栏"
+    <div className="desktop-menu-bar" data-platform={window.desktopChrome?.platform} role="toolbar" aria-label="应用菜单与导航">
+      <button type="button" data-testid="sidebar-toggle" title={toggleLabel} aria-label={toggleLabel} aria-controls="workspace-sidebar"
         aria-expanded={sidebarExpanded} onClick={toggleSidebar}><IconPanelLeft size={17}/></button>
       <button type="button" data-testid="desktop-back" title="后退" aria-label="后退" disabled={back === null}
         onClick={() => void move(back)}><IconArrowDown size={16} className="desktop-arrow-back"/></button>
       <button type="button" data-testid="desktop-forward" title="前进" aria-label="前进" disabled={forward === null}
         onClick={() => void move(forward)}><IconArrowDown size={16} className="desktop-arrow-forward"/></button>
-      {(Object.keys(menus) as MenuName[]).map(name => (
+      {openMenu && (Object.keys(menus) as MenuName[]).map(name => (
         <button type="button" key={name} data-testid={`desktop-menu-${name}`} aria-haspopup="menu"
           onMouseDown={event => event.preventDefault()}
           onClick={event => {
             const bounds = event.currentTarget.getBoundingClientRect()
-            void window.desktopChrome!.openMenu(name, Math.round(bounds.left), Math.round(bounds.bottom)).catch(onError)
+            void openMenu(name, Math.round(bounds.left), Math.round(bounds.bottom)).catch(onError)
           }}>{menus[name]}</button>
       ))}
     </div>
