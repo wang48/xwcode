@@ -535,6 +535,10 @@ async function main() {
     const remotePort = await getFreePort()
     await setup.evaluate("document.querySelector('[data-testid=host-menu]').click()")
     await setup.waitFor("Boolean(document.getElementById('login-server')?.value)", 15000, 'prefilled desktop server address')
+    if (!process.env.DSH_DESKTOP_VERIFY_LAN) {
+      record('first-run address uses the local server default port',
+        await setup.evaluate("document.getElementById('login-server').value") === 'http://127.0.0.1:18080')
+    }
     const measureDropdown = `(() => {
       const panel = document.querySelector('dialog[open].server-connect-dropdown')
       const trigger = document.querySelector('[data-testid=host-menu]')

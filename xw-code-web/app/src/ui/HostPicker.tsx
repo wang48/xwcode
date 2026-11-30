@@ -38,6 +38,7 @@ export interface HostPickerProps {
   onConnect: (host: RemoteHostInfo) => void
   onDismiss: () => void
   onRefresh: () => void
+  onSignIn?: () => void
 }
 
 export function HostPicker({
@@ -51,6 +52,7 @@ export function HostPicker({
   onConnect,
   onDismiss,
   onRefresh,
+  onSignIn,
 }: HostPickerProps) {
   const [editing, setEditing] = useState<string>()
   const [draft, setDraft] = useState(defaultHostPreferences)
@@ -100,6 +102,7 @@ export function HostPicker({
           <div className="banner-error" role="alert" data-testid="host-error">
             <IconAlertCircle size={15} />
             <span>{error}</span>
+            {onSignIn && <button type="button" className="connection-retry" onClick={onSignIn}>重新登录</button>}
           </div>
         ) : null}
 

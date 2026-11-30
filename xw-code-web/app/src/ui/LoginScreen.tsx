@@ -1,7 +1,7 @@
 import { ConnectionCheck } from './ConnectionCheck'
 import { hostMenuButton, useHostPopoverPosition } from './useHostPopoverPosition'
 import { useEffect, useRef, useState, type FormEvent } from 'react'
-import type { LoginInput } from '../lib/types.js'
+import type { AccountInfo, LoginInput } from '../lib/types.js'
 import type { Theme } from './theme'
 import {
   IconAlertCircle,
@@ -15,6 +15,7 @@ import {
 } from './icons'
 
 export interface LoginScreenProps {
+  previousAccount?: AccountInfo
   suspended?: boolean
   loading: boolean
   error?: string
@@ -36,6 +37,7 @@ function initialServer(): string {
 }
 
 export function LoginScreen({
+  previousAccount,
   suspended = false,
   loading,
   error,
@@ -65,7 +67,7 @@ export function LoginScreen({
     else emailInput.current?.focus()
     return () => element.close()
   }, [modal, client, suspended])
-  const [server, setServer] = useState(() => client ? '' : initialServer())
+  const [server, setServer] = useState(() => client ? '' : previousAccount?.serverUrl ?? initialServer())
   useEffect(() => {
     if (!client) return
     let active = true
@@ -74,7 +76,8 @@ export function LoginScreen({
   }, [client])
   const [email, setEmail] = useState(() => {
     const hint = new URLSearchParams(location.hash.slice(1)).get('account') ?? ''
-    return !client && hint.length <= 254 && /^[^\s@]+@[^\s@]+$/.test(hint) ? hint : ''
+    if (!client && server === location.origin && hint.length <= 254 && /^[^\s@]+@[^\s@]+$/.test(hint)) return hint
+    return previousAccount?.account ?? ''
   })
   const [password, setPassword] = useState('')
   const [showPassword, setShowPassword] = useState(false)

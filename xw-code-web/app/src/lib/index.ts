@@ -13,6 +13,7 @@ import { ServerApi, ServerApiError, defaultServerUrl, normalizeServerUrl, type A
 import {
   accessTokenExpiresSoon,
   browserDeviceName,
+  clearCredentials,
   clearLocalSession,
   generateDeviceIdentity,
   loadCredentials,
@@ -25,7 +26,7 @@ import {
   type StoredCredentials,
 } from './identity.js'
 import { RemoteConnection } from './connection.js'
-import { toReadableError } from './errors.js'
+import { SignInRequiredError, toReadableError } from './errors.js'
 import type {
   AccountInfo,
   AgentBackend,
@@ -74,7 +75,7 @@ class BrowserRemoteClient implements RemoteClient {
    * a half-open transport or publish stale connection state.
    */
   private switchTail: Promise<void> = Promise.resolve()
-  private refreshInFlight?: Promise<StoredCredentials | undefined>
+  private refreshInFlight?: { credentials: StoredCredentials; promise: Promise<StoredCredentials | undefined> }
   private readonly eventHandlers = new Set<(event: ChatEvent) => void>()
   private readonly stateHandlers = new Set<(state: ConnectionState, error?: Error) => void>()
   private disposed = false
@@ -119,9 +120,10 @@ class BrowserRemoteClient implements RemoteClient {
       return undefined
     }
     this.identity = identity
-    this.credentials = stored
+    // StrictMode or another restore call may already be refreshing this pair.
+    if (this.credentials?.refreshToken !== stored.refreshToken) this.credentials = stored
     if (refreshTokenExpired(stored)) {
-      this.clearSession()
+      this.expireSession(stored)
       return undefined
     }
     if (accessTokenExpiresSoon(stored)) {
@@ -132,7 +134,8 @@ class BrowserRemoteClient implements RemoteClient {
         // Offline or Server unreachable: keep the session for a later retry.
       }
     }
-    this.account = toAccountInfo(this.credentials ?? stored)
+    if (!this.credentials) return undefined
+    this.account = toAccountInfo(this.credentials)
     this.publishState('idle')
     return this.account
   }
@@ -152,7 +155,7 @@ class BrowserRemoteClient implements RemoteClient {
       }
       throw toReadableError(error)
     }
-    return this.registerLogin(serverUrl, login)
+    return this.registerLogin(serverUrl, login, true)
   }
 
   async loginLocal(): Promise<AccountInfo | undefined> {
@@ -161,23 +164,27 @@ class BrowserRemoteClient implements RemoteClient {
     return this.registerLogin(location.origin, await authorize())
   }
 
-  private async registerLogin(serverUrl: string, login: AccountLogin): Promise<AccountInfo> {
+  private async registerLogin(serverUrl: string, login: AccountLogin, passwordVerified = false): Promise<AccountInfo> {
     const api = new ServerApi(serverUrl)
     // Reuse the browser identity whenever one exists: a Server forbids the same
     // deviceId from presenting a different identity key, and reusing the key
     // keeps the device entry stable across logins.
-    const identity = this.identity ?? loadIdentity() ?? generateDeviceIdentity(browserDeviceName())
-    saveIdentity(identity)
+    let identity = loadIdentity() ?? this.identity ?? generateDeviceIdentity(browserDeviceName())
+    const register = (device: DeviceIdentity) => api.registerClient(
+      { deviceId: device.deviceId, name: device.name, platform: 'web', identityKey: device.publicKey }, login.token,
+    )
     let pair
     try {
-      pair = await api.registerClient(
-        { deviceId: identity.deviceId, name: identity.name, platform: 'web', identityKey: identity.publicKey },
-        login.token,
-      )
+      pair = await register(identity)
     } catch (error) {
-      throw toReadableError(error)
+      if (!passwordVerified || !(error instanceof ServerApiError) || error.code !== 'DEVICE_REVOKED') throw toReadableError(error)
+      // Signing out revokes the old device ID, including in other open tabs.
+      // A fresh password login authorizes a new enrollment just like a new browser.
+      identity = generateDeviceIdentity(browserDeviceName())
+      pair = await register(identity).catch(cause => { throw toReadableError(cause) })
     }
     const credentials: StoredCredentials = { serverUrl, deviceId: identity.deviceId, account: login.account, ...pair }
+    saveIdentity(identity)
     saveCredentials(credentials)
     this.identity = identity
     this.credentials = credentials
@@ -243,7 +250,9 @@ class BrowserRemoteClient implements RemoteClient {
         return next.accessToken
       },
       onEvent: event => this.emitEvent(event),
-      onState: (state, detail) => this.publishState(state, detail),
+      onState: (state, detail) => {
+        if (this.connection === connection) this.publishState(state, detail)
+      },
     })
     this.connection = connection
     if (this.disposed) {
@@ -439,8 +448,7 @@ class BrowserRemoteClient implements RemoteClient {
     if (credentials === undefined) throw new Error('Sign in first.')
     if (!accessTokenExpiresSoon(credentials)) return credentials
     if (refreshTokenExpired(credentials)) {
-      this.clearSession()
-      throw new Error('Your session expired. Sign in again.')
+      throw this.expireSession(credentials)
     }
     const next = await this.refreshCredentials()
     if (next === undefined) throw new Error('Your session expired. Sign in again.')
@@ -462,7 +470,8 @@ class BrowserRemoteClient implements RemoteClient {
     try {
       return await operation(new ServerApi(credentials.serverUrl, credentials.accessToken))
     } catch (error) {
-      if (error instanceof ServerApiError && error.isUnauthorized) {
+      if (error instanceof ServerApiError && (error.isUnauthorized || error.code === 'DEVICE_NOT_FOUND')) {
+        if (this.credentials !== credentials) throw toReadableError(error)
         let refreshed: StoredCredentials | undefined
         try {
           refreshed = await this.refreshCredentials()
@@ -473,6 +482,9 @@ class BrowserRemoteClient implements RemoteClient {
           try {
             return await operation(new ServerApi(refreshed.serverUrl, refreshed.accessToken))
           } catch (retryError) {
+            if (retryError instanceof ServerApiError && retryError.status === 401 && this.credentials === refreshed) {
+              throw this.expireSession(refreshed)
+            }
             throw toReadableError(retryError)
           }
         }
@@ -483,42 +495,53 @@ class BrowserRemoteClient implements RemoteClient {
 
   /** Rotate the device token pair; `undefined` means the session was revoked. */
   private refreshCredentials(): Promise<StoredCredentials | undefined> {
-    if (this.refreshInFlight !== undefined) return this.refreshInFlight
     const credentials = this.credentials
     if (credentials === undefined) return Promise.resolve(undefined)
+    if (this.refreshInFlight?.credentials === credentials) return this.refreshInFlight.promise
     const run = (async (): Promise<StoredCredentials | undefined> => {
       try {
         const pair = await new ServerApi(credentials.serverUrl, credentials.accessToken)
           .refresh(credentials.deviceId, credentials.refreshToken)
+        if (this.credentials !== credentials || this.disposed) return undefined
         const next: StoredCredentials = { ...credentials, ...pair }
         this.credentials = next
         this.account = toAccountInfo(next)
         saveCredentials(next)
         return next
       } catch (error) {
-        if (error instanceof ServerApiError && error.isUnauthorized) {
-          // The refresh token itself was rejected: the session is dead.
-          this.clearSession()
+        if (this.credentials !== credentials || this.disposed) return undefined
+        if (error instanceof ServerApiError && (error.isUnauthorized
+          || (error.status === 404 && error.code === 'DEVICE_NOT_FOUND'))) {
+          const latest = loadCredentials()
+          if (latest && latest.serverUrl === credentials.serverUrl && latest.account === credentials.account
+            && latest.deviceId === credentials.deviceId && latest.refreshToken !== credentials.refreshToken
+            && !accessTokenExpiresSoon(latest)) {
+            this.credentials = latest
+            return latest
+          }
+          this.expireSession(credentials)
           return undefined
         }
         throw error
       } finally {
-        this.refreshInFlight = undefined
+        if (this.refreshInFlight?.credentials === credentials) this.refreshInFlight = undefined
       }
     })()
-    this.refreshInFlight = run
+    this.refreshInFlight = { credentials, promise: run }
     return run
   }
 
-  private clearSession(): void {
-    clearLocalSession()
+  private expireSession(credentials: StoredCredentials): SignInRequiredError {
+    const error = new SignInRequiredError(toAccountInfo(credentials))
+    // A different tab might already have logged in with fresh credentials.
+    if (loadCredentials()?.refreshToken === credentials.refreshToken) clearCredentials()
     this.credentials = undefined
-    this.identity = undefined
     this.account = undefined
     const connection = this.connection
     this.connection = undefined
     void connection?.close().catch(() => undefined)
-    this.publishState('idle')
+    this.publishState('idle', error)
+    return error
   }
 
   private emitEvent(event: ChatEvent): void {

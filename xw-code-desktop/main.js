@@ -1412,7 +1412,9 @@ ipcMain.handle('desktop:return-home', event => {
 })
 ipcMain.handle('desktop:home-status', event => {
   requireHome(event)
-  return { phase: state.phase, url: state.url, hostOnline: state.hostOnline, defaultAddress: state.url || (fs.existsSync(path.join(state.userData, 'network.json')) ? 'http://127.0.0.1:' + readNetworkConfig().port : 'http://localhost:8080') }
+  const network = readNetworkConfig()
+  const address = network.enabled && network.address ? network.address : '127.0.0.1'
+  return { phase: state.phase, url: state.url, hostOnline: state.hostOnline, defaultAddress: state.url || `http://${address}:${network.port}` }
 })
 ipcMain.handle('desktop:home-console', event => {
   requireHome(event)

@@ -27,7 +27,7 @@ const { foldHistory } = await import(new URL('fold-history.ts', lib))
 const { waitForRelayCapacity } = await import(new URL('../vendor/webrtc/websocket-backpressure.ts', lib))
 const { turnAnswers, turnTiming } = await import(new URL('turn-presentation.ts', lib))
 const { HostReconnect, connectionIssue } = await import(new URL('../ui/host-reconnect.ts', lib))
-const { toReadableError } = await import(new URL('errors.ts', lib))
+const { toReadableError, SignInRequiredError } = await import(new URL('errors.ts', lib))
 const { ServerApi, ServerApiError } = await import(new URL('server-api.ts', lib))
 const { CodexRemoteClient, codexUsageLimit, codexObservedState, createCodexTimelineState, projectCodexHistory, reduceCodexTimelineFrame } = await import(new URL('../vendor/client-core/codex-client.ts', lib))
 const { MuxFrameMapper } = await import(new URL('events.ts', lib))
@@ -94,6 +94,68 @@ const { SessionHistoryCache } = await import(new URL('../ui/session-history-cach
 const { RemoteGatewayError } = await import('@dsh-remote/client-core')
 
 const results = []
+await checkAsync('rejected saved logins request new credentials; network and origin failures keep the login', async () => {
+  const { createRemoteClient } = await import(new URL('index.ts', lib))
+  const { clearLocalSession, generateDeviceIdentity, loadCredentials, loadIdentity, saveIdentity, saveCredentials } =
+    await import(new URL('identity.ts', lib))
+  const nativeFetch = globalThis.fetch
+  const serverUrl = 'https://reauth.example.test'
+  const account = 'previous@example.test'
+  const pair = { accessToken: 'old-access-token-for-test', accessTokenExpiresAt: Date.now() + 3600000,
+    refreshToken: 'old-refresh-token-for-test', refreshTokenExpiresAt: Date.now() + 7200000 }
+  try {
+    for (const [status, code, reauthenticate] of [[401, 'AUTH_INVALID', true], [404, 'DEVICE_NOT_FOUND', true],
+      [403, 'DEVICE_REVOKED', true], [503, 'INTERNAL_ERROR', false], [403, 'AUTH_INVALID', false]]) {
+      const device = generateDeviceIdentity('test browser')
+      saveIdentity(device)
+      saveCredentials({ ...pair, deviceId: device.deviceId, account, serverUrl })
+      const client = createRemoteClient()
+      const invalidated = []
+      client.onState((_state, error) => { if (error instanceof SignInRequiredError) invalidated.push(error.previousAccount) })
+      await client.restore()
+      const calls = []
+      globalThis.fetch = async url => {
+        const endpoint = new URL(url).pathname
+        calls.push(endpoint)
+        if (endpoint === '/api/v1/devices' && !(code === 'AUTH_INVALID' && status === 403)) {
+          return Response.json({ error: { code: 'AUTH_INVALID' } }, { status: 401 })
+        }
+        return Response.json({ error: { code } }, { status })
+      }
+      await assert.rejects(client.listHosts())
+      const originRejected = status === 403 && code === 'AUTH_INVALID'
+      assert.deepEqual(calls, originRejected ? ['/api/v1/devices'] : ['/api/v1/devices', '/api/v1/auth/refresh'])
+      assert.deepEqual(invalidated, reauthenticate ? [{ account, serverUrl }] : [])
+      assert.equal(Boolean(loadCredentials()), !reauthenticate)
+      assert.equal(Boolean(client.getAccount()), !reauthenticate)
+      assert.equal(loadIdentity().deviceId, device.deviceId)
+      if (reauthenticate) {
+        const nextAccount = 'updated@example.test'
+        const enrolled = []
+        globalThis.fetch = async (url, init) => {
+          if (new URL(url).pathname === '/api/v1/auth/login') {
+            assert.equal(JSON.parse(init.body).email, nextAccount)
+            return Response.json({ account: nextAccount, token: 'owner-test-token' })
+          }
+          assert.equal(init.headers.Authorization, 'Bearer owner-test-token')
+          const deviceId = JSON.parse(init.body).device.deviceId
+          enrolled.push(deviceId)
+          if (code === 'DEVICE_REVOKED' && deviceId === device.deviceId) return Response.json({ error: { code } }, { status: 403 })
+          return Response.json(pair)
+        }
+        await client.login({ serverUrl, email: nextAccount, password: 'fixture-password' })
+        assert.equal(client.getAccount().account, nextAccount)
+        assert.equal(enrolled[0], device.deviceId)
+        assert.equal(enrolled.length, code === 'DEVICE_REVOKED' ? 2 : 1)
+        assert.equal(loadIdentity().deviceId, enrolled.at(-1))
+      }
+      client.dispose()
+    }
+  } finally {
+    globalThis.fetch = nativeFetch
+    clearLocalSession()
+  }
+})
 check('history previews survive reopening, exclude payloads, expire and invalidate other tabs on logout', () => {
   const data = new Map()
   const storage = {

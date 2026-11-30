@@ -7,6 +7,7 @@ import type {
   RemoteHostInfo,
 } from '../lib/types.js'
 import { errorMessage } from './errors'
+import { SignInRequiredError } from '../lib/errors.js'
 import { defaultHostPreferences, readHostPreferences, withNativeSource, type HostPreferences } from './host-preferences'
 import { HostPicker } from './HostPicker'
 import { connectionIssue, HostReconnect, HOST_RETRY_DELAYS, needsConnectionAction } from './host-reconnect'
@@ -67,7 +68,9 @@ export function App({ client, isMock }: AppProps) {
   }, [desktopHome])
   const [phase, setPhase] = useState<Phase>('boot')
   const [account, setAccount] = useState<AccountInfo | undefined>(undefined)
-  const drafts = useMemo(() => new PromptDrafts(), [account?.serverUrl, account?.account])
+  const [loginHint, setLoginHint] = useState<AccountInfo>()
+  const draftOwner = account ?? loginHint
+  const drafts = useMemo(() => new PromptDrafts(), [draftOwner?.serverUrl, draftOwner?.account])
   const historyCache = useMemo(() => account ? new SessionHistoryCache(account, isMock) : undefined,
     [account?.serverUrl, account?.account, isMock])
   const [connection, setConnection] = useState<ConnectionState>(() => client.getState())
@@ -140,9 +143,41 @@ export function App({ client, isMock }: AppProps) {
     },
   }), [client, readHostDirectory])
 
+  const cancelHostIntent = useCallback(() => {
+    ++hostOperation.current
+    ++directoryRequest.current
+    fetchingHosts.current = undefined
+    switching.current = false
+    recovery.clear()
+    setConnectingHostId(undefined)
+    setSwitchingHostId(undefined)
+    setHostsLoading(false)
+    setRetryDirectory(false)
+    setReconnectError(null)
+  }, [recovery])
+
+  const showLogin = useCallback((hint?: AccountInfo, message?: string) => {
+    cancelHostIntent()
+    setLoginHint(hint)
+    setAccount(undefined)
+    setCurrentHost(undefined)
+    setHosts([])
+    setCatalogs({})
+    setHostFilter('all')
+    setSwitchError(undefined)
+    setPendingSessionId(undefined)
+    setHostsError(undefined)
+    setLoginError(message)
+    setPhase('login')
+  }, [cancelHostIntent])
+
   useEffect(() => {
     const unsubscribe = client.onState((state, error) => {
       setConnection(state)
+      if (error instanceof SignInRequiredError) {
+        showLogin(error.previousAccount, error.message)
+        return
+      }
       if (state === 'disconnected' || state === 'error') recovery.schedule(error)
     })
     const online = () => {
@@ -156,18 +191,19 @@ export function App({ client, isMock }: AppProps) {
       unsubscribe()
       window.removeEventListener('online', online)
     }
-  }, [client, recovery])
+  }, [client, recovery, showLogin])
 
   const loadHosts = useCallback(async (resume?: AccountInfo, background = false): Promise<void> => {
     const request = ++directoryRequest.current
     if (!resume) setPhase('hosts')
     else setConnection('connecting')
     setHostsLoading(true)
-    setHostsError(undefined)
+    if (!background) setHostsError(undefined)
     try {
       const list = await readHostDirectory()
       if (request !== directoryRequest.current) return
       setHosts(list)
+      setHostsError(undefined)
       if (resume) {
         setReconnectError(null)
         let id = readChoice(hostKey(resume))
@@ -267,6 +303,7 @@ export function App({ client, isMock }: AppProps) {
       try {
         const nextAccount = await client.login(input)
         setAccount(nextAccount)
+        setLoginHint(undefined)
         rememberChoice('remote.skipLocalLogin', '')
         await loadHosts(nextAccount)
       } catch (error) {
@@ -386,19 +423,6 @@ export function App({ client, isMock }: AppProps) {
     setCatalogs(previous => ({ ...previous, [snapshot.host.deviceId]: snapshot }))
   }, [])
 
-  const cancelHostIntent = useCallback(() => {
-    ++hostOperation.current
-    ++directoryRequest.current
-    fetchingHosts.current = undefined
-    switching.current = false
-    recovery.clear()
-    setConnectingHostId(undefined)
-    setSwitchingHostId(undefined)
-    setHostsLoading(false)
-    setRetryDirectory(false)
-    setReconnectError(null)
-  }, [recovery])
-
   const backToHosts = useCallback(async (): Promise<void> => {
     cancelHostIntent()
     if (account) rememberChoice(hostKey(account), '')
@@ -429,17 +453,8 @@ export function App({ client, isMock }: AppProps) {
     } catch {
       // logging out locally is still the right outcome
     }
-    setAccount(undefined)
-    setCurrentHost(undefined)
-    setHosts([])
-    setCatalogs({})
-    setHostFilter('all')
-    setSwitchError(undefined)
-    setPendingSessionId(undefined)
-    setHostsError(undefined)
-    setLoginError(undefined)
-    setPhase('login')
-  }, [account, cancelHostIntent, client, historyCache])
+    showLogin()
+  }, [account, cancelHostIntent, client, historyCache, showLogin])
 
   if (phase === 'boot') {
     return (
@@ -533,6 +548,10 @@ export function App({ client, isMock }: AppProps) {
         hosts={hosts}
         loading={hostsLoading}
         retryConnection={retryDirectory}
+        onSignIn={hostsError && account && !desktopHome ? () => {
+          showLogin(account)
+          void client.disconnect().catch(() => {})
+        } : undefined}
         error={hostsError ?? switchError ?? (hostConnection === 'error' || hostConnection === 'disconnected' ? reconnectError ?? undefined : undefined)}
         connectingHostId={connectingHostId ?? switchingHostId}
         onConnect={host => {
@@ -548,7 +567,7 @@ export function App({ client, isMock }: AppProps) {
       />
     )}
     {(phase === 'login' || (desktopHome && desktopRoute === '#connect')) && (
-      <LoginScreen suspended={settingsSection !== null} onDismiss={() => { if (desktopHome) location.hash = ''; setPhase('shell') }} error={loginError} loading={loggingIn} isMock={isMock} theme={theme} onToggleTheme={toggleTheme} onLogin={handleLogin} />
+      <LoginScreen previousAccount={loginHint} suspended={settingsSection !== null} onDismiss={() => { if (desktopHome) location.hash = ''; setPhase('shell') }} error={loginError} loading={loggingIn} isMock={isMock} theme={theme} onToggleTheme={toggleTheme} onLogin={handleLogin} />
     )}
     </>
   )

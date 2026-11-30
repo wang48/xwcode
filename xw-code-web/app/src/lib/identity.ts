@@ -93,6 +93,10 @@ export function saveCredentials(credentials: StoredCredentials): void {
 /** Drop both the device identity and the token pair (used by logout). */
 export function clearLocalSession(): void {
   removeKey(IDENTITY_KEY)
+  clearCredentials()
+}
+
+export function clearCredentials(): void {
   removeKey(CREDENTIALS_KEY)
 }
 

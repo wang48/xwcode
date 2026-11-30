@@ -52,7 +52,9 @@ export class ServerApiError extends Error {
 
   /** True when the Server rejected the bearer token itself (not a business error). */
   get isUnauthorized(): boolean {
-    return this.status === 401 || this.code === 'AUTH_REQUIRED' || this.code === 'TOKEN_EXPIRED' || this.code === 'AUTH_INVALID'
+    // The self-hosted Relay also uses AUTH_INVALID with HTTP 403 for a
+    // disallowed browser origin. Re-entering a password cannot fix that.
+    return this.status === 401 || (this.status === 403 && this.code === 'DEVICE_REVOKED')
   }
 }
 

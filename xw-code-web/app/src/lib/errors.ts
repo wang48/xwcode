@@ -6,6 +6,13 @@
 import { usageLimitMessage } from './codex-usage-limit.js'
 import { RemoteClientError as ClientCoreError, RemoteGatewayError } from '@dsh-remote/client-core'
 import { ServerApiError } from './server-api.js'
+import type { AccountInfo } from './types.js'
+
+export class SignInRequiredError extends Error {
+  constructor(readonly previousAccount: AccountInfo) {
+    super('登录已失效，请使用当前服务器的账号和密码重新登录。')
+  }
+}
 
 export class ConnectionReplacedError extends Error {
   constructor() {
@@ -24,6 +31,7 @@ export function sessionWriteConflict(error: unknown): 'remote-turn' | 'writer-he
 }
 
 export function toReadableError(error: unknown): Error {
+  if (error instanceof SignInRequiredError) return error
   if (error instanceof Error && 'code' in error && error.code === 'CODEX_USAGE_LIMIT_EXCEEDED') return new Error(usageLimitMessage({}))
   if (error instanceof ConnectionReplacedError) return error
   if (error instanceof Error && 'code' in error && error.code === 'CONNECTION_REPLACED') return new ConnectionReplacedError()
@@ -32,6 +40,7 @@ export function toReadableError(error: unknown): Error {
     return new Error('与主机的连接已中断，重新连接后可查看最新进度。')
   }
   if (error instanceof ServerApiError) {
+    if (error.code === 'DEVICE_REVOKED') return new Error('此设备的访问权限已被撤销，请联系服务器管理员。')
     if (error.isUnauthorized) return new Error('Your session is no longer valid. Sign in again.')
     if (error.status === 403) return new Error('The Server refused this request (403). It only allows the configured public origin.')
     if (error.status === 404) return new Error(error.message === '' ? 'The Server endpoint was not found (404).' : error.message)
