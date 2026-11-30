@@ -155,6 +155,7 @@ export class RemoteConnection {
   private readonly rejectedCodexPrompts = new Map<string, ChatMessage>()
   private readonly newCodexThreads = new Set<string>()
   private selectionGeneration = 0
+  private historyModel?: { sessionId: string; model?: string; reasoningEffort?: string; permissionPreset?: string }
   private currentSessionId?: string
   private readonly historyCache = new Map<string, HistorySnapshot>()
   /** Model selection/context window per session (avoids a catalog RPC per usage poll). */
@@ -467,6 +468,10 @@ export class RemoteConnection {
   private async readCodexHistory(codex: CodexRemoteClient, nativeId: string, sessionId: string, limit: number, liveItems: DisplayHistoryItem[] = []) {
     try {
       const view = await codex.history(nativeId)
+      if (view.session && sessionId === this.currentSessionId) {
+        const { model, reasoningEffort } = view.session
+        this.historyModel = { sessionId, model, reasoningEffort, permissionPreset: view.permissionPreset }
+      }
       // Older app-servers can omit a turn's separate error notification from
       // thread/read. Keep its notice attached to that turn when polling.
       for (const item of liveItems) {
@@ -499,6 +504,9 @@ export class RemoteConnection {
         }
       }
       const running = isRecord(page) && typeof page.activeTurnId === 'string'
+      if (isRecord(page) && sessionId === this.currentSessionId) {
+        this.historyModel = { sessionId, permissionPreset: typeof page.permissionPreset === 'string' ? page.permissionPreset : undefined }
+      }
       const transcript = this.withRejectedPrompt(sessionId, messages)
       if (quota && transcript.at(-1)?.noticeKind !== 'codex-usage-limit') {
         transcript.push({ id: `${sessionId}:history-read:usage-limit`, role: 'notice', noticeKind: 'codex-usage-limit', text: usageLimitMessage(quota) })
@@ -540,6 +548,7 @@ export class RemoteConnection {
   /** Mark a session active and preload its history + live follow stream. */
   async openSession(sessionId: string): Promise<void> {
     if (this.currentSessionId === sessionId) return
+    this.historyModel = undefined
     this.mapper.reset(sessionId)
     this.currentSessionId = sessionId
     this.codexSubscriptionNotice = undefined
@@ -926,6 +935,9 @@ export class RemoteConnection {
       if (!cwd) throw new Error('请选择 Codex 工作目录。')
       const thread = await new CodexRemoteClient(this.requireCore()).start(cwd)
       this.newCodexThreads.add(thread.nativeId)
+      if (thread.model) this.codexModels.set(thread.nativeId, {
+        provider: 'codex', model: thread.model, reasoningEffort: thread.reasoningEffort,
+      })
       this.codexCatalogCache = undefined
       return { sessionId: thread.id, title: thread.title || '新 Codex 对话', updatedAt: Date.now(), running: false, backend: 'codex', ...(workspaceId ? { workspaceId } : {}) }
     }
@@ -953,18 +965,19 @@ export class RemoteConnection {
     if (backend === 'codex') {
       const {nativeId} = splitAgentSessionId(sessionId)
       const codex = new CodexRemoteClient(this.requireCore())
-      const [view, catalog] = await Promise.all([
-        codex.history(nativeId).catch(() => undefined),
+      const cached = this.currentSessionId === sessionId && this.historyModel?.sessionId === sessionId ? this.historyModel : undefined
+      const [thread, catalog] = await Promise.all([
+        cached ?? codex.history(nativeId, undefined, this.currentSessionId !== sessionId && !this.newCodexThreads.has(nativeId))
+          .then(view => ({ ...view.session, permissionPreset: view.permissionPreset })).catch(() => undefined),
         codex.models(),
       ])
-      const thread = view?.session
       let current = this.codexModels.get(nativeId)
       if (!current && thread?.model) {
         current = {provider:'codex',model:thread.model,...(thread.reasoningEffort ? {reasoningEffort:thread.reasoningEffort} : {})}
         this.codexModels.set(nativeId,current)
       }
       const models = toCodexModelOptions(catalog)
-      return {permissionPreset:view?.permissionPreset,current:current ?? {provider:'codex',model:''},routable:models.length > 0,groups:[{id:'codex',name:'Codex',models}]}
+      return {permissionPreset:thread?.permissionPreset,current:current ?? {provider:'codex',model:''},routable:models.length > 0,groups:[{id:'codex',name:'Codex',models}]}
     }
     if (backend !== 'harness') throw new Error('当前后端未提供会话模型。')
     let raw
@@ -1020,6 +1033,7 @@ export class RemoteConnection {
     if (backend === 'codex') {
       if (preset !== 'workspace-write' && preset !== 'danger-full-access') throw new Error('Codex 不支持此权限模式。')
       await new CodexRemoteClient(this.requireCore()).request('thread/resume', {threadId:splitAgentSessionId(sessionId).nativeId, permissionPreset:preset})
+      if (this.historyModel?.sessionId === sessionId) this.historyModel.permissionPreset = preset
       return
     }
     if (backend !== 'harness') throw new Error('此会话仅支持查看历史。')

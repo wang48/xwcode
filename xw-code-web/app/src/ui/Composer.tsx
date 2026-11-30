@@ -1318,7 +1318,8 @@ export function Composer({
                 >
                   <IconChevronRight size={16} style={{ transform: 'rotate(180deg)' }} />
                 </button>
-                <span className="pop-title">选择模型</span>
+                <span className="pop-title">选择模型{models && !modelsLoading && !modelsError
+                  ? ` · ${models.groups.reduce((total, group) => total + group.models.length, 0)}` : ''}</span>
                 <span className="pop-head-spacer" />
               </div>
 

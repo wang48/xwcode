@@ -543,6 +543,35 @@ await checkAsync('Codex model catalog follows every page for new mobile sessions
   ])
 })
 
+await checkAsync('A newly created Codex session keeps its confirmed model and loads every picker option before its first turn', async () => {
+  const connection = makeConnection()
+  let pageCount = 0
+  let readMetadata = false
+  connection.core = { async rpc(method, { method: command, params }) {
+    assert.equal(method, 'codex.app.call')
+    if (command === 'thread/start') return {
+      model: 'configured', reasoningEffort: 'high', thread: { id: 'new-on-mobile', cwd: '/project', turns: [] },
+    }
+    if (command === 'thread/read') {
+      assert.equal(params.includeTurns, false)
+      readMetadata = true
+      return { thread: { id: params.threadId }, permissionPreset: 'workspace-write' }
+    }
+    assert.equal(command, 'model/list')
+    pageCount++
+    return params.cursor
+      ? { data: [{ model: 'configured' }], nextCursor: null }
+      : { data: [{ model: 'a' }, { model: 'b' }, { model: 'c' }], nextCursor: 'more' }
+  } }
+  const created = await connection.createSession({ backend: 'codex', cwd: '/project' })
+  const picker = await connection.sessionModels(created.sessionId)
+  assert.equal(readMetadata, true)
+  assert.equal(pageCount, 2)
+  assert.equal(picker.permissionPreset, 'workspace-write')
+  assert.deepEqual(picker.current, { provider: 'codex', model: 'configured', reasoningEffort: 'high' })
+  assert.deepEqual(picker.groups[0].models.map(m => m.id), ['a', 'b', 'c', 'configured'])
+})
+
 await checkAsync('Codex stream handles a terminal quota before start acknowledgement without interrupting the next turn', async () => {
   const events = []
   const connection = makeConnection()

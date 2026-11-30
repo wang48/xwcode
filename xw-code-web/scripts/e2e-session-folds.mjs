@@ -553,6 +553,40 @@ try {
   })
   await mobile.ctx.close()
 
+  const modelPhone = await prepare(browser, true)
+  await check('Mobile / a long Codex model catalog scrolls to the last selectable option', async () => {
+    const { page, root } = modelPhone
+    await page.setViewport({ width: 320, height: 700, isMobile: true, hasTouch: true })
+    await page.evaluate(() => {
+      const client = window.__dshClient
+      const options = Array.from({ length: 18 }, (_, i) => ({ id: 'm' + i, name: 'Model ' + (i + 1) }))
+      let current = { provider: 'codex', model: options[0].id }
+      client.sessionModels = async () => ({ current, groups: [{ id: 'codex', name: 'Codex', models: options }], routable: true })
+      client.selectModel = async (_session, selection) => (current = selection)
+    })
+    await page.tap(row(root, 'Codex', 'codex:review-1'))
+    const trigger = '[data-testid="composer-model"]'
+    await page.waitForFunction(selector => document.querySelector(selector)?.textContent.includes('Model 1'), {}, trigger)
+    await page.tap(trigger)
+    const menu = '.composer-pop[data-kind="models"]'
+    const last = menu + ' [data-model-id="m17"]'
+    await page.$eval(menu, panel => {
+      const list = panel.querySelector('.pop-scroll')
+      if (list.scrollHeight <= list.clientHeight) throw new Error('Expected a scrollable model catalog')
+      list.scrollTop = list.scrollHeight
+    })
+    await page.waitForFunction(selector => {
+      const panel = document.querySelector(selector)
+      const header = panel.querySelector('.pop-head').getBoundingClientRect()
+      const last = panel.querySelector('[data-model-id="m17"]').getBoundingClientRect()
+      return header.top >= 0 && header.bottom <= last.top && last.bottom <= panel.getBoundingClientRect().bottom
+        && panel.querySelector('.pop-title').textContent.includes('18')
+    }, {}, menu)
+    await page.tap(last)
+    await page.waitForFunction(selector => document.querySelector(selector)?.textContent.includes('Model 18'), {}, trigger)
+  })
+  await modelPhone.ctx.close()
+
   const phoneChat = await prepare(browser, true)
   await check('Mobile / a locked conversation keeps the draft, controls and notice aligned', async () => {
     const { page, root } = phoneChat

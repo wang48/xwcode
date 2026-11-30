@@ -703,7 +703,15 @@ select:focus-visible {
 }
 
 .composer-pop .pop-item.active { background: var(--workspace-selection); }
-.composer-pop[data-kind="models"] { left: auto; right: 0; }
+.composer-pop[data-kind="models"] {
+  display: flex;
+  flex-direction: column;
+  left: auto;
+  right: 0;
+  overflow: hidden;
+}
+.composer-pop[data-kind="models"] .pop-head { flex: none; }
+.composer-pop[data-kind="models"] .pop-scroll { min-height: 0; overflow-y: auto; overscroll-behavior: contain; }
 
 .stats-detail-popover {
   transition: opacity 120ms var(--apple-ease), transform 120ms var(--apple-ease);

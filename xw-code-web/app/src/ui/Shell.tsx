@@ -593,6 +593,7 @@ export function Shell({
     [selectedSession, allWorkspaces],
   )
 
+  const waitingForCodexHistory = selectedSession?.backend === 'codex' && historyLoading
   useEffect(() => {
     if (connection !== 'connected') {
       setModelsLoading(false)
@@ -610,6 +611,7 @@ export function Shell({
     const sessionId = selectedSession.sessionId
     setModelsLoading(true)
     setModelsError(undefined)
+    if (waitingForCodexHistory) return
     void client
       .sessionModels(sessionId)
       .then(result => {
@@ -627,7 +629,7 @@ export function Shell({
     return () => {
       cancelled = true
     }
-  }, [client, connection, selectedSession?.sessionId, modelReload])
+  }, [client, connection, selectedSession?.sessionId, modelReload, waitingForCodexHistory])
 
   // Footer usage: load on session open, keep a per-session cache, poll as a
   // fallback and let usage/updated events arrive live.

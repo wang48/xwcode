@@ -220,8 +220,8 @@ export class CodexRemoteClient {
     }
   }
 
-  async history(threadId: string, signal?: AbortSignal): Promise<CodexHistoryView> {
-    const result = await this.call('thread/read', { threadId, includeTurns: true }, true, signal)
+  async history(threadId: string, signal?: AbortSignal, includeTurns = true): Promise<CodexHistoryView> {
+    const result = await this.call('thread/read', { threadId, includeTurns }, includeTurns, signal)
     if (!isRecord(result) || !isRecord(result.thread)) throw invalidResponse('thread history')
     const session = projectCodexThread(result.thread)
     if (session === undefined) throw invalidResponse('thread history')
@@ -918,7 +918,9 @@ function requireProjectedThread(result: unknown): DisplaySession {
   if (!isRecord(result)) throw invalidResponse('thread')
   const session = projectCodexThread(result.thread)
   if (session === undefined) throw invalidResponse('thread')
-  return session
+  // thread/start can report the selected model on the response before the
+  // thread has a first turn or even a persisted history file.
+  return { ...session, ...projectCodexModel(result) }
 }
 
 function projectThreadStatus(value: unknown): DisplaySession['status'] {
