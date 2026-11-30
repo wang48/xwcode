@@ -141,6 +141,24 @@ export function IconArrowDown(props: IconProps) {
   )
 }
 
+export function IconSourceOrder(props: IconProps) {
+  return (
+    <Icon {...props}>
+      <path d="M6 19V5m-3 3 3-3 3 3M12 6h9m-9 6h7m-7 6h5" />
+    </Icon>
+  )
+}
+
+export function IconGrip(props: IconProps) {
+  return (
+    <Icon {...props} fill="currentColor" stroke="none">
+      <circle cx="9" cy="5" r="1.6" /><circle cx="15" cy="5" r="1.6" />
+      <circle cx="9" cy="12" r="1.6" /><circle cx="15" cy="12" r="1.6" />
+      <circle cx="9" cy="19" r="1.6" /><circle cx="15" cy="19" r="1.6" />
+    </Icon>
+  )
+}
+
 export function IconArrowUpRight(props: IconProps) {
   return (
     <Icon {...props}>

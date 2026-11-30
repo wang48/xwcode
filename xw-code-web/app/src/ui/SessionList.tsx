@@ -1,6 +1,6 @@
 import { useEffect, useState } from 'react'
-import type { SessionInfo } from '../lib/types.js'
-import { BACKEND_META, BACKEND_ORDER } from './backend.js'
+import type { AgentBackend, SessionInfo } from '../lib/types.js'
+import { BACKEND_META } from './backend.js'
 import { formatRelativeTime } from './format'
 import { isBackgroundBrowserTab } from '../lib/page-visibility.js'
 import { IconChevronRight, IconFolder } from './icons'
@@ -18,6 +18,7 @@ export interface LiveSessionStatus {
 }
 
 export interface SessionListProps {
+  sources: readonly AgentBackend[]
   harnessNotice?: string | undefined
   folds: SessionListFolds
   groups: SessionGroup[]
@@ -32,6 +33,7 @@ export interface SessionListProps {
 }
 
 export function SessionList({
+  sources,
   harnessNotice,
   folds: { collapsed, toggle },
   groups,
@@ -87,7 +89,7 @@ export function SessionList({
 
   return (
     <div className="session-list" data-testid="session-list">
-      {BACKEND_ORDER.map(backend => {
+      {sources.map(backend => {
         const sections = groups.filter(group => group.backend === backend)
         const notice = backend === 'harness' ? harnessNotice : undefined
         if (!sections.length) return notice && (

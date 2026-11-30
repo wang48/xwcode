@@ -1352,6 +1352,69 @@ select:focus-visible {
 .server-connect-dropdown .auth-brand h1 { font-size: 16px; }
 
 .backend-section h3 { margin: 0; }
+.source-order-heading {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+.source-order-toggle,
+.source-order-step {
+  display: inline-grid;
+  place-items: center;
+  padding: 0;
+  border: 0;
+  border-radius: var(--radius-sm);
+  background: transparent;
+  color: var(--text-secondary);
+  cursor: pointer;
+}
+.source-order-toggle { width: 24px; height: 24px; }
+.source-order-step { width: 28px; height: 28px; }
+.source-order-toggle[aria-pressed="true"] { color: var(--accent); background: var(--accent-soft); }
+.source-order-step:disabled { opacity: 0.35; cursor: default; }
+.source-order-list {
+  display: grid;
+  gap: 4px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+.source-order-row {
+  position: relative;
+  display: grid;
+  grid-template-columns: 12px minmax(0, 1fr) auto auto;
+  align-items: center;
+  column-gap: 6px;
+  padding: 2px 6px 2px 9px;
+  border-radius: var(--radius-md);
+  color: var(--text-secondary);
+  font-size: 12px;
+  font-weight: 650;
+  cursor: grab;
+}
+.source-order-grip { width: 12px; color: var(--text-tertiary); }
+.source-order-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.source-order-row[data-dragging="true"] { opacity: 0.5; cursor: grabbing; }
+.source-order-row[data-drop]::after {
+  content: "";
+  position: absolute;
+  inset-inline: 4px;
+  border-block-start: 2px solid var(--accent);
+  pointer-events: none;
+}
+.source-order-row[data-drop="before"]::after { inset-block-start: -2px; }
+.source-order-row[data-drop="after"]::after { inset-block-end: -2px; }
+@media (hover: hover) {
+  .source-order-row:hover { background: var(--bg-hover); }
+  .source-order-toggle:hover, .source-order-step:not(:disabled):hover {
+    background: var(--selection-fill);
+    color: var(--text);
+  }
+}
+@media (pointer: coarse) {
+  .source-order-toggle, .source-order-step { width: 44px; height: 44px; }
+  .source-order-row { font-size: var(--type-control); }
+}
 .source-status-row { display: flex; align-items: baseline; flex-wrap: wrap; column-gap: 8px; padding: 6px 9px 6px 27px; font-size: 12px; font-weight: 650; color: var(--text-secondary); }
 .source-status-row small, .source-status-note { font-size: 11px; font-weight: 400; color: var(--text-secondary); overflow-wrap: anywhere; }
 .source-status-note { margin: 3px 9px 6px 27px; }

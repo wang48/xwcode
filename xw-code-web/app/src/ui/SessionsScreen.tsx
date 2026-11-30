@@ -1,6 +1,7 @@
 import { useEffect, useRef } from 'react'
 import { IconPlus } from './icons'
 import { SessionList, type LiveSessionStatus, type SessionListFolds } from './SessionList'
+import { SourceOrderEditor, SourceOrderToggle, useSessionSourceOrder } from './SourceOrderControls'
 import type { SessionGroup } from './session-groups.js'
 import type { SessionInfo } from '../lib/types.js'
 import { useChromeAutoHide } from './useChromeAutoHide'
@@ -36,6 +37,7 @@ export function SessionsScreen({
   onNewSession,
 }: SessionsScreenProps) {
   const scrollRef = useRef<HTMLDivElement>(null)
+  const order = useSessionSourceOrder(groups, harnessNotice)
   const { handleChromeScroll, resetChrome } = useChromeAutoHide(onChromeAutoHide)
 
   // Show the toolbar again when returning to the list.
@@ -46,7 +48,7 @@ export function SessionsScreen({
   return (
     <section className="sessions-screen" data-testid="sessions-screen">
       <div className="sessions-head">
-        <h2>会话</h2>
+        <div className="source-order-heading"><h2>会话</h2><SourceOrderToggle order={order} /></div>
         <button
           type="button"
           className="btn-ghost sessions-new-btn"
@@ -70,7 +72,8 @@ export function SessionsScreen({
           if (element !== null) handleChromeScroll(element)
         }}
       >
-        <SessionList
+        {order.editing ? <SourceOrderEditor order={order} /> : <SessionList
+          sources={order.sources}
           harnessNotice={harnessNotice}
           folds={folds}
           groups={groups}
@@ -81,7 +84,7 @@ export function SessionsScreen({
           skeletonCount={8}
           emptyText={searchEmptyText ?? '还没有会话，点击「新建」开始一段新对话。'}
           onSelect={onSelect}
-        />
+        />}
       </div>
     </section>
   )

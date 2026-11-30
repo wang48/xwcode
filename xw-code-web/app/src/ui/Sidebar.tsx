@@ -3,6 +3,7 @@ import type { ConnectionState, RemoteHostInfo, SessionInfo } from '../lib/types.
 import { CONNECTION_LABEL } from './host-connection'
 import { IconPlus, IconX } from './icons'
 import { SessionList, type LiveSessionStatus, type SessionListFolds } from './SessionList'
+import { SourceOrderEditor, SourceOrderToggle, useSessionSourceOrder } from './SourceOrderControls'
 import type { SessionGroup } from './session-groups.js'
 
 export interface SidebarProps {
@@ -51,9 +52,10 @@ export function Sidebar({
   onCloseDrawer,
 }: SidebarProps) {
   const totalSessions = groups.reduce((total, group) => total + group.sessions.length, 0)
+  const order = useSessionSourceOrder(groups, harnessNotice)
   const state = !host && !onReconnectHost && connection === 'disconnected' ? 'idle' : connection
   return (
-    <aside className="sidebar" data-testid="sidebar" aria-label={showSettingsHeading ? '设置' : '会话侧栏'} inert={inert}>
+    <aside id="workspace-sidebar" className="sidebar" data-testid="sidebar" aria-label={showSettingsHeading ? '设置' : '会话侧栏'} inert={inert}>
       {showSettingsHeading && <h1 className="sidebar-settings-heading">设置</h1>}
       <div className="sidebar-inner" hidden={showSettingsHeading}>
         <div className="sidebar-actions">
@@ -84,13 +86,14 @@ export function Sidebar({
 
         <div className="sidebar-list-head">
           <div className="side-label">
-            <span>会话</span>
+            <span className="source-order-heading">会话<SourceOrderToggle order={order} /></span>
             <span>{loading ? '…' : totalSessions}</span>
           </div>
           {searchField}
         </div>
         <div className="sidebar-scroll">
-          <SessionList
+          {order.editing ? <SourceOrderEditor order={order} /> : <SessionList
+            sources={order.sources}
             harnessNotice={harnessNotice}
             folds={folds}
             groups={groups}
@@ -101,7 +104,7 @@ export function Sidebar({
             skeletonCount={6}
             emptyText={searchEmptyText ?? '暂无会话'}
             onSelect={onSelectSession}
-          />
+          />}
         </div>
 
         {showConnectionFooter && <div className="sidebar-foot">
