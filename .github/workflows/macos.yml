@@ -2,6 +2,11 @@ name: Desktop packages
 
 on:
   workflow_dispatch:
+    inputs:
+      publish_rc:
+        description: Publish the tested RC from main to GitHub Releases
+        type: boolean
+        default: false
   push:
     tags: ['v*']
 
@@ -9,6 +14,21 @@ permissions:
   contents: read
 
 jobs:
+  ffmpeg-source:
+    name: Archive the corresponding FFmpeg source
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - run: bash xw-code-desktop/scripts/package-ffmpeg-source.sh "$RUNNER_TEMP"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: FFmpeg-source
+          path: ${{ runner.temp }}/FFmpeg-source-electron-*.tar.gz
+          if-no-files-found: error
+
   resources:
     runs-on: ubuntu-latest
     timeout-minutes: 20
@@ -29,10 +49,23 @@ jobs:
           node scripts/prepare-server.mjs
           node scripts/audit-distribution.mjs --require-resources
           tar czf "$RUNNER_TEMP/runtime.tar.gz" resources
+          # Windows packages must work after relocation. Materialize pnpm's
+          # relative links before transferring the runtime to the Windows job.
+          tar --dereference --hard-dereference \
+            --exclude='resources/server/node_modules/.pnpm/node_modules/@dsh-remote/server' \
+            --exclude='resources/server/node_modules/@roamhq' \
+            --exclude='resources/server/node_modules/.pnpm/@roamhq+*' \
+            --exclude='*/node_modules/@roamhq' \
+            -czf "$RUNNER_TEMP/runtime-windows.tar.gz" resources
       - uses: actions/upload-artifact@v4
         with:
           name: desktop-runtime
           path: ${{ runner.temp }}/runtime.tar.gz
+          retention-days: 1
+      - uses: actions/upload-artifact@v4
+        with:
+          name: desktop-runtime-windows
+          path: ${{ runner.temp }}/runtime-windows.tar.gz
           retention-days: 1
 
   package:
@@ -66,22 +99,38 @@ jobs:
           npm ci --ignore-scripts
           tar xzf "$RUNNER_TEMP/runtime.tar.gz"
           npm run pack:mac -- --${{ matrix.arch }}
-      - name: Check the actual ZIP, launch the app and check its embedded services
+      - name: Verify the DMG, signatures and native startup from both packages
+        env:
+          PACKAGE_ARCH: ${{ matrix.arch }}
         run: |
-          ditto -x -k release/XW-Code-*-mac-${{ matrix.arch }}.zip "$RUNNER_TEMP/verify-app"
-          app="$RUNNER_TEMP/verify-app/XW Code.app"
-          node scripts/audit-distribution.mjs --unpacked "$app"
-          actual=$(ELECTRON_RUN_AS_NODE=1 "$app/Contents/MacOS/XW Code" -p 'process.arch')
-          test "$actual" = "${{ matrix.arch }}"
-          node verify/mac-startup.mjs "$app"
+          set -euo pipefail
+          version=$(node -p 'require("./package.json").version')
+          artifact="release/XW-Code-$version-mac-$PACKAGE_ARCH"
+          mount_dir=$(mktemp -d "$RUNNER_TEMP/xw-dmg.XXXXXX")
+          zip_dir=$(mktemp -d "$RUNNER_TEMP/xw-zip.XXXXXX")
+          hdiutil verify "$artifact.dmg"
+          hdiutil attach -readonly -nobrowse -mountpoint "$mount_dir" "$artifact.dmg"
+          trap 'hdiutil detach "$mount_dir"' EXIT
+          ditto -x -k "$artifact.zip" "$zip_dir"
+          for app in "$mount_dir/XW Code.app" "$zip_dir/XW Code.app"; do
+            codesign --verify --deep --strict --verbose=2 "$app"
+            signature=$(codesign --display --verbose=4 "$app" 2>&1)
+            grep -Fxq 'Signature=adhoc' <<< "$signature"
+            node scripts/audit-distribution.mjs --unpacked "$app"
+            actual=$(ELECTRON_RUN_AS_NODE=1 "$app/Contents/MacOS/XW Code" -p 'process.arch')
+            test "$actual" = "$PACKAGE_ARCH"
+            node verify/mac-startup.mjs "$app"
+          done
       - uses: actions/upload-artifact@v4
         with:
           name: XW-Code-mac-${{ matrix.arch }}
-          path: xw-code-desktop/release/XW-Code-*-mac-${{ matrix.arch }}.zip
+          path: |
+            xw-code-desktop/release/XW-Code-*-mac-${{ matrix.arch }}.dmg
+            xw-code-desktop/release/XW-Code-*-mac-${{ matrix.arch }}.zip
           if-no-files-found: error
 
   windows:
-    name: Audit the packaged Windows application
+    name: Build and audit Windows x64
     needs: resources
     runs-on: windows-latest
     timeout-minutes: 30
@@ -97,11 +146,86 @@ jobs:
           node-version-file: .nvmrc
       - uses: actions/download-artifact@v4
         with:
-          name: desktop-runtime
+          name: desktop-runtime-windows
           path: ${{ runner.temp }}
       - name: Restore the prepared runtime
-        run: tar -xzf "$env:RUNNER_TEMP/runtime.tar.gz"
+        run: tar -xzf "$env:RUNNER_TEMP/runtime-windows.tar.gz"
       - run: npm ci --ignore-scripts
       - run: node scripts/install-electron.mjs
-      - run: npm run pack:dir
+      - run: npm run pack:all -- --x64
       - run: node scripts/audit-distribution.mjs --unpacked release/win-unpacked
+      - uses: actions/upload-artifact@v4
+        with:
+          name: XW-Code-windows-x64
+          path: |
+            xw-code-desktop/release/XW-Code-Setup-*-x64.exe
+            xw-code-desktop/release/XW-Code-*-win-x64-portable.exe
+          if-no-files-found: error
+
+  publish:
+    name: Publish verified release candidate
+    if: github.event_name == 'workflow_dispatch' && inputs.publish_rc && github.ref == 'refs/heads/main'
+    needs: [ffmpeg-source, package, windows]
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    permissions:
+      actions: read
+      contents: write
+    concurrency:
+      group: desktop-rc-publication
+      cancel-in-progress: false
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: XW-Code-*
+          path: packages
+          merge-multiple: true
+      - uses: actions/download-artifact@v4
+        with:
+          name: FFmpeg-source
+          path: packages
+      - name: Check CI for the same commit
+        run: |
+          set -euo pipefail
+          run=$(gh run list --workflow ci.yml --event push --branch main --commit "$GITHUB_SHA" --limit 1 --json databaseId --jq '.[0].databaseId // empty')
+          test -n "$run"
+          gh run watch "$run" --exit-status --interval 30 --compact
+      - name: Publish the installers and SHA-256 checksums
+        run: |
+          set -euo pipefail
+          version=$(node -p 'require("./xw-code-desktop/package.json").version')
+          [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+-rc\.[0-9]+$ ]]
+          tag="v$version"
+          electron=$(node -p 'require("./xw-code-desktop/package.json").devDependencies.electron')
+          notes="$GITHUB_WORKSPACE/docs/releases/$tag.md"
+          test -s "$notes"
+          cd packages
+          assets=("XW-Code-Setup-$version-x64.exe" "XW-Code-$version-win-x64-portable.exe"
+            "XW-Code-$version-mac-arm64.dmg" "XW-Code-$version-mac-x64.dmg"
+            "XW-Code-$version-mac-arm64.zip" "XW-Code-$version-mac-x64.zip"
+            "FFmpeg-source-electron-$electron.tar.gz")
+          for asset in "${assets[@]}"; do test -s "$asset"; done
+          sha256sum "${assets[@]}" > SHA256SUMS.txt
+          assets+=(SHA256SUMS.txt)
+          if existing=$(gh release view "$tag" --json isDraft,targetCommitish 2>/dev/null); then
+            jq -e --arg sha "$GITHUB_SHA" '.isDraft and .targetCommitish == $sha' <<< "$existing"
+          else
+            if gh api "repos/$GITHUB_REPOSITORY/git/ref/tags/$tag" --silent 2>/dev/null; then
+              echo "The tag already exists. Check its target before publishing." >&2
+              exit 1
+            fi
+            gh release create "$tag" --draft --prerelease --target "$GITHUB_SHA" --title "XW Code $version" --notes-file "$notes"
+          fi
+          gh release upload "$tag" "${assets[@]}" --clobber
+          release_id=$(gh release view "$tag" --json databaseId --jq .databaseId)
+          gh api "repos/$GITHUB_REPOSITORY/releases/$release_id/assets" > "$RUNNER_TEMP/assets.json"
+          for asset in "${assets[@]}"; do
+            digest="sha256:$(sha256sum "$asset" | cut -d' ' -f1)"
+            jq -e --arg name "$asset" --arg digest "$digest" 'any(.[]; .name == $name and .state == "uploaded" and .digest == $digest)' "$RUNNER_TEMP/assets.json"
+          done
+          gh release edit "$tag" --draft=false --prerelease

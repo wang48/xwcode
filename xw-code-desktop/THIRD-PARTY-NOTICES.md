@@ -9,6 +9,7 @@ The source distribution contains the [upstream license](../xw-code-host/vendor/d
 ## Desktop and Web dependencies
 
 - Electron is distributed under MIT and bundles Chromium and other libraries with their own licenses. `LICENSE.electron.txt` and `LICENSES.chromium.html` ship beside the executable on Windows and under `Contents/Resources/` on macOS.
+- Electron 43.8.13 ships a shared FFmpeg library under LGPL-2.1-or-later. Download the corresponding source, Electron patches, release build settings and build instructions from the same release as the desktop binaries. [FFmpeg source for v0.1.0-rc.2](https://github.com/wang48/xwcode/releases/download/v0.1.0-rc.2/FFmpeg-source-electron-43.8.13.tar.gz) · [Chromium FFmpeg revision](https://chromium.googlesource.com/chromium/third_party/ffmpeg/+/ad41607c61898cf7150e0fb20fe4bbabd44922a3/)
 - jsQR (QR decoding) uses Apache-2.0. The `qrcode` package uses MIT. The texts from installed production dependencies are included in `resources/desktop-dependencies-LICENSES.txt` inside the desktop runtime resources.
 - React, React DOM and the project build tools Vite and electron-builder use MIT. The Web, Host and Relay each pull in further dependencies whose licenses still apply.
 

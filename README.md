@@ -13,21 +13,23 @@
 | Windows 或 macOS 桌面 | 连接已有服务器，或在一台电脑上启动 Web、Relay 和 Host，供自己的设备使用 |
 | 手机或桌面浏览器 | 搜索工作区与会话，发送文字或图片，查看回复、工具活动及后端提供的用量 |
 | 多台电脑 | 将各台 Host 授权到同一服务器，登录后按主机切换 |
-| 原生 Codex 与 XW Code 之间 | 在同一会话交还或接回输入，保留历史。运行中的任务由发起端确认停止；原生客户端持有会话时需要在该客户端释放 |
+| 原生 Codex 与 XW Code 之间 | 通过支持会话共享的 Host 在同一条对话中继续发送消息，查看待发送队列，并向正在运行的一轮补充指令 |
 
 DSH 和 Codex 支持新建及续聊。Claude 等通过 ACP 接入的会话，目前在本 Web 客户端中提供列表和历史浏览。每台主机需自行安装并授权要使用的 Agent。[后端兼容性](docs/COMPATIBILITY.md)
 
-首个公开候选版 `v0.1.0-rc.1` 以源码形式提供。下列安装包名称供本地构建时核对。要试用当前版本，请参阅[从源码启动](#从源码启动)。
+桌面候选版 `v0.1.0-rc.2` 提供 Windows x64 安装版、便携版，以及适用于两种 Mac 芯片的磁盘映像。下载时请选择与你的设备匹配的文件。[GitHub 发布页](https://github.com/wang48/xwcode/releases/tag/v0.1.0-rc.2)
 
 ## Windows 安装
 
-Windows x64 安装包名为 `XW-Code-Setup-<版本>-x64.exe`。需要免安装使用时，选择 `XW-Code-<版本>-win-x64-portable.exe`。下载后可用 PowerShell 的 `Get-FileHash` 与同一版本的 `SHA256SUMS.txt` 核对。首次启动可选择连接已有服务器，也可以启动本机服务，再用手机扫码打开网页版。
+Windows x64 安装包名为 `XW-Code-Setup-0.1.0-rc.2-x64.exe`。需要免安装使用时，选择 `XW-Code-0.1.0-rc.2-win-x64-portable.exe`。下载后可用 PowerShell 的 `Get-FileHash` 与同一版本的 `SHA256SUMS.txt` 核对。首次启动可选择连接已有服务器，也可以启动本机服务，再用手机扫码打开网页版。
 
 ## macOS 安装
 
-此版本的最低系统要求为 macOS 12。在苹果菜单的「关于本机」里查看芯片。Apple 芯片选择 `XW-Code-<版本>-mac-arm64.zip`，Intel 处理器选择 `XW-Code-<版本>-mac-x64.zip`。解压后将 `XW Code.app` 拖进「应用程序」。此 RC 为社区测试版，尚无 Apple Developer ID 签名和公证，Gatekeeper 可能会提示无法验证开发者。可用 `shasum -a 256` 与发布包中的 `SHA256SUMS.txt` 核对下载。
+在苹果菜单的「关于本机」里查看芯片。Apple 芯片选择 `XW-Code-0.1.0-rc.2-mac-arm64.dmg`，Intel 处理器选择 `XW-Code-0.1.0-rc.2-mac-x64.dmg`。打开 DMG，将 `XW Code.app` 拖入「应用程序」，再从那里启动。
 
-桌面端可在「设置 → 关于」查看版本，网页端可通过账号菜单查看「关于」。
+此候选版使用本地 ad hoc 签名校验应用完整性，尚无 Apple Developer ID 签名或 Apple 公证。Gatekeeper 可能阻止打开。如果提示文件损坏，请用 `shasum -a 256 文件名.dmg` 与同一发布页的 `SHA256SUMS.txt` 核对。校验值不同，请重新下载匹配架构的 DMG。
+
+桌面端可在「设置 → 关于 → 检查更新」查看新版并打开 GitHub 下载页。正式版只检查正式发布，候选版也会检查更新的候选发布。网页端可通过账号菜单查看「关于」。
 
 ## 从源码启动
 

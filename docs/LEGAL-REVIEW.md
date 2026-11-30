@@ -21,3 +21,7 @@
 `xw-code-desktop/scripts/audit-distribution.mjs --require-resources` 核对预备资源，`--unpacked <目录>` 核对最终解包的 Windows 或 macOS 应用，两者均用 `node` 执行。检查会比对项目和上游 MIT 原文、jsQR 许可，并检查旧管理网页目录和已知的 Claude 包路径。依赖升级时还应复核新版本的原始许可、NOTICE、构建输入及实际产物。
 
 已用新规则构建 Windows x64 解包应用并通过上述两层检查。用该包的 Web 与 Relay 在隔离的回环端口实际验证了 `/app/login`、`/app/remote`、账号登录、两类设备注册和读取设备身份；旧管理网页的图片路径返回 404。旧 Windows、macOS 和源码压缩包均早于这些改动。
+
+## v0.1.0-rc.2 桌面版的 FFmpeg 源码
+
+Electron 43.8.13 采用 Chromium 150.0.7871.250 的 FFmpeg 源码，固定提交为 `ad41607c61898cf7150e0fb20fe4bbabd44922a3`。Electron 另有五个 FFmpeg 补丁，发布配置选择共享 FFmpeg 库。对应源码附件收录 Chromium 的 FFmpeg 源码、Electron 源码（含补丁、编译参数和构建说明）及 Chromium 的依赖清单。桌面包内的第三方说明也提供下载链接。[Electron 依赖清单](https://github.com/electron/electron/blob/v43.8.13/DEPS) · [Electron FFmpeg 补丁](https://github.com/electron/electron/tree/v43.8.13/patches/ffmpeg) · [桌面第三方说明与源码下载](../xw-code-desktop/THIRD-PARTY-NOTICES.md)

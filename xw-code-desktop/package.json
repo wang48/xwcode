@@ -1,7 +1,7 @@
 {
   "name": "xw-code-desktop",
   "productName": "XW Code",
-  "version": "0.1.0-rc.1",
+  "version": "0.1.0-rc.2",
   "description": "Desktop workspace for managing local and remote coding agent sessions.",
   "private": true,
   "license": "MIT",
@@ -16,11 +16,12 @@
     "start": "node scripts/start-dev.mjs",
     "dev": "node scripts/prepare-server.mjs --build-web && node scripts/start-dev.mjs",
     "dev:fast": "node scripts/start-dev.mjs",
+    "dev:preview": "node scripts/start-dev.mjs --preview",
     "pack": "electron-builder --win dir portable --publish never --config.electronDist=node_modules/electron/dist",
     "pack:dir": "electron-builder --win dir --publish never --config.electronDist=node_modules/electron/dist",
-    "pack:nsis": "electron-builder --win nsis --publish never --config.electronDist=node_modules/electron/dist",
-    "pack:all": "electron-builder --win dir portable nsis --publish never --config.electronDist=node_modules/electron/dist",
-    "pack:mac": "electron-builder --mac zip --publish never",
+    "pack:nsis": "node --require ./scripts/nsis-env.cjs node_modules/electron-builder/cli.js --win nsis --publish never --config.electronDist=node_modules/electron/dist",
+    "pack:all": "node --require ./scripts/nsis-env.cjs node_modules/electron-builder/cli.js --win dir portable nsis --publish never --config.electronDist=node_modules/electron/dist",
+    "pack:mac": "electron-builder --mac --publish never",
     "verify": "node verify/run-verify.mjs",
     "e2e:local-agent": "node verify/run-local-agent-e2e.mjs",
     "audit:distribution": "node scripts/audit-distribution.mjs",
@@ -99,9 +100,9 @@
       "deleteAppDataOnUninstall": false
     },
     "mac": {
-      "target": "zip",
+      "target": ["dmg", "zip"],
       "artifactName": "XW-Code-${version}-mac-${arch}.${ext}",
-      "identity": null,
+      "identity": "-",
       "notarize": false,
       "category": "public.app-category.developer-tools",
       "icon": "assets/icon.icns"

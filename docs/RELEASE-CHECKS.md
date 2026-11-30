@@ -1,5 +1,13 @@
 # XW Code 发布检查
 
+## v0.1.0-rc.2
+
+- 本次候选版支持调整侧栏的会话来源顺序，并通过支持会话共享的 Host 查看待发送的 Codex 消息、引导当前轮次或删除队列项。点输入框下方的用量可以查看后端提供的账号额度。[兼容范围](COMPATIBILITY.md)
+- 桌面「设置 → 关于 → 检查更新」可手动查询 GitHub Releases 并打开新版下载页。正式版检查正式发布，候选版也检查较新的候选发布。
+- Windows x64 提供安装版和便携版。macOS 提供 Apple 芯片和 Intel 各自的 DMG 与 ZIP。安装时优先选用与处理器匹配的 DMG。[下载与 SHA-256 校验清单](https://github.com/wang48/xwcode/releases/tag/v0.1.0-rc.2)
+- macOS 验收覆盖原生架构检查、磁盘映像校验、从 DMG 和 ZIP 中读取应用、递归签名校验和启动。工作流日志记录各项结果。应用使用 ad hoc 签名，此版本尚无 Developer ID 签名和 Apple 公证。[桌面打包工作流](../.github/workflows/macos.yml)
+- 桌面二进制与对应的 FFmpeg 源码包一同发布。源码打包脚本读取 Electron 与 Chromium 的依赖清单，逐个应用 Electron 的 FFmpeg 补丁，并将原始源码、补丁和构建配置打包。[桌面第三方说明](../xw-code-desktop/THIRD-PARTY-NOTICES.md)
+
 ## v0.1.0-rc.1
 
 - 此次 GitHub 首发候选只包含源码、锁文件、演示截图和构建配置。本地先前生成的安装包包含一套授权来源待核实的上游管理网页。下列桌面打包记录属于当时的构建；对外提供二进制前，应以更新后的打包规则重建并审计最终产物。[许可核查](LEGAL-REVIEW.md)
@@ -33,7 +41,7 @@
 
 GitHub Actions 在临时本地账号下启动 Web、Relay 和 Host，用手机尺寸的 Chrome 打开已有会话并发送消息。替换 Web 和 Relay 后，测试用同一浏览器再次发送，核对设备公钥、会话和历史。在具有 XW Code 目录结构的拉取请求中，旧 Web、Relay 和持续运行的 Host 来自该请求的基准提交。首次导入及普通推送验证当前候选版本的服务重建。[持续集成工作流](../.github/workflows/ci.yml)
 
-同一套回归还使用 `ds-harness-remote@0.6.4` 发行包导出的 Host 运行时，检查原插件协议能否与当前自托管服务互通。测试用合成的 Harness 会话生成固定回复。CI 另行构建一体化 Docker 镜像，从其公开端口检查首页、Relay 健康状态及许可证。手动触发桌面打包或推送 `v*` 标签时，Windows 解包目录和两种 macOS 架构的实际 ZIP 均接受产物审计。[桌面打包工作流](../.github/workflows/macos.yml)
+同一套回归还使用 `ds-harness-remote@0.6.4` 发行包导出的 Host 运行时，检查原插件协议能否与当前自托管服务互通。测试用合成的 Harness 会话生成固定回复。CI 另行构建一体化 Docker 镜像，从其公开端口检查首页、Relay 健康状态及许可证。手动触发桌面打包或推送 `v*` 标签时，Windows 解包目录及两种 macOS 架构的 DMG、ZIP 均接受产物审计。[桌面打包工作流](../.github/workflows/macos.yml)
 
 ## 安装包或容器
 

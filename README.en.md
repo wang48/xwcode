@@ -13,21 +13,23 @@ Pick up a DSH or Codex session on another computer from your phone or desktop br
 | Windows or macOS desktop | Connect to an existing server, or run Web, Relay, and Host on one computer for your other devices to use. |
 | Phone or desktop browser | Search workspaces and sessions, send text or images, and see replies, tool activity, and usage figures when the backend provides them. |
 | Multiple computers | Authorize each Host on the same server and switch between them after signing in. |
-| Native Codex and XW Code | Hand input back or take it over in the same conversation, keeping its history. To stop a running task, confirm on the device that started it. If native Codex holds the session, release it there first. |
+| Native Codex and XW Code | On a Host with session sharing, continue the same conversation, see queued messages and steer the current turn. |
 
 You can start and continue conversations with DSH and Codex. For agents connected through ACP, including Claude, the Web client currently supports browsing sessions and reading their history. Install and authorize the agents you want to use on each host. [Backend compatibility](docs/COMPATIBILITY.md)
 
-The first public release candidate, `v0.1.0-rc.1`, is a source release. The filenames below identify locally built packages. To try this version, [run it from source](#run-from-source).
+Desktop release candidate `v0.1.0-rc.2` offers a Windows x64 installer, a portable Windows app and separate disk images for Apple silicon and Intel Macs. Choose the file for your device. [GitHub release](https://github.com/wang48/xwcode/releases/tag/v0.1.0-rc.2)
 
 ## Install on Windows
 
-For Windows x64, use `XW-Code-Setup-<version>-x64.exe` to install the app or `XW-Code-<version>-win-x64-portable.exe` to run it as a portable app. To verify a package, compare the output of PowerShell’s `Get-FileHash` with the entry in `SHA256SUMS.txt` for that build. On first launch, connect to an existing server or start local services and scan the QR code with your phone to open the Web client.
+For Windows x64, use `XW-Code-Setup-0.1.0-rc.2-x64.exe` to install the app or `XW-Code-0.1.0-rc.2-win-x64-portable.exe` to run it as a portable app. To verify a package, compare the output of PowerShell’s `Get-FileHash` with the entry in `SHA256SUMS.txt` for that build. On first launch, connect to an existing server or start local services and scan the QR code with your phone to open the Web client.
 
 ## Install on macOS
 
-This version requires macOS 12 or later. Check **About This Mac** in the Apple menu to identify your processor. Choose `XW-Code-<version>-mac-arm64.zip` for Apple silicon or `XW-Code-<version>-mac-x64.zip` for Intel. Unzip the archive and drag `XW Code.app` into Applications. This community release candidate is unsigned and has not been notarized by Apple. Gatekeeper may report that it cannot verify the developer. To verify the archive, compare the output of `shasum -a 256` with the entry in `SHA256SUMS.txt` for that build.
+Check **About This Mac** in the Apple menu to identify your processor. Choose `XW-Code-0.1.0-rc.2-mac-arm64.dmg` for Apple silicon or `XW-Code-0.1.0-rc.2-mac-x64.dmg` for Intel. Open the DMG, drag `XW Code.app` into Applications and launch it from there.
 
-To see the installed version, open **Settings → About** in the desktop app or **About** in the Web client’s account menu.
+The app has an ad hoc signature for integrity checks. This candidate has no Apple Developer ID signature or notarization, so Gatekeeper may block it. If macOS reports the file is damaged, compare the output of `shasum -a 256 filename.dmg` with the entry in the release’s `SHA256SUMS.txt`. If the values differ, download the DMG for your processor again.
+
+In the desktop app, open **Settings → About → Check for updates** to look for a newer release and open its GitHub download page. Stable builds check stable releases. Release candidates also check newer candidates. The Web client shows its version under **About** in the account menu.
 
 ## Run from source
 
