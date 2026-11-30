@@ -205,6 +205,30 @@ export function IconSend(props: IconProps) {
   )
 }
 
+export function IconSteer(props: IconProps) {
+  return (
+    <Icon {...props}>
+      <path d="M4 5v5a4 4 0 0 0 4 4h12m-5-5 5 5-5 5" />
+    </Icon>
+  )
+}
+
+export function IconQueuedMessage(props: IconProps) {
+  return (
+    <Icon {...props}>
+      <path d="M3.5 4.5v11a3 3 0 0 0 3 3H20m-3-3 3 3-3 3M9 5.5h10M9 10.5h7" />
+    </Icon>
+  )
+}
+
+export function IconTrash(props: IconProps) {
+  return (
+    <Icon {...props}>
+      <path d="M3.5 6.5h17m-14.5 0 1 13h10l1-13M9 6.5V4h6v2.5M10 10v6m4-6v6" />
+    </Icon>
+  )
+}
+
 export function IconStop(props: IconProps) {
   return (
     <Icon {...props}>

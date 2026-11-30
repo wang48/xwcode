@@ -2,6 +2,7 @@ import { useEffect, useRef, useState } from 'react'
 import { useFileContext } from './file-context'
 import { AttachmentPreview } from './file-preview'
 import type { ChatMessage, ImageReference } from '../lib/types.js'
+import { codexQuestionReplies } from '../lib/codex-question-reply.js'
 import {
   IconAlertCircle,
   IconCheck,
@@ -211,6 +212,7 @@ function AttachmentThumbnail({ name, reference }: { name: string; reference?: Im
 }
 
 export function Message({ message, streaming = false }: MessageProps) {
+  const { sessionId } = useFileContext()
   if (message.role === 'tool') {
     return <ToolMessage message={message} />
   }
@@ -262,6 +264,7 @@ export function Message({ message, streaming = false }: MessageProps) {
 
   if (message.role === 'user') {
     const body = message.text.trimEnd()
+    const replies = codexQuestionReplies(sessionId, body)
     return (
       <div
         className="msg msg-user"
@@ -277,7 +280,12 @@ export function Message({ message, streaming = false }: MessageProps) {
               {file.uri ? <AttachmentPreview src={file.uri} name={file.name} /> : file.reference || /^codex-clipboard-[0-9a-f-]{36}\.png$/i.test(file.name) ? <AttachmentThumbnail name={file.name} reference={file.reference} /> : file.name}
             </div>
           ))}
-          {body && <span className="user-message-text">{body}</span>}
+          {replies ? <dl className="codex-question-reply" aria-label="提问与回复">
+            {replies.map(({ question, answer }, index) => <div key={index}>
+              <dt>{question}</dt>
+              <dd>{answer}</dd>
+            </div>)}
+          </dl> : body && <span className="user-message-text">{body}</span>}
         </div>
       </div>
     )

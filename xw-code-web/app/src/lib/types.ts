@@ -23,6 +23,18 @@ export interface RemoteHostInfo {
   harnessVersion?: string
 }
 
+export type HostCapabilitySupport = 'supported' | 'unsupported' | 'unknown'
+
+/** Extensions declared by the connected process. 'unknown' preserves pre-declaration Hosts. */
+export interface HostRuntimeCapabilities {
+  hostDeviceId: string
+  codexSubmit: HostCapabilitySupport
+  codexNativeQueue: HostCapabilitySupport
+  codexQueueManagement: HostCapabilitySupport
+  codexQuota: HostCapabilitySupport
+  dshQuota: HostCapabilitySupport
+}
+
 /**
  * Agent surface a workspace/session belongs to. `harness` is the native DSH
  * domain; every other backend is reached through the Host's Codex App Server
@@ -194,6 +206,13 @@ export interface RemoteUsage {
   historyStats?: HistoryStats
 }
 
+/** Provider-reported account allowance, independent of any conversation's token counters. */
+export type AccountQuota =
+  | { status: 'available'
+      windows: { label: string; remainingPercent: number; windowMinutes?: number; resetsAt?: number }[]
+      balances: { label: string; value: string; unit?: string }[] }
+  | { status: 'unavailable'; reason: 'unsupported' | 'not-reported' | 'authentication' | 'unsupported-host' }
+
 /** One range read of a workspace file through the Host file viewer. */
 export interface HostFileRead {
   /** Workspace-relative path that was requested. */
@@ -301,7 +320,26 @@ export interface CodexWriteControlResult extends CodexWriteControl {
 
 export type CodexInputResult = 'started' | 'steered' | 'queued'
 
+export type CodexQueueAction = 'steer' | 'remove'
+export type CodexFollowUpBehavior = 'steer' | 'queue' | 'alternate'
+
+export interface CodexQueueItem {
+  id: string
+  turnId?: string
+  text: string
+  imageCount: number
+  canSteer: boolean
+  canRemove: boolean
+  steerUnavailableReason?: 'external' | 'idle' | 'waiting' | 'unsupportedInput' | 'unavailable'
+}
+
+export interface CodexQueueSnapshot {
+  supported: boolean
+  items: CodexQueueItem[]
+}
+
 export type ChatEvent =
+  | { type: 'session/queueChanged'; sessionId: string }
   | { type: 'session/writeControl'; sessionId: string; control: CodexWriteControl }
   | { type: 'session/inputSubscription'; sessionId: string; connected: boolean }
   | { type: 'session/observed'; sessionId: string; state: import('@dsh-remote/client-core').CodexObservedState }
@@ -347,6 +385,7 @@ export interface RemoteClient {
 
   connect(host: RemoteHostInfo): Promise<void>
   disconnect(): Promise<void>
+  hostRuntimeCapabilities?(): HostRuntimeCapabilities | undefined
 
   listCodexCatalog?(): Promise<SessionCatalog>
   listBackendCatalog(backend: AgentBackend): Promise<SessionCatalog>
@@ -361,8 +400,10 @@ export interface RemoteClient {
   sessionImage?(sessionId: string, reference: ImageReference): Promise<string>
   forkSession?(sessionId: string): Promise<string>
   steerCodexTurn?(sessionId: string, expectedTurnId: string, text: string, images?: PromptImage[]): Promise<void>
-  submitCodexInput?(sessionId: string, text: string, images?: PromptImage[]): Promise<CodexInputResult>
+  submitCodexInput?(sessionId: string, text: string, images?: PromptImage[], followUpBehavior?: CodexFollowUpBehavior): Promise<CodexInputResult>
   queueExternalCodexTurn?(sessionId: string, text: string, images?: PromptImage[]): Promise<void>
+  codexQueue?(sessionId: string): Promise<CodexQueueSnapshot>
+  manageCodexQueue?(sessionId: string, itemId: string, action: CodexQueueAction, expectedTurnId?: string): Promise<void>
   controlCodexSession?(sessionId: string, action: 'acquire' | 'release' | 'takeover', expectedTurnId?: string, signal?: AbortSignal): Promise<CodexWriteControlResult>
   createSession(options?: CreateSessionOptions): Promise<SessionInfo>
 
@@ -375,6 +416,7 @@ export interface RemoteClient {
 
   /** Footer statistics: token usage, cache hit, context window, decode speed. */
   sessionUsage(sessionId: string): Promise<RemoteUsage>
+  accountQuota?(sessionId: string): Promise<AccountQuota>
 
   /**
    * Read a workspace file through the Host file viewer (used for markdown

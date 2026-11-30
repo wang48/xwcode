@@ -15,6 +15,7 @@ import type { PromptDraft } from './prompt-draft'
 import { createPortal } from 'react-dom'
 import type {
   ChatMessage,
+  CodexFollowUpBehavior,
   CodexWriteControl,
   CodexWriteControlResult,
   ContextBreakdown,
@@ -27,6 +28,8 @@ import type {
 } from '../lib/types.js'
 import { errorMessage } from './errors'
 import { SessionWriteNotice } from './SessionWriteNotice'
+import { CodexQueue } from './CodexQueue'
+import { AccountQuotaSection } from './AccountQuotaSection'
 import { AttachmentPreview } from './file-preview'
 import { buildComposerStats, formatTokens } from './usage.js'
 import type { ContextStatsDetail, UsageDetailRow } from './usage.js'
@@ -79,7 +82,7 @@ export interface ComposerProps {
   onControlSession?: (action: 'acquire' | 'release' | 'takeover', expectedTurnId?: string, signal?: AbortSignal) => Promise<CodexWriteControlResult>
   onSteer?: (text: string, images?: PromptImage[]) => Promise<boolean>
   onQueueExternal?: (text: string, images?: PromptImage[]) => Promise<void>
-  onSend: (text: string, images?: PromptImage[]) => Promise<boolean | 'queued'>
+  onSend: (text: string, images?: PromptImage[], followUpBehavior?: CodexFollowUpBehavior) => Promise<boolean | 'queued'>
   onCancel: () => void
   onSelectModel: (selection: ModelSelection) => Promise<void>
   onSelectPermission: (preset: string) => Promise<void>
@@ -250,6 +253,7 @@ export function Composer({
   const [busy, setBusy] = useState(false)
   const [actionError, setActionError] = useState<string | undefined>(undefined)
   const [toast, setToast] = useState<ToastState | null>(null)
+  const [queueReceipt, setQueueReceipt] = useState(0)
   const textareaRef = useRef<HTMLTextAreaElement>(null)
   const formRef = useRef<HTMLFormElement>(null)
   const menuRef = useRef<HTMLDivElement>(null)
@@ -356,18 +360,28 @@ export function Composer({
     toastTimerRef.current = setTimeout(() => setToast(null), TOAST_MS)
   }, [])
 
+  const refreshQueue = useCallback(() => {
+    setToast(null)
+    setQueueReceipt(previous => previous + 1)
+  }, [])
+
   const canSubmit = canSend && !busy && (automaticInput || (blockedInput !== 'acquire' && (!running || !!onSteer)))
-  const submit = useCallback(async () => {
+  const alternateKey = /Mac|iPhone|iPad/.test(navigator.platform) ? '⌘' : 'Ctrl'
+  const supportsQueue = client.hostRuntimeCapabilities?.()?.codexQueueManagement === 'supported'
+  const canQueueDraft = automaticInput && running && supportsQueue
+    && canSubmit && !sending && !reading && Boolean(value.trim() || images.length)
+  const submit = useCallback(async (behavior?: CodexFollowUpBehavior) => {
     const current = draft.snapshot()
     const text = current.text.trim()
     if (!canSubmit || current.reading || current.sending || (!text && !current.images.length)) return
     setMenu(null)
     draft.update({ sending: true })
     try {
-      const send = !automaticInput && running && onSteer ? onSteer : onSend
-      const receipt = await send(text, current.images.length ? current.images : undefined)
+      const attachments = current.images.length ? current.images : undefined
+      const receipt = !automaticInput && running && onSteer
+        ? await onSteer(text, attachments) : await onSend(text, attachments, behavior)
       if (!receipt) return
-      if (receipt === 'queued') showToast('success', '已排队，原窗口将处理这条消息。')
+      if (receipt === 'queued') refreshQueue()
       draft.update({
         text: draft.snapshot().text === current.text ? '' : draft.snapshot().text,
         images: draft.snapshot().images.filter(image => !current.images.includes(image)),
@@ -380,13 +394,18 @@ export function Composer({
       resize()
       if (!window.matchMedia('(pointer: coarse)').matches) textareaRef.current?.focus()
     })
-  }, [automaticInput, canSubmit, onSend, onSteer, resize, running, draft, showToast])
+  }, [automaticInput, canSubmit, onSend, onSteer, resize, running, draft, refreshQueue])
 
   const handleKeyDown = (event: ReactKeyboardEvent<HTMLTextAreaElement>): void => {
-    if (event.key !== 'Enter' || event.shiftKey) return
+    if (event.key !== 'Enter' || event.shiftKey || event.altKey) return
     if (event.nativeEvent.isComposing || event.nativeEvent.keyCode === 229) return
     event.preventDefault()
-    submit()
+    if (running && automaticInput && (alternateKey === '⌘' ? event.metaKey : event.ctrlKey)) {
+      if (canQueueDraft) void submit('alternate')
+      else if (!supportsQueue && (value.trim() || images.length)) setActionError('当前主机不支持临时切换排队和引导。')
+      return
+    }
+    void submit()
   }
 
   const closeMenu = (): void => {
@@ -538,7 +557,9 @@ export function Composer({
   const inlineControl = backend !== 'codex' && hasControlOptions
   const controlMenuAvailable = backend === 'codex' && hasSession && Boolean(onControlSession || onForkLockedSession || onQueueExternal)
   const stats = buildComposerStats(usage, turnCount, stepCount)
-  const hasStats = hasSession && Boolean(stats.sessionDetail || stats.detail || stats.contextDetail)
+  const quotaName = hasSession && sessionId ? backend === 'codex' ? 'Codex' : backend === 'harness' ? 'DSH' : undefined : undefined
+  const hasUsageDetail = Boolean(stats.detail || quotaName)
+  const hasStats = hasSession && Boolean(stats.sessionDetail || hasUsageDetail || stats.contextDetail)
   const usageItems: { testId: string; className: string; text: string; title?: string }[] = []
   if (stats.tokens !== undefined) {
     usageItems.push({
@@ -620,7 +641,7 @@ export function Composer({
         kind === 'session'
           ? sessionDetail !== undefined
           : kind === 'token'
-            ? tokenDetail !== undefined
+            ? hasUsageDetail
             : contextDetail !== undefined
       if (!available) return
       if (window.matchMedia('(pointer: coarse)').matches) textareaRef.current?.blur()
@@ -641,7 +662,7 @@ export function Composer({
         setContextBreakdownState('loading')
       }
     },
-    [closeDetail, contextDetail, detailKind, sessionDetail, tokenDetail, updateDetailPosition],
+    [closeDetail, contextDetail, detailKind, sessionDetail, hasUsageDetail, updateDetailPosition],
   )
 
   // Mount the portal, measure its height, then animate it in and settle placement.
@@ -705,12 +726,12 @@ export function Composer({
   useEffect(() => {
     if (
       (detailKind === 'session' && sessionDetail === undefined) ||
-      (detailKind === 'token' && tokenDetail === undefined) ||
+      (detailKind === 'token' && !hasUsageDetail) ||
       (detailKind === 'context' && contextDetail === undefined)
     ) {
       setDetailKind(null)
     }
-  }, [contextDetail, detailKind, sessionDetail, tokenDetail])
+  }, [contextDetail, detailKind, sessionDetail, hasUsageDetail])
 
   useEffect(() => {
     if (detailKind !== 'context' || sessionId === undefined) return
@@ -745,7 +766,7 @@ export function Composer({
         ? 'stats-context-popover'
         : 'stats-detail-popover'
   const detailPopoverLabel =
-    detailKind === 'session' ? '会话统计' : detailKind === 'context' ? '上下文明细' : 'Token 用量'
+    detailKind === 'session' ? '会话统计' : detailKind === 'context' ? '上下文明细' : quotaName ? '账户额度与用量' : 'Token 用量'
 
   const estimatedMessagesTokens = useMemo(
     () =>
@@ -848,7 +869,7 @@ export function Composer({
           draft.update({ text: latest.text === current.text ? '' : latest.text,
             images: latest.images.filter(image => !current.images.includes(image)), imageError: '' })
           closeMenu()
-          showToast('success', '已排队，原窗口将处理这条消息。')
+          refreshQueue()
         } catch (error) {
           showToast('error', errorMessage(error, '尚未确认是否排队，请核对原会话。草稿已保留。'))
         } finally { draft.update({ sending: false }) }
@@ -998,7 +1019,7 @@ export function Composer({
               className={retrySend ? 'send-btn retry-send' : 'send-btn'}
               data-testid="composer-send"
               data-state={automaticInput ? 'auto' : running && onSteer ? 'steer' : retrySend ? 'retry' : 'idle'}
-              title={automaticInput ? '发送消息' : running && onSteer ? '追加指令到本轮' : blockedInput === 'acquire' ? '接回输入后可发送' : observingTurn ? '等待当前回复完成' : retrySend ? '向原会话重试发送' : '发送'}
+              title={canQueueDraft ? `发送消息（${alternateKey}+Enter 临时切换排队或引导）` : automaticInput ? '发送消息' : running && onSteer ? '追加指令到本轮' : blockedInput === 'acquire' ? '接回输入后可发送' : observingTurn ? '等待当前回复完成' : retrySend ? '向原会话重试发送' : '发送'}
               aria-label={!automaticInput && running && onSteer ? '追加指令' : retrySend ? '重试发送' : '发送消息'}
               disabled={!canSubmit || reading || sending || (!value.trim() && !images.length)}
             >
@@ -1039,11 +1060,11 @@ export function Composer({
                   maxHeight: detailPosition.maxHeight,
                 }}
               >
-                {detailKind === 'token' && tokenDetail !== undefined ? (
+                {detailKind === 'token' && hasUsageDetail ? (
                   <>
-                    <div className="stats-detail-head">
-                      <span className="stats-detail-title">{tokenDetail.title}</span>
-                      {tokenDetail.total !== undefined ? (
+                    {(!quotaName || !connected) && <div className="stats-detail-head">
+                      <span className="stats-detail-title">{detailPopoverLabel}</span>
+                      {!quotaName && tokenDetail?.total !== undefined ? (
                         <span className="stats-detail-total">{tokenDetail.total}</span>
                       ) : null}
                       <button
@@ -1056,8 +1077,18 @@ export function Composer({
                       >
                         <IconX size={14} />
                       </button>
-                    </div>
-                    {tokenDetail.rows.length > 0 ? (
+                    </div>}
+                    {quotaName && sessionId && (connected ? (
+                      <AccountQuotaSection key={sessionId} name={quotaName} client={client} sessionId={sessionId} onClose={closeDetail} />
+                    ) : <p>主机已断开，重新连接后可查看账户额度。</p>)}
+                    {quotaName && tokenDetail && <>
+                      <div className="stats-detail-sep" />
+                      <div className="stats-detail-head">
+                        <span className="stats-detail-title">本会话 Token 用量</span>
+                        {tokenDetail.total && <span className="stats-detail-total">{tokenDetail.total}</span>}
+                      </div>
+                    </>}
+                    {tokenDetail && tokenDetail.rows.length > 0 ? (
                       <div className="stats-detail-rows">
                         {tokenDetail.rows.map(row => (
                           <div className="stats-detail-row" key={row.label}>
@@ -1067,11 +1098,11 @@ export function Composer({
                         ))}
                       </div>
                     ) : null}
-                    {tokenDetail.rows.length > 0 &&
+                    {tokenDetail && tokenDetail.rows.length > 0 &&
                     (tokenDetail.contextRows.length > 0 || tokenDetail.tps !== undefined) ? (
                       <div className="stats-detail-sep" />
                     ) : null}
-                    {tokenDetail.contextRows.length > 0 ? (
+                    {tokenDetail && tokenDetail.contextRows.length > 0 ? (
                       <div className="stats-detail-rows">
                         {tokenDetail.contextRows.map(row => (
                           <div className="stats-detail-row" key={row.label}>
@@ -1081,7 +1112,7 @@ export function Composer({
                         ))}
                       </div>
                     ) : null}
-                    {tokenDetail.tps !== undefined ? (
+                    {tokenDetail?.tps !== undefined ? (
                       <div className="stats-detail-rows">
                         <div className="stats-detail-row">
                           <span>解码速度</span>{' '}
@@ -1221,6 +1252,10 @@ export function Composer({
                 </button>
               </div>
 
+              {canQueueDraft && <div className="pop-section">
+                <CommandRow icon={<IconList size={15} />} title="排队发送" description="当前回复结束后处理这条消息"
+                  testId="queue-draft" onClick={() => void submit('queue')} />
+              </div>}
               {canAttach && <div className="pop-section">
                 <CommandRow
                   icon={<IconPaperclip size={15} />}
@@ -1495,6 +1530,9 @@ export function Composer({
 
   return (
     <>
+      {backend === 'codex' && hasSession && sessionId && connected && (
+        <CodexQueue key={sessionId} client={client} sessionId={sessionId} receipt={queueReceipt} />
+      )}
       {inputForm}
       {hasStats && (
         <div className="composer-stats" data-testid="composer-stats" ref={statsRowRef}>
@@ -1511,14 +1549,14 @@ export function Composer({
             {sessionSummary}
           </button>}
 
-          {tokenDetail && <button
+          {hasUsageDetail && <button
             type="button"
             className="stats-detail-trigger"
             data-testid="stats-detail-trigger"
             aria-haspopup="dialog"
             aria-expanded={detailKind === 'token'}
-            aria-label="查看 Token 用量明细"
-            title="查看 Token 用量明细"
+            aria-label={quotaName ? '查看账户额度与用量' : '查看 Token 用量明细'}
+            title={quotaName ? '查看账户额度与用量' : '查看 Token 用量明细'}
             onClick={event => openDetail('token', event.currentTarget)}
           >
             <IconDatabase size={14} />
@@ -1534,7 +1572,7 @@ export function Composer({
                 </span>
               ))
             ) : (
-              <span>Token 用量</span>
+              <span>{quotaName ? '账户额度' : 'Token 用量'}</span>
             )}
           </button>}
 

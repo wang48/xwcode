@@ -6,9 +6,11 @@ import { AboutDialog } from './AboutDialog'
 import { IconInfo, IconLogOut, IconMonitor, IconMoon, IconSearch, IconSettings, IconSun, IconWifiOff } from './icons'
 import { useToolPopup } from './useToolPopup'
 
-export function ThemeToggle({ theme, onToggleTheme }: { theme: Theme; onToggleTheme: () => void }) {
+export function ThemeToggle({ theme, onToggleTheme, placement = 'toolbar' }: {
+  theme: Theme; onToggleTheme: () => void; placement?: 'rail' | 'toolbar'
+}) {
   const next = theme === 'dark' ? '浅色' : '深色'
-  return <button type="button" className="icon-btn theme-btn" data-testid="theme-toggle"
+  return <button type="button" className={placement === 'rail' ? 'rail-button theme-btn' : 'icon-btn theme-btn'} data-testid="theme-toggle"
     title={'切换到' + next + '主题'} aria-label={'切换到' + next + '主题'} onClick={onToggleTheme}>
     {theme === 'dark' ? <IconSun size={17} /> : <IconMoon size={17} />}
   </button>
@@ -126,7 +128,7 @@ export function AccountMenu({ placement, account, theme, host, isMock, settingsS
     </div>
   )
   return <div className={rail ? 'rail-account' : 'menu'} data-menu-root>
-    <button type="button" className="avatar-btn" ref={buttonRef} data-testid="account-menu"
+    <button type="button" className={rail ? 'rail-button avatar-btn' : 'avatar-btn'} ref={buttonRef} data-testid="account-menu"
       aria-current={settingsSelected ? 'page' : undefined}
       aria-haspopup="menu" aria-expanded={open} aria-controls={open ? menuId : undefined}
       aria-label="账号菜单" title={'账号 · ' + name}

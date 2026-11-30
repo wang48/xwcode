@@ -842,6 +842,15 @@
 }
 
 .user-attachment { font-size: .85em; overflow-wrap: anywhere; }
+.codex-question-reply {
+  display: grid;
+  gap: 10px;
+  margin: 0;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+.codex-question-reply dt { color: var(--text-secondary); font-size: .9em; }
+.codex-question-reply dd { margin: 2px 0 0; }
 .user-attachment + .user-attachment, .user-attachment + .user-message-text { display: block; margin-block-start: 8px; }
 .user-attachment img { display: block; max-width: min(100%, 16rem); max-height: 12rem; border-radius: var(--radius-md); object-fit: contain; }
 

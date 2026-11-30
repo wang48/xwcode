@@ -12,6 +12,7 @@
  * with recorded Host shapes.
  */
 import {
+  codexAgentMessageText,
   deriveCodexCwdWorkspaces,
   projectCodexThread,
   type DisplayHistoryItem,
@@ -415,7 +416,8 @@ export function codexItemsToMessages(items: readonly DisplayHistoryItem[], sessi
         role: item.role,
         ...timing,
         ...(item.assistantPhase === undefined ? {} : { assistantPhase: item.assistantPhase }),
-        ...(item.role === 'user' ? codexUserContent(item.text ?? '', item.images, item.clipboardFiles) : { text: item.text ?? '' }),
+        ...(item.role === 'user' ? codexUserContent(item.text ?? '', item.images, item.clipboardFiles) :
+          { text: codexAgentMessageText(item.text ?? '', item.questions) }),
         ...(createdAt === undefined ? {} : { createdAt }),
       })
       continue

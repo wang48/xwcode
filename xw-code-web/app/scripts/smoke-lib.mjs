@@ -26,6 +26,7 @@ const lib = new URL('../src/lib/', import.meta.url)
 const { foldHistory } = await import(new URL('fold-history.ts', lib))
 const { waitForRelayCapacity } = await import(new URL('../vendor/webrtc/websocket-backpressure.ts', lib))
 const { turnAnswers, turnTiming } = await import(new URL('turn-presentation.ts', lib))
+const { codexQuestionReplies } = await import(new URL('codex-question-reply.ts', lib))
 const { HostReconnect, connectionIssue } = await import(new URL('../ui/host-reconnect.ts', lib))
 const { toReadableError, SignInRequiredError } = await import(new URL('errors.ts', lib))
 const { ServerApi, ServerApiError } = await import(new URL('server-api.ts', lib))
@@ -348,6 +349,45 @@ check('Codex live completion and history keep answer phase, elapsed time and fin
     assert.deepEqual(answers.map(message => message.text), ['answer'])
     assert.deepEqual(turnTiming(messages, answers), {start:1780000000000, end:1780000287000, duration:287015})
   }
+})
+
+check('Codex question replies render from native history, live data and old plain-text previews', () => {
+  const sessionId = 'codex:q'
+  const replies = [{ question: '采用哪一种？', answer: '选项 B' }, { question: '还有补充吗？', answer: '第一行\n第二行 <原文>' }]
+  const items = replies.map((entry, i) => ({ ...entry, questionItemId: JSON.stringify(['request_user_input_async', 'call_test', i]) }))
+  const wrap = rows => '<send_user_message_question_reply>\n' + JSON.stringify(rows) + '\n</send_user_message_question_reply>'
+  const text = wrap(items)
+  const item = { id: 'reply', type: 'userMessage', content: [{ type: 'text', text }] }
+  const thread = { id: 'q', turns: [{ id: 't', status: 'completed', items: [item] }] }
+  const live = reduceCodexTimelineFrame(createCodexTimelineState({ id: 'q', turns: [] }),
+    { method: 'item/completed', params: { turnId: 't', item } })
+  for (const message of [codexItemsToMessages(projectCodexHistory(thread), sessionId)[0],
+    codexItemsToMessages(live.items, sessionId)[0], { role: 'user', text }]) {
+    assert.equal(message.role, 'user')
+    assert.deepEqual(codexQuestionReplies(sessionId, message.text), replies)
+  }
+  for (const ordinary of ['显示示例：' + text, '\`\`\`\n' + text + '\n\`\`\`', text + ' extra', wrap([]),
+    wrap([items[0], { ...items[1], answer: null }]), wrap([{ ...items[0], questionItemId: ' ' }]),
+    text.replace('</send_user_message_question_reply>', '')]) {
+    assert.equal(codexQuestionReplies(sessionId, ordinary), undefined)
+  }
+  assert.equal(codexQuestionReplies('dsh-session', text), undefined)
+  assert.deepEqual(codexQuestionReplies(sessionId, wrap({ ...replies[0], questionItemId: 'legacy-question' })), [replies[0]])
+})
+
+check('structured questions appear with their options in native history and live items', () => {
+  const questions = [{ title: '选哪一个？', options: ['方案甲', '方案乙'] }, { title: '还有补充吗？', options: null }]
+  const input = { type: 'agentMessage', id: 'ask', phase: 'final_answer', text: '选哪一个？\n- 方案甲', questions }
+  const thread = { id: 'q', turns: [{ id: 'turn', status: 'completed', items: [input] }] }
+  const live = reduceCodexTimelineFrame(createCodexTimelineState({ id: 'q', turns: [] }),
+    { method: 'item/completed', params: { turnId: 'turn', item: input } })
+  for (const items of [projectCodexHistory(thread), live.items]) {
+    const [message] = codexItemsToMessages(items, 'codex:q')
+    assert.equal(message.text, '选哪一个？\n- 方案甲\n\n- 方案乙\n\n还有补充吗？')
+  }
+  const ordinary = { ...input, text: '1. 普通列表', questions: null }
+  const plain = reduceCodexTimelineFrame(live, { method: 'item/completed', params: { turnId: 'turn', item: ordinary } })
+  assert.equal(codexItemsToMessages(plain.items, 'codex:q')[0].text, ordinary.text)
 })
 
 check('DSH keeps legacy multipart answers and omits unknown completion timing', () => {
@@ -1269,6 +1309,85 @@ function makeConnection() {
 }
 
 // --- session usage (footer statistics) --------------------------------------
+
+await checkAsync('Host extensions come from the connected Host description and never require a trial send', async () => {
+  const { probeRemoteHostFeatures } = await import(new URL('../vendor/client-core/remote-gateway.ts', lib))
+  const connection = makeConnection()
+  const queried = []
+  let flags = ['codex.appserver.v1']
+  connection.core = { async rpc(method, params) {
+    queried.push(method)
+    assert.deepEqual(params, {})
+    assert.equal(method, 'harness.transport.describe')
+    return { capabilities: flags }
+  } }
+  assert.equal(connection.hostRuntimeCapabilities(), undefined)
+  connection.features = await probeRemoteHostFeatures(connection.core, '0.1.0-rc.1')
+  connection.state = 'connected'
+  assert.deepEqual(connection.hostRuntimeCapabilities(), {
+    hostDeviceId: 'host-1', codexSubmit: 'unknown', codexNativeQueue: 'unknown', codexQueueManagement: 'unknown', codexQuota: 'unknown', dshQuota: 'unknown',
+  })
+  flags = ['codex.appserver.v1', 'xw.host-capabilities.v1', 'xw.codex.submit-input.v1', 'xw.codex.account-quota.v1']
+  connection.features = await probeRemoteHostFeatures(connection.core, '0.1.0-rc.1')
+  assert.deepEqual(connection.hostRuntimeCapabilities(), {
+    hostDeviceId: 'host-1', codexSubmit: 'supported', codexNativeQueue: 'unsupported', codexQueueManagement: 'unsupported', codexQuota: 'supported', dshQuota: 'unsupported',
+  })
+  assert.deepEqual(await connection.accountQuota('harness-session'), { status: 'unavailable', reason: 'unsupported-host' })
+  assert.deepEqual(queried, ['harness.transport.describe', 'harness.transport.describe'])
+  connection.core = undefined
+  assert.equal(connection.hostRuntimeCapabilities(), undefined)
+})
+
+await checkAsync('Codex account quota reads the current account once and respects distinct limit windows and reset times', async () => {
+  const connection = makeConnection()
+  const limits = { primary: { usedPercent: 0, windowDurationMins: 300, resetsAt: 1800000000 },
+    secondary: { usedPercent: 100 }, credits: { hasCredits: true, unlimited: false, balance: '0.00' } }
+  let response = { rateLimits: limits }
+  connection.core = { async rpc(method, args) {
+    assert.equal(method, 'codex.app.call')
+    assert.deepEqual(args, { method: 'account/rateLimits/read', params: {} })
+    return response
+  } }
+  assert.deepEqual(await connection.accountQuota('codex:s1'), { status: 'available', windows: [
+    { label: '主要额度', remainingPercent: 100, windowMinutes: 300, resetsAt: 1800000000000 },
+    { label: '次要额度', remainingPercent: 0 },
+  ], balances: [{ label: '账户点数', value: '0.00' }] })
+  response = { rateLimits: limits, rateLimitsByLimitId: { fast: { limitName: 'Fast', primary: { usedPercent: 75 } } } }
+  assert.deepEqual(await connection.accountQuota('codex:s2'), { status: 'available',
+    windows: [{ label: 'Fast · 主要额度', remainingPercent: 25 }], balances: [] })
+  response = { rateLimits: { primary: { usedPercent: null }, credits: {} } }
+  assert.deepEqual(await connection.accountQuota('codex:s1'), { status: 'unavailable', reason: 'not-reported' })
+})
+
+await checkAsync('DSH account quota preserves wallet currency and precision and distinguishes a signed-out host', async () => {
+  const connection = makeConnection()
+  let wallet = { status: 'ready', value: [{ currency: 'CNY', balance: '1.002' }], bonusWallets: [{ currency: 'USD', balance: '0.00' }] }
+  connection.core = { async rpc(method, request) {
+    assert.equal(method, 'harness.remote.call')
+    assert.equal(request.endpoint, 'account/getBalance')
+    assert.deepEqual(Object.keys(request.payload.args), ['client'])
+    assert.ok(request.payload.args.client.version)
+    return { ok: true, value: wallet }
+  } }
+  assert.deepEqual(await connection.accountQuota('dsh-session'), { status: 'available', windows: [], balances: [
+    { label: '普通余额', value: '1.002', unit: 'CNY' }, { label: '赠送余额', value: '0.00', unit: 'USD' },
+  ] })
+  wallet = null
+  assert.deepEqual(await connection.accountQuota('dsh-session'), { status: 'unavailable', reason: 'authentication' })
+  wallet = { status: 'failed' }
+  await assert.rejects(connection.accountQuota('dsh-session'), /暂时无法读取/)
+})
+
+await checkAsync('Account quota distinguishes old hosts, unsupported providers, sign-in and transient failures', async () => {
+  const connection = makeConnection()
+  assert.deepEqual(await connection.accountQuota('claude:s1'), { status: 'unavailable', reason: 'unsupported' })
+  for (const [code, reason] of [['METHOD_NOT_ALLOWED', 'unsupported-host'], ['FEATURE_NOT_SUPPORTED', 'unsupported'], ['CODEX_AUTH_REQUIRED', 'authentication']]) {
+    connection.core = { rpc: async () => { throw Object.assign(new Error('private provider detail'), { code }) } }
+    assert.deepEqual(await connection.accountQuota('codex:s1'), { status: 'unavailable', reason })
+  }
+  connection.core = { rpc: async () => { throw new Error('test transport interruption') } }
+  await assert.rejects(connection.accountQuota('codex:s1'), /transport interruption/)
+})
 
 check('Codex footer separates all-time tokens, cache hits and last request context', () => {
   const usage = codexSessionUsage({
@@ -2424,6 +2543,74 @@ await checkAsync('peer takeover keeps the live turn and steers only with its cur
   assert.equal(calls.length, 3)
 })
 
+await checkAsync('Codex queue shows the selected thread, distinguishes old Hosts and rejects stale reads', async () => {
+  const connection = makeConnection()
+  const session = 'codex:t1'
+  connection.currentSessionId = session
+  const row = { id:'q1', text:'hello', imageCount:1, canSteer:false, canRemove:true }
+  let respond = () => ({supported:true, items:[row]})
+  connection.core = { async rpc(method, envelope) {
+    assert.equal(method, 'codex.app.call')
+    assert.deepEqual(envelope, {method:'dsh/threadQueue/list', params:{threadId:'t1'}})
+    return respond()
+  } }
+  assert.deepEqual(await connection.codexQueue(session), {supported:true,items:[row]})
+  await assert.rejects(connection.codexQueue('codex:t2'), /会话已切换/)
+  respond = () => { throw Object.assign(new Error('older Host'), {code:'METHOD_NOT_ALLOWED'}) }
+  assert.deepEqual(await connection.codexQueue(session), {supported:false,items:[]})
+  respond = () => { throw new Error('network unavailable') }
+  await assert.rejects(connection.codexQueue(session), /network unavailable/)
+  respond = () => ({supported:true,items:[{...row,id:null}]})
+  await assert.rejects(connection.codexQueue(session), /无法识别/)
+  respond = () => { connection.selectionGeneration++; return {supported:true,items:[row]} }
+  await assert.rejects(connection.codexQueue(session), /会话已切换/)
+})
+
+await checkAsync('Codex queue changes use native item IDs and ambiguous mutations are never replayed', async () => {
+  const connection = makeConnection()
+  connection.currentSessionId = 'codex:t1'
+  const methods = []
+  connection.core = { async rpc(_name, {method,params}) {
+    methods.push(method)
+    assert.deepEqual(params, {threadId:'t1', itemId:'native-1', ...(method.endsWith('/steer') && {expectedTurnId:'turn-1'})})
+    if (method.endsWith('/remove')) return {deleted:false}
+    throw Object.assign(new Error('lost response'), {code:'RPC_TIMEOUT'})
+  } }
+  await assert.rejects(connection.manageCodexQueue('codex:t2', 'native-1', 'remove'), /会话已切换/)
+  await assert.rejects(connection.manageCodexQueue('codex:t1', 'native-1', 'steer'), /刷新队列/)
+  await assert.rejects(connection.manageCodexQueue('codex:t1', 'native-1', 'steer','turn-1'), /lost response/)
+  await connection.manageCodexQueue('codex:t1', 'native-1', 'remove')
+  assert.deepEqual(methods, ['dsh/threadQueue/steer','dsh/threadQueue/remove'])
+  connection.core.rpc = async () => ({steered:false})
+  await assert.rejects(connection.manageCodexQueue('codex:t1', 'native-1', 'steer','turn-1'), /离开队列/)
+})
+
+await checkAsync('explicit Codex follow-up intent is honored or rejected without a legacy send', async () => {
+  const connection = makeConnection()
+  const session = 'codex:t1'
+  connection.currentSessionId = session
+  connection.codexStream = {}
+  let calls = 0
+  let lastBehavior
+  connection.core = { async rpc(_name, {method,params}) {
+    assert.equal(method,'dsh/submitInput')
+    calls++
+    lastBehavior = params.followUpBehavior
+    return {clientUserMessageId:params.clientUserMessageId, status:'queued'}
+  } }
+  await assert.rejects(connection.submitCodexInput(session,'next',[],'queue'), /草稿已保留/)
+  assert.equal(calls, 0)
+  connection.state = 'connected'
+  connection.features = {capabilities:['xw.codex.queue-management.v1','xw.codex.submit-input.v1']}
+  assert.equal(await connection.submitCodexInput(session,'next',[],'alternate'), 'queued')
+  assert.equal(lastBehavior, 'alternate')
+  connection.core.rpc = async (_name, {method}) => {
+    assert.equal(method,'dsh/submitInput')
+    throw Object.assign(new Error('extension unavailable'), {code:'METHOD_NOT_ALLOWED'})
+  }
+  await assert.rejects(connection.submitCodexInput(session,'later',[],'queue'), /草稿已保留/)
+})
+
 await checkAsync('native window queue retries one request ID and requires its matching receipt', async () => {
   const connection = makeConnection()
   const session = 'codex:t1'
@@ -2500,6 +2687,43 @@ await checkAsync('automatic submit on last-generation Host takes over and steers
   native = true
   assert.equal(await connection.submitCodexInput(session, 'second draft'), 'queued')
   assert.deepEqual(methods, ['dsh/submitInput','dsh/threadWriteControl','dsh/queueExternalTurn'])
+  methods.length = 0
+  connection.state = 'connected'
+  connection.features = { capabilities: ['xw.host-capabilities.v1', 'xw.codex.native-queue.v1'] }
+  assert.equal(await connection.submitCodexInput(session, 'declared queue only'), 'queued')
+  assert.deepEqual(methods, ['dsh/threadWriteControl','dsh/queueExternalTurn'])
+})
+
+await checkAsync('legacy input distinguishes an external writer from a finishing turn and dispatches only after a grant', async () => {
+  const connection = makeConnection()
+  const session = 'codex:t1'
+  connection.currentSessionId = session
+  connection.codexStream = {}
+  connection.observedCodexState = 'idle'
+  let statuses = ['external']
+  const methods = []
+  connection.prompt = async (id, text) => {
+    assert.equal(id, session)
+    assert.equal(text, 'legacy status draft')
+    methods.push('prompt')
+  }
+  connection.core = { rpc: async (_method, {method}) => {
+    methods.push(method)
+    if (method === 'dsh/submitInput') throw Object.assign(new Error('older Host'), {code:'METHOD_NOT_ALLOWED'})
+    if (method === 'dsh/threadWriteControl') {
+      assert.ok(statuses.length, 'unexpected extra acquisition')
+      return {status:statuses.shift(), canRelease:false}
+    }
+    assert.fail('unexpected RPC: ' + method)
+  } }
+  await assert.rejects(connection.submitCodexInput(session, 'legacy status draft'), /localhost:8080.*原窗口队列/)
+  assert.deepEqual(methods.splice(0), ['dsh/submitInput', 'dsh/threadWriteControl'])
+  statuses = ['busy', 'busy']
+  await assert.rejects(connection.submitCodexInput(session, 'legacy status draft'), /本轮结束后/)
+  assert.deepEqual(methods.splice(0), ['dsh/submitInput', 'dsh/threadWriteControl', 'dsh/threadWriteControl'])
+  statuses = ['busy', 'ready']
+  assert.equal(await connection.submitCodexInput(session, 'legacy status draft'), 'started')
+  assert.deepEqual(methods, ['dsh/submitInput', 'dsh/threadWriteControl', 'dsh/threadWriteControl', 'prompt'])
 })
 
 await checkAsync('legacy in-flight message is not resubmitted across a Host upgrade after a disconnect', async () => {

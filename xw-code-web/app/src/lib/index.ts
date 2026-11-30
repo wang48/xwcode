@@ -33,6 +33,8 @@ import type {
   AgentBackendStatus,
   ChatEvent,
   ChatMessage,
+  CodexQueueAction,
+  CodexFollowUpBehavior,
   CodexWriteControlResult,
   CommandResult,
   ConnectionState,
@@ -217,6 +219,10 @@ class BrowserRemoteClient implements RemoteClient {
     return this.authorized(api => api.hosts())
   }
 
+  hostRuntimeCapabilities() {
+    return this.connection?.hostRuntimeCapabilities()
+  }
+
   async connect(host: RemoteHostInfo): Promise<void> {
     // Queue the switch behind any in-flight connect/disconnect (multi-host
     // quick switching: host A must be fully closed before host B starts).
@@ -339,8 +345,16 @@ class BrowserRemoteClient implements RemoteClient {
     return this.guard(() => this.requireConnection().queueExternalCodexTurn(sessionId, text, images))
   }
 
-  async submitCodexInput(sessionId: string, text: string, images?: PromptImage[]) {
-    return this.guard(() => this.requireConnection().submitCodexInput(sessionId, text, images))
+  async submitCodexInput(sessionId: string, text: string, images?: PromptImage[], followUpBehavior?: CodexFollowUpBehavior) {
+    return this.guard(() => this.requireConnection().submitCodexInput(sessionId, text, images, followUpBehavior))
+  }
+
+  async codexQueue(sessionId: string) {
+    return this.guard(() => this.requireConnection().codexQueue(sessionId))
+  }
+
+  async manageCodexQueue(sessionId: string, itemId: string, action: CodexQueueAction, expectedTurnId?: string) {
+    return this.guard(() => this.requireConnection().manageCodexQueue(sessionId, itemId, action, expectedTurnId))
   }
 
   async steerCodexTurn(sessionId: string, expectedTurnId: string, text: string, images?: PromptImage[]): Promise<void> {
@@ -379,6 +393,11 @@ class BrowserRemoteClient implements RemoteClient {
       throw new Error('A session id is required to read its usage.')
     }
     return this.guard(() => this.requireConnection().sessionUsage(sessionId))
+  }
+
+  async accountQuota(sessionId: string) {
+    if (!sessionId.trim()) throw new Error('请先选择会话。')
+    return this.guard(() => this.requireConnection().accountQuota(sessionId))
   }
 
   async readFile(sessionId: string, path: string, options?: ReadFileOptions): Promise<HostFileRead> {

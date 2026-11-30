@@ -33,11 +33,11 @@ const failures = []
 // Install a host catalog with identical IDs and titles in both agents.
 // Only the mock's public data calls are substituted. Navigation, polling,
 // sorting and rendering still go through the production app.
-function installFixture(harnessState) {
+function installFixture(harnessState, includeClaude = false) {
   const client = window.__dshClient
   const preferenceKey = JSON.stringify(['remote.hostPreferences.v1', location.origin, 'reader@example.test'])
   localStorage.setItem(preferenceKey, JSON.stringify({
-    'host-studio': { alias: 'Studio alias', sources: ['codex', 'pi'] },
+    'host-studio': { alias: 'Studio alias', sources: includeClaude ? ['codex', 'claude', 'pi'] : ['codex', 'pi'] },
     'host-office': { alias: 'Office alias', sources: ['harness', 'codex'] },
     'host-laptop': { alias: 'Office alias', sources: ['harness'] },
   }))
@@ -49,7 +49,8 @@ function installFixture(harnessState) {
   }
   const nativeState = () => activeHost === 'host-office' ? 'unavailable' : harnessState
   const now = Date.now()
-  const groups = ['harness', 'codex'].flatMap(backend =>
+  const backends = includeClaude ? ['harness', 'codex', 'claude'] : ['harness', 'codex']
+  const groups = backends.flatMap(backend =>
     ['ws-web', 'other'].map(workspaceId => ({
       workspaceId, backend, title: workspaceId === 'ws-web' ? 'Shared' : 'Other',
       path: '/' + backend + '/' + workspaceId, sessionIds: [],
@@ -61,7 +62,8 @@ function installFixture(harnessState) {
     { sessionId: 'codex:review-1', workspaceId: 'ws-web', backend: 'codex', title: 'C shared ' + '中英文长会话标题 LongTitle'.repeat(24), updatedAt: now - 12000 },
     { sessionId: 'codex:other', workspaceId: 'other', backend: 'codex', title: 'C other', updatedAt: now - 2000 },
   ]
-  client.agentBackends = async () => ['harness', 'codex'].map(backend => ({ backend, available: backend !== 'harness' || nativeState() !== 'unavailable' }))
+  if (includeClaude) sessions.push({ sessionId: 'claude:sample', workspaceId: 'other', backend: 'claude', title: 'Claude sample', updatedAt: now })
+  client.agentBackends = async () => backends.map(backend => ({ backend, available: backend !== 'harness' || nativeState() !== 'unavailable' }))
   client.listSessions = async () => sessions.filter(s => s.backend !== 'harness' || nativeState() === 'ready').map(session => ({ ...session }))
   const readSource = client.listBackendCatalog.bind(client)
   window.failNativeRead = false
@@ -73,8 +75,8 @@ function installFixture(harnessState) {
     ...group,
     sessionIds: sessions.filter(s => s.backend === group.backend && s.workspaceId === group.workspaceId).map(s => s.sessionId),
   }))
-  window.addMockCodexSession = () => sessions.push({
-    sessionId: 'codex:new', workspaceId: 'ws-web', backend: 'codex', title: 'New Codex session', updatedAt: now + 1000,
+  window.addMockCodexSession = (sessionId = 'codex:new') => sessions.push({
+    sessionId, workspaceId: 'ws-web', backend: 'codex', title: 'New Codex session', updatedAt: now + 1000,
   })
 }
 
@@ -93,7 +95,7 @@ async function checkIndentation(page, root) {
   assert.ok(Math.abs(projectLeft - sessionLeft) <= 1, 'Project and session titles should share their text edge')
 }
 
-async function prepare(browser, mobile, harnessState = 'ready') {
+async function prepare(browser, mobile, harnessState = 'ready', includeClaude = false) {
   const ctx = await browser.createBrowserContext()
   const page = await ctx.newPage()
   await page.setViewport(mobile
@@ -102,7 +104,7 @@ async function prepare(browser, mobile, harnessState = 'ready') {
   page.setDefaultTimeout(12000)
   await page.goto(url)
   await page.waitForSelector('[data-testid="login-email"]')
-  await page.evaluate(installFixture, harnessState)
+  await page.evaluate(installFixture, harnessState, includeClaude)
   await page.type('[data-testid="login-email"]', 'reader@example.test')
   await page.type('[data-testid="login-password"]', 'local-fixture')
   await page.click('[data-testid="login-submit"]')
@@ -124,6 +126,72 @@ async function check(name, run) {
   }
 }
 
+async function checkSourceOrder(browser, mobile) {
+  const { ctx, page, root } = await prepare(browser, mobile, 'ready', true)
+  const order = (surface = root) => page.$$eval(surface + ' .backend-section',
+    sections => sections.map(section => section.getAttribute('aria-label')))
+  try {
+    await page.waitForSelector(source(root, 'Claude'), {visible: true})
+    assert.deepEqual(await order(), ['DSH', 'Codex', 'Claude'])
+    if (!mobile) {
+      await page.click(row(root, 'Codex', 'codex:review-1'))
+      await page.waitForSelector(row(root, 'Codex', 'codex:review-1') + '[aria-current="true"]')
+    }
+    await page.click(source(root, 'Claude'))
+    await page.click(group(root, 'DSH', 'ws-web'))
+    const activate = selector => mobile ? page.tap(selector) : page.click(selector)
+    const sorter = root + ' [aria-label="会话来源顺序"]'
+    await activate(root + ' [aria-label="调整来源顺序"]')
+    await page.waitForSelector(sorter, {visible: true})
+    assert.ok(await page.$(sorter + ' [aria-label="上移 DSH"]:disabled'))
+    assert.ok(await page.$(sorter + ' [aria-label="下移 Claude"]:disabled'))
+    const moveClaude = sorter + ' [aria-label="上移 Claude"]'
+    if (mobile) {
+      const size = await page.$eval(moveClaude, button => [button.offsetWidth, button.offsetHeight])
+      assert.ok(size.every(value => value >= 44), 'Touch targets must remain large enough for a finger')
+      await page.tap(moveClaude)
+    } else {
+      await page.focus(moveClaude)
+      await page.keyboard.press('Enter')
+    }
+    assert.deepEqual(await page.$$eval(sorter + ' [data-source]', rows => rows.map(row => row.dataset.source)), ['harness', 'claude', 'codex'])
+    await activate(sorter + ' [aria-label="下移 DSH"]')
+    const expected = mobile ? ['Claude', 'DSH', 'Codex'] : ['Codex', 'Claude', 'DSH']
+    if (!mobile) {
+      await page.waitForSelector(sorter + ' [data-source="claude"]:first-child')
+      const from = await page.$(sorter + ' [data-source="codex"] .source-order-grip')
+      const to = await page.$(sorter + ' [data-source="claude"]')
+      const start = await from.clickablePoint(), end = await to.clickablePoint()
+      await page.mouse.move(start.x, start.y)
+      await page.mouse.down()
+      await page.mouse.move(start.x + 10, start.y, {steps: 3})
+      await page.waitForSelector(sorter + ' [data-source="codex"][data-dragging="true"]')
+      await page.mouse.move(end.x, end.y, {steps: 12})
+      await page.waitForSelector(sorter + ' [data-source="claude"][data-drop="before"]')
+      await page.mouse.up()
+    }
+    await activate(root + ' [aria-label="完成排序"]')
+    assert.deepEqual(await order(), expected)
+    assert.equal(await expanded(page, source(root, 'Claude')), false)
+    assert.equal(await expanded(page, group(root, 'DSH', 'ws-web')), false)
+    if (mobile) {
+      await page.tap('[data-testid="sidebar-toggle"]')
+      await page.waitForSelector('.drawer-open [data-testid="sidebar-close"]', {visible: true})
+      assert.deepEqual(await order('[data-testid="sidebar"]'), expected)
+    } else {
+      assert.equal(await page.$eval(row(root, 'Codex', 'codex:review-1'), button => button.getAttribute('aria-current')), 'true')
+    }
+
+    await page.reload()
+    await page.waitForFunction(() => Boolean(window.__dshClient))
+    await page.evaluate(installFixture, 'ready', true)
+    await page.waitForSelector(source(root, 'Claude'), {visible: true})
+    assert.deepEqual(await order(), expected)
+  } finally {
+    await ctx.close()
+  }
+}
+
 async function openInputControls(page) {
   assert.equal(await page.$('[data-testid="writer-notice"]'), null)
   const before = await page.$eval('.composer', el => el.getBoundingClientRect().height)
@@ -140,7 +208,19 @@ async function openInputControls(page) {
   assert.ok(Math.abs(bounds.height - before) < 1 && bounds.above && bounds.left >= 0 && bounds.right <= bounds.width + 1, JSON.stringify(bounds))
 }
 
-async function checkInputHandoff(page) {
+async function checkInputHandoff(browser, mobile) {
+  const { page, ctx, root } = await prepare(browser, mobile)
+  try {
+    await page.evaluate(() => { window.__dshClient.forkSession = async () => 'codex:branch' })
+    await page.click(row(root, 'Codex', 'codex:review-1'))
+    await page.waitForSelector('[data-testid="chat-message"]', { visible: true })
+    await exerciseInputHandoff(page)
+  } finally {
+    await ctx.close()
+  }
+}
+
+async function exerciseInputHandoff(page) {
   const sessionId = 'codex:review-1'
   const input = '[data-testid="composer-input"]'
   const button = '[data-testid="write-control-action"]'
@@ -237,8 +317,15 @@ async function checkInputHandoff(page) {
     client.emit({ type: 'session/writeControl', sessionId: id, control: { canRelease: true, turnId } })
   }, sessionId, turnId)
   await owner('turn-1')
-  await page.waitForSelector(button, { visible: true })
-  assert.ok(await page.$('.composer-pop[data-kind="input-control"] ' + button))
+  // Removing the attachment moves the open panel. Wait for the active owner's
+  // control to render and reach its clickable position above the composer.
+  await page.waitForFunction(selector => {
+    const panel = document.querySelector('.composer-pop[data-kind="input-control"]')
+    const action = panel?.querySelector(selector)
+    if (!action || action.disabled || !panel.textContent.includes('本轮结束后自动交还')) return false
+    const bounds = action.getBoundingClientRect()
+    return action.contains(document.elementFromPoint(bounds.x + bounds.width / 2, bounds.y + bounds.height / 2))
+  }, {}, button)
   await page.click(button)
   await page.waitForFunction(() => document.querySelector('[data-testid="write-control-action"]')?.textContent === '停止并交还')
   await page.click('.writer-notice-actions .link-btn')
@@ -295,14 +382,44 @@ async function checkInputHandoff(page) {
   await page.waitForFunction(() => document.querySelector('[data-testid="composer-input"]').value === '')
   assert.deepEqual(await page.evaluate(() => window.autoSubmissions), [[sessionId, draft]])
   assert.deepEqual(await page.evaluate(() => window.handoffCalls.at(-1)), [sessionId, 'release', null])
+  await page.evaluate(() => {
+    const client = window.__dshClient
+    client.hostRuntimeCapabilities = () => ({ codexQueueManagement: 'supported' })
+    client.submitCodexInput = async (id, text, images, behavior) => {
+      window.autoSubmissions.push([id, text, behavior])
+      return 'queued'
+    }
+    client.codexQueue = async () => ({ supported: true, items: [] })
+  })
+  await page.type(input, '临时切换')
+  const modifier = await page.evaluate(() => /Mac|iPhone|iPad/.test(navigator.platform) ? 'Meta' : 'Control')
+  await page.keyboard.down(modifier)
+  await page.keyboard.press('Enter')
+  await page.keyboard.up(modifier)
+  await page.waitForFunction(() => document.querySelector('[data-testid="composer-input"]').value === '')
+  assert.deepEqual(await page.evaluate(() => window.autoSubmissions.at(-1)), [sessionId, '临时切换', 'alternate'])
+  await page.type(input, '下一轮处理')
+  await page.click('[data-testid="composer-plus"]')
+  await page.click('[data-testid="queue-draft"]')
+  await page.waitForFunction(() => document.querySelector('[data-testid="composer-input"]').value === '')
+  assert.deepEqual(await page.evaluate(() => window.autoSubmissions.at(-1)), [sessionId, '下一轮处理', 'queue'])
   await page.evaluate(id => {
     const client = window.__dshClient
     window.externalQueue = []
+    window.queueItems = []
+    window.queueActions = []
+    client.codexQueue = async sessionId => ({ supported: true, items: sessionId === id ? [...window.queueItems] : [] })
+    client.manageCodexQueue = async (sessionId, itemId, action, expectedTurnId) => {
+      window.queueActions.push([sessionId, itemId, action, expectedTurnId ?? null])
+      if (window.failQueueAction) throw new Error('原窗口暂时无法引导')
+      window.queueItems = window.queueItems.filter(item => item.id !== itemId)
+    }
     window.handoffResult = { status: 'external', canRelease: false, canQueue: true }
     client.submitCodexInput = async (sessionId, text, images) => {
       window.externalQueue.push([sessionId, text, images?.[0]?.name])
       if (window.externalQueue.length === 1) throw new Error('未确认是否排队')
       if (window.delayQueue) await new Promise(resolve => { window.finishQueue = resolve })
+      window.queueItems.push({ id: 'q' + window.queueItems.length, text, imageCount: images?.length ?? 0, canSteer: true, turnId: 'peer-turn', canRemove: true })
       return 'queued'
     }
     client.emit({ type: 'session/observed', sessionId: id, state: 'idle' })
@@ -334,6 +451,9 @@ async function checkInputHandoff(page) {
   await page.waitForFunction(() => document.querySelector('[data-testid="composer-input"]').value === '')
   assert.deepEqual(await page.evaluate(() => window.externalQueue), Array(2).fill([sessionId, '原窗口处理', 'draft.png']))
   assert.equal(await page.$('[data-testid="composer-image-preview"]'), null)
+  await page.waitForSelector('.codex-queue-item', { visible: true })
+  assert.match(await page.$eval('.codex-queue-item', el => el.textContent), /原窗口处理.*1 张图片/)
+  assert.equal(await page.$('.composer-toast.success'), null)
   await attachImage()
   await page.waitForSelector(send)
   await page.evaluate(() => { window.delayQueue = true })
@@ -345,6 +465,54 @@ async function checkInputHandoff(page) {
   assert.deepEqual(await page.evaluate(() => window.externalQueue.at(-1)), [sessionId, '', 'draft.png'])
   assert.equal(await page.$eval(input, el => el.value), '下一条')
   assert.equal(await page.$('[data-testid="composer-stop"]'), null)
+  await page.waitForFunction(() => document.querySelectorAll('.codex-queue-item').length === 2)
+  const layout = await page.$eval('.codex-queue', el => {
+    const bounds = el.getBoundingClientRect()
+    return {
+      visible: bounds.top >= document.querySelector('.chat-scroll').getBoundingClientRect().bottom - 1
+        && bounds.bottom <= document.querySelector('.composer').getBoundingClientRect().top + 1,
+      fits: el.scrollWidth <= el.clientWidth && bounds.left >= 0 && bounds.right <= innerWidth,
+    }
+  })
+  assert.deepEqual(layout, { visible: true, fits: true })
+  await page.evaluate(() => { window.failQueueAction = true })
+  await page.click('.codex-queue button[title="引导当前回复"]')
+  await page.waitForSelector('.codex-queue [role="alert"]')
+  assert.equal(await page.$$eval('.codex-queue-item', rows => rows.length), 2)
+  await page.evaluate(() => { window.failQueueAction = false })
+  await page.click('.codex-queue button[title="引导当前回复"]:enabled')
+  await page.waitForFunction(() => document.querySelectorAll('.codex-queue-item').length === 1)
+  await page.click('.codex-queue button[aria-label="删除排队消息"]:enabled')
+  await page.waitForSelector('.codex-queue', { hidden: true })
+  assert.deepEqual(await page.evaluate(() => window.queueActions), [
+    [sessionId, 'q0', 'steer', 'peer-turn'], [sessionId, 'q0', 'steer', 'peer-turn'], [sessionId, 'q1', 'remove', null],
+  ])
+  assert.equal(await page.$eval(input, el => el.value), '下一条')
+  const away = await page.browserContext().newPage()
+  try {
+    await away.bringToFront()
+    await page.evaluate(() => window.queueItems.push({ id: 'native', text: '其他设备的消息', imageCount: 0, canSteer: false, canRemove: true, steerUnavailableReason: 'external' }))
+    await page.bringToFront()
+    await page.waitForSelector('.codex-queue-item', { visible: true })
+    const recheckSteer = '.codex-queue-actions button[title="重新检查能否引导当前回复"]'
+    assert.equal(await page.$eval(recheckSteer, button => button.textContent.trim()), '引导')
+    await page.click(recheckSteer)
+    await page.waitForSelector('.codex-queue-reason', { visible: true })
+    assert.match(await page.$eval('.codex-queue-reason', el => el.textContent), /运行本轮的 Codex 窗口/)
+    assert.equal(await page.$('.codex-queue-reason button'), null)
+    assert.equal(await page.evaluate(() => window.queueActions.length), 3)
+    assert.ok(await page.$('.codex-queue-actions button[aria-label="删除排队消息"]:enabled'))
+    // Ownership changed on the Host since the visible snapshot. Click before
+    // any queue notification or periodic read and use the newly verified turn.
+    await page.evaluate(() => {
+      Object.assign(window.queueItems[0], {canSteer: true, turnId: 'current-turn'})
+      document.querySelector('.codex-queue-actions button').click()
+    })
+    await page.waitForSelector('.codex-queue', { hidden: true })
+    assert.deepEqual(await page.evaluate(() => window.queueActions.slice(3)), [[sessionId, 'native', 'steer', 'current-turn']])
+  } finally {
+    await away.close()
+  }
   await page.evaluate(id => window.__dshClient.emit({ type: 'session/writeControl', sessionId: id, control: { canRelease: false } }), sessionId)
 }
 
@@ -378,7 +546,7 @@ async function checkUsageFooter(page, mobile) {
   }, sessionId, sessionStats)
   await page.waitForFunction(() => document.querySelector('[data-testid="stat-steps"]')?.textContent === '2438 步')
   await openDetail('session', /2438/)
-  assert.equal(await page.$('[data-testid="stats-detail-trigger"]'), null)
+  assert.match(await page.$eval('[data-testid="stats-detail-trigger"]', el => el.textContent), /账户额度/)
 
   await setUsage({ sessionStats, totalTokens: 9900000, cacheHitPercent: 98, decodeTokensPerSecond: 254, contextTokens: 15000, contextWindow: 100000 })
   await page.waitForSelector('[data-testid="stats-context-trigger"]', { visible: true })
@@ -463,15 +631,112 @@ async function verifyRailPopover(page, selector) {
 }
 
 let browser
+
+async function checkHostCapabilities(page, desktop) {
+  const picker = '[data-testid="host-picker"]'
+  const panel = '[data-testid="host-capabilities"]'
+  async function open(capability, id = 'host-studio', localId) {
+    await page.evaluate((capability, id, localId) => {
+      window.__dshClient.hostRuntimeCapabilities = () => ({
+        hostDeviceId: id, codexSubmit: capability, codexNativeQueue: capability, codexQueueManagement: capability,
+        codexQuota: capability, dshQuota: capability === 'unsupported' ? 'supported' : capability,
+      })
+      if (localId) {
+        window.desktopShell = { getHostStatus: async () => ({ hostDeviceId: localId, updatePending: true }) }
+        window.desktopSettings = { open: async section => { window.maintenanceSection = section } }
+      }
+    }, capability, id, localId)
+    await page.click('[data-testid="host-menu"]')
+    await page.waitForSelector(picker, {visible: true})
+  }
+  async function close() {
+    await page.keyboard.press('Escape')
+    await page.waitForSelector(picker, {hidden: true})
+  }
+  try {
+    await open('unknown')
+    await page.waitForSelector(panel, {visible: true})
+    assert.equal(await page.$$eval(panel, rows => rows.length), 1)
+    assert.match(await page.$eval(panel, el => el.textContent), /主机未声明功能/)
+    assert.ok(!(await page.$eval(panel, el => el.textContent)).includes('待重启'))
+    await close()
+    await open('unsupported')
+    assert.match(await page.$eval(panel, el => el.textContent), /当前主机未提供 Codex 多端发送、原窗口排队、Codex 额度查询/)
+    assert.ok(!(await page.$eval(panel, el => el.textContent)).includes('DSH 钱包'))
+    await close()
+    await open('supported', 'host-office')
+    assert.equal(await page.$(panel), null)
+    await close()
+    await open('supported', 'host-studio', desktop ? 'host-office' : undefined)
+    assert.match(await page.$eval(panel, el => el.textContent), /支持多端发送、原窗口排队、排队消息管理和账户额度查询/)
+    assert.equal(await page.$(panel + ' button'), null)
+    await close()
+    if (desktop) {
+      await open('supported', 'host-studio', 'host-studio')
+      await page.waitForSelector(panel + ' button', {visible: true})
+      await page.click(panel + ' button')
+      await page.waitForSelector(picker, {hidden: true})
+      assert.equal(await page.evaluate(() => window.maintenanceSection), 'tools')
+    }
+  } finally {
+    await page.evaluate(() => {
+      delete window.desktopShell
+      delete window.desktopSettings
+      delete window.__dshClient.hostRuntimeCapabilities
+    })
+    if (await page.$(picker)) await close()
+  }
+}
+
 try {
   browser = await puppeteer.launch({
     ...(process.env.CHROME_PATH ? { executablePath: process.env.CHROME_PATH } : { channel: 'chrome' }),
     headless: true,
   })
+  await check('Desktop / source order persists across a reload and keeps the selected chat and folds', () => checkSourceOrder(browser, false))
+  await check('Mobile / moving conversation sources updates the drawer and persists across a reload', () => checkSourceOrder(browser, true))
+  await check('Desktop / rail buttons share hover bounds and show filled icons for open controls', async () => {
+    const { ctx, page } = await prepare(browser, false)
+    try {
+      const chat = '.desktop-rail .rail-chat'
+      const host = '.desktop-rail [data-testid="host-menu"]'
+      const checkExpanded = (selector, open) => page.waitForFunction((selector, open) => {
+        const button = document.querySelector(selector)
+        return button?.getAttribute('aria-expanded') === String(open) &&
+          (getComputedStyle(button.querySelector('svg')).fill !== 'none') === open
+      }, {}, selector, open)
+      await checkExpanded(chat, true)
+      await page.click(chat)
+      await checkExpanded(chat, false)
+      let hoverColor
+      for (const selector of [chat, '.desktop-rail .theme-btn', host, '.desktop-rail [data-testid="server-menu"]', '.desktop-rail [data-testid="account-menu"]']) {
+        await page.hover(selector)
+        const metrics = await page.$eval(selector, async el => {
+          // Even a reduced-motion transition has a first frame at the old color.
+          await Promise.all(el.getAnimations().map(animation => animation.finished))
+          const style = getComputedStyle(el)
+          const glyph = el.querySelector('svg, span').getBoundingClientRect()
+          return { hit: [el.offsetWidth, el.offsetHeight], glyph: [glyph.width, glyph.height], hovered: el.matches(':hover'),
+            color: style.backgroundColor, clip: style.backgroundClip, inset: style.borderTopWidth, radius: style.borderRadius }
+        })
+        hoverColor ??= metrics.color
+        assert.notEqual(hoverColor, 'rgba(0, 0, 0, 0)')
+        assert.deepEqual(metrics, { hit: [44, 44], glyph: [22, 22], hovered: true, color: hoverColor, clip: 'padding-box', inset: '3px', radius: '13px' }, selector)
+      }
+      await page.click(host)
+      await checkExpanded(host, true)
+      await page.keyboard.press('Escape')
+      await checkExpanded(host, false)
+      await page.click(chat)
+      await checkExpanded(chat, true)
+    } finally { await ctx.close() }
+  })
   const desktop = await prepare(browser, false)
   const { page, root } = desktop
   await check('Desktop / every visible frame of the host picker stays anchored as its contents resize', () =>
     verifyRailPopover(page, '[data-testid="host-picker"]'))
+  await check('Desktop / Host capabilities and maintenance target only the connected device', () =>
+    checkHostCapabilities(page, true))
   await check('Desktop / signed-out server form opens at the rail from the first visible frame', async () => {
     const ctx = await browser.createBrowserContext()
     try {
@@ -546,7 +811,95 @@ try {
     assert.deepEqual(await measure(), before)
   })
   await check('Desktop / footer metrics open even with counts only and sit on one bottom row', () => checkUsageFooter(page, false))
-  await check('Desktop / automatic Enter, image queue receipts and manual release on the original thread', () => checkInputHandoff(page))
+  await check('Account quota / reads on demand and keeps each host session’s remaining allowance separate', async () => {
+    const { ctx, page, root } = await prepare(browser, false)
+    const trigger = '[data-testid="stats-detail-trigger"]'
+    const section = '[data-testid="account-quota"]'
+    const hasText = text => page.waitForFunction((selector, value) =>
+      document.querySelector(selector)?.textContent.includes(value), {}, section, text)
+    try {
+      await page.evaluate(() => {
+        window.quotaReads = []
+        window.__dshClient.accountQuota = async id => {
+          window.quotaReads.push(id)
+          if (id === 's-1') return { status: 'available', windows: [], balances: [{ label: '钱包余额', value: '21.50', unit: 'CNY' }] }
+          return { status: 'available', windows: [
+            { label: '主额度', remainingPercent: 0, windowMinutes: 300, resetsAt: 1800000000000 },
+            { label: '周额度', remainingPercent: 100, windowMinutes: 10080 },
+          ], balances: [] }
+        }
+      })
+      await page.click(row(root, 'Codex', 'codex:review-1'))
+      await page.waitForSelector(trigger)
+      assert.deepEqual(await page.evaluate(() => window.quotaReads), [])
+      await page.click(trigger)
+      await hasText('剩余 0%')
+      const text = await page.$eval(section, el => el.innerText)
+      for (const label of ['Codex 账户额度', '5 小时', '7 天', '重置于', '剩余 100%']) assert.ok(text.includes(label), text)
+      await page.evaluate(() => {
+        const readQuota = window.__dshClient.accountQuota
+        window.__dshClient.accountQuota = id => id === 's-1' ? readQuota(id) : new Promise(resolve => { window.finishOldQuota = resolve })
+      })
+      await page.click('[aria-label="刷新账户额度"]')
+      await hasText('正在读取额度')
+      await page.keyboard.press('Escape')
+      await page.waitForSelector(section, { hidden: true })
+      await page.click(row(root, 'DSH', 's-1'))
+      await page.waitForSelector(row(root, 'DSH', 's-1') + '.selected')
+      await page.click(trigger)
+      await hasText('21.50 CNY')
+      await page.evaluate(() => window.finishOldQuota({ status: 'unavailable', reason: 'authentication' }))
+      assert.match(await page.$eval(section, el => el.innerText), /DSH 账户额度[\s\S]*21.50 CNY/)
+      await page.evaluate(() => { window.__dshClient.accountQuota = async () => { throw new Error('fixture connection error') } })
+      await page.click('[aria-label="刷新账户额度"]')
+      await hasText('未能读取额度')
+      await page.evaluate(() => { window.__dshClient.accountQuota = async () => ({ status: 'unavailable', reason: 'not-reported' }) })
+      await page.click('[aria-label="刷新账户额度"]')
+      await hasText('服务商暂未返回账户额度')
+      assert.doesNotMatch(await page.$eval(section, el => el.innerText), /0%|21.50/)
+    } finally { await ctx.close() }
+  })
+  await check('Desktop / automatic Enter, image queue receipts and manual release on the original thread', () => checkInputHandoff(browser, false))
+  await check('Desktop / opens the local native owner by exact host and thread without submitting the queued message', async () => {
+    const { ctx, page, root } = await prepare(browser, false)
+    try {
+      const hostId = 'host-studio'
+      const nativeId = '01984c3c-0c27-7444-b160-0812de925066'
+      const sessionId = 'codex:' + nativeId
+      await page.evaluate((sessionId, hostId) => {
+        const client = window.__dshClient
+        window.addMockCodexSession(sessionId)
+        window.bridgeCalls = []
+        window.queueMutations = []
+        window.desktopShell = {
+          getHostStatus: async () => ({ hostDeviceId: hostId }),
+          openCodexThread: async (...args) => { window.bridgeCalls.push(args) },
+        }
+        client.hostRuntimeCapabilities = () => ({ hostDeviceId: hostId, codexQueueManagement: 'supported' })
+        client.codexQueue = async id => ({ supported: true, items: id === sessionId ? [{
+          id: 'pending-native', text: 'Keep this queued', imageCount: 0,
+          canSteer: false, canRemove: true, steerUnavailableReason: 'external',
+        }] : [] })
+        for (const method of ['manageCodexQueue', 'submitCodexInput', 'prompt', 'steerCodexTurn', 'queueExternalCodexTurn']) {
+          client[method] = async (...args) => { window.queueMutations.push([method, ...args]) }
+        }
+      }, sessionId, hostId)
+      const target = row(root, 'Codex', sessionId)
+      await page.waitForSelector(target, { visible: true })
+      await page.click(target)
+      const steer = '.codex-queue-actions button[title="重新检查能否引导当前回复"]'
+      await page.waitForSelector(steer, { visible: true })
+      await page.click(steer)
+      const open = '.codex-queue-reason button'
+      await page.waitForSelector(open, { visible: true })
+      assert.equal(await page.$eval(open, button => button.textContent.trim()), '打开原会话')
+      assert.deepEqual(await page.evaluate(() => window.bridgeCalls), [])
+      await page.click(open)
+      assert.deepEqual(await page.evaluate(() => window.bridgeCalls), [[hostId, nativeId]])
+      assert.deepEqual(await page.evaluate(() => window.queueMutations), [])
+      assert.equal(await page.$eval('.codex-queue-text', el => el.textContent), 'Keep this queued')
+    } finally { await ctx.close() }
+  })
   await check('Desktop / a failed Codex turn shows one quota notice and leaves stop mode', () => checkCodexLimitNotice(page))
   await check('Mobile / reopening shows previous text before delayed history and reconciles live messages', async () => {
     const id = 'codex:review-1'
@@ -564,6 +917,7 @@ try {
       await reopened.evaluate(installFixture, 'ready')
       await reopened.evaluate(() => {
         window.syncingSubmissions = []
+        window.__dshClient.codexQueue = async () => ({ supported: false, items: [] })
         window.__dshClient.submitCodexInput = async (sessionId, text) => {
           window.syncingSubmissions.push([sessionId, text])
           return 'queued'
@@ -589,6 +943,11 @@ try {
       await reopened.click(send)
       await reopened.waitForFunction(() => window.syncingSubmissions.length === 1)
       assert.deepEqual(await reopened.evaluate(() => window.syncingSubmissions), [[id, 'continue during sync']])
+      await reopened.waitForSelector('.codex-queue-feedback', { visible: true })
+      assert.match(await reopened.$eval('.codex-queue-feedback', el => el.textContent), /当前主机未提供队列明细/)
+      assert.equal(await reopened.$('.composer-toast.success, .codex-queue-item'), null)
+      await reopened.click('[aria-label="关闭回执"]')
+      await reopened.waitForSelector('.codex-queue', { hidden: true })
       await reopened.evaluate(sessionId => {
         window.failHistory()
         window.finishHistory = undefined
@@ -672,6 +1031,8 @@ try {
   await desktop.ctx.close()
 
   const mobile = await prepare(browser, true)
+  await check('Mobile / Host capabilities distinguish old and unsupported hosts before sending', () =>
+    checkHostCapabilities(mobile.page, false))
   await check('Mobile / compact source indent and aligned session titles', () => checkIndentation(mobile.page, mobile.root))
   await check('Mobile / drawer reflects the list and changes propagate back to the list', async () => {
     const { page, root } = mobile
@@ -838,7 +1199,7 @@ try {
     }
     await page.keyboard.press('Escape')
   })
-  await check('Mobile / automatic Enter, image queue receipts and manual release on the original thread', () => checkInputHandoff(phoneChat.page))
+  await check('Mobile / automatic Enter, image queue receipts and manual release on the original thread', () => checkInputHandoff(browser, true))
   await check('Mobile / a failed Codex turn shows one quota notice and leaves stop mode', () => checkCodexLimitNotice(phoneChat.page))
   await check('Mobile / footer metrics open directly from one compact row', async () => {
     await phoneChat.page.setViewport({ width: 320, height: 700, isMobile: true, hasTouch: true })
@@ -942,6 +1303,27 @@ try {
     await page.waitForSelector(row(root, 'Codex', 'codex:other'), { visible: true })
   })
   await empty.ctx.close()
+  await check('Mobile / saved Codex dialog replies show the question and answer inside the message', async () => {
+    const { ctx, page, root } = await prepare(browser, true)
+    try {
+      await page.evaluate(() => {
+        const reply = { questionItemId:'legacy-question', question:'如何处理这次发送？', answer:'先排队\n下一轮继续。' }
+        window.__dshClient.history = async () => [{
+          id:'dialog-reply', role:'user', createdAt:1,
+          text:'<send_user_message_question_reply>\n' + JSON.stringify(reply) + '\n</send_user_message_question_reply>',
+        }]
+      })
+      await page.click(row(root, 'Codex', 'codex:review-1'))
+      const selector = '[data-message-id="dialog-reply"] dl'
+      await page.waitForSelector(selector, {visible:true})
+      const rendered = await page.$eval(selector, el => ({
+        question:el.querySelector('dt').textContent,
+        answer:el.querySelector('dd').textContent,
+        fits:el.scrollWidth <= el.clientWidth && el.getBoundingClientRect().right <= innerWidth,
+      }))
+      assert.deepEqual(rendered, {question:'如何处理这次发送？', answer:'先排队\n下一轮继续。', fits:true})
+    } finally { await ctx.close() }
+  })
   await check('Mobile / history images are fetched when scrolled into view', async () => {
     const { ctx, page, root } = await prepare(browser, true)
     try {

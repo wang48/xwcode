@@ -56,6 +56,8 @@ export interface DisplayHistoryItem {
   turnDurationMs?: number
   role?: 'user' | 'assistant'
   text?: string
+  /** Kept separate from streaming text until projected into the transcript. */
+  questions?: unknown
   clipboardFiles?: string[]
   images?: DisplayImage[]
   status?: 'running' | 'completed' | 'failed' | 'declined'
@@ -795,6 +797,7 @@ export function projectCodexItem(
       role: 'assistant',
       ...(item.phase === 'commentary' || item.phase === 'final_answer' ? { assistantPhase: item.phase } : {}),
       text: itemText(item),
+      ...(Array.isArray(item.questions) && item.questions.length ? { questions: item.questions } : {}),
       ...(images.length === 0 ? {} : { images }),
       status: projectItemStatus(item.status),
     }
@@ -1180,6 +1183,27 @@ function boundedText(value: string): string {
   return value.length <= MAX_DISPLAY_ITEM_TEXT
     ? value
     : `${value.slice(0, MAX_DISPLAY_ITEM_TEXT)}\n…`
+}
+
+/** Project native question titles and options as plain, read-only Markdown list items. */
+export function codexAgentMessageText(text: string, questions: unknown): string {
+  if (!Array.isArray(questions) || !questions.length) return text
+  const lines = new Set(text.split(/\r?\n/).map(line => line.trim().replace(/^(?:[-*+] |\d+[.)] )/, '').trim()))
+  const sections: string[] = []
+  // Escape Markdown punctuation so a choice cannot turn into a link, image or checkbox.
+  const literal = (value: string) => value.replace(/[!-/:-@[-`{-~]/g, '\\$&')
+  for (const question of questions) {
+    if (!isRecord(question) || typeof question.title !== 'string' || !question.title.trim()) continue
+    const title = question.title.trim()
+    const rows = lines.has(title) ? [] : [literal(title)]
+    if (Array.isArray(question.options)) {
+      for (const option of question.options) {
+        if (typeof option === 'string' && option.trim() && !lines.has(option.trim())) rows.push('- ' + literal(option.trim()))
+      }
+    }
+    if (rows.length) sections.push(rows.join('\n'))
+  }
+  return sections.length ? boundedText([text, ...sections].filter(Boolean).join('\n\n')) : text
 }
 
 function normalizeWorkspacePath(value: string): string {

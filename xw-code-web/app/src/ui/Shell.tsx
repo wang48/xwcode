@@ -5,6 +5,7 @@ import type {
   AgentBackend,
   AgentBackendStatus,
   ChatMessage,
+  CodexFollowUpBehavior,
   CodexWriteControl,
   CodexWriteControlResult,
   ConnectionState,
@@ -22,6 +23,7 @@ import { sessionBackendFromId } from '../lib/agent-backends.js'
 import { isBackgroundBrowserTab } from '../lib/page-visibility.js'
 import { isSessionUnavailable, sessionWriteConflict } from '../lib/errors.js'
 import { ChatView } from './ChatView'
+import { instanceTitle } from './instance'
 import { readCatalogPreview, saveCatalogPreview } from './catalog-preview'
 import type { LiveSessionStatus } from './SessionList'
 import { echoesPrompt, outgoingTurn, reconcileOutgoingSnapshot, withOutgoingUser, type OutgoingTurn } from './outgoing-turn'
@@ -851,13 +853,13 @@ export function Shell({
   useEffect(() => {
     document.title =
       selectedSession !== undefined
-        ? `${selectedSession.title} · XW Code`
-        : 'XW Code'
+        ? `${selectedSession.title} · ${instanceTitle}`
+        : instanceTitle
   }, [selectedSession?.title])
 
   useEffect(() => {
     return () => {
-      document.title = 'XW Code'
+      document.title = instanceTitle
     }
   }, [])
 
@@ -954,7 +956,7 @@ export function Shell({
   const inputReady = (!historyLoading && !cachedPreview) ||
     (selectedId !== undefined && subscribedInputSession === selectedId && !!client.submitCodexInput)
   const handleSend = useCallback(
-    async (text: string, images?: PromptImage[]): Promise<boolean | 'queued'> => {
+    async (text: string, images?: PromptImage[], followUpBehavior?: CodexFollowUpBehavior): Promise<boolean | 'queued'> => {
       const sessionId = selectedRef.current
       if (!sessionId || sessionId !== selectedId || !inputReady || client.getState() !== 'connected') return false
       const existing = outgoingBySession.current.get(sessionId)
@@ -967,7 +969,7 @@ export function Shell({
       setSendError(undefined)
       try {
         const result = automatic
-          ? await client.submitCodexInput!(sessionId, text, images)
+          ? await client.submitCodexInput!(sessionId, text, images, followUpBehavior)
           : await client.prompt(sessionId, text, images)
         const current = outgoingBySession.current.get(sessionId)
         if (pending && current?.user.id === pending.user.id) {
@@ -1231,6 +1233,7 @@ export function Shell({
 
   const settings = window.desktopSettings
   const settingsVisible = settingsSection !== null
+  const sessionListOpen = !settingsVisible && (isMobile ? drawerOpen : !sidebarCollapsed)
   const hideToolbar = chromeHidden && connection === 'connected' && !settingsVisible && !pickerOpen
   async function openHostPicker(mode?: 'session-scope') {
     setChromeHidden(false)
@@ -1298,24 +1301,25 @@ export function Shell({
         onError={error => setShellError(errorMessage(error))}
       />}
       {(settings || !isMobile) && <nav className="desktop-rail" aria-label="工作区功能">
-        <button type="button" aria-current={!settingsVisible ? 'page' : undefined}
+        <button type="button" className="rail-button rail-chat" aria-current={!settingsVisible ? 'page' : undefined}
+          aria-expanded={sessionListOpen} aria-controls="workspace-sidebar"
           data-testid={!isMobile && !window.desktopChrome ? 'sidebar-toggle' : undefined}
-          title={settingsVisible ? '返回会话' : (isMobile ? drawerOpen : !sidebarCollapsed) ? '收起会话列表' : '展开会话列表'}
+          title={settingsVisible ? '返回会话' : sessionListOpen ? '收起会话列表' : '展开会话列表'}
           onClick={() => { if (settingsVisible) void settings?.close(); else toggleSidebar() }}>
           <IconMessageSquare size={19}/><span className="sr-only">会话</span>
         </button>
         <div className="rail-bottom">
           {!isMobile && <>
-            <ThemeToggle theme={theme} onToggleTheme={onToggleTheme} />
+            <ThemeToggle placement="rail" theme={theme} onToggleTheme={onToggleTheme} />
             <HostMenuButton placement="rail" label="主机" connection={host || onReconnectHost ? connection : 'idle'}
               description={host ? '切换主机，当前主机：' + host.name : account ? '选择主机' : '连接服务器'}
               open={pickerOpen && !settingsVisible} busy={switchingHostId !== undefined} onClick={() => void openHostPicker()} />
             <ServerConnectionStatus health={serverHealth}
               serviceSelected={settingsSection === 'network'} onOpenService={settings ? () => void settings.open('network') : undefined} />
           </>}
-          {isMobile && settings && <button type="button" title="服务" aria-current={settingsSection === 'network' ? 'page' : undefined}
+          {isMobile && settings && <button type="button" className="rail-button" title="服务" aria-current={settingsSection === 'network' ? 'page' : undefined}
             onClick={() => void settings.open('network')}>
-            <IconServer size={19}/><span className="sr-only">服务</span>
+            <IconServer className="rail-server-glyph"/><span className="sr-only">服务</span>
           </button>}
           <AccountMenu placement="rail" account={account} theme={theme} host={host} isMock={isMock}
             settingsSelected={settingsVisible && settingsSection !== 'network'} beforeOpen={settingsVisible ? closeSettings : undefined}
@@ -1419,6 +1423,7 @@ export function Shell({
         ) : (
           <section className="chat-screen" data-testid="chat-screen">
             <ChatView
+              key={deviceId}
               client={client}
               session={selectedSession}
               backend={selectedBackend}

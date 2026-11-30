@@ -209,7 +209,7 @@ export function App({ client, isMock }: AppProps) {
         let id = readChoice(hostKey(resume))
         let waitingForLocalHost = false
         if (id === null) {
-          const local = (window as Window & { desktopShell?: { getHostStatus(): Promise<{ hostDeviceId?: string }> } }).desktopShell
+          const local = window.desktopShell
           if ('desktopLocalLogin' in window && local) {
             id = (await local.getHostStatus()).hostDeviceId || null
             waitingForLocalHost = !id
@@ -531,6 +531,7 @@ export function App({ client, isMock }: AppProps) {
     {phase === 'hosts' && (
       <HostPicker
         serverHealth={serverHealth}
+        capabilities={hostConnection === 'connected' ? client.hostRuntimeCapabilities?.() : undefined}
         currentHost={displayCurrent}
         connection={hostConnection}
         onReconnectHost={reconnectHost}

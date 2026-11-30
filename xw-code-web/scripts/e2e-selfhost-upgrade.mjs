@@ -176,6 +176,15 @@ try {
   await page.goto(origin)
   await openHistory(page)
   await checkMessage(page, 'Acknowledged before upgrade')
+  if (!process.env.XW_BASELINE_HOST_ENTRY) {
+    // This fixture has a DSH carrier and explicitly disables Codex. Exercise
+    // the production Host bundle and the browser's authenticated describe RPC.
+    const features = await page.evaluate(() => window.__dshClient.hostRuntimeCapabilities())
+    assert.deepEqual(features, {
+      hostDeviceId: hostId, codexSubmit: 'unsupported', codexNativeQueue: 'unsupported', codexQueueManagement: 'unsupported',
+      codexQuota: 'unsupported', dshQuota: 'supported',
+    })
+  }
   await send(page, 'after upgrade')
   await page.goto('about:blank')
   await page.goto(origin)

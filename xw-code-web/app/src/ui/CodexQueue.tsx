@@ -1,0 +1,195 @@
+import { useEffect, useRef, useState } from 'react'
+import { splitAgentSessionId } from '../lib/agent-backends'
+import type { CodexQueueSnapshot, RemoteClient } from '../lib/types'
+import { errorMessage } from './errors'
+import { IconQueuedMessage, IconSteer, IconTrash, IconX } from './icons'
+
+interface Props {
+  client: RemoteClient
+  sessionId: string
+  receipt: number
+}
+
+function unavailableDescription(item: CodexQueueSnapshot['items'][number]) {
+  switch (item.steerUnavailableReason) {
+    case 'external': return '请在运行本轮的 Codex 窗口点「引导」，或等待这条消息按顺序发送。'
+    case 'idle': return '当前没有正在生成的回复，这条消息会按顺序发送。'
+    case 'waiting': return '本轮正在等待批准或输入，处理后可再试引导。'
+    case 'unsupportedInput': return '这条消息含有只能在原 Codex 窗口引导的内容。'
+    default: return '当前主机暂未提供可引导的轮次，消息仍在队列中。'
+  }
+}
+
+export function CodexQueue({ client, sessionId, receipt }: Props) {
+  const [items, setItems] = useState<CodexQueueSnapshot['items']>([])
+  const [readError, setReadError] = useState(false)
+  const [actionError, setActionError] = useState('')
+  const [showReasonFor, setShowReasonFor] = useState<string>()
+  const [legacyReceipt, setLegacyReceipt] = useState(false)
+  const [busyId, setBusyId] = useState<string>()
+  const [revision, setRevision] = useState(0)
+  const [localHostId, setLocalHostId] = useState<string>()
+  const hostId = client.hostRuntimeCapabilities?.()?.hostDeviceId
+  const { nativeId } = splitAgentSessionId(sessionId)
+  const desktop = window.desktopShell
+  const showExternal = items.some(item => item.id === showReasonFor && item.steerUnavailableReason === 'external')
+  const canOpenOriginal = desktop?.openCodexThread && hostId && localHostId === hostId &&
+    /^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/i.test(nativeId)
+  const acknowledged = useRef(receipt)
+  const actionInFlight = useRef(false)
+  const scope = useRef<object | null>(null)
+  const refresh = () => setRevision(value => value + 1)
+
+  useEffect(() => {
+    scope.current = {}
+    return () => { scope.current = null }
+  }, [client, sessionId])
+
+  useEffect(() => {
+    if (!showExternal || !desktop?.openCodexThread || !hostId) return
+    let active = true
+    desktop.getHostStatus().then(status => {
+      if (active) setLocalHostId(status.hostDeviceId)
+    }).catch(() => { if (active) setLocalHostId(undefined) })
+    return () => { active = false }
+  }, [desktop, hostId, showExternal])
+
+  useEffect(() => {
+    if (!legacyReceipt) return
+    const timer = setTimeout(() => setLegacyReceipt(false), 6000)
+    return () => clearTimeout(timer)
+  }, [legacyReceipt, receipt])
+
+  useEffect(() => {
+    let stopped = false
+    let reading = false
+    let changedDuringRead = false
+    let hasPending = false
+    let timer: ReturnType<typeof setTimeout>
+
+    async function read() {
+      clearTimeout(timer)
+      if (stopped || document.hidden || busyId) return
+      if (reading) { changedDuringRead = true; return }
+      reading = true
+      changedDuringRead = false
+      let delay = 15000
+      try {
+        const snapshot = await client.codexQueue?.(sessionId)
+        if (stopped) return
+        const rows = snapshot?.supported ? snapshot.items : []
+        hasPending = rows.length > 0
+        setItems(rows)
+        setReadError(false)
+        if (snapshot?.supported) {
+          setLegacyReceipt(false)
+        } else if (receipt > acknowledged.current) {
+          setLegacyReceipt(true)
+        }
+        acknowledged.current = receipt
+        if (rows.length) delay = 2000
+      } catch {
+        if (!stopped) setReadError(true)
+      } finally {
+        reading = false
+        if (!stopped && !document.hidden && client.codexQueue) timer = setTimeout(read, changedDuringRead ? 0 : delay)
+      }
+    }
+
+    void read()
+    const unsubscribe = client.onEvent(event => {
+      if ((event.type === 'session/queueChanged' || (hasPending && event.type === 'session/writeControl')) && event.sessionId === sessionId) void read()
+    })
+    document.addEventListener('visibilitychange', read)
+    return () => {
+      stopped = true
+      clearTimeout(timer)
+      unsubscribe()
+      document.removeEventListener('visibilitychange', read)
+    }
+  }, [client, sessionId, receipt, revision, busyId])
+
+  async function manage(id: string, action: 'steer' | 'remove', expectedTurnId?: string) {
+    if (actionInFlight.current || !client.manageCodexQueue) return
+    const startedIn = scope.current
+    actionInFlight.current = true
+    setBusyId(id)
+    setActionError('')
+    setShowReasonFor(undefined)
+    try {
+      // A reconnect or a handoff can make the last queue snapshot stale.
+      // Only submit the same item to the exact live turn reported by the Host.
+      if (action === 'steer' && !expectedTurnId) {
+        const snapshot = await client.codexQueue?.(sessionId)
+        if (!startedIn || scope.current !== startedIn) return
+        if (!snapshot?.supported) throw new Error('当前主机无法读取队列，请重新连接后再试。')
+        setItems(snapshot.items)
+        const latest = snapshot.items.find(item => item.id === id)
+        if (!latest) return
+        if (!latest.canSteer || !latest.turnId) {
+          setShowReasonFor(id)
+          return
+        }
+        expectedTurnId = latest.turnId
+      }
+      await client.manageCodexQueue(sessionId, id, action, expectedTurnId)
+      setItems(previous => previous.filter(item => item.id !== id))
+    } catch (error) {
+      setActionError(errorMessage(error, action === 'steer' ? '引导失败，请重试。' : '删除失败，请重试。'))
+    } finally {
+      actionInFlight.current = false
+      setBusyId(undefined)
+      refresh()
+    }
+  }
+
+  const showReadError = readError && (items.length > 0 || receipt > acknowledged.current)
+  if (!items.length && !legacyReceipt && !showReadError && !actionError) return null
+  return (
+    <section className="codex-queue" aria-label="待处理消息">
+      {items.length > 0 && <ul className="codex-queue-list" aria-live="polite" aria-relevant="additions removals">
+        {items.map(item => {
+          const steerAvailable = Boolean(!readError && client.manageCodexQueue && item.canSteer && item.turnId)
+          const reason = unavailableDescription(item)
+          return (
+            <li className="codex-queue-item" key={item.id}>
+              <IconQueuedMessage className="codex-queue-symbol" size={15} />
+              <span className="codex-queue-preview" title={item.text}>
+                {(item.text || item.imageCount === 0) && <span className="codex-queue-text">{item.text || '排队消息'}</span>}
+                {item.imageCount > 0 && <span className="codex-queue-images">{item.imageCount} 张图片</span>}
+              </span>
+              <span className="codex-queue-actions" aria-busy={busyId === item.id}>
+                <button type="button" title={steerAvailable ? '引导当前回复' : '重新检查能否引导当前回复'}
+                  disabled={!!busyId || !client.manageCodexQueue}
+                  onClick={() => void manage(item.id, 'steer', steerAvailable ? item.turnId : undefined)}>
+                  <IconSteer size={15} />引导
+                </button>
+                {client.manageCodexQueue && item.canRemove && <button type="button" title="删除排队消息" aria-label="删除排队消息" disabled={!!busyId || readError} onClick={() => void manage(item.id, 'remove')}>
+                  <IconTrash size={16} />
+                </button>}
+              </span>
+              {!steerAvailable && showReasonFor === item.id && <div className="codex-queue-reason">
+                <span role="status">{reason}</span>
+                {item.steerUnavailableReason === 'external' && canOpenOriginal && <button type="button"
+                  onClick={() => desktop.openCodexThread!(hostId, nativeId).catch(error => setActionError(errorMessage(error, '未能打开原会话。')))}>
+                  打开原会话
+                </button>}
+              </div>}
+            </li>
+          )
+        })}
+      </ul>}
+      {legacyReceipt && <div className="codex-queue-feedback" role="status">
+        <span>已提交原窗口，当前主机未提供队列明细。</span>
+        <button type="button" aria-label="关闭回执" onClick={() => setLegacyReceipt(false)}><IconX size={14} /></button>
+      </div>}
+      {showReadError && <div className="codex-queue-feedback" role="status">
+        <span>暂时无法同步排队消息。</span><button type="button" onClick={refresh}>重试</button>
+      </div>}
+      {actionError && <div className="codex-queue-feedback" role="alert">
+        <span>{actionError}</span>
+        <button type="button" aria-label="关闭队列错误" onClick={() => setActionError('')}><IconX size={14} /></button>
+      </div>}
+    </section>
+  )
+}

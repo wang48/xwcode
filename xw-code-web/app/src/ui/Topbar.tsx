@@ -1,4 +1,5 @@
 import { SessionTitle } from './SessionTitle'
+import { previewInstance } from './instance'
 import type { ServerHealth } from './useServerHealth'
 import { HostMenuButton } from './HostMenuButton'
 import { useRef } from 'react'
@@ -75,7 +76,7 @@ export function Topbar({
   const hostLabel = (showScope ? scopeLabel : host?.name) ?? (account ? '选择主机' : '连接服务器')
   const hostDescription = showScope ? '选择会话范围与主机，当前范围：' + hostLabel : host ? '切换主机，当前主机：' + host.name : hostLabel
   const hostStatus = isMobile && connection !== 'connected' && host ? '主机' + CONNECTION_LABEL[connection] : undefined
-  const subtitle = [hostStatus, workspace?.title, session && backendLabel(backendOf(session))].filter(Boolean).join(' · ')
+  const subtitle = [isChatScreen && previewInstance && '预览', hostStatus, workspace?.title, session && backendLabel(backendOf(session))].filter(Boolean).join(' · ')
   const hostState = host ? connection : 'idle'
   const indicatorState = !host || serverHealth.state === 'error' ? serverHealth.state : hostState
   const indicatorLabel = host ? `${serverHealth.label}，主机${CONNECTION_LABEL[hostState]}` : serverHealth.label

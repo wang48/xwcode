@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from 'react'
-import type { ConnectionState, RemoteHostInfo } from '../lib/types.js'
+import type { ConnectionState, HostRuntimeCapabilities, RemoteHostInfo } from '../lib/types.js'
 import { CONNECTION_LABEL } from './host-connection'
 import { formatLastSeen } from './format'
 import type { ServerHealth } from './useServerHealth'
@@ -18,7 +18,52 @@ import { BACKEND_META, BACKEND_ORDER } from './backend'
 import { defaultHostPreferences, type HostPreferences } from './host-preferences'
 import type { CatalogSnapshot } from './session-groups'
 
+const capabilityNames = [
+  ['codexSubmit', 'Codex 多端发送'], ['codexNativeQueue', '原窗口排队'],
+  ['codexQuota', 'Codex 额度查询'], ['dshQuota', 'DSH 钱包查询'],
+  ['codexQueueManagement', '排队消息管理'],
+] as const
+
+function HostCapabilities({ hostId, capabilities, onDismiss }: {
+  hostId: string; capabilities?: HostRuntimeCapabilities; onDismiss: () => void
+}) {
+  const [updatePending, setUpdatePending] = useState(false)
+  const [settingsError, setSettingsError] = useState(false)
+  useEffect(() => {
+    let current = true
+    void window.desktopShell?.getHostStatus?.().then(status => {
+      if (current) setUpdatePending(status.hostDeviceId === hostId && status.updatePending === true)
+    }).catch(() => {})
+    return () => { current = false }
+  }, [hostId])
+
+  if (updatePending) return <div className="host-capabilities" data-testid="host-capabilities" role="status">
+    <strong>本机会话服务有更新待重启</strong>
+    <span>任务结束后，在「应用与维护」点「重启会话服务」。</span>
+    {window.desktopSettings && <button type="button" className="link-btn" onClick={async () => {
+      try {
+        await window.desktopSettings!.open('tools')
+        onDismiss()
+      } catch { setSettingsError(true) }
+    }}>打开维护设置</button>}
+    {settingsError && <span>未能打开设置，请从桌面设置进入「应用与维护」。</span>}
+  </div>
+
+  if (!capabilities || capabilities.hostDeviceId !== hostId) return null
+  const missing = capabilityNames.filter(([key]) => capabilities[key] === 'unsupported').map(([, name]) => name)
+  const unknown = capabilityNames.filter(([key]) => capabilities[key] === 'unknown').map(([, name]) => name)
+  const legacy = unknown.length === capabilityNames.length
+  return <div className="host-capabilities" data-testid="host-capabilities">
+    {legacy ? '主机未声明功能。如遇占用，请核对桌面服务地址。已更新 Host 的设备可在任务结束后重启会话服务。' :
+      missing.length || unknown.length ? <>
+        {missing.length > 0 && <span>当前主机未提供 {missing.join('、')}。</span>}
+        {unknown.length > 0 && <span>主机未声明是否支持{unknown.join('、')}。</span>}
+      </> : '支持多端发送、原窗口排队、排队消息管理和账户额度查询。'}
+  </div>
+}
+
 export interface HostPickerProps {
+  capabilities?: HostRuntimeCapabilities
   serverHealth: ServerHealth
   preferences: Record<string, HostPreferences>
   catalogs: Record<string, CatalogSnapshot>
@@ -43,7 +88,7 @@ export interface HostPickerProps {
 
 export function HostPicker({
   activeId, currentHost, connection, onReconnectHost, isMock, sessionFilter, onShowAll, serverHealth,
-  preferences, catalogs, onSave,
+  preferences, catalogs, onSave, capabilities,
   hosts,
   loading,
   retryConnection,
@@ -195,6 +240,7 @@ export function HostPicker({
                     setDraft(settings)
                     setSaveError('')
                   }}><IconSettings size={16}/></button>
+                {current && !connectingHostId && <HostCapabilities hostId={host.deviceId} capabilities={capabilities} onDismiss={onDismiss}/>}
                 {editing === host.deviceId && <form className="host-preferences" onSubmit={event => {
                   event.preventDefault()
                   try {

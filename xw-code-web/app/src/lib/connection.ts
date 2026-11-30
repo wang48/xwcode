@@ -28,6 +28,9 @@ import {
   type RemoteHostFeatures,
 } from '@dsh-remote/client-core'
 import { AdaptiveTransport } from '@dsh-remote/webrtc'
+import appPackage from '../../package.json' with { type: 'json' }
+import { codexAccountQuota, dshAccountQuota } from './account-quota.js'
+import { readHostRuntimeCapabilities } from './host-runtime-capabilities.js'
 import { isBackgroundBrowserTab } from './page-visibility.js'
 import {
   type AcpAgentBackend,
@@ -69,12 +72,16 @@ import {
   usageFromParts,
 } from './usage.js'
 import type {
+  AccountQuota,
   AgentBackend,
   AgentBackendStatus,
   ChatEvent,
   ChatMessage,
   CodexWriteControl,
   CodexInputResult,
+  CodexFollowUpBehavior,
+  CodexQueueAction,
+  CodexQueueSnapshot,
   CodexWriteControlResult,
   CommandResult,
   ConnectionState,
@@ -190,6 +197,11 @@ export class RemoteConnection {
 
   getState(): ConnectionState {
     return this.state
+  }
+
+  hostRuntimeCapabilities() {
+    if (this.state !== 'connected' || !this.core || !this.features || this.closedByUser) return undefined
+    return readHostRuntimeCapabilities(this.options.host.deviceId, this.features.capabilities)
   }
 
   /** Open the Relay + Noise + Typert Remote stack. Throws a readable Error. */
@@ -600,6 +612,10 @@ export class RemoteConnection {
       const subscribe = () => codex.subscribe(nativeId, frame => {
         if (this.currentSessionId !== sessionId || generation !== this.selectionGeneration) return
         if (isRecord(frame.params) && typeof frame.params.threadId === 'string' && frame.params.threadId !== nativeId) return
+        if (frame.method === 'dsh/threadQueue/changed' && isRecord(frame.params) && frame.params.threadId === nativeId) {
+          this.options.onEvent({ type: 'session/queueChanged', sessionId })
+          return
+        }
         if (frame.method === 'dsh/writeControl/changed' && isRecord(frame.params)) {
           const control = readWriteControl(frame.params.writeControl)
           if (control) {
@@ -962,6 +978,62 @@ export class RemoteConnection {
     receipt.clear()
   }
 
+  private selectedQueueThread(sessionId: string) {
+    const { nativeId, backend } = splitAgentSessionId(sessionId)
+    if (backend !== 'codex' || !nativeId || this.currentSessionId !== sessionId) {
+      throw new Error('会话已切换，请打开要管理队列的 Codex 会话。')
+    }
+    return nativeId
+  }
+
+  async codexQueue(sessionId: string): Promise<CodexQueueSnapshot> {
+    const threadId = this.selectedQueueThread(sessionId)
+    if (this.hostRuntimeCapabilities()?.codexQueueManagement === 'unsupported') return { supported: false, items: [] }
+    const generation = this.selectionGeneration
+    let result: unknown
+    try {
+      result = await new CodexRemoteClient(this.requireCore()).request('dsh/threadQueue/list', { threadId })
+    } catch (error) {
+      const code = isRecord(error) ? error.code : undefined
+      if (code === 'METHOD_NOT_ALLOWED' || code === 'METHOD_NOT_FOUND' || code === 'FEATURE_NOT_SUPPORTED') {
+        return { supported: false, items: [] }
+      }
+      throw error
+    }
+    if (generation !== this.selectionGeneration || sessionId !== this.currentSessionId) throw new Error('会话已切换。')
+    if (!isRecord(result) || typeof result.supported !== 'boolean' || !Array.isArray(result.items)) {
+      throw new Error('主机返回了无法识别的排队消息列表。')
+    }
+    const items = result.items.map((item): CodexQueueSnapshot['items'][number] => {
+      if (!isRecord(item) || typeof item.id !== 'string' || !item.id || typeof item.text !== 'string' ||
+          typeof item.imageCount !== 'number' || !Number.isSafeInteger(item.imageCount) || item.imageCount < 0 ||
+          typeof item.canSteer !== 'boolean' || typeof item.canRemove !== 'boolean') {
+        throw new Error('主机返回了无法识别的排队消息。')
+      }
+      const turnId = typeof item.turnId === 'string' && item.turnId ? item.turnId : undefined
+      const reason = item.steerUnavailableReason
+      const steerUnavailableReason = reason === 'external' || reason === 'idle' || reason === 'waiting' ||
+        reason === 'unsupportedInput' || reason === 'unavailable' ? reason : undefined
+      return { id: item.id, text: item.text, imageCount: item.imageCount,
+        canSteer: item.canSteer && !!turnId, canRemove: item.canRemove, ...(turnId && { turnId }),
+        ...(steerUnavailableReason && { steerUnavailableReason }) }
+    })
+    return { supported: result.supported, items }
+  }
+
+  async manageCodexQueue(sessionId: string, itemId: string, action: CodexQueueAction, expectedTurnId?: string): Promise<void> {
+    const threadId = this.selectedQueueThread(sessionId)
+    if (!itemId || (action !== 'steer' && action !== 'remove')) throw new Error('请选择有效的排队消息和操作。')
+    if (action === 'steer' && !expectedTurnId) throw new Error('请刷新队列，确认要引导的轮次。')
+    const result = await new CodexRemoteClient(this.requireCore()).request('dsh/threadQueue/' + action, {
+      threadId, itemId, ...(action === 'steer' && { expectedTurnId }),
+    })
+    if (!isRecord(result) || typeof result[action === 'steer' ? 'steered' : 'deleted'] !== 'boolean') {
+      throw new Error('主机尚未确认这项操作，请刷新队列查看结果。')
+    }
+    if (action === 'steer' && !result.steered) throw new Error('这条消息已离开队列。')
+  }
+
   private async dispatchExternalQueue(threadId: string, input: ReturnType<typeof codexPromptInput>, id: string) {
     const params = { threadId, clientUserMessageId: id, input }
     let result: unknown
@@ -985,10 +1057,13 @@ export class RemoteConnection {
     await new CodexRemoteClient(this.requireCore()).request('turn/steer', { threadId: nativeId, expectedTurnId, input })
   }
 
-  async submitCodexInput(sessionId: string, text: string, images: PromptImage[] = []): Promise<CodexInputResult> {
+  async submitCodexInput(sessionId: string, text: string, images: PromptImage[] = [], followUpBehavior?: CodexFollowUpBehavior): Promise<CodexInputResult> {
     text = text.trim()
     const {nativeId, backend} = splitAgentSessionId(sessionId)
     if (backend !== 'codex' || this.currentSessionId !== sessionId) throw new Error('请选择要发送的 Codex 会话。')
+    if (followUpBehavior && this.hostRuntimeCapabilities()?.codexQueueManagement !== 'supported') {
+      throw new Error('此 Host 暂不支持指定后续消息的发送方式。请更新 Host，草稿已保留。')
+    }
     if (!this.codexStream) {
       if (this.codexSubscriptionNotice) throw new CodexPromptLimitError(this.codexSubscriptionNotice.text)
       throw new Error('正在重新连接 Codex，草稿已保留。')
@@ -1007,10 +1082,36 @@ export class RemoteConnection {
       return 'queued' as const
     }
     if (receipt.route === 'queue') return sendToLegacyQueue()
+    const sendWithLegacyControl = async (): Promise<CodexInputResult> => {
+      if (this.currentSessionId !== sessionId || this.selectionGeneration !== generation) throw new Error('会话已切换，草稿已保留。')
+      // Legacy turn/start and turn/steer have no idempotency key.
+      if (receipt.retry) throw new Error(unconfirmed)
+      const control = this.newCodexThreads.has(nativeId) ? undefined :
+        await this.legacyInputControl(sessionId).catch(cause => { receipt.clear(); throw cause })
+      if (control?.canQueue) return sendToLegacyQueue()
+      receipt.markLegacy('legacy')
+      try {
+        if (control?.canSteer && control.turnId) {
+          await this.steerCodexTurn(sessionId, control.turnId, text, images)
+          receipt.clear()
+          return 'steered'
+        }
+        await this.prompt(sessionId, text, images)
+      } catch (cause) {
+        const code = isRecord(cause) ? cause.code : undefined
+        if (cause instanceof CodexPromptLimitError || sessionWriteConflict(cause) ||
+            code === 'CODEX_CONTROL_CHANGED' || code === 'INVALID_MESSAGE' || code === 'CODEX_THREAD_NOT_ALLOWED') receipt.clear()
+        throw cause
+      }
+      receipt.clear()
+      return 'started'
+    }
+    if (this.hostRuntimeCapabilities()?.codexSubmit === 'unsupported') return sendWithLegacyControl()
     let result: unknown
     try {
       result = await new CodexRemoteClient(this.requireCore()).request('dsh/submitInput', {
         threadId: nativeId, clientUserMessageId: receipt.id, input,
+        ...(followUpBehavior ? {followUpBehavior} : {}),
         ...(selected ? {model:selected.model, effort:selected.reasoningEffort} : {}),
       })
     } catch (error) {
@@ -1018,28 +1119,11 @@ export class RemoteConnection {
       // A timeout or disconnect may follow a successful dispatch. Only an explicit
       // rejection of the method itself permits a second, legacy protocol request.
       if (code === 'METHOD_NOT_ALLOWED' || code === 'METHOD_NOT_FOUND' || code === 'FEATURE_NOT_SUPPORTED') {
-        if (this.currentSessionId !== sessionId || this.selectionGeneration !== generation) throw new Error('会话已切换，草稿已保留。')
-        // Legacy turn/start and turn/steer have no idempotency key.
-        if (receipt.retry) throw new Error(unconfirmed)
-        const control = this.newCodexThreads.has(nativeId) ? undefined :
-          await this.legacyInputControl(sessionId).catch(cause => { receipt.clear(); throw cause })
-        if (control?.canQueue) return sendToLegacyQueue()
-        receipt.markLegacy('legacy')
-        try {
-          if (control?.canSteer && control.turnId) {
-            await this.steerCodexTurn(sessionId, control.turnId, text, images)
-            receipt.clear()
-            return 'steered'
-          }
-          await this.prompt(sessionId, text, images)
-        } catch (cause) {
-          const code = isRecord(cause) ? cause.code : undefined
-          if (cause instanceof CodexPromptLimitError || sessionWriteConflict(cause) ||
-              code === 'CODEX_CONTROL_CHANGED' || code === 'INVALID_MESSAGE' || code === 'CODEX_THREAD_NOT_ALLOWED') receipt.clear()
-          throw cause
+        if (followUpBehavior) {
+          receipt.clear()
+          throw new Error('主机不支持指定的后续消息操作，草稿已保留。')
         }
-        receipt.clear()
-        return 'started'
+        return sendWithLegacyControl()
       }
       if (code === 'CODEX_SUBMIT_UNCONFIRMED' || code === 'TRANSPORT_CLOSED' || code === 'RPC_TIMEOUT' || code === 'CLIENT_CLOSED') throw new Error(unconfirmed)
       const limit = codexUsageLimit(error)
@@ -1063,13 +1147,23 @@ export class RemoteConnection {
   private async legacyInputControl(sessionId: string): Promise<CodexWriteControlResult> {
     const generation = this.selectionGeneration
     let control = await this.controlCodexSession(sessionId, 'acquire')
+    // Older Hosts can still report the previous turn as busy just after its
+    // completion reached the browser. Recheck ownership before any dispatch.
+    if (control.status === 'busy' && !control.canTakeOver && !control.canSteer && !control.canQueue &&
+        this.observedCodexState === 'idle' && this.selectionGeneration === generation && this.currentSessionId === sessionId) {
+      control = await this.controlCodexSession(sessionId, 'acquire')
+    }
     if (this.observedCodexState === 'waitingApproval' || this.observedCodexState === 'waitingInput') {
       if (!control.canQueue) throw new Error('请先处理当前轮次的批准或输入请求，草稿已保留。')
     }
     if (control.canTakeOver) control = await this.controlCodexSession(sessionId, 'takeover', control.turnId)
     if (this.selectionGeneration !== generation || this.currentSessionId !== sessionId) throw new Error('会话已切换，草稿已保留。')
     if (!control.canQueue && !control.canSteer && control.status !== 'ready' && control.status !== 'unsupported') {
-      throw new Error('当前主机无法在此会话接收输入，请升级 Host 或在持有会话的窗口交还输入权。草稿已保留。')
+      if (control.status === 'external') {
+        const server = new URL(this.options.serverUrl).host
+        throw new Error(`原生 Codex 正持有此会话，${server} 上的主机未提供原窗口队列。请打开桌面设置中的 Web 地址，或在原窗口关闭会话后重试。草稿已保留。`)
+      }
+      throw new Error('主机报告当前轮次仍被占用。请在本轮结束后再次发送，草稿已保留。')
     }
     return control
   }
@@ -1313,6 +1407,37 @@ export class RemoteConnection {
       await this.requireAlpha().messageFeedbackPut(sessionId.trim(), messageId.trim(), rating)
     } catch (error) {
       throw toReadableError(error)
+    }
+  }
+
+  async accountQuota(sessionId: string): Promise<AccountQuota> {
+    const backend = sessionBackendFromId(sessionId)
+    const capabilities = this.hostRuntimeCapabilities()
+    if ((backend === 'codex' && capabilities?.codexQuota === 'unsupported') ||
+        (backend === 'harness' && capabilities?.dshQuota === 'unsupported')) {
+      return { status: 'unavailable', reason: 'unsupported-host' }
+    }
+    try {
+      if (backend === 'codex') {
+        const codex = new CodexRemoteClient(this.requireCore())
+        return codexAccountQuota(await codex.request('account/rateLimits/read', {}))
+      }
+      if (backend !== 'harness') return { status: 'unavailable', reason: 'unsupported' }
+      const client = {
+        version: appPackage.version,
+        locale: globalThis.navigator?.language || 'zh-CN',
+        timezoneOffsetSeconds: -new Date().getTimezoneOffset() * 60,
+      }
+      const wallet = await new RemoteTypertGateway(this.requireCore()).call('account/getBalance', { args: { client } })
+      return dshAccountQuota(wallet)
+    } catch (error) {
+      const code = isRecord(error) ? String(error.code) : ''
+      if (code === 'CODEX_AUTH_REQUIRED') return { status: 'unavailable', reason: 'authentication' }
+      if (code === 'FEATURE_NOT_SUPPORTED' || code === 'NOT_SUPPORTED') return { status: 'unavailable', reason: 'unsupported' }
+      if (['METHOD_NOT_ALLOWED', 'METHOD_NOT_FOUND', 'ENDPOINT_NOT_ALLOWED', 'TYPERT_ENDPOINT_NOT_ALLOWED'].includes(code)) {
+        return { status: 'unavailable', reason: 'unsupported-host' }
+      }
+      throw error
     }
   }
 

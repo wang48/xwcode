@@ -904,19 +904,43 @@
   pointer-events: none;
 }
 .sidebar-collapsed .desktop-rail::after { display: none; }
-.desktop-rail button {
+.desktop-rail .rail-button {
+  --rail-surface: transparent;
   display: grid;
   position: relative;
+  flex: none;
   place-items: center;
   width: 44px;
   height: 44px;
-  border: 4px solid transparent;
+  margin: 0;
+  padding: 0;
+  border: 3px solid transparent;
   border-radius: 13px;
-  background-clip: padding-box;
+  background: var(--rail-surface) padding-box;
   color: var(--text-secondary);
 }
-.desktop-rail button:hover { color: var(--text); background-color: var(--bg-hover); }
-.desktop-rail button[aria-current="page"] { color: var(--text); background-color: var(--selection-fill); }
+.rail-button svg {
+  width: 22px;
+  height: 22px;
+  fill: var(--rail-glyph, none);
+}
+.desktop-rail .rail-button:hover {
+  --rail-surface: var(--bg-hover);
+  color: var(--text);
+}
+.desktop-rail .rail-button:is([aria-expanded="true"], [aria-current="page"]:where(:not(.rail-chat))) {
+  --rail-surface: var(--selection-fill);
+  --rail-glyph: currentColor;
+  --rail-detail: var(--rail-surface);
+  color: var(--text);
+}
+.desktop-rail .rail-button:enabled:active {
+  --rail-surface: color-mix(in srgb, var(--selection-fill) 90%, var(--text));
+}
+.rail-server-glyph path { stroke: var(--rail-detail, currentColor); }
+.rail-button:is(:hover, [aria-expanded="true"], [aria-current="page"]) .host-menu-state {
+  box-shadow: 0 0 0 2px var(--rail-surface);
+}
 .desktop-rail .rail-bottom {
   display: flex;
   flex: 0 0 auto;
@@ -929,7 +953,6 @@
   .desktop-rail { overflow-y: auto; scrollbar-width: none; }
   .desktop-rail > * { flex-shrink: 0; }
 }
-.desktop-rail .host-icon-button[aria-expanded="true"] { color: var(--text); background-color: var(--selection-fill); }
 .host-menu-icon {
   position: relative;
   display: inline-grid;

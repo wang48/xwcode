@@ -320,6 +320,11 @@
   font-weight: 400;
 }
 
+.stats-quota-reset {
+  color: var(--text-secondary);
+  font-size: .9em;
+}
+
 .stats-detail-sep {
   height: 1px;
   margin: 9px 0 2px;

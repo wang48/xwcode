@@ -1,4 +1,5 @@
 import { ConnectionCheck } from './ConnectionCheck'
+import { previewInstance } from './instance'
 import { hostMenuButton, useHostPopoverPosition } from './useHostPopoverPosition'
 import { useEffect, useRef, useState, type FormEvent } from 'react'
 import type { AccountInfo, LoginInput } from '../lib/types.js'
@@ -110,7 +111,7 @@ export function LoginScreen({
     if (!url || !['https:', 'http:'].includes(url.protocol) || url.username || url.password
         || (client && (url.pathname !== '/' || url.search || url.hash))) {
       serverInput.current?.focus()
-      setLocalError('请输入完整的服务器地址，例如 http://192.168.1.10:18080')
+      setLocalError('请输入完整的服务器地址，例如 http://192.168.1.10:8080')
       return
     }
     if (client) {
@@ -148,7 +149,7 @@ export function LoginScreen({
   const form = (
     <form className="auth-card" onSubmit={handleSubmit} onChange={() => setLocalError(undefined)} noValidate>
         <div className="auth-brand">
-          <h1 id="login-title">{client ? '连接已有服务器' : '登录服务器'}</h1>
+          <h1 id="login-title">{client ? '连接已有服务器' : previewInstance ? '登录预览实例' : '登录服务器'}</h1>
           <p>{client ? '服务地址可在那台电脑的「Web 与 Server」中查看。' : '使用这台服务器的账号和密码登录。'}</p>
         </div>
 
@@ -166,7 +167,7 @@ export function LoginScreen({
               autoComplete="url"
               spellCheck={false}
               value={server}
-              placeholder="http://192.168.1.10:18080"
+              placeholder="http://192.168.1.10:8080"
               onChange={event => setServer(event.target.value)}
             />
           </div>
