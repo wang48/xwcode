@@ -127,6 +127,9 @@
       <div class="about-product"><img src="../assets/icon.png" width="48" height="48" alt="">
         <div><h3>XW Code</h3><p>桌面版 <span id="about-version"></span></p></div>
       </div>
+      <div class="setting-row"><div><strong>版本更新</strong><p id="update-status" role="status">从 GitHub 检查桌面版更新。</p></div>
+        <div class="actions"><button id="check-updates" type="button">检查更新</button><button id="open-update" type="button" hidden>查看新版下载</button></div>
+      </div>
     </section>
     <section><h3>开源许可</h3>
       <details class="about-license"><summary>查看 MIT 许可证</summary><pre id="about-license-text"></pre></details>
@@ -394,6 +397,28 @@ async function openPath(open) {
   if (error) throw new Error(error)
 }
 action('refresh', refresh)
+action('check-updates', async () => {
+  const status = el('update-status')
+  const download = el('open-update')
+  download.hidden = true
+  status.textContent = '正在检查更新…'
+  try {
+    const result = await bridge.checkForUpdates()
+    if (result.updateAvailable) {
+      status.textContent = '发现新版本 v' + result.latestVersion
+      download.textContent = '查看新版下载'
+      download.hidden = false
+    } else {
+      status.textContent = result.latestVersion ? '当前已是最新版本。' : '暂时没有适用于此版本的发布。'
+    }
+  } catch (error) {
+    const reason = error.message?.replace(/^Error invoking remote method '[^']+': (Error: )?/, '')
+    status.textContent = reason || '检查更新失败，请稍后重试。'
+    download.textContent = '查看发布页'
+    download.hidden = false
+  }
+})
+action('open-update', () => bridge.openUpdateRelease())
 el('open-clients').onclick = () => navigatePage('clients')
 el('refresh-clients').onclick = refreshClients
 action('retry-host', async () => { await bridge.retryHost(); await refresh() })

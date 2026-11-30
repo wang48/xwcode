@@ -172,6 +172,10 @@ if (location.protocol === 'file:' || (!location.pathname.startsWith('/__dsh_cons
   getServerInfo: () => ipcRenderer.invoke('desktop:server-info'),
   getClientConnections: () => ipcRenderer.invoke('desktop:client-connections'),
   getAboutInfo: () => ipcRenderer.invoke('desktop:about'),
+  ...(settingsDocument && process.isMainFrame ? {
+    checkForUpdates: () => ipcRenderer.invoke('desktop:check-for-updates'),
+    openUpdateRelease: () => ipcRenderer.invoke('desktop:open-update-release'),
+  } : {}),
   getServerPassword: () => ipcRenderer.invoke('desktop:server-password'),
   configureServer: config => ipcRenderer.invoke('desktop:server-configure', config),
   toggleServer: enabled => ipcRenderer.invoke('desktop:toggle-server', enabled),

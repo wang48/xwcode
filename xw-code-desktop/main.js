@@ -16,12 +16,13 @@
 // window is shown. State, credentials and logs live under app.getPath('userData').
 //
 // The embedded Host is a third child process with its own health check and log.
-const { app, BrowserWindow, WebContentsView, Tray, Menu, nativeImage, nativeTheme, clipboard, dialog, ipcMain, screen, shell } = require('electron')
+const { app, BrowserWindow, WebContentsView, Tray, Menu, nativeImage, nativeTheme, clipboard, dialog, ipcMain, net, screen, shell } = require('electron')
 const { spawn } = require('node:child_process')
 const crypto = require('node:crypto')
 const fs = require('node:fs')
 const { probePort, checkWebPort, networkConfigReader } = require('./src/web-port.cjs')
 const { trackHostFiles } = require('./src/host-update.cjs')
+const { checkForUpdates, RELEASES_PAGE } = require('./src/release-updates.cjs')
 const os = require('node:os')
 const path = require('node:path')
 const { resolveWindowsDshRuntime, resolveMacDshRuntime } = require('./src/dsh-runtime.cjs')
@@ -1473,6 +1474,25 @@ ipcMain.handle('desktop:about', async event => {
   requireManager(event)
   const licensePath = IS_PACKAGED ? path.join(process.resourcesPath, 'licenses', 'LICENSE') : path.join(ROOT, 'LICENSE')
   return { version: app.getVersion(), license: await fs.promises.readFile(licensePath, 'utf8') }
+})
+let updateCheck
+let updateReleaseUrl = RELEASES_PAGE
+ipcMain.handle('desktop:check-for-updates', event => {
+  requireManager(event)
+  if (!updateCheck) {
+    updateReleaseUrl = RELEASES_PAGE
+    updateCheck = checkForUpdates(app.getVersion(), (url, options) => net.fetch(url, options))
+      .then(result => {
+        if (result.updateAvailable) updateReleaseUrl = result.releaseUrl
+        return result
+      })
+      .finally(() => { updateCheck = undefined })
+  }
+  return updateCheck
+})
+ipcMain.handle('desktop:open-update-release', event => {
+  requireManager(event)
+  return shell.openExternal(updateReleaseUrl)
 })
 ipcMain.handle('desktop:local-login', async event => {
   if (!isReadyWorkspace(event) || event.senderFrame.url !== state.url + '/') throw new Error('仅限本机控制台登录')
