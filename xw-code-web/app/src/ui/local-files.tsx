@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState, type ReactNode } from 'react'
+import { useEffect, useMemo, useRef, useState, type ReactNode } from 'react'
 import type { ChatMessage } from '../lib/types.js'
 import { useFileContext, useFilePreview } from './file-context'
 import {
@@ -33,13 +33,32 @@ export function LocalImage({ path, alt, variant = 'inline', preferredPaths }: Lo
   const { openPreview } = useFilePreview()
   const [state, setState] = useState<ImageState>({ status: 'loading' })
   const [attempt, setAttempt] = useState(0)
+  const placeholder = useRef<HTMLSpanElement>(null)
+  const [nearViewport, setNearViewport] = useState(false)
   const preferredKey = preferredPaths?.join('|') ?? ''
+
+  useEffect(() => {
+    if (!placeholder.current) return
+    if (typeof IntersectionObserver === 'undefined') {
+      setNearViewport(true)
+      return
+    }
+    const observer = new IntersectionObserver(entries => {
+      if (entries.some(entry => entry.isIntersecting)) {
+        observer.disconnect()
+        setNearViewport(true)
+      }
+    }, { rootMargin: '200px' })
+    observer.observe(placeholder.current)
+    return () => observer.disconnect()
+  }, [])
 
   useEffect(() => {
     let cancelled = false
     let objectUrl: string | undefined
     let timeout: number | undefined
 
+    if (!nearViewport) return
     if (isExternalUrl(path)) {
       setState({ status: 'ready', url: path, external: true })
       return undefined
@@ -82,13 +101,13 @@ export function LocalImage({ path, alt, variant = 'inline', preferredPaths }: Lo
       if (timeout !== undefined) window.clearTimeout(timeout)
       if (objectUrl !== undefined) URL.revokeObjectURL(objectUrl)
     }
-  }, [attempt, client, cwd, path, preferredKey, sessionId, workspacePath])
+  }, [attempt, client, cwd, nearViewport, path, preferredKey, sessionId, workspacePath])
 
   const variantClass = variant === 'inline' ? '' : ` local-image-${variant}`
 
   if (state.status === 'loading') {
     return (
-      <span className={`local-image local-image-loading${variantClass}`} data-testid="local-image-loading">
+      <span ref={placeholder} className={`local-image local-image-loading${variantClass}`} data-testid="local-image-loading">
         <span className="spinner" aria-hidden="true" />
       </span>
     )

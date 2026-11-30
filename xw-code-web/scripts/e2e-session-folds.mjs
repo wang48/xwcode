@@ -764,6 +764,34 @@ try {
     await page.waitForSelector(row(root, 'Codex', 'codex:other'), { visible: true })
   })
   await empty.ctx.close()
+  await check('Mobile / history images are fetched when scrolled into view', async () => {
+    const { ctx, page, root } = await prepare(browser, true)
+    try {
+      await page.evaluate(() => {
+        const client = window.__dshClient
+        const paragraphs = Array.from({ length: 60 }, (_, i) => '历史段落 ' + i).join('\n\n')
+        client.history = async () => [
+          { id: 'prompt', role: 'user', text: '查看历史', createdAt: 1 },
+          { id: 'answer', role: 'assistant', text: [paragraphs, '![附件](middle.png)', paragraphs].join('\n\n'), createdAt: 2 },
+        ]
+        window.imageReads = []
+        client.readFile = async (_id, path) => {
+          window.imageReads.push(path)
+          return { path, offset: 0, eof: true, data: 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jm8kAAAAASUVORK5CYII=' }
+        }
+      })
+      await page.click(row(root, 'Codex', 'codex:review-1'))
+      const placeholder = '[data-message-id="answer"] [data-testid="local-image-loading"]'
+      await page.waitForSelector(placeholder)
+      await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))))
+      assert.deepEqual(await page.evaluate(() => window.imageReads), [])
+      await page.$eval(placeholder, element => element.scrollIntoView({ block: 'center' }))
+      await page.waitForSelector('[data-testid="local-image"][data-path="middle.png"] img')
+      assert.deepEqual(await page.evaluate(() => window.imageReads), ['middle.png'])
+    } finally {
+      await ctx.close()
+    }
+  })
 } finally {
   await browser?.close()
   await new Promise(resolve => server.close(resolve))

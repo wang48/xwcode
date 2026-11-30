@@ -187,13 +187,14 @@ function AttachmentThumbnail({ name, reference }: { name: string; reference?: Im
   const ref = useRef<HTMLSpanElement>(null)
   const [uri, setUri] = useState('')
   const [failed, setFailed] = useState(false)
+  const { attachmentId, mediaType, width, height, bytes, name: attachmentName } = reference ?? {}
   useEffect(() => {
     let active = true
     setUri('')
     setFailed(false)
     if (!ref.current || !sessionId || !client) return
-    const read = reference && client.sessionImage
-      ? () => client.sessionImage!(sessionId, reference)
+    const read = attachmentId && client.sessionImage
+      ? () => client.sessionImage!(sessionId, { attachmentId, mediaType, width, height, bytes, name: attachmentName })
       : sessionId.startsWith('codex:') && client.clipboardImage ? () => client.clipboardImage!(sessionId, name) : undefined
     if (!read) return
     const observer = new IntersectionObserver(entries => {
@@ -205,7 +206,7 @@ function AttachmentThumbnail({ name, reference }: { name: string; reference?: Im
     }, { rootMargin: '200px' })
     observer.observe(ref.current)
     return () => { active = false; observer.disconnect() }
-  }, [client, sessionId, name, reference])
+  }, [client, sessionId, name, attachmentId, mediaType, width, height, bytes, attachmentName])
   return <span ref={ref}>{uri ? <AttachmentPreview src={uri} name={name} /> : failed ? name + '（原图不可用）' : name}</span>
 }
 
