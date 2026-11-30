@@ -921,7 +921,8 @@ function createWindow(url) {
     const executable = IS_PACKAGED && process.env.PORTABLE_EXECUTABLE_FILE || process.execPath
     win.setAppDetails({
       appId: APP_USER_MODEL_ID,
-      appIconPath: IS_PACKAGED ? executable : WINDOW_ICON,
+      // Explorer caches one shortcut per taskbar group across development checkouts.
+      appIconPath: executable,
       appIconIndex: 0,
       relaunchCommand: IS_PACKAGED ? `"${executable}"` : `"${executable}" "${ROOT}"`,
       relaunchDisplayName: IS_PACKAGED ? APP_TITLE : APP_TITLE + ' (Dev)',
