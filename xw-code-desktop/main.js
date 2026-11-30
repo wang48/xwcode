@@ -22,7 +22,7 @@ const crypto = require('node:crypto')
 const fs = require('node:fs')
 const { probePort, checkWebPort, networkConfigReader } = require('./src/web-port.cjs')
 const { trackHostFiles } = require('./src/host-update.cjs')
-const { checkForUpdates, RELEASES_PAGE } = require('./src/release-updates.cjs')
+const { checkForUpdates, requestRelease, RELEASES_PAGE } = require('./src/release-updates.cjs')
 const os = require('node:os')
 const path = require('node:path')
 const { resolveWindowsDshRuntime, resolveMacDshRuntime } = require('./src/dsh-runtime.cjs')
@@ -1481,7 +1481,7 @@ ipcMain.handle('desktop:check-for-updates', event => {
   requireManager(event)
   if (!updateCheck) {
     updateReleaseUrl = RELEASES_PAGE
-    updateCheck = checkForUpdates(app.getVersion(), (url, options) => net.fetch(url, options))
+    updateCheck = checkForUpdates(app.getVersion(), (url, options) => requestRelease(net, url, options))
       .then(result => {
         if (result.updateAvailable) updateReleaseUrl = result.releaseUrl
         return result

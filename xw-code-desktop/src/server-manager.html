@@ -408,6 +408,8 @@ action('check-updates', async () => {
       status.textContent = '发现新版本 v' + result.latestVersion
       download.textContent = '查看新版下载'
       download.hidden = false
+    } else if (result.recentOnly) {
+      status.textContent = '近期发布中没有发现更新版本。'
     } else {
       status.textContent = result.latestVersion ? '当前已是最新版本。' : '暂时没有适用于此版本的发布。'
     }

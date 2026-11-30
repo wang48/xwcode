@@ -1,6 +1,7 @@
 const assert = require('node:assert/strict')
 const test = require('node:test')
-const { checkForUpdates, RELEASES_PAGE } = require('../src/release-updates.cjs')
+const { EventEmitter } = require('node:events')
+const { checkForUpdates, requestRelease, RELEASES_PAGE } = require('../src/release-updates.cjs')
 
 function release(tag, extra = {}) {
   return { tag_name: tag, html_url: RELEASES_PAGE + '/tag/' + tag, draft: false, prerelease: false, ...extra }
@@ -54,4 +55,50 @@ test('expired rate limits, transport failures and incomplete lists never look li
   await assert.rejects(checkForUpdates('1.0.0', () => Response.json([], { headers: {
     Link: '<https://api.github.com/example>; rel="next"',
   } })), /无法确认最新版本/)
+})
+
+test('a rate-limited RC check reads only release links from the public Atom feed', async () => {
+  const xml = '<feed xmlns="http://www.w3.org/2005/Atom">' +
+    ['v1.0.0-rc.2', 'v1.0.0-rc.10'].map(tag => '<entry><link rel="alternate" href="' + RELEASES_PAGE + '/tag/' + tag + '"/>' +
+      '<content><link rel="alternate" href="' + RELEASES_PAGE + '/tag/v9.0.0"/></content></entry>').join('') + '</feed>'
+  const result = await checkForUpdates('1.0.0-rc.9', (url, options) => {
+    if (url.startsWith('https://api.github.com/')) return new Response(null, {status: 429})
+    assert.equal(url, RELEASES_PAGE + '.atom')
+    assert.equal(options.credentials, 'omit')
+    return new Response(xml)
+  })
+  assert.equal(result.latestVersion, '1.0.0-rc.10')
+  assert.equal(result.updateAvailable, true)
+  assert.equal(result.recentOnly, true)
+})
+
+test('a rate-limited stable check follows only the official stable permalink', async () => {
+  const check = location => checkForUpdates('1.0.0', (url, options) => {
+    if (url.startsWith('https://api.github.com/')) return new Response(null, {status: 403})
+    assert.equal(url, RELEASES_PAGE + '/latest')
+    assert.equal(options.method, 'HEAD')
+    return Response.redirect(location)
+  })
+  assert.equal((await check(RELEASES_PAGE + '/tag/v1.0.1')).updateAvailable, true)
+  assert.equal((await check(RELEASES_PAGE)).latestVersion, null)
+  await assert.rejects(check(RELEASES_PAGE + '/tag/v9.0.0-rc.1'), /备用发布渠道/)
+  await assert.rejects(check('https://example.com/v9.0.0'), /备用发布渠道/)
+})
+test('Electron reads the stable permalink redirect without following it', async () => {
+  const location = RELEASES_PAGE + '/tag/v2.0.0'
+  const signal = new AbortController().signal
+  let aborted = false
+  const net = {
+    request(options) {
+      assert.deepEqual(options, {url:RELEASES_PAGE + '/latest', method:'HEAD', redirect:'manual', credentials:'omit'})
+      const req = new EventEmitter()
+      req.end = () => req.emit('redirect', 302, 'HEAD', location)
+      req.abort = () => { aborted = true }
+      return req
+    },
+  }
+  const response = await requestRelease(net, RELEASES_PAGE + '/latest', {method:'HEAD', redirect:'manual', signal})
+  assert.equal(response.status, 302)
+  assert.equal(response.headers.get('location'), location)
+  assert.equal(aborted, true)
 })
