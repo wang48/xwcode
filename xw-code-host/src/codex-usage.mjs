@@ -33,7 +33,7 @@ function lastSnapshot(text, startsAtBeginning) {
 }
 
 // The caller supplies metadata returned by readKnownThread after its workspace check.
-export async function readCodexUsage(threadId, rollout, home, cache) {
+export async function readCodexRolloutSnapshot(threadId, rollout, home, cache) {
   if (!uuid.test(threadId) || typeof rollout !== 'string') return
   try {
     const path = await realpath(rollout)
@@ -46,18 +46,19 @@ export async function readCodexUsage(threadId, rollout, home, cache) {
       const stat = await handle.stat()
       if (!stat.isFile()) return
       const prev = cache.get(path)
-      if (prev && prev.ino === stat.ino && prev.size === stat.size && prev.mtime === stat.mtimeMs) return prev.usage
+      if (prev && prev.ino === stat.ino && prev.size === stat.size && prev.mtime === stat.mtimeMs) return prev.snapshot
       const appended = prev && prev.ino === stat.ino && prev.size < stat.size
       const start = Math.max(0, stat.size - TAIL_BYTES, appended ? prev.lastLineStart - 1 : 0)
       const buffer = Buffer.alloc(stat.size - start)
       const { bytesRead } = await handle.read(buffer, 0, buffer.length, start)
       const bytes = buffer.subarray(0, bytesRead)
-      const usage = lastSnapshot(bytes.toString('utf8'), start === 0) ?? (appended ? prev.usage : undefined)
+      const usage = lastSnapshot(bytes.toString('utf8'), start === 0) ?? (appended ? prev.snapshot.usage : undefined)
+      const snapshot = { revision: [stat.ino, stat.size, stat.mtimeMs].join('-'), usage }
       const lastLineStart = start + bytes.lastIndexOf(10) + 1
       cache.delete(path)
-      cache.set(path, { ino: stat.ino, mtime: stat.mtimeMs, size: start + bytesRead, lastLineStart, usage })
+      cache.set(path, { ino: stat.ino, mtime: stat.mtimeMs, size: start + bytesRead, lastLineStart, snapshot })
       if (cache.size > 32) cache.delete(cache.keys().next().value)
-      return usage
+      return snapshot
     } finally { await handle.close() }
   } catch {
     // Ephemeral, archived/moved and older threads can have no accessible rollout.

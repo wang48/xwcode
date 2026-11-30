@@ -159,10 +159,23 @@ export interface CodexStream {
 }
 
 const MAX_DISPLAY_ITEM_TEXT = 256 * 1024
+const CODEX_CLOSE_TIMEOUT_MS = 5000
 const CODEX_MODEL_PAGE_LIMIT = 100
 const MAX_CODEX_MODEL_PAGES = 32
 const CODEX_IMAGE_MEDIA_TYPES = new Set(['image/png', 'image/jpeg', 'image/webp', 'image/gif'])
 const DATA_IMAGE_URL = /^data:(image\/(?:png|jpeg|webp|gif));base64,([A-Za-z0-9+/]+={0,2})$/u
+
+// Opening a stream and committing a transfer allocate resources asynchronously
+// on the Host. Keep the acknowledgement for cleanup even after the UI leaves.
+function untilAbort<T>(operation: Promise<T>, signal?: AbortSignal): Promise<T> {
+  if (!signal) return operation
+  return new Promise<T>((resolve, reject) => {
+    const onAbort = () => reject(signal.reason)
+    signal.addEventListener('abort', onAbort, { once: true })
+    if (signal.aborted) onAbort()
+    void operation.then(resolve, reject).finally(() => signal.removeEventListener('abort', onAbort))
+  })
+}
 
 /** Shared Web/Android client for the independent Codex domain in Remote. */
 export class CodexRemoteClient {
@@ -283,6 +296,7 @@ export class CodexRemoteClient {
     signal?: AbortSignal,
     onClose?: (reason: CodexAppStreamClosedData['reason']) => void,
   ): Promise<CodexStream> {
+    signal?.throwIfAborted()
     const streamId = createRemoteId()
     let closed = false
     let unsubscribe: () => void = () => undefined
@@ -303,17 +317,20 @@ export class CodexRemoteClient {
         || typeof event.data.frame.method !== 'string') return
       onFrame(event.data.frame as CodexAppFrameData['frame'])
     })
+    const closeRemote = () => this.core.rpc('codex.app.stream.close', { streamId }, undefined, CODEX_CLOSE_TIMEOUT_MS).catch(() => undefined)
+    const opened = this.core.rpc('codex.app.stream.open', { streamId, threadId })
     try {
-      await this.core.rpc('codex.app.stream.open', { streamId, threadId }, signal)
+      await untilAbort(opened, signal)
     } catch (error) {
-      unsubscribe()
+      markClosed()
+      if (signal?.aborted) void opened.then(closeRemote, closeRemote)
       throw error
     }
     return {
       streamId,
       close: async () => {
         if (!markClosed()) return
-        await this.core.rpc('codex.app.stream.close', { streamId }).catch(() => undefined)
+        await untilAbort(closeRemote(), signal).catch(() => undefined)
       },
     }
   }
@@ -330,25 +347,27 @@ export class CodexRemoteClient {
   }
 
   private async callTransferred(encoded: Uint8Array, signal?: AbortSignal): Promise<unknown> {
+    signal?.throwIfAborted()
     if (encoded.byteLength === 0 || encoded.byteLength > MAX_CODEX_APP_TRANSFER_BYTES) {
       throw new RemoteGatewayError('INVALID_MESSAGE', 'The Codex request exceeds the transfer limit.')
     }
     const transferId = createCodexTransferId()
     const totalChunks = Math.ceil(encoded.byteLength / CODEX_APP_TRANSFER_CHUNK_BYTES)
-    let opened = false
+    const opened = this.core.rpc('codex.app.transfer.open', { transferId, totalBytes: encoded.byteLength, totalChunks })
+    let allocation: Promise<unknown> = opened
+    let needsClose = false
     try {
-      await this.core.rpc('codex.app.transfer.open', { transferId, totalBytes: encoded.byteLength, totalChunks }, signal)
-      opened = true
+      await untilAbort(opened, signal)
+      needsClose = true
       for (let index = 0; index < totalChunks; index += 1) {
         const start = index * CODEX_APP_TRANSFER_CHUNK_BYTES
         const chunk = encoded.subarray(start, Math.min(start + CODEX_APP_TRANSFER_CHUNK_BYTES, encoded.byteLength))
         await this.core.rpc('codex.app.transfer.chunk', { transferId, index, data: bytesToBase64(chunk) }, signal)
       }
-      const committed = await this.core.rpc<CodexAppTransferCommitResult>(
-        'codex.app.transfer.commit',
-        { transferId },
-        signal,
-      )
+      signal?.throwIfAborted()
+      const commit = this.core.rpc<CodexAppTransferCommitResult>('codex.app.transfer.commit', { transferId })
+      allocation = commit
+      const committed = await untilAbort(commit, signal)
       if (committed.kind === 'inline') return committed.response
       if (committed.transferId !== transferId
         || committed.totalBytes <= 0
@@ -373,7 +392,9 @@ export class CodexRemoteClient {
       }
       return JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(response)) as unknown
     } finally {
-      if (opened) await this.core.rpc('codex.app.transfer.close', { transferId }).catch(() => undefined)
+      const close = () => this.core.rpc('codex.app.transfer.close', { transferId }, undefined, CODEX_CLOSE_TIMEOUT_MS).catch(() => undefined)
+      if (signal?.aborted) void allocation.then(close, close)
+      else if (needsClose) await untilAbort(close(), signal).catch(() => undefined)
     }
   }
 }

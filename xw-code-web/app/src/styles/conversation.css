@@ -58,6 +58,16 @@
   color: var(--text-secondary);
 }
 
+.history-sync-status {
+  flex-wrap: wrap;
+  overflow-wrap: anywhere;
+}
+
+.welcome .history-sync-status {
+  margin-inline: auto;
+  justify-content: center;
+}
+
 .turn-elapsed {
   color: var(--text-tertiary);
   font-variant-numeric: tabular-nums;

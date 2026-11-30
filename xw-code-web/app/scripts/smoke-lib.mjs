@@ -424,6 +424,17 @@ await checkAsync('Codex paged-history fallback retains a live quota notice', asy
   }, 'thread', 'codex:thread', 200), error => error === quota)
 })
 
+await checkAsync('revoked access invalidates a Codex preview even when the gateway uses a generic message', async () => {
+  const denied = Object.assign(new Error('Request rejected'), { code: 'CODEX_THREAD_NOT_ALLOWED' })
+  let fallback = false
+  const connection = makeConnection()
+  await assert.rejects(connection.readCodexHistory({
+    async history() { throw denied },
+    async request() { fallback = true; return { records: [] } },
+  }, 'thread', 'codex:thread', 200), error => toReadableError(error).code === denied.code)
+  assert.equal(fallback, false)
+})
+
 await checkAsync('a quota error while subscribing keeps readable history and retries the selected Codex stream', async () => {
   const connection = makeConnection()
   const events = []
@@ -483,6 +494,133 @@ await checkAsync('a quota error while subscribing keeps readable history and ret
     else globalThis.document = previousDocument
     await connection.closeSession()
   }
+})
+
+await checkAsync('Codex reuses an unchanged journal, backs off on transfer limits, and resumes on change', async () => {
+  const connection = makeConnection()
+  const sessionId = 'codex:large'
+  const thread = { id: 'large', updatedAt: 1, status: { type: 'notLoaded' }, turns: [{
+    id: 'turn', status: 'completed', model: 'from-turn', effort: 'high',
+    items: [{ type: 'agentMessage', id: 'answer', text: 'first' }],
+  }] }
+  let revision = 'v1'
+  let transfers = 0
+  let limited = false
+  let pendingRead
+  let closedTransfers = 0
+  connection.core = {
+    onEvent() { return () => {} },
+    async rpc(method, payload, signal) {
+      if (method === 'codex.app.transfer.commit') {
+        transfers++
+        if (limited) throw Object.assign(new Error('Rate limited'), { code: 'RATE_LIMITED' })
+        if (pendingRead) return new Promise(resolve => pendingRead(resolve))
+        return { kind: 'inline', response: { thread, permissionPreset: 'workspace-write' } }
+      }
+      if (payload.method === 'thread/read') return {
+        thread: { ...thread, turns: [] }, observedState: 'idle', historyRevision: revision,
+      }
+      if (payload.method === 'model/list') return { data: [{ model: 'from-turn' }] }
+      if (method === 'codex.app.transfer.close') closedTransfers++
+      return {}
+    },
+  }
+  const now = Date.now
+  const timeout = globalThis.setTimeout
+  const previousDocument = globalThis.document
+  let clock = now()
+  let scheduled
+  Date.now = () => clock
+  globalThis.document = { hidden: false }
+  globalThis.setTimeout = (callback, delay) => { scheduled = { callback, delay } }
+  const poll = async elapsed => {
+    clock += elapsed
+    const task = scheduled
+    scheduled = undefined
+    task.callback()
+    await new Promise(resolve => setImmediate(resolve))
+  }
+  try {
+    await connection.openSession(sessionId)
+    await poll(120000)
+    const models = await connection.sessionModels(sessionId)
+    assert.equal(models.current.model, 'from-turn')
+    assert.equal(models.current.reasoningEffort, 'high')
+    assert.equal(models.permissionPreset, 'workspace-write')
+    assert.equal(transfers, 1)
+    revision = 'v2'
+    thread.turns[0].items[0].text = 'updated'
+    limited = true
+    for (const expected of [5000, 10000, 20000, 30000, 30000]) {
+      await poll(scheduled.delay)
+      assert.equal(scheduled.delay, expected)
+    }
+    assert.equal(transfers, 6) // No second full transfer via the compatibility fallback.
+    limited = false
+    await poll(scheduled.delay)
+    assert.equal(scheduled.delay, 2500)
+    assert.equal((await connection.history(sessionId))[0].text, 'updated')
+    revision = undefined // An older Host still gets occasional full reads.
+    await poll(2500)
+    const legacyTransfers = transfers
+    await poll(15000)
+    assert.equal(transfers, legacyTransfers)
+    await poll(60000)
+    assert.equal(transfers, legacyTransfers + 1)
+    // The rollout and turn index can settle at different times.
+    revision = 'v3'
+    thread.turns[0].status = 'interrupted'
+    await poll(2500)
+    const stale = transfers
+    thread.turns[0].status = 'completed'
+    await poll(10000)
+    assert.equal(transfers, stale + 1)
+    await poll(120000)
+    assert.equal(transfers, stale + 1)
+    let complete
+    pendingRead = resolve => { complete = resolve }
+    revision = 'v4'
+    await poll(2500)
+    const inFlight = transfers
+    const beforeClose = closedTransfers
+    await connection.closeSession()
+    assert.equal(closedTransfers, beforeClose)
+    complete({ kind: 'inline', response: { thread } })
+    await new Promise(resolve => setImmediate(resolve))
+    assert.equal(transfers, inFlight)
+    assert.equal(closedTransfers, beforeClose + 1)
+    assert.equal(scheduled, undefined)
+  } finally {
+    pendingRead = undefined
+    Date.now = now
+    globalThis.setTimeout = timeout
+    if (previousDocument === undefined) delete globalThis.document
+    else globalThis.document = previousDocument
+    await connection.closeSession()
+  }
+})
+
+await checkAsync('leaving during Codex stream authorization releases the late stream without delaying navigation', async () => {
+  let finishOpen
+  let closed = 0
+  let removed = 0
+  const remote = new CodexRemoteClient({
+    onEvent() { return () => { removed++ } },
+    async rpc(method) {
+      if (method === 'codex.app.stream.open') return new Promise(resolve => { finishOpen = resolve })
+      assert.equal(method, 'codex.app.stream.close')
+      closed++
+    },
+  })
+  const controller = new AbortController()
+  const pending = remote.subscribe('test', () => {}, controller.signal)
+  controller.abort()
+  await assert.rejects(pending, { name: 'AbortError' })
+  assert.equal(removed, 1)
+  assert.equal(closed, 0)
+  finishOpen({})
+  await new Promise(resolve => setImmediate(resolve))
+  assert.equal(closed, 1)
 })
 
 await checkAsync('rejected Codex prompt keeps one session notice and the connection can retry', async () => {

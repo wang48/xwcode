@@ -20,7 +20,7 @@ import type {
 import { backendLabel, backendOf, isHarnessBackend } from './backend.js'
 import { sessionBackendFromId } from '../lib/agent-backends.js'
 import { isBackgroundBrowserTab } from '../lib/page-visibility.js'
-import { sessionWriteConflict } from '../lib/errors.js'
+import { isSessionUnavailable, sessionWriteConflict } from '../lib/errors.js'
 import { ChatView } from './ChatView'
 import { readCatalogPreview, saveCatalogPreview } from './catalog-preview'
 import type { LiveSessionStatus } from './SessionList'
@@ -42,8 +42,6 @@ import { Topbar } from './Topbar'
 import { useMediaQuery } from './useMediaQuery.js'
 import { IconServer, IconMessageSquare } from './icons'
 import type { Theme } from './theme.js'
-
-const CODEX_HISTORY_UNAVAILABLE = '暂时无法读取这段 Codex 会话的历史。请在会话列表里重新选择它再试一次。'
 
 import type { PromptDrafts } from './prompt-draft'
 import type { SessionHistoryCache } from './session-history-cache.js'
@@ -176,6 +174,7 @@ export function Shell({
   latestMessages.current = messages
   const [awaitingSync, setAwaitingSync] = useState<false | 'pending' | 'active'>(false)
   const [historyLoading, setHistoryLoading] = useState(false)
+  const [historyError, setHistoryError] = useState<string>()
   const [cachedPreview, setCachedPreview] = useState(false)
   const loadedHistory = useRef<string | undefined>(undefined)
   const transcriptVersion = useRef(0)
@@ -471,11 +470,13 @@ export function Shell({
       }
       setAwaitingSync(false)
       setHistoryLoading(true)
+      setHistoryError(undefined)
       setSendError(undefined)
       setWriteConflict(undefined)
 
       const token = requestRef.current + 1
       requestRef.current = token
+      const openingVersion = transcriptVersion.current
       if (client.getState() !== 'connected') {
         setHistoryLoading(false)
         return
@@ -499,16 +500,17 @@ export function Shell({
       } catch (error) {
         if (requestRef.current === token) {
           const message = errorMessage(error)
-          const code = (error as {code?: string} | null)?.code
-          if (/^(?:FORBIDDEN|UNAUTHORIZED|ACCESS_DENIED|SESSION_NOT_FOUND|WORKSPACE_NOT_FOUND|CODEX_THREAD_NOT_ALLOWED|CODEX_THREAD_UNAVAILABLE|ACP_WORKSPACE_UNAVAILABLE)$/i.test(String(code)) ||
-              /not authorized|outside (?:the )?workspace|session not found|thread not found|not available through this remote host/i.test(message)) {
+          if (isSessionUnavailable(error)) {
             loadedHistory.current = undefined
             setCachedPreview(false)
             setMessages([])
             if (deviceId) historyCache?.write(deviceId, sessionId, [], Date.now())
+          } else if (transcriptVersion.current !== openingVersion) {
+            // The subscription already supplied a fresh transcript during this read.
+            return
           }
           const upstreamFailure = /^(?:CODEX_UPSTREAM_ERROR|Codex App Server (?:rejected|could not complete) the request)\.?$/i.test(message)
-          setSendError(sessionId.startsWith('codex:') && upstreamFailure ? CODEX_HISTORY_UNAVAILABLE : message)
+          setHistoryError(sessionId.startsWith('codex:') && upstreamFailure ? 'Codex 暂时无法同步会话历史。' : message)
         }
       } finally {
         if (requestRef.current === token) {
@@ -555,6 +557,7 @@ export function Shell({
   const clearSession = useCallback(() => {
     loadedHistory.current = undefined
     setCachedPreview(false)
+    setHistoryError(undefined)
     ++requestRef.current
     selectedRef.current = undefined
     setWriteControl(undefined)
@@ -728,11 +731,12 @@ export function Shell({
             if (openingBaseline.current) openingBaseline.current = new Set(event.messages)
             loadedHistory.current = event.sessionId
             setCachedPreview(false)
+            setHistoryLoading(false)
             const turn = outgoingBySession.current.get(event.sessionId)
             observeMessages(event.sessionId, event.messages)
             setAwaitingSync(event.awaitingSync)
             setMessages(previous => reconcileOutgoingSnapshot(previous, event.messages, turn))
-            setSendError(previous => previous === CODEX_HISTORY_UNAVAILABLE ? undefined : previous)
+            setHistoryError(undefined)
           }
           break
         }
@@ -1370,6 +1374,7 @@ export function Shell({
               outgoing={sending ? outgoing : undefined}
               awaitingSync={!sending && observedState === 'unknown' && awaitingSync}
               historyLoading={historyLoading}
+              historyError={historyError}
               cachedPreview={cachedPreview}
               onRetryHistory={() => { if (selectedId) void selectSession(selectedId) }}
               running={running}

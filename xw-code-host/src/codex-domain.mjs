@@ -7,7 +7,7 @@ import { CodexRemoteDomain as UpstreamDomain, codexBinaryCandidates } from '../v
 import { codexAppServerCandidates } from './util/proc.ts'
 import { CodexAppServerClient } from '../vendor/ds-harness-remote/dist/codex/app-server.js'
 import { RpcError } from '../vendor/ds-harness-remote/dist/safe-error.js'
-import { readCodexUsage } from './codex-usage.mjs'
+import { readCodexRolloutSnapshot } from './codex-usage.mjs'
 import { isRpcUsageLimit } from './codex-usage-limit.mjs'
 
 const clipboardName = /^codex-clipboard-[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}\.png$/i
@@ -56,6 +56,41 @@ function latestTurnStatement(db) {
   } catch {
     return db.prepare('SELECT turn_id AS id, status' + latest)
   }
+}
+
+// Some desktop threads use indexed history. An older App Server may list the
+// thread yet reject both its turn pages and the legacy includeTurns request.
+// Read only the authorized thread and observe turns and items in one snapshot.
+function indexedHistory(db, threadId) {
+  db.exec('BEGIN')
+  const sizes = db.prepare(`
+    SELECT COUNT(*) AS count, COALESCE(SUM(length(CAST(body AS BLOB))), 0) AS bytes
+    FROM (
+      SELECT error_json AS body FROM thread_turns WHERE thread_id = ?
+      UNION ALL SELECT item_json FROM thread_items WHERE thread_id = ?
+      LIMIT 32001
+    )
+  `).get(threadId, threadId)
+  if (!sizes.count || sizes.count > 32000 || sizes.bytes > 64 * 1024 * 1024) return
+  const turns = new Map()
+  for (const row of db.prepare(`
+    SELECT turn_id AS id, status, started_at AS startedAt, completed_at AS completedAt,
+           duration_ms AS durationMs, error_json FROM thread_turns WHERE thread_id = ? ORDER BY rollout_ordinal
+  `).iterate(threadId)) {
+    const { error_json, ...turn } = row
+    turns.set(turn.id, { ...turn, error: error_json ? JSON.parse(error_json) : null, items: [] })
+  }
+  for (const row of db.prepare(`
+    SELECT turn_id, item_id, item_json FROM thread_items WHERE thread_id = ? ORDER BY rollout_ordinal
+  `).iterate(threadId)) {
+    const turn = turns.get(row.turn_id)
+    const item = JSON.parse(row.item_json)
+    if (!turn || item?.id !== row.item_id || typeof item.type !== 'string') return
+    turn.items.push(item)
+  }
+  const history = [...turns.values()]
+  // A missing or not-yet-populated index must not erase a client's cached transcript.
+  if (history.some(turn => turn.items.length || turn.error)) return history
 }
 
 function observedState(thread, recorded) {
@@ -317,6 +352,22 @@ export class CodexRemoteDomain extends UpstreamDomain {
     return record
   }
 
+  async readThreadForHistory(connectionId, threadId) {
+    try {
+      return await super.readThreadForHistory(connectionId, threadId)
+    } catch (error) {
+      if (!['CODEX_UPSTREAM_ERROR', 'CODEX_INVALID_RESPONSE', 'METHOD_NOT_FOUND', 'METHOD_NOT_ALLOWED',
+        'CODEX_USAGE_LIMIT_EXCEEDED', 'CODEX_THREAD_BUSY', 'CODEX_REQUEST_TIMEOUT'].includes(error.code)) throw error
+      const assertCurrent = this.captureCallScope(connectionId)
+      const { thread } = await this.readKnownThread(threadId)
+      assertCurrent()
+      const turns = await readCodexIndex(db => indexedHistory(db, threadId))
+      assertCurrent()
+      if (!turns) throw error
+      return { ...thread, turns }
+    }
+  }
+
   async callInternal(connectionId, call, assertCurrent) {
     if (['turn/start', 'turn/interrupt', 'turn/steer', 'thread/resume', 'thread/unsubscribe'].includes(call.method)) {
       return this.#withWriter(call.params.threadId, () => {
@@ -358,10 +409,11 @@ export class CodexRemoteDomain extends UpstreamDomain {
       // The list fallback has no path. Resolve it by the already authorized ID.
       const rollout = thread.path ?? await readCodexIndex(db =>
         db.prepare('SELECT rollout_path FROM threads WHERE id = ?').get(threadId)?.rollout_path, 'state_5.sqlite')
-      const usage = await readCodexUsage(threadId, rollout, process.env.CODEX_HOME || join(homedir(), '.codex'), this.#usageCache)
+      const snapshot = await readCodexRolloutSnapshot(threadId, rollout, process.env.CODEX_HOME || join(homedir(), '.codex'), this.#usageCache)
       assertCurrent()
       return { thread: { ...thread, turns: [] }, observedState: observedState(thread, recorded), observedTurnId: recorded?.id,
-        writeControl: this.#control(connectionId, threadId, thread), ...(usage && { tokenUsage: usage }) }
+        writeControl: this.#control(connectionId, threadId, thread), ...(snapshot && { historyRevision: snapshot.revision }),
+        ...(snapshot?.usage && { tokenUsage: snapshot.usage }) }
     }
     if (call.method !== 'dsh/sessionAttachment' || !attachmentId.startsWith('clipboard:')) {
       let result

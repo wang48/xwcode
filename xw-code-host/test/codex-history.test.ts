@@ -1,0 +1,89 @@
+import assert from 'node:assert/strict'
+import { mkdtemp, rm } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
+import { join, resolve } from 'node:path'
+import { DatabaseSync } from 'node:sqlite'
+import { test } from 'node:test'
+import { pathToFileURL } from 'node:url'
+import { build } from 'esbuild'
+
+test('a listed Codex thread with unreadable native history uses its authorized local history', async t => {
+  const directory = await mkdtemp(join(tmpdir(), 'codex-indexed-history-'))
+  const before = process.env.CODEX_HOME
+  const db = new DatabaseSync(join(directory, 'thread_history_1.sqlite'))
+  t.after(async () => {
+    if (before === undefined) delete process.env.CODEX_HOME
+    else process.env.CODEX_HOME = before
+    db.close()
+    await rm(directory, { recursive: true, force: true })
+  })
+  process.env.CODEX_HOME = directory
+  db.exec(`
+    CREATE TABLE thread_turns (thread_id,turn_id,rollout_ordinal,status,started_at,completed_at,duration_ms,error_json);
+    CREATE TABLE thread_items (thread_id,turn_id,item_id,rollout_ordinal,item_json);
+    INSERT INTO thread_turns VALUES ('stored','t',1,'failed',1,2,1000,'{"codexErrorInfo":"usageLimitExceeded","message":"local diagnostic text"}');
+    INSERT INTO thread_turns VALUES ('foreign','t',1,'completed',1,2,1000,NULL);
+    INSERT INTO thread_items VALUES ('stored','t','reply',3,'{"type":"agentMessage","id":"reply","text":"hello"}');
+    INSERT INTO thread_items VALUES ('stored','t','prompt',2,'{"type":"userMessage","id":"prompt","content":[{"type":"text","text":"question"}]}');
+    INSERT INTO thread_items VALUES ('foreign','t','private',2,'{"type":"agentMessage","id":"private","text":"another transcript"}')
+  `)
+  const entry = join(directory, 'domain.cjs')
+  const vendor = resolve(import.meta.dirname, '../../xw-code-web/app/src/vendor')
+  const {codexUsageLimitPlugin} = await import(pathToFileURL(resolve(import.meta.dirname, '../scripts/codex-usage-limit-plugin.mjs')).href)
+  await build({
+    entryPoints: [resolve(import.meta.dirname, '../src/codex-domain.mjs')], outfile: entry,
+    bundle: true, platform: 'node', format: 'cjs', plugins: [codexUsageLimitPlugin],
+    alias: {
+      '@dsh-remote/client-core': join(vendor, 'client-core/codex-client.ts'),
+      '@dsh-remote/protocol': join(vendor, 'protocol/index.ts'),
+    },
+  })
+  const { CodexRemoteDomain } = await import(pathToFileURL(entry).href)
+  const domain = new CodexRemoteDomain({ enabled: true }, { warn() {}, debug() {} })
+  const metadata = (id: string) => ({ id, cwd: directory, status: { type: 'notLoaded' } })
+  let available = false
+  let revokeOnRead = false
+  let revoked = false
+  domain.appServer = {
+    isReady: () => true,
+    async call(method: string, params: {threadId: string, includeTurns?: boolean}) {
+      if (method === 'project/list') return { data: [{ id: 'p', name: 'Project', roots: [{path: directory}] }] }
+      if (method === 'thread/read' && !params.includeTurns) {
+        return { thread: { ...metadata(params.threadId), cwd: revoked || params.threadId === 'foreign' ? tmpdir() : directory } }
+      }
+      if (method === 'thread/read' && revokeOnRead) revoked = true
+      if (available && method === 'thread/turns/list') return { data: [], nextCursor: null }
+      throw new Error('cannot read stored turns')
+    },
+  }
+  domain.available = true
+  const peer = domain.createPeer({ connectionId: 'phone', peerDeviceId: 'device' }, async () => {})
+  const history = (threadId: string) => peer.call({method: 'dsh/sessionHistory', params: {threadId}})
+  const thread = await domain.readThreadForHistory('phone', 'stored')
+  assert.deepEqual(thread.turns[0].items.map((item: {id: string}) => item.id), ['prompt', 'reply'])
+  assert.equal(thread.turns[0].error.codexErrorInfo, 'usageLimitExceeded')
+  const page = await history('stored')
+  assert.match(JSON.stringify(page.records), /question/)
+  assert.match(JSON.stringify(page.records), /hello/)
+  assert.deepEqual(page.records.at(-1).event.data.reason, {
+    kind: 'error', turnId: 't', error: {code: 'usageLimitExceeded', message: 'Codex subscription usage limit reached.'},
+  })
+  assert.doesNotMatch(JSON.stringify(page), /another transcript|local diagnostic text/)
+  const callUpstream = domain.callUpstream.bind(domain)
+  domain.callUpstream = (method: string, params: {threadId: string}) => {
+    if (method === 'thread/turns/list') throw Object.assign(new Error('Usage limit reached'), {code: 'CODEX_USAGE_LIMIT_EXCEEDED'})
+    return callUpstream(method, params)
+  }
+  assert.deepEqual((await history('stored')).records, page.records)
+  await assert.rejects(history('unknown'), {code: 'CODEX_USAGE_LIMIT_EXCEEDED'})
+  domain.callUpstream = callUpstream
+  await assert.rejects(history('foreign'), {code: 'CODEX_THREAD_NOT_ALLOWED'})
+  await assert.rejects(history('unknown'), {code: 'CODEX_UPSTREAM_ERROR'})
+  revokeOnRead = true
+  await assert.rejects(history('stored'), {code: 'CODEX_THREAD_NOT_ALLOWED'})
+  revokeOnRead = revoked = false
+  db.exec("UPDATE thread_items SET item_json='invalid' WHERE item_id='reply'")
+  await assert.rejects(history('stored'), {code: 'CODEX_UPSTREAM_ERROR'})
+  available = true
+  assert.deepEqual((await history('stored')).records, [])
+})

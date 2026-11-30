@@ -26,6 +26,7 @@ export interface ChatViewProps {
   outgoing?: OutgoingTurn
   awaitingSync?: false | 'pending' | 'active'
   historyLoading: boolean
+  historyError?: string
   cachedPreview?: boolean
   onRetryHistory?: () => void
   running: boolean
@@ -74,6 +75,7 @@ export function ChatView({
   outgoing,
   awaitingSync,
   historyLoading,
+  historyError,
   cachedPreview,
   onRetryHistory,
   running,
@@ -121,11 +123,10 @@ export function ChatView({
   else if (composer.observedState === 'waitingApproval') statusLabel = '等待批准'
   else if (composer.observedState === 'waitingInput') statusLabel = '等待输入'
   else if (!outgoing && (composer.observingTurn || awaitingSync === 'active')) statusLabel = 'Codex 正在处理'
-  else if (awaitingSync) statusLabel = '正在同步会话状态'
   const waitingForUser = !outgoing?.stopping &&
     (composer.observedState === 'waitingApproval' || composer.observedState === 'waitingInput')
   let pendingLabel: string | undefined
-  if (lastTurnIndex < 0 && (running || awaitingSync)) {
+  if (lastTurnIndex < 0 && (running || awaitingSync === 'active')) {
     pendingLabel = statusLabel ?? (outgoing && !outgoing.acknowledged && !outgoing.echo && !outgoing.started
       ? '正在发送…' : `等待 ${backendLabel(backend)} 回复…`)
   }
@@ -184,11 +185,21 @@ export function ChatView({
   } else if (connection !== 'connected') {
     emptyTitle = connection === 'connecting' ? '正在连接主机…' : '主机未连接'
     emptyHint = '连接恢复后会自动载入这段会话。'
+  } else if (historyError) {
+    emptyTitle = '会话历史未同步'
   } else if (readOnly) {
     emptyTitle = sendError ? '未能载入会话' : '暂无历史消息'
   } else if (running) {
     emptyTitle = `等待 ${agent} 回复`
   }
+
+  const historyStatus = (cachedPreview || (historyError && connection === 'connected')) && (
+    <div className="turn-status history-sync-status" role="status" data-testid="history-preview-status">
+      <span>{historyLoading ? '已显示最近消息，正在同步…' : [cachedPreview && '正在显示本机缓存', historyError].filter(Boolean).join(' · ')}</span>
+      {!historyLoading && connection === 'connected' && onRetryHistory &&
+        <button className="text-btn" type="button" onClick={onRetryHistory}>重新同步</button>}
+    </div>
+  )
 
   const fileContext = {
     client,
@@ -225,6 +236,7 @@ export function ChatView({
             <div className="welcome">
               <h1>{emptyTitle}</h1>
               {emptyHint && <p>{emptyHint}</p>}
+              {historyStatus}
               {readOnly && connection === 'connected' && sendError && <p role="alert">{sendError}</p>}
             </div>
           </div>
@@ -242,17 +254,15 @@ export function ChatView({
                   startedAt={group.startedAt}
                   statusLabel={index === lastTurnIndex ? statusLabel : undefined}
                   waitingForUser={index === lastTurnIndex && waitingForUser}
-                  awaitingSync={index === lastTurnIndex && awaitingSync}
+                  awaitingSync={index === lastTurnIndex && awaitingSync === 'active'}
                   running={running && index === lastTurnIndex}
                   streamingId={streamingId}
                 />
               ),
             )}
-            {cachedPreview && <div className="turn-status" role="status" data-testid="history-preview-status">
-              {historyLoading ? '已显示最近消息，正在同步…' : '正在显示本机缓存'}
-              {!historyLoading && connection === 'connected' && onRetryHistory &&
-                <button className="text-btn" type="button" onClick={onRetryHistory}>重新同步</button>}
-            </div>}
+            {historyStatus}
+            {awaitingSync === 'pending' && !running && connection === 'connected' &&
+              <div className="turn-status" role="status">历史已载入，暂时无法确认本轮状态。</div>}
             {pendingLabel ? (
               <div className="turn-status" data-testid="turn-status" role="status" data-state={waitingForUser ? 'waiting' : awaitingSync ? 'syncing' : 'running'}>
                 <span className="turn-status-label"><span className={waitingForUser ? undefined : 'working-text'}>{pendingLabel}</span></span>

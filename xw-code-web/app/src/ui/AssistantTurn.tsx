@@ -209,7 +209,7 @@ function ActivityIcon({ kind }: { kind: ActivityKind }) {
 function TurnStatus({
   awaitingSync, running, statusLabel, waitingForUser, answering, collapsed, hasProcess, timing, onToggle, controls,
 }: {
-  awaitingSync?: false | 'pending' | 'active'
+  awaitingSync?: boolean
   running: boolean
   statusLabel?: string
   waitingForUser: boolean
@@ -229,8 +229,8 @@ function TurnStatus({
   const elapsed = running && timing.start !== undefined ? Date.now() - timing.start : timing.duration
   const duration = elapsed !== undefined && elapsed >= 0 ? `用时 ${formatDuration(elapsed)}` : ''
   const active = Boolean(running || awaitingSync || statusLabel)
-  const progress = statusLabel || (typeof awaitingSync === 'string'
-    ? awaitingSync === 'active' ? 'Codex 正在处理' : '正在同步会话状态'
+  const progress = statusLabel || (awaitingSync
+    ? 'Codex 正在处理'
     : answering ? '正在生成回复' : '正在处理')
   if (!active && !duration && !hasProcess) return null
   const props = {
@@ -322,7 +322,7 @@ function ActivityRow({
 }
 
 export interface AssistantTurnProps {
-  awaitingSync?: false | 'pending' | 'active'
+  awaitingSync?: boolean
   statusLabel?: string
   waitingForUser?: boolean
   startedAt?: number

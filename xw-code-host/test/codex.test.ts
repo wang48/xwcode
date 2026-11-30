@@ -35,7 +35,7 @@ test('Mac Host uses the installed Codex app before another CLI on PATH and honor
 })
 
 test('Codex usage reads only typed counters of the authorized rollout and follows appends', async t => {
-  const { readCodexUsage } = await import(new URL('../src/codex-usage.mjs', import.meta.url).href)
+  const { readCodexRolloutSnapshot } = await import(new URL('../src/codex-usage.mjs', import.meta.url).href)
   const home = await mkdtemp(join(tmpdir(), 'codex-usage-'))
   t.after(() => rm(home, { recursive: true, force: true }))
   const id = '00000000-0000-4000-8000-000000000001'
@@ -44,14 +44,18 @@ test('Codex usage reads only typed counters of the authorized rollout and follow
   await mkdir(dir)
   const file = join(dir, name)
   const cache = new Map()
-  const read = () => readCodexUsage(id, file, home, cache)
+  const snapshot = () => readCodexRolloutSnapshot(id, file, home, cache)
+  const read = async () => (await snapshot())?.usage
   const record = (tokens: number) => JSON.stringify({ type: 'event_msg', payload: { type: 'token_count',
     info: { total_token_usage: { total_tokens: tokens, input_tokens: 10, cached_input_tokens: 5, output_tokens: 2 },
       last_token_usage: { total_tokens: 4 }, model_context_window: 100, ignored: 'private' } } })
   await writeFile(file, JSON.stringify({ type: 'response_item', payload: { type: 'token_count' } }) + '\n')
   assert.equal(await read(), undefined)
+  const originalRevision = (await snapshot()).revision
+  assert.equal((await snapshot()).revision, originalRevision)
   await appendFile(file, record(12) + '\n' + record(14).slice(0, 16))
   const usage = await read()
+  assert.notEqual((await snapshot()).revision, originalRevision)
   assert.equal(usage.total.totalTokens, 12)
   assert.equal(usage.last.totalTokens, 4)
   assert.equal(usage.modelContextWindow, 100)
@@ -63,8 +67,8 @@ test('Codex usage reads only typed counters of the authorized rollout and follow
   assert.equal((await read()).total.totalTokens, 14)
   const outside = join(home, name)
   await writeFile(outside, record(99))
-  assert.equal(await readCodexUsage(id, outside, home, cache), undefined)
-  assert.equal(await readCodexUsage(id.replace(/1$/, '2'), file, home, cache), undefined)
+  assert.equal(await readCodexRolloutSnapshot(id, outside, home, cache), undefined)
+  assert.equal(await readCodexRolloutSnapshot(id.replace(/1$/, '2'), file, home, cache), undefined)
   await writeFile(file, '{}\n')
   assert.equal(await read(), undefined)
 })

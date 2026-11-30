@@ -436,6 +436,35 @@ try {
       assert.match(refreshed, /Authoritative history/)
       assert.match(refreshed, /Live update/)
       assert.doesNotMatch(refreshed, /Previous conversation preview|Snapshot during subscription/)
+      await reopened.click('[aria-label="返回会话列表"]')
+      await reopened.evaluate(() => {
+        const client = window.__dshClient
+        client.openSession = async () => {}
+        client.history = async () => { throw new Error('CODEX_UPSTREAM_ERROR') }
+      })
+      await reopened.click(row('[data-testid="sessions-screen"]', 'Codex', 'codex:other'))
+      await reopened.waitForSelector(retry, { visible: true })
+      const syncError = await reopened.$eval('[data-testid="history-preview-status"]', el => el.innerText)
+      assert.match(syncError, /Codex 暂时无法同步会话历史/)
+      assert.doesNotMatch(syncError, /本机缓存/)
+      await reopened.evaluate(() => {
+        const client = window.__dshClient
+        client.openSession = async id => client.emit({ type: 'session/transcript', sessionId: id, awaitingSync: false,
+          messages: [{ id: 'restored', role: 'user', text: 'Recovered from live transcript' }] })
+      })
+      await reopened.click(retry)
+      await reopened.waitForFunction(() => document.querySelector('[data-testid="message-list"]')?.textContent.includes('Recovered from live transcript'))
+      assert.equal(await reopened.$('[data-testid="history-preview-status"]'), null)
+      await reopened.evaluate(() => {
+        const client = window.__dshClient
+        const sessionId = 'codex:other'
+        client.emit({ type: 'session/observed', sessionId, state: 'unknown' })
+        client.emit({ type: 'session/updated', sessionId, running: false })
+        client.emit({ type: 'session/transcript', sessionId, awaitingSync: 'pending',
+          messages: [{ id: 'unconfirmed', role: 'assistant', text: 'History from another application' }] })
+      })
+      await reopened.waitForFunction(() => document.querySelector('[data-testid="message-list"]')?.textContent.includes('暂时无法确认本轮状态'))
+      assert.equal(await reopened.$('[data-testid="turn-status"][data-state="syncing"]'), null)
     } finally { await reopened.close() }
   })
   await check('A second window displays the saved catalog while the live catalog request is pending', async () => {

@@ -20,6 +20,14 @@ export class ConnectionReplacedError extends Error {
   }
 }
 
+export function isSessionUnavailable(error: unknown): boolean {
+  if (!error || typeof error !== 'object') return false
+  const code = 'code' in error ? error.code : undefined
+  const message = 'message' in error ? error.message : undefined
+  return (typeof code === 'string' && /^(?:FORBIDDEN|UNAUTHORIZED|ACCESS_DENIED|SESSION_NOT_FOUND|WORKSPACE_NOT_FOUND|CODEX_THREAD_NOT_ALLOWED|CODEX_THREAD_UNAVAILABLE|ACP_WORKSPACE_UNAVAILABLE)$/i.test(code))
+    || (typeof message === 'string' && /not authorized|outside (?:the )?workspace|session not found|thread not found|not available through this remote host/i.test(message))
+}
+
 export function sessionWriteConflict(error: unknown): 'remote-turn' | 'writer-held' | undefined {
   if (!(error instanceof Error)) return undefined
   const code = 'code' in error ? error.code : undefined
@@ -32,6 +40,8 @@ export function sessionWriteConflict(error: unknown): 'remote-turn' | 'writer-he
 
 export function toReadableError(error: unknown): Error {
   if (error instanceof SignInRequiredError) return error
+  // Callers use the gateway code to invalidate a previously cached transcript.
+  if (error instanceof Error && isSessionUnavailable(error)) return error
   if (error instanceof CodexPromptLimitError) return error
   const limit = codexUsageLimit(error)
   if (limit) return new Error(usageLimitMessage(limit))
