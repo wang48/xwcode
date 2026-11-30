@@ -34,6 +34,7 @@ if (process.platform === 'darwin') {
 }
 
 const { selectProfile } = require('./src/profile.cjs')
+const { ClientConnections, accountDevicesReader, relayAuditLevel } = require('./src/client-connections.cjs')
 const APP_TITLE = require('./package.json').productName
 // Keep the installer identity stable across upgrades from DeepSeek Remote.
 // A branded development executable has a custom filename, which on Windows
@@ -92,6 +93,8 @@ const state = {
   logsDir: '',
 }
 let credentials = null
+let clientConnections = null
+let readRelayClients = null
 let serverProc = null
 let webProc = null
 let hostProc = null
@@ -167,6 +170,13 @@ function pipeChildOutput(child, name, stream) {
 
 function statusFile() {
   return path.join(state.userData, 'desktop-status.json')
+}
+
+function connectionHistory() {
+  if (clientConnections?.account !== credentials.account) {
+    clientConnections = new ClientConnections(state.userData, credentials.account, error => appLog('Client connection history: ' + error.message))
+  }
+  return clientConnections
 }
 
 function writeStatus(patch = {}) {
@@ -255,17 +265,26 @@ function spawnEmbedded(name, entry, env, options = {}) {
     // DSH prints its local Web login token during startup. Keep that output private.
     child.stdout.resume()
     child.stderr.resume()
+  } else if (name === 'server') {
+    connectionHistory().observe(child, options.relayLogLevel, line => {
+      logLine(stream, line)
+      if (line.trim()) console.log('[server] ' + line)
+    })
   } else pipeChildOutput(child, name, stream)
   child.on('error', error => {
     appLog(`${name} spawn error: ${error.message}`)
   })
-  child.on('exit', (code, signal) => {
+  // close follows exit after the child pipes drain, including final gateway events.
+  child.once('close', (code, signal) => {
     logLine(stream, `${new Date().toISOString()} [${name}] exited code=${code} signal=${signal}`)
     try {
       stream.end()
     } catch {
       /* ignore */
     }
+  })
+  child.on('exit', (code, signal) => {
+    if (name === 'server' && child === serverProc) readRelayClients = null
     if (!shuttingDown) {
       if (name === 'host' && child !== hostProc) return
       appLog(`${name} exited unexpectedly (code=${code} signal=${signal})`)
@@ -286,7 +305,7 @@ function spawnEmbedded(name, entry, env, options = {}) {
 
 function killChild(child, name, { gracefulIpc = false } = {}) {
   return new Promise(resolve => {
-    if (!child || child.exitCode !== null) {
+    if (!child || child.exitCode !== null || child.signalCode !== null) {
       resolve()
       return
     }
@@ -304,7 +323,7 @@ function killChild(child, name, { gracefulIpc = false } = {}) {
       }
       done()
     }, 4000)
-    child.once('exit', () => {
+    child.once('close', () => {
       clearTimeout(timer)
       done()
     })
@@ -788,6 +807,7 @@ async function stopServices() {
   hostProc = null
   hostStartPromise = null
   const stopping = [killChild(serverProc, 'server'), killChild(webProc, 'web', { gracefulIpc: true })]
+  readRelayClients = null
   serverProc = null
   webProc = null
   await Promise.all([hostStopping, ...stopping])
@@ -825,6 +845,7 @@ async function startServices() {
 
     appLog(`starting embedded Relay Server on 127.0.0.1:${serverPort} (public url ${publicUrl})`)
     writeStatus({ phase: 'starting-server', serverPort, webPort, url: publicUrl })
+    const relayLogLevel = process.env.DSH_SERVER_LOG_LEVEL?.trim().toLowerCase() ?? 'info'
     serverProc = spawnEmbedded('server', SERVER_ENTRY, {
       DSH_SERVER_HOST: '127.0.0.1',
       DSH_SERVER_PORT: String(serverPort),
@@ -832,12 +853,15 @@ async function startServices() {
       DSH_SERVER_PUBLIC_URL: publicUrl,
       DSH_SERVER_ACCOUNT: credentials.account,
       DSH_SERVER_PASSWORD: credentials.password,
-      DSH_SERVER_LOG_LEVEL: process.env.DSH_SERVER_LOG_LEVEL ?? 'info',
+      // Keep authenticated lifecycle events available while honoring the
+      // operator's chosen diagnostic log level at the desktop log sink.
+      DSH_SERVER_LOG_LEVEL: relayAuditLevel(relayLogLevel),
       DSH_SERVER_MAX_FRAMES_PER_SEC: process.env.DSH_SERVER_MAX_FRAMES_PER_SEC ?? '8192',
       DSH_SERVER_HEARTBEAT_INTERVAL_MS: process.env.DSH_SERVER_HEARTBEAT_INTERVAL_MS ?? '60000',
       DSH_SERVER_HEARTBEAT_DISCONNECT_MS: process.env.DSH_SERVER_HEARTBEAT_DISCONNECT_MS ?? '300000',
-    })
+    }, { relayLogLevel })
     writeStatus({ serverPid: serverProc.pid ?? 0 })
+    readRelayClients = accountDevicesReader(serverPort, credentials)
     await waitForHealthz(`http://127.0.0.1:${serverPort}/healthz`, READY_TIMEOUT_MS, serverProc, 'server')
     appLog('Relay Server ready')
 
@@ -1240,7 +1264,7 @@ function isManagerFrame(event) {
     (isWorkspaceFrame(event) || event.sender === settingsView?.webContents))
 }
 function normalizedSection(section) {
-  return ['network', 'pairing', 'tools', 'about'].includes(section) ? section : 'overview'
+  return ['network', 'clients', 'pairing', 'tools', 'about'].includes(section) ? section : 'overview'
 }
 function sendSettingsVisibility() {
   if (mainWindow && !mainWindow.isDestroyed() && !mainWindow.webContents.isDestroyed()) {
@@ -1452,6 +1476,14 @@ ipcMain.handle('desktop:settings-menu', event => {
 ipcMain.handle('desktop:server-info', event => {
   requireManager(event)
   return { url: state.url, phase: state.phase, error: state.lastError, account: credentials.account, passwordSet: Boolean(credentials.password), hostOnline: state.hostOnline, network: readNetworkConfig(), addresses: localAddresses() }
+})
+ipcMain.handle('desktop:client-connections', async event => {
+  requireManager(event)
+  const owner = serverProc
+  const live = owner && owner.exitCode === null && owner.signalCode === null
+  const result = await connectionHistory().snapshot(live ? readRelayClients : null)
+  if (serverProc !== owner) throw new Error('本机服务正在切换，请刷新')
+  return result
 })
 ipcMain.handle('desktop:about', async event => {
   requireManager(event)

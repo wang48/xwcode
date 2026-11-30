@@ -982,6 +982,9 @@ async function main() {
     // 6b) management access and pairing
     const denied = await cdp.evaluate('window.desktopShell.getServerPassword().then(()=>false,()=>true)')
     record('web console cannot retrieve management password', denied)
+    record('web console cannot read the server connection history', await cdp.evaluate(
+      '(async () => !window.desktopShell.getClientConnections || await window.desktopShell.getClientConnections().then(()=>false,()=>true))()'
+    ))
     await cdp.evaluate('setTimeout(() => window.desktopShell.openSettingsMenu(), 50); true')
     const managerCdp = await settingsView(debugPort, 'overview')
     record('account settings open in the workspace with a separate local management document',
@@ -992,6 +995,15 @@ async function main() {
       record('server manager reports account and address', info.account === credentials.account && Boolean(info.url))
       const passwordMatches = await managerCdp.evaluate(`window.desktopShell.getServerPassword().then(value => value === ${JSON.stringify(credentials.password)})`)
       record('server manager can reveal local credentials', passwordMatches)
+      await managerCdp.evaluate("document.querySelector('[data-page=network]').click(); document.getElementById('open-clients').click()")
+      await managerCdp.waitFor("document.querySelector('[data-panel=clients]').checkVisibility() && document.getElementById('online-count').textContent !== ''", 10000, 'client connections panel loads')
+      record('client panel lists online clients and retained connections', await managerCdp.evaluate(`(async () => {
+        const { online, history } = await window.desktopShell.getClientConnections()
+        const names = id => [...document.querySelectorAll('#' + id + ' li strong')].map(row => row.textContent)
+        return JSON.stringify(names('online-clients')) === JSON.stringify(online.map(client => client.name || '未命名客户端')) &&
+          JSON.stringify(names('client-history')) === JSON.stringify(history.map(client => client.name || '未命名客户端')) &&
+          (${hostManifest.mode !== 'real'} || history.length > 0)
+      })()`))
       await managerCdp.evaluate('setTimeout(() => window.desktopShell.openConsole(), 50); true')
     } finally { managerCdp.close() }
     await cdp.waitFor("location.protocol === 'http:' && document.querySelector('.desktop-rail [aria-current=page]')?.textContent.trim() === '会话'", 15000, 'return to console')

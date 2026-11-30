@@ -168,6 +168,7 @@ if (location.protocol === 'file:' || (!location.pathname.startsWith('/__dsh_cons
   openSetupGuide: () => ipcRenderer.invoke('desktop:setup-guide'),
   openSettingsMenu: () => ipcRenderer.invoke('desktop:settings-menu'),
   getServerInfo: () => ipcRenderer.invoke('desktop:server-info'),
+  getClientConnections: () => ipcRenderer.invoke('desktop:client-connections'),
   getAboutInfo: () => ipcRenderer.invoke('desktop:about'),
   getServerPassword: () => ipcRenderer.invoke('desktop:server-password'),
   configureServer: config => ipcRenderer.invoke('desktop:server-configure', config),

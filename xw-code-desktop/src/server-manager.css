@@ -129,6 +129,15 @@ h3 { font-size: 16px; font-weight: 600; color: var(--ink); margin-bottom: 7px; }
 .status::before { content: ''; flex: none; width: 6px; height: 6px; border-radius: 50%; background: var(--muted); }
 .status[data-state=online]::before { background: var(--positive); }
 .status[data-state=error]::before { background: var(--danger); }
+.client-count { margin-inline-start: 8px; color: var(--muted); font-size: 13px; font-weight: 500; }
+.client-list { list-style: none; padding: 0; margin: 0; }
+.client-list li { display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: center; gap: 12px; padding-block: 9px; }
+.client-list li + li { border-block-start: 1px solid var(--line); }
+.client-list li > div:last-child { text-align: end; }
+.client-list strong { font-weight: 550; overflow-wrap: anywhere; }
+.client-list small, .client-list time { display: block; color: var(--muted); font-size: 12px; }
+.client-list time { font-variant-numeric: tabular-nums; }
+[data-panel=clients] section > p { font-size: 13px; }
 .controls, .actions, .editor-actions { display: flex; align-items: center; flex-wrap: wrap; gap: 6px; }
 .controls { flex: 1; justify-content: flex-end; }
 .controls input { flex: 0 1 265px; }
