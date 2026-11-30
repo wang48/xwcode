@@ -137,6 +137,7 @@ if (process.isMainFrame) contextBridge.exposeInMainWorld('desktopSettings', {
   open: openSettings,
   reportPendingDrafts: pending => ipcRenderer.send('desktop:workspace-drafts', pending === true),
   close: () => ipcRenderer.invoke('desktop:close-settings'),
+  localServerState: () => ipcRenderer.invoke('desktop:local-server-state'),
   onVisibilityChange: callback => {
     // A renderer may reload a new preload before its running main process is updated.
     if (!supportsWorkspaceSettings) { callback(null); return () => {} }

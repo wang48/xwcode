@@ -612,6 +612,8 @@ async function main() {
       ))
       const login = await setup.evaluate(`fetch('/api/v1/auth/login',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({email:'verify@example.com',password:${JSON.stringify(remotePassword)}})}).then(r=>r.status)`)
       record('remote Relay login with embedded services stopped', login === 200 && (await readJson(statusFile)).phase === 'stopped')
+      await setup.waitFor("document.querySelector('[data-testid=server-menu] [data-testid=connection-state]')?.textContent === '本机服务未启动'", 7000, 'remote Relay online, local server stopped')
+      record('remote connectivity cannot turn on the local Server indicator', true)
       await setup.send('Page.navigate', { url: setupTarget.url })
       await setup.waitFor(`location.href === ${JSON.stringify(setupTarget.url)} && Boolean(document.querySelector('[data-testid=account-menu]'))`, 15000, 'client home')
     } finally { remote.kill() }
@@ -707,6 +709,10 @@ async function main() {
       record('settings probes Web and Server independently', health.web === true && health.server === true)
       record('switch creates a random password', generated.length >= 32)
       await manager.evaluate('window.desktopShell.toggleServer(false)')
+      const stoppedService = await readJson(statusFile)
+      record('stopping the local service clears health and never reports an expected Web exit as a failure',
+        stoppedService.phase === 'stopped' && !stoppedService.lastError &&
+        await manager.evaluate("window.desktopShell.serviceHealth().then(health => health.localServer === 'stopped')"))
       await manager.evaluate('window.desktopShell.toggleServer(true)')
       const restarted = await manager.evaluate('window.desktopShell.getServerInfo()')
       record('switch preserves password and fixed port', restarted.network.port === port && generated === await manager.evaluate('window.desktopShell.getServerPassword()'))
@@ -860,6 +866,7 @@ async function main() {
         throw new Error(error.message + ' ' + JSON.stringify(result.connectionFailure))
       }
       record('local Host connects automatically', !await cdp.evaluate("!!document.querySelector('[data-testid=host-picker]')"))
+      await cdp.waitFor("document.querySelector('[data-testid=server-menu] [data-testid=connection-state]')?.textContent === '本机服务已启动'", 7000, 'local Relay health indicator')
       record('native Codex chat links require the local Host and a bare thread UUID', await cdp.evaluate(`(async () => {
         const { hostDeviceId } = await window.desktopShell.getHostStatus()
         if (!hostDeviceId) return false

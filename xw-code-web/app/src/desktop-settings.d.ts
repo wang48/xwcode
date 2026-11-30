@@ -10,6 +10,7 @@ interface Window {
   }
   desktopSettings?: {
     reportPendingDrafts?(pending: boolean): void
+    localServerState?(): Promise<'online' | 'stopped' | 'starting' | 'error'>
     open(section?: string): Promise<void>
     close(): Promise<void>
     onVisibilityChange?(callback: (section: string | null) => void): () => void

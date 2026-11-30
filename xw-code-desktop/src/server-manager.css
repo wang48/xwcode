@@ -92,7 +92,14 @@ svg { width: 17px; height: 17px; fill: none; stroke: currentColor; stroke-width:
 .workspace-rail button:focus-visible { outline: 2px solid var(--rail-muted); outline-offset: -2px; }
 .workspace-rail svg { width: 22px; height: 22px; stroke-width: 1.75; }
 .workspace-rail button[aria-current="page"] svg { fill: currentColor; }
-#rail-network { margin-top: auto; }
+#rail-network { position: relative; margin-top: auto; }
+#rail-network::after {
+  content: ''; position: absolute; right: 4px; bottom: 4px;
+  width: 7px; height: 7px; border-radius: 50%; background: var(--muted);
+}
+#rail-network[data-state=online]::after { background: var(--positive); }
+#rail-network[data-state=starting]::after { background: #aa853c; }
+#rail-network[data-state=error]::after { background: var(--danger); }
 #categories button { border: 0; background: transparent; color: var(--muted); }
 #categories button[aria-current] { background: var(--selected); color: var(--ink); }
 .settings-sidebar { min-width: 0; padding: 22px 12px; overflow-y: auto; }

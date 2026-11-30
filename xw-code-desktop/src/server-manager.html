@@ -32,7 +32,7 @@
 </svg>
 <nav class="workspace-rail" aria-label="工作区功能">
   <button id="home" title="返回会话" aria-label="返回会话"><svg aria-hidden="true"><use href="#i-chat"/></svg></button>
-  <button id="rail-network" title="Web 与 Server" aria-label="Web 与 Server"><svg aria-hidden="true"><use href="#i-server"/></svg></button>
+  <button id="rail-network" title="本机服务" aria-label="本机服务"><svg aria-hidden="true"><use href="#i-server"/></svg></button>
 </nav>
 <aside class="settings-sidebar">
   <h1>设置</h1>
@@ -357,6 +357,13 @@ async function refresh() {
   el('host-health').dataset.state = info.hostOnline ? 'online' : 'idle'
   indicator('web-health', health.web, '未启动')
   indicator('server-health', health.server, '未启动')
+  const localState = health.localServer ?? (health.server === true ? 'online' : health.server === false ? 'error' : 'stopped')
+  const serverLabels = { online: '本机服务已启动', stopped: '本机服务未启动', starting: '本机服务正在启动', error: '本机服务异常' }
+  const serviceButton = el('rail-network')
+  serviceButton.dataset.state = localState
+  serviceButton.title = serverLabels[localState]
+  serviceButton.setAttribute('aria-label', serviceButton.title + '，打开服务设置')
+  if (localState === 'starting') el('server-health').textContent = '正在启动'
   indicator('connection-health', health.connection, '尚未选择服务器')
   el('connection-target').textContent = health.target || ''
   el('connection-target').hidden = !health.target

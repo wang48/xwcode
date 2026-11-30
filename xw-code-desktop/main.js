@@ -297,7 +297,9 @@ function spawnEmbedded(name, entry, env, options = {}) {
   child.on('exit', (code, signal) => {
     if (name === 'server' && child === serverProc) readRelayClients = null
     if (!shuttingDown) {
-      if (name === 'host' && child !== hostProc) return
+      // stopServices clears the owned children before their asynchronous exits.
+      if ((name === 'host' && child !== hostProc) ||
+          (name === 'server' && child !== serverProc) || (name === 'web' && child !== webProc)) return
       appLog(`${name} exited unexpectedly (code=${code} signal=${signal})`)
       if (name === 'host') {
         if (hostProc && hostProc.exitCode !== null) hostProc = null
@@ -1278,6 +1280,11 @@ function isWorkspaceFrame(event) {
   return Boolean(mainWindow && !mainWindow.isDestroyed() && event.sender === mainWindow.webContents &&
     event.senderFrame && event.senderFrame === event.sender.mainFrame)
 }
+function isClientWorkspace(event) {
+  if (!isWorkspaceFrame(event)) return false
+  const url = event.senderFrame.url.split('#')[0]
+  return url === homeUrl || url === clientUrl || (state.url && url === state.url + '/')
+}
 function isReadyWorkspace(event) {
   return Boolean(serverProc && serverProc.exitCode === null && state.phase === 'ready' &&
     isWorkspaceFrame(event))
@@ -1441,20 +1448,39 @@ ipcMain.handle('desktop:forget-endpoint', (event, origin) => {
   requireManager(event)
   if (resumeState.endpoints.includes(origin)) saveResume({ endpoints: resumeState.endpoints.filter(item => item !== origin) })
 })
+async function reachable(address, route) {
+  if (!address) return null
+  try {
+    return (await fetch(new URL(route, address), { redirect: 'error', signal: AbortSignal.timeout(1800) })).ok
+  } catch { return false }
+}
+async function localServerState() {
+  const child = serverProc
+  if (state.phase.startsWith('starting')) return 'starting'
+  if (state.phase === 'error') return 'error'
+  if (!child || state.phase === 'stopping' || state.phase === 'stopped') return 'stopped'
+  if (child.exitCode !== null || child.signalCode !== null) return 'error'
+  const healthy = await reachable('http://127.0.0.1:' + state.serverPort, '/healthz')
+  if (child !== serverProc) return serverProc ? 'starting' : 'stopped'
+  return healthy && child.exitCode === null && child.signalCode === null ? 'online' : 'error'
+}
+ipcMain.handle('desktop:local-server-state', event => {
+  // An embedded settings view can stop the service behind its own workspace.
+  // The original document remains on screen until the user leaves settings.
+  const stoppedWorkspace = settingsView && managerOpenedFromLocal && isWorkspaceFrame(event) &&
+    event.senderFrame.url.split('#')[0] === managerConnection + '/'
+  if (!stoppedWorkspace && !isClientWorkspace(event)) throw new Error('仅限桌面工作区')
+  return localServerState()
+})
 ipcMain.handle('desktop:service-health', async event => {
   requireManager(event)
-  async function reachable(address, route) {
-    if (!address) return null
-    try {
-      return (await fetch(new URL(route, address), { redirect: 'error', signal: AbortSignal.timeout(1800) })).ok
-    } catch { return false }
-  }
-  const [web, server, connection] = await Promise.all([
+  const [web, localServer, connection] = await Promise.all([
     reachable(webProc && state.url, '/'),
-    reachable(serverProc && 'http://127.0.0.1:' + state.serverPort, '/healthz'),
+    localServerState(),
     reachable(managerConnection, '/healthz'),
   ])
-  return { web, server, connection, target: managerConnection, section: managerSection }
+  const server = localServer === 'online' ? true : localServer === 'error' ? false : null
+  return { web, server, localServer, connection, target: managerConnection, section: managerSection }
 })
 ipcMain.handle('desktop:setup-guide', event => {
   requireManager(event)
@@ -1580,7 +1606,7 @@ async function toggleServer(enabled) {
   try {
     const wasLocalWorkspace = state.url && mainWindow?.webContents.getURL() === state.url + '/'
     await stopServices()
-    writeStatus({ phase: 'stopped', url: '', hostOnline: false, hostStatus: 'stopped' })
+    writeStatus({ phase: 'stopped', url: '', lastError: '', hostOnline: false, hostStatus: 'stopped' })
     saveResume({ running: false, destination: resumeState.destination === 'local' ? 'home' : resumeState.destination })
     if (settingsView && wasLocalWorkspace) reloadWorkspaceOnReturn = true
     else if (!settingsView && mainWindow && ![homeUrl, settingsUrl, clientUrl].includes(mainWindow.webContents.getURL())) await mainWindow.loadURL(workspaceUrl())

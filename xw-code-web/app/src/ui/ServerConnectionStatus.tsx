@@ -1,10 +1,18 @@
-import { useId, useRef, useState } from 'react'
+import { useEffect, useId, useRef, useState } from 'react'
 import { createPortal } from 'react-dom'
 import { IconRefresh, IconServer } from './icons'
 import { useToolPopup } from './useToolPopup'
 import type { ServerHealth } from './useServerHealth'
 
-export function ServerConnectionStatus({ health: { state, label, target, retry }, serviceSelected, onOpenService }: {
+const localStates = {
+  online: { state: 'connected', label: '本机服务已启动' },
+  stopped: { state: 'idle', label: '本机服务未启动' },
+  starting: { state: 'connecting', label: '本机服务正在启动' },
+  error: { state: 'error', label: '本机服务异常' },
+  unknown: { state: 'idle', label: '本机服务状态未知' },
+} as const
+
+export function ServerConnectionStatus({ health, serviceSelected, onOpenService }: {
   health: ServerHealth
   serviceSelected?: boolean
   onOpenService?: () => void
@@ -14,7 +22,34 @@ export function ServerConnectionStatus({ health: { state, label, target, retry }
   const panel = useRef<HTMLDivElement>(null)
   const panelId = useId()
   useToolPopup(open, setOpen, true, trigger, panel)
-  const relayRetry = state === 'error'
+  const [localState, setLocalState] = useState<keyof typeof localStates>('unknown')
+  const readLocal = window.desktopSettings?.localServerState
+  useEffect(() => {
+    if (!readLocal) return
+    let active = true
+    let pending = false
+    const check = async () => {
+      if (pending || document.hidden) return
+      pending = true
+      try {
+        const value = await readLocal()
+        if (active) setLocalState(value)
+      } catch {
+        if (active) setLocalState('unknown')
+      } finally { pending = false }
+    }
+    void check()
+    const timer = window.setInterval(check, 5000)
+    document.addEventListener('visibilitychange', check)
+    return () => {
+      active = false
+      window.clearInterval(timer)
+      document.removeEventListener('visibilitychange', check)
+    }
+  }, [readLocal])
+  const { state, label } = onOpenService ? localStates[localState] : health
+  const { retry, target } = health
+  const relayRetry = !onOpenService && state === 'error'
   return <div className="rail-server">
     <button type="button" className="rail-button" data-testid="server-menu" ref={trigger}
       aria-label={onOpenService ? label + '，打开服务设置' : label + '，查看服务器状态'}
