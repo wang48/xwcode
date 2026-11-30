@@ -11,8 +11,7 @@ WORKDIR /app
 ENV NODE_ENV=production \
     HOST=0.0.0.0 \
     PORT=8080 \
-    STATIC_ROOT=/app/dist \
-    BACKEND=http://127.0.0.1:8080
+    STATIC_ROOT=/app/dist
 COPY --from=build /app/dist ./dist
 COPY --from=build /app/server ./server
 EXPOSE 8080

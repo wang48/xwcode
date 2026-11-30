@@ -16,6 +16,7 @@
 //   PORT          listen port (default 8080; desktop passes a free port)
 //   BACKEND       Relay Server origin (default http://127.0.0.1:18080)
 //   STATIC_ROOT   built SPA directory (default ./web-dist)
+//   XW_CODE_INSTANCE_KIND  "preview" identifies this instance to its own Web clients
 import http from 'node:http'
 import net from 'node:net'
 import fs from 'node:fs'
@@ -103,6 +104,20 @@ function serveStatic(req, res) {
     res.end('not found')
     return
   }
+  if (process.env.XW_CODE_INSTANCE_KIND === 'preview' && hit.file === path.join(STATIC_ROOT, 'index.html')) {
+    fs.readFile(hit.file, 'utf8', (error, html) => {
+      if (error) {
+        res.writeHead(500).end()
+        return
+      }
+      // Profiles may serve exactly the same build. Mark the uncached SPA entry
+      // from this process while leaving the immutable assets shared.
+      const body = html.replace(/<html\b/i, '<html data-xw-instance="preview"')
+      res.writeHead(200, { 'content-type': MIME['.html'], 'cache-control': 'no-store', 'content-length': Buffer.byteLength(body) })
+      res.end(body)
+    })
+    return
+  }
   res.writeHead(200, {
     'content-type': MIME[path.extname(hit.file).toLowerCase()] ?? 'application/octet-stream',
     'content-length': hit.size,
@@ -155,7 +170,7 @@ process.on('SIGTERM', () => shutdown('SIGTERM'))
 process.on('SIGINT', () => shutdown('SIGINT'))
 
 server.listen(PORT, HOST, () => {
-  console.log(`[web] listening on http://${HOST}:${PORT}`)
+  console.log(`[web] listening on http://${HOST}:${server.address().port}`)
   console.log(`[web]   static: ${STATIC_ROOT}`)
   console.log(`[web]   backend: ${BACKEND.href}`)
 })

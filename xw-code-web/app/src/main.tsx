@@ -4,12 +4,14 @@ import { createRemoteClient } from './lib/index.js'
 import './styles/index.css'
 import { App, StartupError } from './ui/App'
 import { errorMessage } from './ui/errors'
+import { instanceTitle } from './ui/instance'
 import { MockRemoteClient } from './ui/mock-client'
 import { applyTheme, readInitialTheme } from './ui/theme'
 import type { RemoteClient } from './lib/types.js'
 
 // Apply the theme before the first render to avoid a light/dark flash.
 applyTheme(readInitialTheme())
+document.title = instanceTitle
 
 const container = document.getElementById('root')
 if (container === null) throw new Error('missing #root')

@@ -4,6 +4,14 @@ const fs = require('node:fs/promises')
 const path = require('node:path')
 const { promisify } = require('node:util')
 
+function codexThreadUrl(threadId) {
+  if (typeof threadId !== 'string' || threadId.length !== 36 ||
+      !/^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i.test(threadId)) {
+    throw new Error('无效的 Codex 会话 ID。')
+  }
+  return 'codex://threads/' + threadId.toLowerCase()
+}
+
 async function resolveSharedCodexBinary(hostEntry) {
   const { stdout } = await promisify(execFile)(process.execPath, [hostEntry, '--print-codex-binary'], {
     env: { ...process.env, ELECTRON_RUN_AS_NODE: '1' }, timeout: 10000, windowsHide: true,
@@ -74,4 +82,4 @@ async function startSharedCodex({ profile, binary, port, cwd, onExit }) {
   }
 }
 
-module.exports = { startSharedCodex, terminalCommand, resolveSharedCodexBinary }
+module.exports = { codexThreadUrl, startSharedCodex, terminalCommand, resolveSharedCodexBinary }

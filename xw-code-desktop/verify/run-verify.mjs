@@ -537,8 +537,8 @@ async function main() {
     await setup.evaluate("document.querySelector('[data-testid=host-menu]').click()")
     await setup.waitFor("Boolean(document.getElementById('login-server')?.value)", 15000, 'prefilled desktop server address')
     if (!process.env.DSH_DESKTOP_VERIFY_LAN) {
-      record('first-run address uses the local server default port',
-        await setup.evaluate("document.getElementById('login-server').value") === 'http://127.0.0.1:18080')
+      const proposed = new URL(await setup.evaluate("document.getElementById('login-server').value"))
+      record('first-run address uses the fixed daily Web port', proposed.origin === 'http://127.0.0.1:8080')
     }
     const measureDropdown = `(() => {
       const panel = document.querySelector('dialog[open].server-connect-dropdown')
@@ -601,6 +601,9 @@ async function main() {
       }
       await submitAddress()
       await setup.waitFor("Boolean(document.querySelector('dialog[open] #login-email'))", 15000, 'remote login screen')
+      record('remote workspace cannot open native Codex chat links', await setup.evaluate(
+        `location.origin === ${JSON.stringify(remoteOrigin)} && typeof window.desktopShell?.openCodexThread === 'undefined'`
+      ))
       const login = await setup.evaluate(`fetch('/api/v1/auth/login',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({email:'verify@example.com',password:${JSON.stringify(remotePassword)}})}).then(r=>r.status)`)
       record('remote Relay login with embedded services stopped', login === 200 && (await readJson(statusFile)).phase === 'stopped')
       await setup.send('Page.navigate', { url: setupTarget.url })
@@ -622,6 +625,20 @@ async function main() {
     await searchSettings('无匹配分类123')
     record('empty settings search reports no matches', await manager.evaluate("document.getElementById('no-results').checkVisibility()"))
     await searchSettings('')
+    await manager.evaluate("document.querySelector('[data-page=network]').click(); document.querySelector('main').scrollTop = 80")
+    const settingsPosition = `JSON.stringify([document.querySelector('main').scrollTop,
+      document.getElementById('account').closest('.setting-row').getBoundingClientRect().top])`
+    const beforeNotice = await manager.evaluate(settingsPosition)
+    await manager.evaluate("notice('已复制到剪贴板')")
+    const noticeFloats = await manager.evaluate(`(() => {
+      const message = document.getElementById('message')
+      return message.textContent === '已复制到剪贴板' && message.getBoundingClientRect().height > 0 &&
+        getComputedStyle(message).position === 'fixed' && getComputedStyle(message).pointerEvents === 'none'
+    })()`)
+    const duringNotice = await manager.evaluate(settingsPosition)
+    await manager.waitFor("document.getElementById('message').textContent === ''", 8000, 'copy feedback expires')
+    record('settings copy feedback floats without moving the account row or scroll position',
+      noticeFloats && duringNotice === beforeNotice && await manager.evaluate(settingsPosition) === beforeNotice)
     await manager.evaluate("document.querySelector('[data-page=about]').click()")
     const version = JSON.parse(fs.readFileSync(path.join(ROOT, 'package.json'), 'utf8')).version
     await manager.waitFor(`document.getElementById('about-version').textContent === ${JSON.stringify('v' + version)}`, 5000, 'current application version')
@@ -648,6 +665,7 @@ async function main() {
     manager = await settingsView(debugPort, 'overview')
     await manager.waitFor("Boolean(window.desktopShell && document.getElementById('save'))", 15000, 'settings loaded')
     const initial = await manager.evaluate('window.desktopShell.getServerInfo()')
+    record('native Codex chat links are absent in settings', await manager.evaluate("typeof window.desktopShell.openCodexThread === 'undefined'"))
     captureRenderedWindow(electronChild.pid, 'desktop-settings')
     record('captured the composite settings window with its workspace toolbar', true)
     record('first launch waits for configuration', initial.phase === 'stopped' && !initial.url && !initial.passwordSet)
@@ -836,6 +854,13 @@ async function main() {
         throw new Error(error.message + ' ' + JSON.stringify(result.connectionFailure))
       }
       record('local Host connects automatically', !await cdp.evaluate("!!document.querySelector('[data-testid=host-picker]')"))
+      record('native Codex chat links require the local Host and a bare thread UUID', await cdp.evaluate(`(async () => {
+        const { hostDeviceId } = await window.desktopShell.getHostStatus()
+        if (!hostDeviceId) return false
+        const rejectMessage = host => window.desktopShell.openCodexThread(host, 'invalid/thread').then(() => '', error => error.message)
+        return (await rejectMessage(hostDeviceId)).includes('无效的 Codex 会话 ID') &&
+          (await rejectMessage(hostDeviceId + '-other')).includes('本机已连接主机')
+      })()`))
       if (process.env.DSH_VERIFY_INPUT_HANDOFF !== '1' && !sharedControl) {
         await verifyWorkspaceSwitches(cdp, debugPort, electronChild.pid)
       }

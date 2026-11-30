@@ -24,6 +24,8 @@ npm run prepare
 npm run dev:fast
 ```
 
+日常启动复用同一个配置和已打开的窗口。需要并行测试时，运行 `npm run dev:preview` 打开标有「预览」的独立实例。内置 Web 默认使用固定端口，日常实例为 `8080`，预览实例为 `24872`。已有安装沿用保存的端口。如果端口被占用，可关闭占用程序，或在「设置 → Web 与 Server」修改端口后重试。
+
 修改 Web 界面后，桌面目录的 `npm run dev` 会重新构建、复制 Web 资源并启动开发版。修改 Host 后，先在 Host 目录执行 `npm run build:standalone`，再回桌面目录执行 `npm run prepare` 并重新启动桌面程序。重启前先结束使用中的任务。
 
 ## 使用

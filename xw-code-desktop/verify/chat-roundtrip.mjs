@@ -116,7 +116,7 @@ requires_openai_auth = false
    await completed
    if (externalQueue) {
      let nextId = 5
-     await externalQueue.verify({binary, env, threadId, owner:async (method, params) => {
+     await externalQueue.verify({binary, env, threadId, lines, owner:async (method, params) => {
        const response = await req(nextId++, method, params)
        if (response.error) throw new Error(response.error.message)
        return response.result

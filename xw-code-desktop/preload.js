@@ -49,6 +49,7 @@ let reportWorkspaceLayout
 if (process.isMainFrame) {
   window.addEventListener('DOMContentLoaded', () => {
     const root = document.documentElement
+    if (process.argv.includes('--xw-preview')) root.dataset.xwPreview = 'true'
     if (root.hasAttribute('data-embedded')) return
     const appRoot = document.getElementById('root')
     let toolbar
@@ -148,7 +149,8 @@ if (process.isMainFrame) contextBridge.exposeInMainWorld('desktopSettings', {
     }
   },
 })
-if (location.pathname === '/' && ipcRenderer.sendSync('desktop:is-console-origin')) {
+const localConsole = process.isMainFrame && location.pathname === '/' && ipcRenderer.sendSync('desktop:is-console-origin')
+if (localConsole) {
   contextBridge.exposeInMainWorld('desktopLocalLogin', () => ipcRenderer.invoke('desktop:local-login'))
 }
 if (location.protocol === 'file:' && location.pathname.endsWith('/index.html')) {
@@ -187,6 +189,9 @@ if (location.protocol === 'file:' || (!location.pathname.startsWith('/__dsh_cons
   captureWindow: () => ipcRenderer.invoke('desktop:capture-window'),
   /** Embedded Host ("本机 Agent") status/backends. */
   getHostStatus: () => ipcRenderer.invoke('desktop:host-status'),
+  ...(localConsole && !location.search && process.argv.includes('--xw-open-codex-thread') ? {
+    openCodexThread: (hostId, threadId) => ipcRenderer.invoke('desktop:open-codex-thread', hostId, threadId),
+  } : {}),
   /** Retry starting the embedded Host from settings. */
   retryHost: () => ipcRenderer.invoke('desktop:host-retry'),
   /** Open the embedded Host log file. */

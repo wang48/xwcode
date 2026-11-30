@@ -11,4 +11,15 @@ function selectProfile(appData, productName, override) {
   return legacy
 }
 
-module.exports = { selectProfile }
+function desktopInstance({ appData, localAppData, productName, override, preview }) {
+  const dailyProfile = selectProfile(appData, productName)
+  const previewProfile = path.join(localAppData || appData, productName, 'shared-preview')
+  const profile = override ? path.resolve(override) : preview ? previewProfile : dailyProfile
+  if (preview && !path.relative(profile, dailyProfile)) {
+    throw new Error('预览实例需使用独立的配置目录，请检查 DSH_DESKTOP_USER_DATA。')
+  }
+  const kind = preview || !path.relative(profile, previewProfile) ? 'preview' : 'daily'
+  return { profile, kind }
+}
+
+module.exports = { selectProfile, desktopInstance }

@@ -132,6 +132,14 @@ server.on('upgrade', (req, socket, head) => {
   upstream.on('close', () => socket.destroy())
 })
 
+server.on('error', error => {
+  const detail = error.code === 'EADDRINUSE'
+    ? '端口已被占用，请关闭占用的程序或修改 PORT 后重试。'
+    : error.message
+  console.error(`XW Code Web 无法监听 ${HOST}:${PORT}。${detail}`)
+  process.exitCode = 1
+})
+
 server.listen(PORT, HOST, () => {
   console.log(`XW Code Web listening on http://${HOST}:${server.address().port}`)
   console.log(`  static: ${STATIC_ROOT}`)

@@ -20,7 +20,8 @@ const { app, BrowserWindow, WebContentsView, Tray, Menu, nativeImage, nativeThem
 const { spawn } = require('node:child_process')
 const crypto = require('node:crypto')
 const fs = require('node:fs')
-const net = require('node:net')
+const { probePort, checkWebPort, networkConfigReader } = require('./src/web-port.cjs')
+const { trackHostFiles } = require('./src/host-update.cjs')
 const os = require('node:os')
 const path = require('node:path')
 const { resolveWindowsDshRuntime, resolveMacDshRuntime } = require('./src/dsh-runtime.cjs')
@@ -33,20 +34,29 @@ if (process.platform === 'darwin') {
   process.env.PATH = [...new Set([...(process.env.PATH ?? '').split(':').filter(Boolean), ...cliPaths])].join(':')
 }
 
-const { selectProfile } = require('./src/profile.cjs')
-const { startSharedCodex, resolveSharedCodexBinary } = require('./src/shared-codex.cjs')
+const { desktopInstance } = require('./src/profile.cjs')
+const { codexThreadUrl, startSharedCodex, resolveSharedCodexBinary } = require('./src/shared-codex.cjs')
 const { ClientConnections, accountDevicesReader, relayAuditLevel } = require('./src/client-connections.cjs')
 const APP_TITLE = require('./package.json').productName
 // Keep the installer identity stable across upgrades from DeepSeek Remote.
 // A branded development executable has a custom filename, which on Windows
 // makes Electron set isPackaged even when its default app loads this checkout.
 const IS_PACKAGED = app.isPackaged && !process.defaultApp
-const APP_USER_MODEL_ID = IS_PACKAGED ? 'com.deepseek.dsh.remote.desktop' : 'com.deepseek.dsh.remote.desktop.Dev'
+const { profile, kind: instanceKind } = desktopInstance({
+  appData: app.getPath('appData'),
+  localAppData: process.platform === 'win32' ? process.env.LOCALAPPDATA : undefined,
+  productName: APP_TITLE,
+  override: process.env.DSH_DESKTOP_USER_DATA,
+  preview: process.argv.includes('--preview'),
+})
+const isPreview = instanceKind === 'preview'
+const displayTitle = isPreview ? APP_TITLE + ' · 预览' : APP_TITLE
+const appId = IS_PACKAGED ? 'com.deepseek.dsh.remote.desktop' : 'com.deepseek.dsh.remote.desktop.Dev'
+const APP_USER_MODEL_ID = isPreview ? appId + '.Preview' : appId
 const READY_TIMEOUT_MS = 45_000
 const LOG_MAX_BYTES = 2 * 1024 * 1024
 
 // Set both paths before the single-instance lock and Chromium session start.
-const profile = selectProfile(app.getPath('appData'), APP_TITLE, process.env.DSH_DESKTOP_USER_DATA)
 fs.mkdirSync(profile, { recursive: true })
 app.setName(APP_TITLE)
 app.setPath('userData', profile)
@@ -71,6 +81,7 @@ const HOST_READY_TIMEOUT_MS = 20_000
 
 const state = {
   phase: 'starting',
+  instanceKind,
   userData: app.getPath('userData'),
   serverPort: 0,
   webPort: 0,
@@ -99,6 +110,10 @@ let readRelayClients = null
 let serverProc = null
 let webProc = null
 let hostProc = null
+let hostFilesChanged
+function hostUpdatePending() {
+  return Boolean(hostProc && state.hostStatus === 'ready' && hostFilesChanged?.())
+}
 let sharedCodex = null
 let hostStartPromise = null
 let hostMonitorTimer = null
@@ -210,15 +225,7 @@ function loadOrCreateCredentials() {
 }
 
 function getFreePort() {
-  return new Promise((resolve, reject) => {
-    const probe = net.createServer()
-    probe.unref()
-    probe.once('error', reject)
-    probe.listen(0, '127.0.0.1', () => {
-      const port = probe.address().port
-      probe.close(() => resolve(port))
-    })
-  })
+  return probePort(0, '127.0.0.1')
 }
 
 function sleep(ms) {
@@ -298,7 +305,7 @@ function spawnEmbedded(name, entry, env, options = {}) {
       }
       if (state.phase === 'ready') {
         writeStatus({ phase: 'degraded', lastError: `${name} exited (code=${code})` })
-        tray?.setToolTip(`${APP_TITLE} — ${name} stopped`)
+        tray?.setToolTip(`${displayTitle} — ${name} stopped`)
       }
     }
   })
@@ -661,6 +668,10 @@ async function spawnHostProcess(serverPort, entry, mode, extra = {}) {
         args: ['--expose-internals', extra.dsh.cli, '--profile', profile, ...template, '--patch', patch, '--no-open', '--host', '127.0.0.1', '--port', String(port)] }
     }
     if (owner !== serverProc) return { mode, error: 'server stopped' }
+    hostFilesChanged = mode === 'real' ? trackHostFiles([
+      extra.dsh ? path.join(path.dirname(entry), 'dsh-host.mjs') : entry,
+      path.join(path.dirname(entry), 'standalone.cjs'),
+    ]) : undefined
     hostProc = spawnEmbedded('host', entry, hostEnv, launch)
     writeStatus({ hostPid: hostProc.pid ?? 0 })
     const health =
@@ -792,15 +803,7 @@ async function startServices() {
     const network = readNetworkConfig()
     const webPort = network.port
     const bindAddress = network.enabled ? network.address : '127.0.0.1'
-    await new Promise((resolve, reject) => {
-      const probe = net.createServer()
-      probe.once('error', async error => {
-        if (error.code !== 'EADDRINUSE') return reject(error)
-        try { reject(new Error(`端口 ${webPort} 已被占用，请改用 ${await getFreePort()} 或其他空闲端口后重试。`)) }
-        catch (probeError) { reject(probeError) }
-      })
-      probe.listen(webPort, bindAddress, () => probe.close(resolve))
-    })
+    await checkWebPort(webPort, bindAddress)
     let serverPort = await getFreePort()
     while (serverPort === webPort) serverPort = await getFreePort()
     const publicUrl = `http://${network.enabled ? network.address : '127.0.0.1'}:${webPort}`
@@ -827,10 +830,11 @@ async function startServices() {
     await waitForHealthz(`http://127.0.0.1:${serverPort}/healthz`, READY_TIMEOUT_MS, serverProc, 'server')
     appLog('Relay Server ready')
 
-    appLog(`starting embedded Web console on 127.0.0.1:${webPort}`)
+    appLog(`starting embedded Web console on ${bindAddress}:${webPort}`)
     writeStatus({ phase: 'starting-web' })
     webProc = spawnEmbedded('web', WEB_ENTRY, {
-      HOST: network.enabled ? network.address : '127.0.0.1',
+      XW_CODE_INSTANCE_KIND: instanceKind,
+      HOST: bindAddress,
       PORT: String(webPort),
       STATIC_ROOT: WEB_DIST,
       BACKEND: `http://127.0.0.1:${serverPort}`,
@@ -848,7 +852,7 @@ async function startServices() {
 
     writeStatus({ phase: 'ready', url: publicUrl, startedAt: new Date().toISOString() })
     appLog(`ready: ${publicUrl}`)
-    tray?.setToolTip(`${APP_TITLE} — ${publicUrl}`)
+    tray?.setToolTip(`${displayTitle} — ${publicUrl}`)
     buildTrayMenu()
     // Start the embedded Host after Server+Web are up. It is intentionally NOT
     // awaited here so the window opens immediately; host progress is reported via
@@ -881,7 +885,7 @@ function windowsOverlay(theme, height = 32) {
 }
 
 const rendererPreferences = {
-  additionalArguments: ['--dsh-workspace-settings', '--dsh-shared-theme'],
+  additionalArguments: ['--dsh-workspace-settings', '--dsh-shared-theme', '--xw-open-codex-thread', ...(isPreview ? ['--xw-preview'] : [])],
   preload: PRELOAD,
   contextIsolation: true,
   nodeIntegration: false,
@@ -901,7 +905,7 @@ function createWindow(url) {
     minWidth: 960,
     minHeight: 640,
     show: false,
-    title: APP_TITLE,
+    title: displayTitle,
     icon: WINDOW_ICON,
     ...(process.platform === 'win32' ? {
       titleBarStyle: 'hidden',
@@ -911,15 +915,23 @@ function createWindow(url) {
     autoHideMenuBar: true,
     webPreferences: rendererPreferences,
   })
+  if (isPreview) {
+    win.on('page-title-updated', (event, title) => {
+      event.preventDefault()
+      const base = title || APP_TITLE
+      win.setTitle(base.endsWith(' · 预览') ? base : base + ' · 预览')
+    })
+  }
   if (process.platform === 'win32') {
     const executable = IS_PACKAGED && process.env.PORTABLE_EXECUTABLE_FILE || process.execPath
+    const relaunch = IS_PACKAGED ? `"${executable}"` : `"${executable}" "${ROOT}"`
     win.setAppDetails({
       appId: APP_USER_MODEL_ID,
       // Explorer caches one shortcut per taskbar group across development checkouts.
       appIconPath: executable,
       appIconIndex: 0,
-      relaunchCommand: IS_PACKAGED ? `"${executable}"` : `"${executable}" "${ROOT}"`,
-      relaunchDisplayName: IS_PACKAGED ? APP_TITLE : APP_TITLE + ' (Dev)',
+      relaunchCommand: isPreview ? relaunch + ' --preview' : relaunch,
+      relaunchDisplayName: IS_PACKAGED ? displayTitle : displayTitle + ' (Dev)',
     })
     // Settings remain available in the rail and the tray; keep one window toolbar.
     win.setMenu(null)
@@ -1093,7 +1105,7 @@ function createTray() {
     )
   }
   tray = new Tray(process.platform === 'darwin' ? icon.resize({ width: 18, height: 18 }) : icon)
-  tray.setToolTip(APP_TITLE)
+  tray.setToolTip(displayTitle)
   tray.on('click', showWindow)
   tray.on('double-click', showWindow)
   buildTrayMenu()
@@ -1212,11 +1224,8 @@ function workspaceUrl() {
   }
   return homeUrl
 }
-function readNetworkConfig() {
-  const file = path.join(state.userData, 'network.json')
-  if (!fs.existsSync(file)) return { enabled: false, address: '', port: 18080 }
-  return JSON.parse(fs.readFileSync(file, 'utf8'))
-}
+const networkFile = path.join(state.userData, 'network.json')
+const readNetworkConfig = networkConfigReader(networkFile, instanceKind)
 let managerSection = 'overview'
 let managerConnection = ''
 let managerOpenedFromLocal = false
@@ -1228,6 +1237,10 @@ let reloadWorkspaceOnReturn = false
 function isWorkspaceFrame(event) {
   return Boolean(mainWindow && !mainWindow.isDestroyed() && event.sender === mainWindow.webContents &&
     event.senderFrame && event.senderFrame === event.sender.mainFrame)
+}
+function isReadyWorkspace(event) {
+  return Boolean(serverProc && serverProc.exitCode === null && state.phase === 'ready' &&
+    isWorkspaceFrame(event))
 }
 function isManagerFrame(event) {
   return Boolean(event.senderFrame?.url === settingsUrl && event.senderFrame === event.sender.mainFrame &&
@@ -1445,8 +1458,8 @@ ipcMain.handle('desktop:settings-menu', event => {
 })
 ipcMain.handle('desktop:server-info', event => {
   requireManager(event)
-  return { url: state.url, phase: state.phase, error: state.lastError, account: credentials.account, passwordSet: Boolean(credentials.password), hostOnline: state.hostOnline, network: readNetworkConfig(), addresses: localAddresses(),
-    sharedTerminal: sharedCodex?.running ? sharedCodex.command : undefined, externalCodex: Boolean(process.env.XW_CODE_CODEX_ENDPOINT) }
+  return { url: state.url, instanceKind, phase: state.phase, error: state.lastError, account: credentials.account, passwordSet: Boolean(credentials.password), hostOnline: state.hostOnline, network: readNetworkConfig(), addresses: localAddresses(),
+    updatePending: hostUpdatePending(), sharedTerminal: sharedCodex?.running ? sharedCodex.command : undefined, externalCodex: Boolean(process.env.XW_CODE_CODEX_ENDPOINT) }
 })
 ipcMain.handle('desktop:client-connections', async event => {
   requireManager(event)
@@ -1462,9 +1475,7 @@ ipcMain.handle('desktop:about', async event => {
   return { version: app.getVersion(), license: await fs.promises.readFile(licensePath, 'utf8') }
 })
 ipcMain.handle('desktop:local-login', async event => {
-  if (!serverProc || serverProc.exitCode !== null || state.phase !== 'ready' ||
-      event.sender !== mainWindow?.webContents || event.senderFrame !== event.sender.mainFrame ||
-      event.senderFrame.url !== state.url + '/') throw new Error('仅限本机控制台登录')
+  if (!isReadyWorkspace(event) || event.senderFrame.url !== state.url + '/') throw new Error('仅限本机控制台登录')
   const response = await fetch('http://127.0.0.1:' + state.serverPort + '/api/v1/auth/login', {
     method: 'POST', redirect: 'error', signal: AbortSignal.timeout(5000),
     headers: { 'content-type': 'application/json' },
@@ -1473,6 +1484,14 @@ ipcMain.handle('desktop:local-login', async event => {
   if (!response.ok) throw new Error('本机自动登录失败，请手动登录')
   const { account, token } = await response.json()
   return { account, token }
+})
+ipcMain.handle('desktop:open-codex-thread', async (event, hostId, threadId) => {
+  if (!isReadyWorkspace(event) || event.senderFrame.url.split('#', 1)[0] !== state.url + '/' ||
+      !hostProc || hostProc.exitCode !== null || state.hostMode !== 'real' || state.hostStatus !== 'ready' ||
+      !state.hostOnline || !state.hostDeviceId || hostId !== state.hostDeviceId) {
+    throw new Error('只能打开本机已连接主机的 Codex 会话。')
+  }
+  await shell.openExternal(codexThreadUrl(threadId))
 })
 ipcMain.handle('desktop:open-console', event => {
   requireManager(event)
@@ -1508,16 +1527,15 @@ async function configureServer(config) {
   const port = Number(config.port)
   if (!Number.isInteger(port) || port < 1024 || port > 65535) throw new Error('端口须为 1024–65535')
   if (config.enabled && !localAddresses().includes(config.address)) throw new Error('请选择本机当前的局域网地址')
-  const file = path.join(state.userData, 'network.json')
-  const previous = readNetworkConfig()
+  const previous = fs.existsSync(networkFile) ? fs.readFileSync(networkFile, 'utf8') : null
   const password = config.password || credentials.password || crypto.randomBytes(24).toString('base64url')
   if (typeof password !== 'string' || password.length < 12 || password.length > 1024) throw new Error('请设置 12–1024 位登录密码')
   const priorCredentials = credentials
   const wasRunning = state.phase === 'ready'
   networkSaving = true
   try {
-    fs.writeFileSync(file, JSON.stringify({ enabled: Boolean(config.enabled), address: config.address, port,
-      sharedCodex: config.sharedCodex === undefined ? Boolean(previous.sharedCodex) : config.sharedCodex === true }))
+    fs.writeFileSync(networkFile, JSON.stringify({ enabled: Boolean(config.enabled), address: config.address, port,
+      sharedCodex: config.sharedCodex === undefined ? Boolean(previous && JSON.parse(previous).sharedCodex) : config.sharedCodex === true }))
     credentials = { account: credentials.account, password, configured: true }
     try {
       await restartServices()
@@ -1526,7 +1544,8 @@ async function configureServer(config) {
       fs.renameSync(temp, state.credentialsFile)
     }
     catch (error) {
-      fs.writeFileSync(file, JSON.stringify(previous))
+      if (previous === null) fs.rmSync(networkFile, { force: true })
+      else fs.writeFileSync(networkFile, previous)
       credentials = priorCredentials
       await stopServices()
       writeStatus({ phase: 'stopped', url: '' })
@@ -1557,6 +1576,7 @@ ipcMain.handle('desktop:open-data', () => shell.openPath(state.userData))
 ipcMain.handle('desktop:open-logs', () => shell.openPath(path.join(state.userData, 'logs')))
 // Embedded Host ("本机 Agent") controls.
 ipcMain.handle('desktop:host-status', () => ({
+  updatePending: hostUpdatePending(),
   hostStatus: state.hostStatus,
   hostMode: state.hostMode,
   hostFallbackFrom: state.hostFallbackFrom,

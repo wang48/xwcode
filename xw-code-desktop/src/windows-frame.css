@@ -38,6 +38,14 @@ html:not(:has(.shell)) > body {
   min-height: 0;
   overflow: auto;
 }
+html[data-xw-preview]:not(:has(.shell))::before,
+html[data-xw-preview] .desktop-menu-bar::after {
+  content: "预览实例";
+  align-content: center;
+  padding-inline: 12px;
+  font: 12px/1.2 system-ui, sans-serif;
+  color: var(--text-muted, GrayText);
+}
 html:not(:has(.shell)) :is(.settings-sidebar, .auth-page, .boot-screen, .fatal-screen) {
   min-height: 0;
   height: calc(100dvh - var(--caption-h));
