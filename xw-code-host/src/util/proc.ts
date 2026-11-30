@@ -7,9 +7,9 @@
  * (shell) and each token is quoted. No shell is used on macOS/Linux.
  */
 import { spawn, type ChildProcess } from 'node:child_process'
-import { accessSync, constants, existsSync, statSync } from 'node:fs'
+import { accessSync, constants, existsSync, readFileSync, readdirSync, statSync } from 'node:fs'
 import { homedir } from 'node:os'
-import { delimiter, join } from 'node:path'
+import { delimiter, isAbsolute, join } from 'node:path'
 
 export interface ResolvedBinary {
   /** Executable to spawn (`.exe`/`.cmd` path when found, else the bare name). */
@@ -22,6 +22,58 @@ export interface ResolvedBinary {
 
 const WINDOWS_EXTENSIONS = ['.exe', '.cmd', '.bat', '.ps1', '']
 const UNIX_EXTENSIONS = ['']
+
+function executableFile(candidate: string, platform: NodeJS.Platform): boolean {
+  try {
+    accessSync(candidate, platform === 'win32' ? constants.F_OK : constants.X_OK)
+    return statSync(candidate).isFile()
+  } catch {
+    return false
+  }
+}
+
+// The app's and the shell's Codex installations can expose different models
+// and thread formats. Use the desktop runtime when it is available.
+export function codexAppServerCandidates(configured: string, bundled: string[], env = process.env, platform = process.platform): string[] {
+  if (configured !== 'codex') return [configured]
+  const candidates = new Set<string>()
+  const add = (candidate: string | undefined) => {
+    if (candidate && isAbsolute(candidate) && executableFile(candidate, platform)) candidates.add(candidate)
+  }
+  add(env.CODEX_APP_RUNTIME_CLI_PATH)
+  if (platform === 'darwin') {
+    for (const base of [join(env.HOME || homedir(), 'Applications'), '/Applications']) {
+      const resources = join(base, 'Codex.app', 'Contents', 'Resources')
+      const cli = join(resources, 'codex-cli')
+      try {
+        const manifest = JSON.parse(readFileSync(join(cli, 'codex-package.json'), 'utf8'))
+        if (typeof manifest.entrypoint === 'string') add(join(cli, manifest.entrypoint))
+      } catch {
+        // Earlier bundles ship the executable directly under Resources.
+      }
+      add(join(resources, 'codex'))
+    }
+  }
+  // Upstream also knows ChatGPT.app's manifest and versioned Windows builds.
+  for (const candidate of bundled) add(candidate)
+  if (platform === 'win32') {
+    add(resolveBinary('codex.exe', { env, platform })?.command)
+    // App Server uses spawn without a shell and cannot launch an npm .cmd shim.
+    const dirs = [...(env.PATH ?? env.Path ?? '').split(delimiter), ...commonInstallDirs(platform, env)]
+    for (const dir of new Set(dirs.filter(Boolean))) {
+      const vendor = join(dir, 'node_modules', '@openai', 'codex', 'node_modules', '@openai', `codex-win32-${process.arch}`, 'vendor')
+      try {
+        for (const triple of readdirSync(vendor)) add(join(vendor, triple, 'codex', 'codex.exe'))
+      } catch {
+        // This PATH entry is not an npm Codex installation.
+      }
+    }
+  } else {
+    add(resolveBinary('codex', { env, platform })?.command)
+  }
+  candidates.add(configured)
+  return [...candidates]
+}
 
 /** Extra install directories that are often missing from a GUI process PATH. */
 export function commonInstallDirs(platform: NodeJS.Platform = process.platform, env = process.env): string[] {
@@ -67,12 +119,7 @@ export function resolveBinary(
     seen.add(dir)
     for (const extension of extensions) {
       const candidate = join(dir, `${name}${extension}`)
-      try {
-        accessSync(candidate, constants.F_OK | (platform === 'win32' ? 0 : constants.X_OK))
-        if (!statSync(candidate).isFile()) continue
-      } catch {
-        continue
-      }
+      if (!executableFile(candidate, platform)) continue
       return {
         command: candidate,
         shellShim: platform === 'win32' && /\.(cmd|bat|ps1)$/iu.test(candidate),

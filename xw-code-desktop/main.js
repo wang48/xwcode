@@ -497,46 +497,6 @@ function hostWorkingDirectory() {
   return os.homedir()
 }
 
-// Codex App Server binary: npm shim (codex.cmd) cannot be spawned directly on
-// Windows without a shell, so resolve the native codex.exe from the npm package.
-function resolveCodexExecutable() {
-  const override = process.env.DSH_HOST_CODEX_BINARY
-  if (override && fs.existsSync(override)) return override
-  const isWin = process.platform === 'win32'
-  const exeName = isWin ? 'codex.exe' : 'codex'
-  const searchDirs = (process.env.PATH ?? '').split(path.delimiter).filter(Boolean)
-  const candidates = searchDirs.map(dir => path.join(dir, exeName))
-  for (const dir of searchDirs) {
-    if (!isWin) continue
-    const vendorRoot = path.join(
-      dir,
-      'node_modules',
-      '@openai',
-      'codex',
-      'node_modules',
-      '@openai',
-      `codex-${process.platform}-${process.arch}`,
-      'vendor',
-    )
-    try {
-      for (const platformDir of fs.readdirSync(vendorRoot)) {
-        candidates.push(path.join(vendorRoot, platformDir, 'codex', exeName))
-      }
-    } catch {
-      /* not an npm prefix */
-    }
-  }
-  return (
-    candidates.find(candidate => {
-      try {
-        return fs.statSync(candidate).isFile()
-      } catch {
-        return false
-      }
-    }) ?? ''
-  )
-}
-
 function normalizeHostHealth(health) {
   const value = health && typeof health === 'object' ? health : {}
   return {
@@ -652,12 +612,10 @@ async function spawnHostProcess(serverPort, entry, mode, extra = {}) {
     DSH_HOST_LOG_LEVEL: process.env.DSH_HOST_LOG_LEVEL ?? 'info',
   }
   if (mode === 'real') {
-    const codexExecutable = resolveCodexExecutable()
+    const codexExecutable = process.env.DSH_HOST_CODEX_BINARY
     if (codexExecutable) {
       hostEnv.DSH_HOST_CODEX_BINARY = codexExecutable
       appLog(`host Codex CLI: ${codexExecutable}`)
-    } else {
-      appLog('WARN: no native codex executable found (DSH_HOST_CODEX_BINARY / PATH); Codex sessions may be unavailable')
     }
     const adapterEntry = resolveClaudeAdapter()
     if (adapterEntry) {

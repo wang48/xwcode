@@ -79,23 +79,6 @@ function resolveClaudeExecutable() {
   return findOnPath(exe, extras) ?? ''
 }
 
-function resolveCodexExecutable() {
-  if (process.env.DSH_HOST_CODEX_BINARY && fs.existsSync(process.env.DSH_HOST_CODEX_BINARY)) return process.env.DSH_HOST_CODEX_BINARY
-  const exe = process.platform === 'win32' ? 'codex.exe' : 'codex'
-  for (const dir of (process.env.PATH ?? '').split(path.delimiter).filter(Boolean)) {
-    const vendorRoot = path.join(dir, 'node_modules', '@openai', 'codex', 'node_modules', '@openai', `codex-${process.platform}-${process.arch}`, 'vendor')
-    try {
-      for (const platformDir of fs.readdirSync(vendorRoot)) {
-        const candidate = path.join(vendorRoot, platformDir, 'codex', exe)
-        if (fs.existsSync(candidate)) return candidate
-      }
-    } catch {
-      /* not an npm prefix */
-    }
-  }
-  return findOnPath(exe) ?? ''
-}
-
 function getFreePort() {
   return new Promise((resolve, reject) => {
     const probe = net.createServer()
@@ -283,8 +266,6 @@ async function main() {
       DSH_HOST_CLAUDE_ARGS: ADAPTER,
       CLAUDE_CODE_EXECUTABLE: resolveClaudeExecutable(),
     }
-    const codexExecutable = resolveCodexExecutable()
-    if (codexExecutable) hostEnv.DSH_HOST_CODEX_BINARY = codexExecutable
     delete hostEnv.ELECTRON_RUN_AS_NODE
     let hostLog = ''
     sidecarChild = spawn(process.env.DSH_HOST_CLAUDE_NODE || resolveNodeExecutable(), [HOST_ENTRY], {

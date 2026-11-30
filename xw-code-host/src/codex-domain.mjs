@@ -3,7 +3,8 @@ import { spawn } from 'node:child_process'
 import { basename, dirname, join } from 'node:path'
 import { tmpdir, homedir } from 'node:os'
 import { z } from 'zod'
-import { CodexRemoteDomain as UpstreamDomain } from '../vendor/ds-harness-remote/dist/codex/domain.js'
+import { CodexRemoteDomain as UpstreamDomain, codexBinaryCandidates } from '../vendor/ds-harness-remote/dist/codex/domain.js'
+import { codexAppServerCandidates } from './util/proc.ts'
 import { CodexAppServerClient } from '../vendor/ds-harness-remote/dist/codex/app-server.js'
 import { RpcError } from '../vendor/ds-harness-remote/dist/safe-error.js'
 import { readCodexUsage } from './codex-usage.mjs'
@@ -88,6 +89,22 @@ export class CodexRemoteDomain extends UpstreamDomain {
   constructor(config, logger, createAppServer = (binary, log) => new CodexAppServerClient(binary, log,
     command => spawn(command, ['app-server', '-c', 'thread_unload_delay_secs=0'], { stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true })), restartDelays) {
     super(config, logger, createAppServer, restartDelays)
+  }
+
+  async launchAppServer() {
+    const configured = this.config.binary
+    const candidates = codexAppServerCandidates(configured, codexBinaryCandidates(configured))
+    for (const binary of candidates) {
+      try {
+        await this.launchAppServerCandidate(binary)
+        return
+      } catch (error) {
+        // Match the upstream retry policy: a launch failure may fall through,
+        // but a signed-out account or a closed domain is conclusive.
+        if (binary === candidates.at(-1) || (error instanceof RpcError &&
+          ['CODEX_AUTH_REQUIRED', 'CODEX_CLOSED'].includes(error.code))) throw error
+      }
+    }
   }
 
   async handleInbound(message) {

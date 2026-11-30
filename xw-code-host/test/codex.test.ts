@@ -4,6 +4,35 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { test } from 'node:test'
 import { projectCodexProjects, projectCodexThreads } from '../src/agent-runtimes/codex.ts'
+import { codexAppServerCandidates } from '../src/util/proc.ts'
+
+test('Mac Host uses the installed Codex app before another CLI on PATH and honors explicit overrides', async t => {
+  const home = await mkdtemp(join(tmpdir(), 'xw-codex-app-'))
+  t.after(() => rm(home, { recursive: true, force: true }))
+  const shell = join(home, 'bin')
+  const app = join(home, 'Applications', 'Codex.app', 'Contents', 'Resources')
+  await mkdir(shell, { recursive: true })
+  await mkdir(app, { recursive: true })
+  const shellCli = join(shell, 'codex')
+  const appCli = join(app, 'codex')
+  await writeFile(shellCli, '', { mode: 0o755 })
+  await writeFile(appCli, '', { mode: 0o755 })
+  const cli = join(app, 'codex-cli')
+  await mkdir(cli)
+  const manifestCli = join(cli, 'codex-native')
+  await writeFile(manifestCli, '', { mode: 0o755 })
+  await writeFile(join(cli, 'codex-package.json'), JSON.stringify({ entrypoint: 'codex-native' }))
+  const upstreamBundle = join(home, 'chatgpt-cli')
+  await writeFile(upstreamBundle, '', { mode: 0o755 })
+  const env = { HOME: home, PATH: shell }
+  const bundled = [upstreamBundle, 'codex']
+  const candidates = codexAppServerCandidates('codex', bundled, env, 'darwin')
+  assert.deepEqual(candidates.filter(candidate => candidate.startsWith(home) || candidate === 'codex'),
+    [manifestCli, appCli, upstreamBundle, shellCli, 'codex'])
+  assert.deepEqual(codexAppServerCandidates(shellCli, bundled, env, 'darwin'), [shellCli])
+  assert.equal(codexAppServerCandidates('codex', bundled, { ...env, CODEX_APP_RUNTIME_CLI_PATH: shellCli }, 'darwin')[0], shellCli)
+  assert.equal(codexAppServerCandidates('codex', bundled, { HOME: home, PATH: '' }, 'darwin')[0], manifestCli)
+})
 
 test('Codex usage reads only typed counters of the authorized rollout and follows appends', async t => {
   const { readCodexUsage } = await import(new URL('../src/codex-usage.mjs', import.meta.url).href)
