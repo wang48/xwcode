@@ -13,10 +13,18 @@ export const codexUsageLimitPlugin = {
         : "return { kind: 'error', error: { message: 'CodeX turn failed.', code: 'codex-turn-failed' } };"
       if (!original.includes(match)) throw new Error('Recheck Codex usage-limit handling for the new Host version')
       const replacement = rpc
-        ? match + "\n    if (isRpcUsageLimit(value)) return new CodexAppServerError('CODEX_USAGE_LIMIT_EXCEEDED', usageLimitMessage);"
+        ? match + "\n    if (isRpcUsageLimit(value)) return new CodexAppServerError('CODEX_USAGE_LIMIT_EXCEEDED', usageLimitMessage);" +
+          "\n    if (value?.code === -32601 || /unknown variant [`']thread\\/queue\\//i.test(value?.message ?? '')) return new CodexAppServerError('METHOD_NOT_FOUND', 'Codex method is unavailable.');"
         : "return usageLimitEndReason(turn) ?? " + match.slice('return '.length)
       const imports = rpc ? 'isRpcUsageLimit, usageLimitMessage' : 'usageLimitEndReason'
       let contents = original.replace(match, replacement)
+      if (path.endsWith('virtual-history.js')) {
+        // itemEvents is also used for settled messages in the live Harness projection.
+        const originalText = 'const text = itemText(item);'
+        if (!contents.includes(originalText)) throw new Error('Recheck native Codex question projection for the new Host version')
+        contents = "import { codexAgentMessageText } from '@dsh-remote/client-core';\n" + contents.replace(originalText,
+          "const text = type === 'agentMessage' ? codexAgentMessageText(itemText(item) ?? '', item.questions) : itemText(item);")
+      }
       if (path.endsWith('virtual-live.js')) {
         const completion = `        if (frame.method === 'turn/completed') {
             const turn = record(params.turn);`

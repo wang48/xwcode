@@ -51,6 +51,7 @@ test('Codex writer recovery respects the precise turn, authenticated device and 
       isReady: () => true,
       async call(method: string, params: {expectedTurnId?: string}) {
         if (method === 'thread/resume') return {thread:thread(), model:'test'}
+        if (method === 'config/read') return {config:{desktop:{}}}
         writes.push(method)
         if (method === 'turn/start') {
           state = 'active'
@@ -88,11 +89,111 @@ test('Codex writer recovery respects the precise turn, authenticated device and 
     await assert.rejects(phone.call({...lost,params:{...lost.params,input:b.params.input}}), {code:'REQUEST_CONFLICT'})
     assert.deepEqual(writes, ['turn/start','turn/steer','turn/steer'])
   })
+  await t.test('queue projections, scoped actions and two-device retries use the native submission and turn IDs', async () => {
+    const threadId = 'queue-management'
+    let state = 'idle'
+    let preference = 'queue'
+    let allowed = true
+    let failDelete = false
+    let failSteer = false
+    let repeatCursor = false
+    const realId = randomUUID()
+    const thread = () => ({id:threadId, status:{type:state}, cwd:directory})
+    const domain = new CodexRemoteDomain({enabled:true,dataDir:directory}, {warn() {}})
+    domain.available = true
+    domain.readKnownThread = async (id: string) => {
+      if (id !== threadId || !allowed) throw Object.assign(new Error('denied'), {code:'CODEX_THREAD_NOT_ALLOWED'})
+      return {thread:thread(), cwd:directory}
+    }
+    const items = new Map<string, any>()
+    const steers: any[] = []
+    domain.appServer = {
+      isReady: () => true,
+      async call(method: string, params: any) {
+        if (method === 'config/read') return {config:{desktop:{followUpQueueMode:preference}}}
+        assert.equal(params.threadId, threadId)
+        switch (method) {
+          case 'thread/resume': return {thread:thread(), model:'test'}
+          case 'turn/start': state = 'active'; return {turn:{id:realId}}
+          case 'thread/queue/list': {
+            const entries = [...items.values()]
+            const i = Number(params.cursor ?? 0)
+            return {data:entries.slice(i, i+1), nextCursor:repeatCursor ? '1' : i+1 < entries.length ? String(i+1) : null}
+          }
+          case 'thread/queue/add': {
+            const queuedSubmission = {id:randomUUID(), clientUserMessageId:params.clientUserMessageId, input:params.input}
+            items.set(queuedSubmission.id, queuedSubmission)
+            return {queuedSubmission}
+          }
+          case 'turn/steer':
+            assert.equal(params.expectedTurnId, realId)
+            steers.push(params)
+            if (failSteer) throw new Error('lost ack')
+            return {turnId:realId}
+          case 'thread/queue/delete':
+            if (failDelete) throw new Error('lost delete')
+            return {deleted:items.delete(params.queuedSubmissionId)}
+          default: throw new Error('Unexpected ' + method)
+        }
+      },
+    }
+    const connect = (device: string) => domain.createPeer({connectionId:device,peerDeviceId:device}, async () => {})
+    const desktop = connect('queue-desktop')
+    const phone = connect('queue-phone')
+    const submit = (text: string, followUpBehavior?: string) => ({method:'dsh/submitInput', params:{
+      threadId, clientUserMessageId:randomUUID(), input:[{type:'text',text}], followUpBehavior,
+    }})
+    const list = {method:'dsh/threadQueue/list',params:{threadId}}
+    const action = (name: string, itemId: string, turn = realId) => ({method:'dsh/threadQueue/' + name, params:{
+      threadId, itemId, ...(name === 'steer' && {expectedTurnId:turn}),
+    }})
+    assert.equal((await desktop.call(submit('start'))).status, 'started')
+    const first = submit('from desktop')
+    assert.equal((await desktop.call(first)).status, 'queued')
+    assert.equal((await phone.call(submit('guide now','alternate'))).status, 'steered')
+    preference = 'steer'
+    assert.equal((await phone.call(submit('from phone','alternate'))).status, 'queued')
+    const nativeMetadata = {'x-native-source':'native-private'}
+    items.values().next().value.responsesapiClientMetadata = nativeMetadata
+    items.set('local', {id:'local',input:[{type:'localImage',path:'private'}],clientUserMessageId:'local-message'})
+    const {supported, items:rows} = await desktop.call(list)
+    assert.equal(supported, true)
+    assert.deepEqual(rows.map((row: any) => [row.text, row.imageCount, row.canSteer]), [
+      ['from desktop',0,true], ['from phone',0,true], ['',1,false],
+    ])
+    assert.ok(!JSON.stringify(rows).includes('private'))
+    assert.equal(rows[2].steerUnavailableReason, 'unsupportedInput')
+    assert.equal(rows[0].turnId, realId)
+    repeatCursor = true
+    await assert.rejects(phone.call(list), {code:'CODEX_INVALID_RESPONSE'})
+    repeatCursor = false
+    await assert.rejects(phone.call(action('steer',rows[1].id,randomUUID())), {code:'CODEX_CONTROL_CHANGED'})
+    await assert.rejects(phone.call(action('steer','local')), {code:'CODEX_QUEUE_UNAVAILABLE'})
+    allowed = false
+    await assert.rejects(phone.call(action('remove','local')), {code:'CODEX_THREAD_NOT_ALLOWED'})
+    allowed = true
+    failDelete = true
+    await assert.rejects(desktop.call(action('steer',rows[0].id)))
+    assert.equal(steers[1].clientUserMessageId, first.params.clientUserMessageId)
+    assert.deepEqual(steers[1].responsesapiClientMetadata, nativeMetadata)
+    failDelete = false
+    assert.deepEqual(await phone.call(action('steer',rows[0].id)), {steered:true})
+    assert.deepEqual(await desktop.call(action('steer',rows[0].id)), {steered:true})
+    assert.equal(steers.length, 2)
+    failSteer = true
+    await assert.rejects(phone.call(action('steer',rows[1].id)), {code:'CODEX_SUBMIT_UNCONFIRMED'})
+    await assert.rejects(desktop.call(action('steer',rows[1].id)), {code:'CODEX_SUBMIT_UNCONFIRMED'})
+    assert.equal(steers.length, 3)
+    assert.equal(items.has(rows[1].id), true)
+    assert.deepEqual(await phone.call(action('remove',rows[1].id)), {deleted:true})
+    assert.deepEqual(await phone.call(action('remove',rows[1].id)), {deleted:false})
+    assert.deepEqual(await phone.call(action('steer','gone')), {steered:false})
+  })
   await t.test('shared CLI turns reach two subscribers and continue through explicit takeover', async () => {
     const shared = new CodexRemoteDomain({enabled: true, dataDir: directory}, {warn() {}})
     const threadId = 'shared-thread'
     const turnId = 'native-turn'
-    let state = 'active'
+    let state = 'idle'
     const thread = () => ({id: threadId, cwd: directory, status: {type: state}, turns: []})
     const calls: string[] = []
     const decisions: unknown[] = []
@@ -104,6 +205,7 @@ test('Codex writer recovery respects the precise turn, authenticated device and 
       async call(method: string) {
         calls.push(method)
         if (method === 'thread/turns/list') return {data: [{id: turnId, status: 'inProgress'}]}
+        if (method === 'thread/queue/list') return {data:[{id:'pending',clientUserMessageId:'native',input:[{type:'text',text:'guide me'}]}]}
         if (method === 'thread/resume') return {thread: thread(), model:'test'}
         if (method === 'thread/unsubscribe') return {status:'unsubscribed'}
         return {}
@@ -118,6 +220,13 @@ test('Codex writer recovery respects the precise turn, authenticated device and 
     const desktop = connect('desktop')
     await phone.openStream({streamId:'p', threadId})
     await desktop.openStream({streamId:'d', threadId})
+    assert.equal(calls.filter(method => method === 'thread/resume').length, 1)
+    const list = () => phone.call({method:'dsh/threadQueue/list',params:{threadId}})
+    assert.equal((await list()).items[0].steerUnavailableReason, 'idle')
+    state = 'active' // The terminal started a turn; its turn/started event was missed.
+    const recovered = (await list()).items[0]
+    assert.equal(recovered.canSteer, true)
+    assert.equal(recovered.turnId, turnId)
     assert.equal(calls.filter(method => method === 'thread/resume').length, 1)
     const read = () => phone.call({method:'thread/read', params:{threadId}})
     assert.deepEqual((await read()).writeControl, {canRelease:false, canTakeOver:true, turnId})
@@ -137,6 +246,69 @@ test('Codex writer recovery respects the precise turn, authenticated device and 
     assert.equal(calls.filter(method => method === 'thread/unsubscribe').length, 1)
   })
 
+  await t.test('a queue open under an independent writer follows the same thread onto the shared server', async () => {
+    const domain = new CodexRemoteDomain({enabled:true, dataDir:directory}, {warn() {}})
+    const threadId = 'moved-to-shared'
+    const item = {id:'pending', clientUserMessageId:'moved-message', input:[{type:'text', text:'steer this'}]}
+    let local = false
+    let state = 'active'
+    let queued = true
+    let resumes = 0
+    let secondPageCursor = ''
+    const loadedPages: (string | undefined)[] = []
+    const steers: string[] = []
+    const thread = () => ({id:threadId, cwd:directory, status:{type:state}, turns:[]})
+    domain.sharedAppServer = true
+    domain.available = true
+    domain.readKnownThread = async () => ({thread:thread(), cwd:directory})
+    domain.callUpstream = async (method: string, params: {expectedTurnId?:string, cursor?:string}) => {
+      switch (method) {
+        case 'thread/resume':
+          resumes++
+          if (!local) throw Object.assign(new Error('held by another server'), {code:'CODEX_THREAD_BUSY'})
+          return {thread:thread(), model:'test'}
+        case 'thread/loaded/list':
+          loadedPages.push(params.cursor)
+          if (!params.cursor) return {data:['another-thread'], nextCursor:'second-page'}
+          return {data:local ? [threadId] : [], nextCursor:secondPageCursor}
+        case 'thread/turns/list': return {data:[{id:'current', status:'inProgress'}]}
+        case 'thread/queue/list': return {data:queued ? [item] : []}
+        case 'turn/steer':
+          assert.equal(params.expectedTurnId, 'current')
+          steers.push('current')
+          return {turnId:'current'}
+        case 'thread/queue/delete': queued = false; return {deleted:true}
+        default: throw new Error('Unexpected ' + method)
+      }
+    }
+    domain.appServer = {isReady:() => true, call:domain.callUpstream}
+    const peer = domain.createPeer({connectionId:'observer',peerDeviceId:'observer'}, async () => {})
+    const list = () => peer.call({method:'dsh/threadQueue/list', params:{threadId}})
+    const steer = (expectedTurnId: string) => peer.call({method:'dsh/threadQueue/steer', params:{threadId,itemId:item.id,expectedTurnId}})
+    await peer.openStream({streamId:'watch',threadId})
+    queued = false
+    assert.deepEqual((await list()).items, [])
+    assert.deepEqual(loadedPages, [], 'an empty queue never enumerates in-memory threads')
+    queued = true
+    assert.equal((await list()).items[0].steerUnavailableReason, 'external')
+    assert.deepEqual(loadedPages.splice(0), [undefined, 'second-page'])
+    secondPageCursor = 'second-page'
+    assert.equal((await list()).items[0].canSteer, false)
+    assert.deepEqual(loadedPages.splice(0), [undefined, 'second-page'], 'repeated cursors fail closed')
+    await assert.rejects(steer('current'), {code:'CODEX_CONTROL_CHANGED'})
+    local = true
+    state = 'idle'
+    assert.equal((await list()).items[0].canSteer, false)
+    state = 'active'
+    const row = (await list()).items[0]
+    assert.deepEqual([row.canSteer, row.turnId], [true, 'current'])
+    await assert.rejects(steer('previous'), {code:'CODEX_CONTROL_CHANGED'})
+    assert.equal(resumes, 1, 'passive polls and stale gestures must not acquire the writer')
+    assert.deepEqual(await steer('current'), {steered:true})
+    assert.deepEqual(steers, ['current'])
+    assert.deepEqual((await list()).items, [])
+  })
+
   await t.test('a client sending before its shared stream joins discovers the live native turn', async () => {
     const shared = new CodexRemoteDomain({enabled:true, dataDir:directory}, {warn() {}})
     const threadId = 'late-shared-client'
@@ -147,6 +319,7 @@ test('Codex writer recovery respects the precise turn, authenticated device and 
     shared.available = true
     shared.readKnownThread = async () => ({thread, cwd:directory})
     shared.appServer = {isReady:() => true, async call(method: string, params: {expectedTurnId?:string}) {
+      if (method === 'config/read') return {config:{}}
       if (method === 'thread/resume') return {thread}
       if (method === 'thread/turns/list') return {data:[{id:turnId, status:'inProgress'}]}
       assert.equal(method, 'turn/steer')
@@ -169,6 +342,7 @@ test('Codex writer recovery respects the precise turn, authenticated device and 
     let threadStatus = 'notLoaded'
     let allowed = true
     let lastNativeInput: unknown
+    let recoveredMessageId: string | undefined
     function host() {
       const native = new CodexRemoteDomain({enabled: true, dataDir:directory}, {warn() {}})
       native.available = true
@@ -177,9 +351,14 @@ test('Codex writer recovery respects the precise turn, authenticated device and 
         if (!allowed || id !== threadId) throw Object.assign(new Error('unauthorized'), {code:'CODEX_THREAD_NOT_ALLOWED'})
         return {thread:{id, status:{type:threadStatus}}, cwd:directory}
       }
-      native.callUpstream = async (method: string, params: {clientUserMessageId?: string, input?: unknown}) => {
+      native.callUpstream = async (method: string, params: {clientUserMessageId?: string, input?: unknown, cursor?: string}) => {
         if (method === 'thread/resume') throw Object.assign(new Error('native writer'), {code:'CODEX_THREAD_BUSY'})
-        if (method === 'thread/queue/list' && queueSupported) return {data:[]}
+        if (method === 'thread/queue/list' && queueSupported) {
+          if (!recoveredMessageId) return {data:[]}
+          return params.cursor === 'next'
+            ? {data:[{id:'native-recovered',clientUserMessageId:recoveredMessageId,input:lastNativeInput}]}
+            : {data:[],nextCursor:'next'}
+        }
         if (method === 'thread/queue/add') {
           dispatched++
           lastNativeInput = params.input
@@ -213,12 +392,20 @@ test('Codex writer recovery respects the precise turn, authenticated device and 
     submit.params.clientUserMessageId = randomUUID()
     await assert.rejects(phone.call(submit), {code:'CODEX_QUEUE_UNCONFIRMED'})
     await assert.rejects(host().call(submit), {code:'CODEX_QUEUE_UNCONFIRMED'})
+    recoveredMessageId = submit.params.clientUserMessageId
+    assert.deepEqual(await host().call(submit), {status:'queued', clientUserMessageId:recoveredMessageId})
+    const external = (await phone.call({method:'dsh/threadQueue/list', params:{threadId}})).items[0]
+    assert.equal(external.canSteer, false)
+    assert.equal(external.steerUnavailableReason, 'external')
+    recoveredMessageId = undefined
     assert.equal(dispatched, 3)
     loseResponse = false
     const auto = {method:'dsh/submitInput', params:{threadId, clientUserMessageId:randomUUID(), input:[image]}}
     threadStatus = 'active'
     const automatic = await host().call(auto)
     assert.deepEqual(automatic, {status:'queued',clientUserMessageId:auto.params.clientUserMessageId})
+    await assert.rejects(host().call({...auto, params:{...auto.params, clientUserMessageId:randomUUID(), followUpBehavior:'steer'}}),
+      {code:'CODEX_QUEUE_STEER_UNAVAILABLE'})
     queueSupported = false
     assert.deepEqual(await host().call(auto), automatic)
     assert.equal(dispatched, 4)

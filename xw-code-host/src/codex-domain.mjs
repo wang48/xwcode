@@ -12,8 +12,13 @@ import { parseCodexCall } from '../vendor/ds-harness-remote/dist/codex/method-po
 import { SharedCodexAppServerClient } from './codex-shared-client.mjs'
 import { RpcError } from '../vendor/ds-harness-remote/dist/safe-error.js'
 import { readCodexRolloutSnapshot } from './codex-usage.mjs'
+import { rateLimitsRequest, readCodexRateLimits } from './account-quota.mjs'
 import { isRpcUsageLimit } from './codex-usage-limit.mjs'
 import { submissionHash, submitWithReceipt, withQueueReceipts } from './codex-queue-receipts.mjs'
+import {
+  confirmQueueSteer, findSteerConfirmation, forgetQueueSteer, queueItemDigest, queuePreview, queueRequest,
+  readThreadQueue, rememberQueueSteer, steerableInput,
+} from './codex-thread-queue.mjs'
 
 const clipboardName = /^codex-clipboard-[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}\.png$/i
 const pngHeader = Buffer.from([137, 80, 78, 71, 13, 10, 26, 10])
@@ -173,6 +178,8 @@ export class CodexRemoteDomain extends UpstreamDomain {
   #observedThreads = new Set()
   #joiningThreads = new Set()
   #externalQueues = new Set()
+  #ownedQueues = new Map()
+  #watchedQueueSteers = new Set()
   #queueReceiptDirectory
 
   constructor(config, logger, createAppServer, restartDelays) {
@@ -215,9 +222,22 @@ export class CodexRemoteDomain extends UpstreamDomain {
 
   async handleInbound(message) {
     const { threadId, turn, status } = message.params ?? {}
+    if (this.#watchedQueueSteers.size && message.kind === 'notification' && message.method === 'item/started' &&
+        message.params?.item?.type === 'userMessage' &&
+        this.#watchedQueueSteers.has(submissionHash([threadId,message.params.turnId,message.params.item.clientId]))) {
+      void this.#confirmSteerEvent(message.params).catch(() => {
+        this.logger?.warn('Could not reconcile a queued Codex message from the live turn')
+      })
+    }
+    if (message.kind === 'notification' && message.method === 'thread/queue/changed' && threadId) {
+      await this.#publishQueueChanged(threadId)
+      if (this.#ownedQueues.has(threadId)) await this.releaseNativeWriter(threadId)
+      return
+    }
     if (threadId && (['thread/closed','turn/started','turn/completed'].includes(message.method) ||
         (message.method === 'thread/status/changed' && status?.type !== 'active'))) this.#joiningThreads.delete(threadId)
     if (threadId && message.method === 'thread/closed') {
+      this.#forgetOwnedQueue(threadId)
       this.#releases.get(threadId)?.closed(true)
       this.#clearIdleClaim(threadId)
       this.#emptyThreads.delete(threadId)
@@ -225,12 +245,14 @@ export class CodexRemoteDomain extends UpstreamDomain {
       this.#observedThreads.delete(threadId)
     }
     if (threadId && message.method === 'turn/started' && turn?.id) {
+      const queued = this.#ownedQueues.get(threadId)
+      if (queued && queued.fromTurn !== turn.id) queued.started?.()
       this.#externalQueues.delete(threadId)
       this.#clearIdleClaim(threadId)
       this.#emptyThreads.delete(threadId)
       const active = this.#runningTurns.get(threadId)
       if (active && (!active.id || active.id === turn.id)) active.id = turn.id
-      else this.#runningTurns.set(threadId, {id: turn.id})
+      else this.#runningTurns.set(threadId, {id: turn.id, hostQueued:Boolean(queued)})
       this.#verifiedIdleTurns.delete(threadId)
     }
     const active = this.#runningTurns.get(threadId)
@@ -268,6 +290,16 @@ export class CodexRemoteDomain extends UpstreamDomain {
     return peer
   }
 
+  async #readSharedActiveTurn(threadId, server, assertCurrent) {
+    assertCurrent()
+    const page = await this.callUpstream('thread/turns/list', {threadId, limit:1, sortDirection:'desc', itemsView:'summary'})
+    assertCurrent()
+    const turn = page?.data?.[0]
+    if (this.appServer === server && this.#joiningThreads.has(threadId) && turn?.status === 'inProgress' && turn.id && !this.#runningTurns.has(threadId)) {
+      this.#runningTurns.set(threadId, {id:turn.id})
+    }
+  }
+
   async #resumeWithLiveTurn(threadId, params, assertCurrent) {
     if (!this.sharedAppServer) return this.callUpstream('thread/resume', params)
     const server = this.appServer
@@ -278,12 +310,7 @@ export class CodexRemoteDomain extends UpstreamDomain {
       // A reconnect or a first send can precede the stream subscription.
       // Only use a live shared server's own turn ID after a successful resume.
       if (result.thread.status?.type === 'active' && !this.#runningTurns.has(threadId) && this.#joiningThreads.has(threadId)) {
-        assertCurrent()
-        const page = await this.callUpstream('thread/turns/list', {threadId, limit:1, sortDirection:'desc', itemsView:'summary'})
-        const turn = page?.data?.[0]
-        if (this.appServer === server && this.#joiningThreads.has(threadId) && turn?.status === 'inProgress' && turn.id && !this.#runningTurns.has(threadId)) {
-          this.#runningTurns.set(threadId, {id:turn.id})
-        }
+        await this.#readSharedActiveTurn(threadId, server, assertCurrent)
       }
       return result
     } finally { this.#joiningThreads.delete(threadId) }
@@ -330,6 +357,37 @@ export class CodexRemoteDomain extends UpstreamDomain {
 
   async releaseNativeWriter(threadId) {
     if (this.#runningTurns.has(threadId) || this.turnOwners.has(threadId) || this.#emptyThreads.has(threadId)) return false
+    const queued = this.#ownedQueues.get(threadId)
+    if (queued) {
+      if (queued.checking) return false
+      queued.checking = true
+      try {
+        // Codex removes an entry before emitting its turn/started. Unsubscribing
+        // in that gap loses the second turn's events even though the model runs.
+        let started
+        const nextTurn = new Promise(resolve => { started = resolve })
+        queued.started = started
+        const pending = await readThreadQueue(this, threadId, {firstPage:true})
+        if (pending?.length || this.#runningTurns.has(threadId)) return false
+        let timer
+        try {
+          timer = setTimeout(started, 2000)
+          await nextTurn
+        } finally { clearTimeout(timer) }
+        if (this.#runningTurns.has(threadId) || this.turnOwners.has(threadId) || this.#ownedQueues.get(threadId) !== queued) return false
+        this.#forgetOwnedQueue(threadId)
+      } catch {
+        if (this.#ownedQueues.get(threadId) === queued && !queued.retry) {
+          queued.retry = setTimeout(() => {
+            queued.retry = undefined
+            if (this.#ownedQueues.get(threadId) === queued) void this.releaseNativeWriter(threadId)
+          }, 5000)
+          queued.retry.unref?.()
+        }
+        return false
+      }
+      finally { queued.checking = false; queued.started = undefined }
+    }
     if (this.sharedAppServer && this.#observedThreads.has(threadId) && this.hasSubscriber(threadId)) {
       this.#clearIdleClaim(threadId)
       this.#resumedBy.delete(threadId)
@@ -374,6 +432,7 @@ export class CodexRemoteDomain extends UpstreamDomain {
       this.#emptyThreads.clear()
       this.#observedThreads.clear()
       this.#externalQueues.clear()
+      for (const threadId of this.#ownedQueues.keys()) this.#forgetOwnedQueue(threadId)
     }
     return super.disposeAppServer(server)
   }
@@ -474,7 +533,7 @@ export class CodexRemoteDomain extends UpstreamDomain {
     const turn = this.#runningTurns.get(threadId)
     if (turn) {
       if (device && turn.id && turn.peerDeviceId === device) return {canRelease:true, canSteer:true, turnId:turn.id}
-      if (device && turn.id && (turn.peerDeviceId || this.sharedAppServer)) return {canRelease:false, canTakeOver:true, turnId:turn.id}
+      if (device && turn.id && (turn.peerDeviceId || turn.hostQueued || this.sharedAppServer)) return {canRelease:false, canTakeOver:true, turnId:turn.id}
       return {canRelease:false}
     }
     const claim = this.#idleClaims.get(threadId)
@@ -499,7 +558,7 @@ export class CodexRemoteDomain extends UpstreamDomain {
     return false
   }
 
-  async #queueExternalTurn(connectionId, params, assertCurrent) {
+  async #queueExternalTurn(connectionId, params, assertCurrent, expectedTurnId) {
     const {threadId, clientUserMessageId} = params
     // Apply exactly the normal Remote turn restrictions (including image types,
     // sizes and canonical base64). Native localImage paths are never admitted.
@@ -521,7 +580,10 @@ export class CodexRemoteDomain extends UpstreamDomain {
         return prior.accepted ? 'accepted' : 'uncertain'
       }
       assertCurrent()
-      if (!this.#externalQueues.has(threadId) || this.#runningTurns.has(threadId) || this.#idleClaims.has(threadId)) {
+      const permitted = expectedTurnId
+        ? this.#runningTurns.get(threadId)?.id === expectedTurnId
+        : this.#externalQueues.has(threadId) && !this.#runningTurns.has(threadId) && !this.#idleClaims.has(threadId)
+      if (!permitted) {
         throw new RpcError('CODEX_QUEUE_UNAVAILABLE', '请重新检查原窗口的输入状态。')
       }
       // Retain receipts through browser reloads and Host restarts. No message
@@ -539,17 +601,231 @@ export class CodexRemoteDomain extends UpstreamDomain {
     if (check === 'uncertain') {
       // A visible matching native entry proves acceptance even if its original
       // acknowledgement was lost. An empty queue may mean it already ran.
-      const response = await this.callUpstream('thread/queue/list', {threadId}).catch(() => null)
-      if (!response?.data?.some(entry => entry.clientUserMessageId === clientUserMessageId &&
-          entry.input?.length === input.length && input.every((block, index) => block.type === entry.input[index]?.type &&
-            (block.type === 'text' ? block.text === entry.input[index].text : block.url === entry.input[index].url)))) throw uncertain()
+      const matches = await readThreadQueue(this, threadId, {
+        assertCurrent,
+        preview: entry => entry.clientUserMessageId === clientUserMessageId && entry.input.length === input.length &&
+          input.every((block, index) => block.type === entry.input[index]?.type &&
+            (block.type === 'text' ? block.text === entry.input[index].text : block.url === entry.input[index].url)),
+      }).catch(() => null)
+      assertCurrent()
+      if (!matches?.includes(true)) throw uncertain()
     } else {
       assertCurrent()
+      if (expectedTurnId && !this.#ownedQueues.has(threadId)) this.#ownedQueues.set(threadId, {fromTurn:expectedTurnId})
       const response = await this.callUpstream('thread/queue/add', {threadId, clientUserMessageId, input}).catch(() => null)
       if (response?.queuedSubmission?.clientUserMessageId !== clientUserMessageId) throw uncertain()
     }
     await withQueueReceipts(directory, db => db.prepare('UPDATE submissions SET accepted=1 WHERE id=?').run(key))
+    await this.#publishQueueChanged(threadId)
     return accepted
+  }
+
+  async #publishQueueChanged(threadId) {
+    await Promise.allSettled([...this.peers.values()].filter(peer => peer.hasThreadSubscription(threadId))
+      .map(peer => peer.publishInbound(threadId, {method:'dsh/threadQueue/changed', params:{threadId}})))
+  }
+
+  #forgetOwnedQueue(threadId) {
+    const queued = this.#ownedQueues.get(threadId)
+    if (!queued) return
+    clearTimeout(queued.retry)
+    queued.started?.()
+    this.#ownedQueues.delete(threadId)
+  }
+
+  async #removeSteeredItem(threadId, itemId, digest, assertCurrent) {
+    // A confirmed steer can be followed by a lost delete acknowledgement.
+    // Retry only cleanup and never delete content subsequently edited in Codex.
+    for (let attempt = 0; ; attempt++) {
+      try {
+        const entry = (await readThreadQueue(this, threadId, {assertCurrent, itemId}))?.[0]
+        if (!entry) return
+        if (digest !== queueItemDigest(entry)) {
+          throw new RpcError('CODEX_QUEUE_CHANGED', '已引导原消息，队列中编辑后的内容已保留。')
+        }
+        assertCurrent()
+        const result = await this.callUpstream('thread/queue/delete', {threadId, queuedSubmissionId:itemId})
+        if (typeof result?.deleted !== 'boolean') throw new RpcError('CODEX_INVALID_RESPONSE', '尚未确认队列更新。')
+        return
+      } catch (error) {
+        assertCurrent()
+        if (attempt || !['CODEX_UPSTREAM_ERROR','CODEX_REQUEST_TIMEOUT','CODEX_INVALID_RESPONSE'].includes(error.code)) throw error
+      }
+    }
+  }
+
+  async #confirmSteerEvent({threadId, turnId, item}) {
+    const match = await confirmQueueSteer(this.#queueReceiptDirectory, threadId, turnId, item)
+    if (!match) return
+    // Cleanup never dispatches input. Recheck workspace and connection scope
+    // before removing the matching native draft, just like the original RPC.
+    const connection = [...this.peers].find(([id, peer]) => this.peerDeviceIds.get(id) && peer.hasThreadSubscription(threadId))
+    if (!connection) return
+    const assertCurrent = this.captureCallScope(connection[0])
+    await this.readKnownThread(threadId)
+    assertCurrent()
+    await this.#removeSteeredItem(threadId, match.item_id, match.digest, assertCurrent)
+    this.#watchedQueueSteers.delete(await forgetQueueSteer(this.#queueReceiptDirectory, match.receipt))
+    await this.#publishQueueChanged(threadId)
+  }
+
+  #watchQueueSteer(event) {
+    this.#watchedQueueSteers.add(event)
+    if (this.#watchedQueueSteers.size > 4096) this.#watchedQueueSteers.delete(this.#watchedQueueSteers.values().next().value)
+  }
+
+  // A terminal can start a turn while the Host reconnects. Rediscover it
+  // only on an existing live subscription, without acquiring a native writer.
+  async #recoverObservedTurn(threadId, assertCurrent) {
+    if (!this.#observedThreads.has(threadId) || this.#runningTurns.has(threadId)) return
+    await this.#withWriter(threadId, async () => {
+      assertCurrent()
+      if (!this.#observedThreads.has(threadId) || this.#runningTurns.has(threadId)) return
+      const server = this.appServer
+      this.#joiningThreads.add(threadId)
+      try {
+        const {thread} = await this.readKnownThread(threadId)
+        if (thread.status?.type === 'active' && this.#joiningThreads.has(threadId)) {
+          await this.#readSharedActiveTurn(threadId, server, assertCurrent)
+        }
+      } catch (error) {
+        // Older servers can still list or delete a queued message.
+        if (!['METHOD_NOT_FOUND','METHOD_NOT_ALLOWED'].includes(error.code)) throw error
+      } finally { this.#joiningThreads.delete(threadId) }
+    })
+  }
+
+  // A stream first opened while an independent Codex held the writer may
+  // still be open when the thread moves to our shared App Server. Reading
+  // the queue must not resume an idle thread or infer ownership from disk.
+  async #unobservedSharedTurn(threadId, thread, assertCurrent) {
+    if (!this.sharedAppServer || thread.status?.type !== 'active' || !this.hasSubscriber(threadId) ||
+        this.#observedThreads.has(threadId) || this.#runningTurns.has(threadId)) return
+    const server = this.appServer
+    try {
+      const cursors = new Set()
+      let cursor
+      while (true) {
+        const loaded = await this.callUpstream('thread/loaded/list', {limit:256, ...(cursor && {cursor})})
+        assertCurrent()
+        if (server !== this.appServer || !Array.isArray(loaded?.data)) return
+        if (loaded.data.includes(threadId)) break
+        cursor = loaded.nextCursor
+        if (typeof cursor !== 'string' || !cursor.trim() || cursor.length > 4096 ||
+            cursors.has(cursor) || cursors.size >= 255) return
+        cursors.add(cursor)
+      }
+      const turns = await this.callUpstream('thread/turns/list', {threadId, limit:1, sortDirection:'desc', itemsView:'summary'})
+      assertCurrent()
+      const turn = turns?.data?.[0]
+      if (server === this.appServer && turn?.status === 'inProgress' && typeof turn.id === 'string') return turn.id
+    } catch (error) {
+      if (!['METHOD_NOT_FOUND','METHOD_NOT_ALLOWED'].includes(error.code)) throw error
+    }
+  }
+
+  async #manageQueue(connectionId, input, assertCurrent) {
+    const parsed = queueRequest.safeParse(input)
+    if (!parsed.success) throw new RpcError('INVALID_MESSAGE', '无效的队列操作。')
+    const {method, params:{threadId,itemId,expectedTurnId}} = parsed.data
+    const {thread} = await this.readKnownThread(threadId)
+    assertCurrent()
+    if (method === 'dsh/threadQueue/list') {
+      const state = observedState(thread)
+      const checkInput = this.#queueReceiptDirectory && (state === 'active' || this.#runningTurns.has(threadId))
+      const previews = await readThreadQueue(this, threadId, {
+        assertCurrent, preview:entry => queuePreview(entry, checkInput),
+      })
+      if (!previews?.length) return {supported:previews !== null, items:[]}
+      const steerable = previews.some(item => item.canSteer)
+      if (steerable && this.sharedAppServer && state === 'active') await this.#recoverObservedTurn(threadId, assertCurrent)
+      assertCurrent()
+      const control = this.#control(connectionId, threadId, thread)
+      const recovered = steerable && !control.turnId && state === 'active' && await this.#unobservedSharedTurn(threadId, thread, assertCurrent)
+      const turnId = control.canSteer || control.canTakeOver ? control.turnId : recovered
+      let unavailableReason
+      if (!this.#queueReceiptDirectory) unavailableReason = 'unavailable'
+      else if (state === 'waitingApproval' || state === 'waitingInput' ||
+          [...this.approvals.values()].some(approval => approval.threadId === threadId)) unavailableReason = 'waiting'
+      else if (!turnId) unavailableReason = control.canQueue ? 'external' : state === 'idle' ? 'idle' : 'unavailable'
+      const items = previews.map(item => item.canSteer && turnId && !unavailableReason
+        ? {...item, turnId}
+        : {...item, canSteer:false, steerUnavailableReason:unavailableReason ?? 'unsupportedInput'})
+      return {supported:true, items}
+    }
+    return this.#withWriter(threadId, async () => {
+      assertCurrent()
+      if (method === 'dsh/threadQueue/steer') {
+        if (!this.#queueReceiptDirectory) throw new RpcError('CODEX_QUEUE_UNAVAILABLE', '此主机无法引导排队消息。')
+        // One receipt per native submission, shared by every authenticated device.
+        // A retry after a confirmed steer only repeats the idempotent delete.
+        const key = submissionHash(['queue-steer', threadId, itemId])
+        const receipt = await submitWithReceipt(this.#queueReceiptDirectory, key, key, async markDispatched => {
+          const entries = await readThreadQueue(this, threadId, {assertCurrent, itemId})
+          assertCurrent()
+          const entry = entries?.find(entry => entry.id === itemId)
+          if (!entry) return {steered:false}
+          const input = steerableInput(entry)
+          if (input && !this.#runningTurns.has(threadId) &&
+              await this.#unobservedSharedTurn(threadId, thread, assertCurrent) === expectedTurnId) {
+            const resumed = await this.#resumeWithLiveTurn(threadId, {threadId, excludeTurns:true}, assertCurrent)
+            if (resumed.thread.status?.type === 'idle') {
+              await this.releaseNativeWriter(threadId)
+            } else if (resumed.thread.status?.type === 'active' && this.hasSubscriber(threadId)) {
+              this.#observedThreads.add(threadId)
+              this.#externalQueues.delete(threadId)
+            }
+            assertCurrent()
+          }
+          const initial = this.#control(connectionId, threadId, thread)
+          if (initial.turnId !== expectedTurnId) throw new RpcError('CODEX_CONTROL_CHANGED', '当前轮次已变化，请重新查看队列。')
+          if (!input || !initial.turnId || !(initial.canSteer || initial.canTakeOver)) {
+            throw new RpcError('CODEX_QUEUE_UNAVAILABLE', '当前轮次无法引导这条排队消息。')
+          }
+          const control = await this.#changeWriter(connectionId, {
+            threadId, action:initial.canSteer ? 'acquire' : 'takeover', expectedTurnId:initial.turnId,
+          }, assertCurrent, true)
+          assertCurrent()
+          if (!control.canSteer || control.turnId !== initial.turnId) throw new RpcError('CODEX_THREAD_BUSY', '当前轮次已变化。')
+          const latest = (await readThreadQueue(this, threadId, {assertCurrent, itemId}))?.[0]
+          if (!latest) return {steered:false}
+          if (queueItemDigest(latest) !== queueItemDigest(entry)) {
+            throw new RpcError('CODEX_QUEUE_CHANGED', '这条消息已编辑，请重新查看队列。')
+          }
+          const {event, digest} = await rememberQueueSteer(this.#queueReceiptDirectory, key, threadId, control.turnId, entry, input)
+          this.#watchQueueSteer(event)
+          assertCurrent()
+          markDispatched()
+          const result = await this.#callInternal(connectionId, {method:'turn/steer', params:{
+            threadId, input, expectedTurnId:control.turnId, clientUserMessageId:entry.clientUserMessageId,
+            // Preserve metadata already accepted by this native queue. It is
+            // never exposed to the remote device or taken from its request.
+            ...(entry.responsesapiClientMetadata != null && {responsesapiClientMetadata:entry.responsesapiClientMetadata}),
+          }}, assertCurrent)
+          if (result?.turnId !== control.turnId) throw new RpcError('CODEX_INVALID_RESPONSE', '尚未确认引导结果。')
+          return {steered:true, digest}
+        }).catch(async error => {
+          if (error.code !== 'CODEX_SUBMIT_UNCONFIRMED') throw error
+          const confirmed = await findSteerConfirmation(this, this.#queueReceiptDirectory, key, threadId, assertCurrent, event => this.#watchQueueSteer(event))
+          if (confirmed) return confirmed
+          throw error
+        })
+        if (!receipt.steered) return receipt
+        await this.#removeSteeredItem(threadId, itemId, receipt.digest, assertCurrent)
+        this.#watchedQueueSteers.delete(await forgetQueueSteer(this.#queueReceiptDirectory, key))
+        await this.#publishQueueChanged(threadId)
+        return {steered:true}
+      }
+      const entries = await readThreadQueue(this, threadId, {assertCurrent, itemId})
+      if (entries === null) throw new RpcError('CODEX_QUEUE_UNAVAILABLE', '当前 Codex 版本不支持消息队列。')
+      if (!entries.length) return {deleted:false}
+      assertCurrent()
+      const result = await this.callUpstream('thread/queue/delete', {threadId, queuedSubmissionId:itemId})
+      if (typeof result?.deleted !== 'boolean') throw new RpcError('CODEX_INVALID_RESPONSE', '尚未确认队列更新。')
+      await this.#publishQueueChanged(threadId)
+      if (this.#ownedQueues.has(threadId)) await this.releaseNativeWriter(threadId)
+      return {deleted:result.deleted}
+    })
   }
 
   async #publishControl(threadId) {
@@ -615,7 +891,7 @@ export class CodexRemoteDomain extends UpstreamDomain {
       const current = this.#runningTurns.get(threadId)
       // A gesture on an idle reservation cannot take over a newly started turn.
       if (expectedTurnId !== current?.id) throw new RpcError('CODEX_CONTROL_CHANGED', '会话状态已变化，请重新选择接管输入。')
-      if (current?.id && (current.peerDeviceId || this.sharedAppServer)) {
+      if (current?.id && (current.peerDeviceId || current.hostQueued || this.sharedAppServer)) {
         const moved = this.#moveApprovals(threadId, current.id, connectionId)
         current.peerDeviceId = device
         this.turnOwners.set(threadId, {connectionId, peerDeviceId:device, turnId:current.id})
@@ -692,7 +968,10 @@ export class CodexRemoteDomain extends UpstreamDomain {
   }
 
   async #submitInput(connectionId, params, assertCurrent) {
-    const {clientUserMessageId, ...input} = params ?? {}
+    const {clientUserMessageId, followUpBehavior, ...input} = params ?? {}
+    if (followUpBehavior !== undefined && !['steer','queue','alternate'].includes(followUpBehavior)) {
+      throw new RpcError('INVALID_MESSAGE', '无效的后续消息处理方式。')
+    }
     if (!z.string().uuid().safeParse(clientUserMessageId).success) {
       throw new RpcError('INVALID_MESSAGE', '发送消息需要有效的请求标识。')
     }
@@ -704,8 +983,27 @@ export class CodexRemoteDomain extends UpstreamDomain {
       await this.readKnownThread(threadId)
       assertCurrent()
       const key = submissionHash([this.peerDeviceIds.get(connectionId), threadId, clientUserMessageId])
-      return submitWithReceipt(directory, key, submissionHash(start.params), async markDispatched => {
+      return submitWithReceipt(directory, key, submissionHash(followUpBehavior ? {...start.params,followUpBehavior} : start.params), async markDispatched => {
         let control = await this.#changeWriter(connectionId, {threadId, action:'acquire'}, assertCurrent, true)
+        let behavior = followUpBehavior
+        if ((control.turnId || control.status === 'external') &&
+            (behavior === 'alternate' || (behavior === undefined && control.turnId))) {
+          const settings = await this.callUpstream('config/read', {includeLayers:false}).catch(error => {
+            if (['METHOD_NOT_FOUND','METHOD_NOT_ALLOWED'].includes(error.code)) return null
+            throw error
+          })
+          assertCurrent()
+          const queueByDefault = settings?.config?.desktop?.followUpQueueMode === 'queue'
+          behavior = (behavior === 'alternate' ? !queueByDefault : queueByDefault) ? 'queue' : 'steer'
+        }
+        if (control.turnId && (control.canSteer || control.canTakeOver)) {
+          if (behavior === 'queue') {
+            if (await readThreadQueue(this, threadId, {assertCurrent, firstPage:true}) === null) throw new RpcError('CODEX_QUEUE_UNAVAILABLE', '当前 Codex 版本不支持消息排队。')
+            assertCurrent()
+            markDispatched()
+            return this.#queueExternalTurn(connectionId, params, assertCurrent, control.turnId)
+          }
+        }
         if (control.canTakeOver) {
           control = await this.#changeWriter(connectionId, {
             threadId, action:'takeover', expectedTurnId:control.turnId,
@@ -713,6 +1011,9 @@ export class CodexRemoteDomain extends UpstreamDomain {
         }
         assertCurrent()
         if (control.status === 'external') {
+          if (behavior === 'steer' && followUpBehavior !== undefined) {
+            throw new RpcError('CODEX_QUEUE_STEER_UNAVAILABLE', '这条会话由独立的 Codex 窗口持有，只能向它排队发送。')
+          }
           if (!control.canQueue) throw new RpcError('CODEX_QUEUE_UNAVAILABLE', '原窗口持有输入权，当前 Codex 版本不支持排队。请关闭原会话后重试。')
           markDispatched()
           return this.#queueExternalTurn(connectionId, params, assertCurrent)
@@ -737,11 +1038,22 @@ export class CodexRemoteDomain extends UpstreamDomain {
   async call(connectionId, input) {
     const queue = input?.method === 'dsh/queueExternalTurn'
     const submit = input?.method === 'dsh/submitInput'
-    if (!queue && !submit && input?.method !== 'dsh/threadWriteControl') return super.call(connectionId, input)
+    const quota = input?.method === 'account/rateLimits/read'
+    const manageQueue = typeof input?.method === 'string' && input.method.startsWith('dsh/threadQueue/')
+    if (!queue && !submit && !quota && !manageQueue && input?.method !== 'dsh/threadWriteControl') return super.call(connectionId, input)
     if (!this.peers.has(connectionId) || !this.peerDeviceIds.get(connectionId)) {
       throw new RpcError('CODEX_THREAD_NOT_ALLOWED', 'This connection is no longer available.')
     }
     const assertCurrent = this.captureCallScope(connectionId)
+    if (manageQueue) {
+      const result = await this.#manageQueue(connectionId, input, assertCurrent)
+      assertCurrent()
+      return result
+    }
+    if (quota) {
+      if (!rateLimitsRequest.safeParse(input).success) throw new RpcError('INVALID_MESSAGE', 'Invalid Codex account limit request.')
+      return readCodexRateLimits(this, assertCurrent)
+    }
     if (submit) {
       const result = await this.#submitInput(connectionId, input.params, assertCurrent)
       assertCurrent()

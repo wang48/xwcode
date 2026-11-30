@@ -76,6 +76,10 @@ const result = await build({
       })
       api.onResolve({ filter: /^\.\/codex\/domain\.js$/ }, args =>
         args.importer === join(pluginRuntime, 'service.js') ? { path: join(root, 'src', 'codex-domain.mjs') } : null)
+      api.onResolve({ filter: /\/ds-harness-remote\/dist\/service\.js$/ }, args =>
+        args.importer === join(root, 'src', 'standalone.ts') ? { path: join(root, 'src', 'host-runtime.mjs') } : null)
+      api.onResolve({ filter: /^\.\/harness-remote-bridge\.js$/ }, args =>
+        args.importer === join(pluginRuntime, 'service.js') ? { path: join(root, 'src', 'harness-account-bridge.mjs') } : null)
       api.onResolve({ filter: /(?:^|[\\/])config\.js$/ }, args => {
         if (!args.importer.includes('vendor')) return null
         return { path: join(root, 'src', 'config-shim.ts') }

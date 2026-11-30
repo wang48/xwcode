@@ -55,6 +55,11 @@ export { RpcError } from '../safe-error.js'`,
   const thread = { id: 'thread', turns: [turn] }
   const page = paginateCodexNativeHistory(projectCodexNativeHistory(thread, 'codex:thread'), {})
   assert.deepEqual(page.records.at(-1).event.data.reason, expected)
+  const questions = [{title:'选择方式', options:['甲','乙']}]
+  const questionThread = { id:'thread', turns:[{ id:'q', status:'completed', items:[{ type:'agentMessage', id:'ask', text:'', questions }] }] }
+  const questionPage = paginateCodexNativeHistory(projectCodexNativeHistory(questionThread, 'codex:thread'), {})
+  const projected = questionPage.records.find((row: {event:{type:string}}) => row.event.type === 'assistant/message')
+  assert.equal(projected.event.data.message.content[0].text, '选择方式\n- 甲\n- 乙')
   const timed = { ...turn, error: { ...turn.error, message: 'You’ve hit your usage limit. ' + privateDetail + '. Try again at Nov 26th, 2026 9:32 PM.' } }
   const history = projectCodexNativeHistory({ ...thread, turns: [timed] }, 'codex:thread')
   const timedReason = paginateCodexNativeHistory(history, {}).records.at(-1).event.data.reason
