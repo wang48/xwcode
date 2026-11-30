@@ -22,6 +22,8 @@ import { IdentityStore } from '../vendor/ds-harness-remote/dist/identity-store.j
 import { HostServerApi } from '../vendor/ds-harness-remote/dist/server-api.js'
 import { ServerCredentialStore } from '../vendor/ds-harness-remote/dist/server-credentials.js'
 import { SafeLogger, type LogLevel } from '../vendor/ds-harness-remote/dist/logging.js'
+import { codexBinaryCandidates } from '../vendor/ds-harness-remote/dist/codex/domain.js'
+import { codexAppServerCandidates } from './util/proc.ts'
 import { detectAgents } from './agents/inventory.js'
 import { DEFAULT_REMOTE_SERVER_URL } from './config-shim.js'
 import { hostPath } from './default-paths.js'
@@ -185,6 +187,12 @@ function startHealthServer(port: number, state: () => HealthState, runtime: () =
 
 export async function startHost(localGateway?: import('../vendor/ds-harness-remote/dist/typert-gateway-contract.js').LocalTypertGateway): Promise<void> {
   const options = parseArgs(process.argv.slice(2), process.env)
+  if (process.argv.includes('--print-codex-binary')) {
+    const configured = options.codexBinary
+    const [binary] = codexAppServerCandidates(configured, codexBinaryCandidates(configured))
+    process.stdout.write(JSON.stringify(binary) + '\n')
+    return
+  }
   await mkdir(options.dataDir, { recursive: true })
   const logger = createLogger(options.dataDir, options.logLevel)
   const health: HealthState = {

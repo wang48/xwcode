@@ -34,6 +34,7 @@ if (process.platform === 'darwin') {
 }
 
 const { selectProfile } = require('./src/profile.cjs')
+const { startSharedCodex, resolveSharedCodexBinary } = require('./src/shared-codex.cjs')
 const { ClientConnections, accountDevicesReader, relayAuditLevel } = require('./src/client-connections.cjs')
 const APP_TITLE = require('./package.json').productName
 // Keep the installer identity stable across upgrades from DeepSeek Remote.
@@ -98,6 +99,7 @@ let readRelayClients = null
 let serverProc = null
 let webProc = null
 let hostProc = null
+let sharedCodex = null
 let hostStartPromise = null
 let hostMonitorTimer = null
 let mainWindow = null
@@ -612,10 +614,9 @@ async function spawnHostProcess(serverPort, entry, mode, extra = {}) {
     DSH_HOST_LOG_LEVEL: process.env.DSH_HOST_LOG_LEVEL ?? 'info',
   }
   if (mode === 'real') {
-    const codexExecutable = process.env.DSH_HOST_CODEX_BINARY
-    if (codexExecutable) {
-      hostEnv.DSH_HOST_CODEX_BINARY = codexExecutable
-      appLog(`host Codex CLI: ${codexExecutable}`)
+    if (sharedCodex) {
+      hostEnv.XW_CODE_CODEX_ENDPOINT = sharedCodex.endpoint
+      hostEnv.XW_CODE_CODEX_TOKEN_FILE = sharedCodex.tokenFile
     }
     const adapterEntry = resolveClaudeAdapter()
     if (adapterEntry) {
@@ -769,6 +770,9 @@ async function stopServices() {
   serverProc = null
   webProc = null
   await Promise.all([hostStopping, ...stopping])
+  const ownedCodex = sharedCodex
+  sharedCodex = null
+  await ownedCodex?.stop()
   writeStatus({
     serverPid: 0,
     webPid: 0,
@@ -833,6 +837,14 @@ async function startServices() {
     })
     writeStatus({ webPid: webProc.pid ?? 0 })
     await waitForHealthz(`${publicUrl}/healthz`, READY_TIMEOUT_MS, webProc, 'web console')
+
+    if (network.sharedCodex && !process.env.XW_CODE_CODEX_ENDPOINT) {
+      const binary = await resolveSharedCodexBinary(HOST_REAL_ENTRY)
+      sharedCodex = await startSharedCodex({ profile: state.userData, binary, port: await getFreePort(),
+        cwd: hostWorkingDirectory(), onExit: () => {
+          if (!shuttingDown) writeStatus({ lastError: '共享 Codex 服务已退出，请在设置中重启本机服务。' })
+        } })
+    }
 
     writeStatus({ phase: 'ready', url: publicUrl, startedAt: new Date().toISOString() })
     appLog(`ready: ${publicUrl}`)
@@ -1433,7 +1445,8 @@ ipcMain.handle('desktop:settings-menu', event => {
 })
 ipcMain.handle('desktop:server-info', event => {
   requireManager(event)
-  return { url: state.url, phase: state.phase, error: state.lastError, account: credentials.account, passwordSet: Boolean(credentials.password), hostOnline: state.hostOnline, network: readNetworkConfig(), addresses: localAddresses() }
+  return { url: state.url, phase: state.phase, error: state.lastError, account: credentials.account, passwordSet: Boolean(credentials.password), hostOnline: state.hostOnline, network: readNetworkConfig(), addresses: localAddresses(),
+    sharedTerminal: sharedCodex?.running ? sharedCodex.command : undefined, externalCodex: Boolean(process.env.XW_CODE_CODEX_ENDPOINT) }
 })
 ipcMain.handle('desktop:client-connections', async event => {
   requireManager(event)
@@ -1503,7 +1516,8 @@ async function configureServer(config) {
   const wasRunning = state.phase === 'ready'
   networkSaving = true
   try {
-    fs.writeFileSync(file, JSON.stringify({ enabled: Boolean(config.enabled), address: config.address, port }))
+    fs.writeFileSync(file, JSON.stringify({ enabled: Boolean(config.enabled), address: config.address, port,
+      sharedCodex: config.sharedCodex === undefined ? Boolean(previous.sharedCodex) : config.sharedCodex === true }))
     credentials = { account: credentials.account, password, configured: true }
     try {
       await restartServices()

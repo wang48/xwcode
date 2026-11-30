@@ -6,6 +6,8 @@ import { z } from 'zod'
 import { CodexRemoteDomain as UpstreamDomain, codexBinaryCandidates } from '../vendor/ds-harness-remote/dist/codex/domain.js'
 import { codexAppServerCandidates } from './util/proc.ts'
 import { CodexAppServerClient } from '../vendor/ds-harness-remote/dist/codex/app-server.js'
+import { CodexPeerBridge } from '../vendor/ds-harness-remote/dist/codex/peer-bridge.js'
+import { SharedCodexAppServerClient } from './codex-shared-client.mjs'
 import { RpcError } from '../vendor/ds-harness-remote/dist/safe-error.js'
 import { readCodexRolloutSnapshot } from './codex-usage.mjs'
 import { isRpcUsageLimit } from './codex-usage-limit.mjs'
@@ -111,6 +113,30 @@ function observedState(thread, recorded) {
   return 'unknown'
 }
 
+// Web streams share the Host's single native subscription. Attach it only
+// after the base bridge has authorized and registered this particular stream.
+class WriteControlPeer extends CodexPeerBridge {
+  async openStream(input) {
+    const result = await super.openStream(input)
+    if (!this.domain.sharedAppServer) return result
+    try {
+      await this.domain.observeSharedThread(result.threadId, this.context.connectionId)
+      return result
+    } catch (error) {
+      super.closeStream({streamId:result.streamId})
+      await this.domain.stopObservingSharedThread(result.threadId)
+      throw error
+    }
+  }
+
+  async closeStream(input) {
+    const threadId = this.streams.get(input?.streamId)
+    const result = super.closeStream(input)
+    if (this.domain.sharedAppServer && threadId) await this.domain.stopObservingSharedThread(threadId)
+    return result
+  }
+}
+
 export class CodexRemoteDomain extends UpstreamDomain {
   #threads = new Map()
   #runningTurns = new Map()
@@ -121,13 +147,31 @@ export class CodexRemoteDomain extends UpstreamDomain {
   #writeQueue = new Map()
   #verifiedIdleTurns = new Map()
   #emptyThreads = new Set()
+  #observedThreads = new Set()
+  #joiningThreads = new Set()
 
-  constructor(config, logger, createAppServer = (binary, log) => new CodexAppServerClient(binary, log,
-    command => spawn(command, ['app-server', '-c', 'thread_unload_delay_secs=0'], { stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true })), restartDelays) {
-    super(config, logger, createAppServer, restartDelays)
+  constructor(config, logger, createAppServer, restartDelays) {
+    const endpoint = process.env.XW_CODE_CODEX_ENDPOINT
+    const tokenFile = process.env.XW_CODE_CODEX_TOKEN_FILE
+    const shared = Boolean(endpoint || tokenFile)
+    const factory = shared
+      ? (_binary, log) => new SharedCodexAppServerClient(endpoint, tokenFile, log)
+      : (binary, log) => new CodexAppServerClient(binary, log, command =>
+        spawn(command, ['app-server', '-c', 'thread_unload_delay_secs=0'], { stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true }))
+    super(config, logger, createAppServer ?? factory, restartDelays)
+    this.sharedAppServer = shared
+  }
+
+  async startOnce() {
+    await super.startOnce()
+    // The configured service and Host can start in either order.
+    if (this.sharedAppServer && this.state === 'unavailable' && this.unavailableCode === 'CODEX_SHARED_CONNECT_FAILED') {
+      this.scheduleRestart()
+    }
   }
 
   async launchAppServer() {
+    if (this.sharedAppServer) return this.launchAppServerCandidate(undefined)
     const configured = this.config.binary
     const candidates = codexAppServerCandidates(configured, codexBinaryCandidates(configured))
     for (const binary of candidates) {
@@ -145,10 +189,13 @@ export class CodexRemoteDomain extends UpstreamDomain {
 
   async handleInbound(message) {
     const { threadId, turn, status } = message.params ?? {}
+    if (threadId && (['thread/closed','turn/started','turn/completed'].includes(message.method) ||
+        (message.method === 'thread/status/changed' && status?.type !== 'active'))) this.#joiningThreads.delete(threadId)
     if (threadId && message.method === 'thread/closed') {
       this.#releases.get(threadId)?.closed(true)
       this.#emptyThreads.delete(threadId)
       this.#resumedBy.delete(threadId)
+      this.#observedThreads.delete(threadId)
     }
     if (threadId && message.method === 'turn/started' && turn?.id) {
       this.#emptyThreads.delete(threadId)
@@ -182,8 +229,76 @@ export class CodexRemoteDomain extends UpstreamDomain {
     await publish
   }
 
+  createPeer(context, publish) {
+    const peer = new WriteControlPeer(this, context, publish, this.logger)
+    this.peers.set(context.connectionId, peer)
+    this.peerDeviceIds.set(context.connectionId, context.peerDeviceId)
+    return peer
+  }
+
+  async #resumeWithLiveTurn(threadId, params, assertCurrent) {
+    if (!this.sharedAppServer) return this.callUpstream('thread/resume', params)
+    const server = this.appServer
+    this.#joiningThreads.add(threadId)
+    try {
+      const result = await this.callUpstream('thread/resume', params)
+      if (result?.thread?.id !== threadId) throw new RpcError('CODEX_INVALID_RESPONSE', 'Codex returned a different thread.')
+      // A reconnect or a first send can precede the stream subscription.
+      // Only use a live shared server's own turn ID after a successful resume.
+      if (result.thread.status?.type === 'active' && !this.#runningTurns.has(threadId) && this.#joiningThreads.has(threadId)) {
+        assertCurrent()
+        const page = await this.callUpstream('thread/turns/list', {threadId, limit:1, sortDirection:'desc', itemsView:'summary'})
+        const turn = page?.data?.[0]
+        if (this.appServer === server && this.#joiningThreads.has(threadId) && turn?.status === 'inProgress' && turn.id && !this.#runningTurns.has(threadId)) {
+          this.#runningTurns.set(threadId, {id:turn.id})
+        }
+      }
+      return result
+    } finally { this.#joiningThreads.delete(threadId) }
+  }
+
+  observeSharedThread(threadId, connectionId) {
+    const assertCurrent = this.captureCallScope(connectionId)
+    return this.#withWriter(threadId, async () => {
+      assertCurrent()
+      if (!this.hasSubscriber(threadId) || this.#observedThreads.has(threadId)) return
+      const server = this.appServer
+      await this.#releases.get(threadId)?.done
+      assertCurrent()
+      try {
+        await this.#resumeWithLiveTurn(threadId, {threadId, excludeTurns:true}, assertCurrent)
+        if (this.appServer === server) {
+          this.#observedThreads.add(threadId)
+        }
+      } catch (error) {
+        // A separately launched desktop may own this thread; its persisted
+        // history is still readable. Host-created first drafts are already live.
+        if (!['CODEX_THREAD_BUSY','CODEX_THREAD_UNMATERIALIZED'].includes(error.code)) throw error
+      }
+      assertCurrent()
+    })
+  }
+
+  stopObservingSharedThread(threadId) {
+    return this.#withWriter(threadId, async () => {
+      if (this.hasSubscriber(threadId) || !this.#observedThreads.delete(threadId)) return
+      await this.releaseNativeWriter(threadId)
+    })
+  }
+
+  async handleServerRequest(message) {
+    // Other native subscribers can receive the same approval. An observing
+    // Host must leave decisions on their turns to the originating client.
+    if (this.sharedAppServer && !this.#runningTurns.get(message.params?.threadId)?.peerDeviceId) return
+    return super.handleServerRequest(message)
+  }
+
   async releaseNativeWriter(threadId) {
     if (this.#runningTurns.has(threadId) || this.turnOwners.has(threadId) || this.#emptyThreads.has(threadId)) return false
+    if (this.sharedAppServer && this.#observedThreads.has(threadId) && this.hasSubscriber(threadId)) {
+      this.#resumedBy.delete(threadId)
+      return true
+    }
     const previous = this.#releases.get(threadId)
     if (previous) return previous.done
     // Remote observers subscribe to the Host bridge, independently of the
@@ -196,7 +311,7 @@ export class CodexRemoteDomain extends UpstreamDomain {
     release.done = this.appServer.call('thread/unsubscribe', { threadId }).then(async response => {
       // The ack can precede teardown: resuming before thread/closed may return
       // a stale loaded session that disappears just before the next turn/start.
-      if (response?.status === 'unsubscribed') return unloaded
+      if (response?.status === 'unsubscribed') return this.sharedAppServer || unloaded
       return response?.status === 'notLoaded' || response?.status === 'notSubscribed'
     }).catch(() => { this.logger.warn('Could not release the idle Codex thread'); return false })
     try { return await release.done } finally {
@@ -205,7 +320,7 @@ export class CodexRemoteDomain extends UpstreamDomain {
     }
   }
 
-  async handleAppServerUnavailable(server, code) {
+  async disposeAppServer(server) {
     if (server === this.appServer) {
       this.#runningTurns.clear()
       for (const release of this.#releases.values()) release.closed()
@@ -213,8 +328,20 @@ export class CodexRemoteDomain extends UpstreamDomain {
       this.#resumedBy.clear()
       this.#verifiedIdleTurns.clear()
       this.#emptyThreads.clear()
+      this.#observedThreads.clear()
     }
-    return super.handleAppServerUnavailable(server, code)
+    return super.disposeAppServer(server)
+  }
+
+  async detachPeer(connectionId) {
+    const detach = super.detachPeer(connectionId)
+    const releases = []
+    if (this.sharedAppServer && !this.closed) {
+      for (const threadId of this.#observedThreads) {
+        if (!this.hasSubscriber(threadId)) releases.push(this.stopObservingSharedThread(threadId))
+      }
+    }
+    await Promise.all([detach, ...releases])
   }
 
   async callUpstream(method, params) {
@@ -306,7 +433,7 @@ export class CodexRemoteDomain extends UpstreamDomain {
     if (this.#emptyThreads.has(threadId) && thread.status?.type === 'idle') return { status: 'ready', canRelease: false }
     let resumed
     try {
-      resumed = await this.callUpstream('thread/resume', { threadId, ...(cwd && {cwd}), excludeTurns: true })
+      resumed = await this.#resumeWithLiveTurn(threadId, { threadId, ...(cwd && {cwd}), excludeTurns: true }, assertCurrent)
     } catch (error) {
       if (error.code === 'CODEX_THREAD_BUSY') return { status: 'external', canRelease: false }
       // A Host-created first draft already lives in our App Server and would
@@ -318,6 +445,7 @@ export class CodexRemoteDomain extends UpstreamDomain {
       throw error
     }
     if (resumed?.thread?.id !== threadId) throw new RpcError('CODEX_INVALID_RESPONSE', 'Codex returned a different thread.')
+    if (this.sharedAppServer && this.hasSubscriber(threadId)) this.#observedThreads.add(threadId)
     if (resumed.thread.status?.type === 'active' || this.#runningTurns.has(threadId) || this.turnOwners.has(threadId)) {
       return {status: 'busy', ...this.#control(connectionId, threadId)}
     }
@@ -370,10 +498,20 @@ export class CodexRemoteDomain extends UpstreamDomain {
 
   async callInternal(connectionId, call, assertCurrent) {
     if (['turn/start', 'turn/interrupt', 'turn/steer', 'thread/resume', 'thread/unsubscribe'].includes(call.method)) {
-      return this.#withWriter(call.params.threadId, () => {
+      return this.#withWriter(call.params.threadId, async () => {
         assertCurrent()
+        if (this.sharedAppServer && call.method === 'thread/unsubscribe') {
+          const {threadId} = call.params
+          await this.readKnownThread(threadId)
+          assertCurrent()
+          this.peers.get(connectionId)?.removeThreadSubscriptions(threadId)
+          if (!this.hasSubscriber(threadId) && this.#observedThreads.delete(threadId)) {
+            await this.releaseNativeWriter(threadId)
+          }
+          return {status:'unsubscribed'}
+        }
         const active = this.#runningTurns.get(call.params.threadId)
-        if (active?.peerDeviceId && call.method.startsWith('turn/') && active.peerDeviceId !== this.peerDeviceIds.get(connectionId)) {
+        if (active && call.method.startsWith('turn/') && active.peerDeviceId !== this.peerDeviceIds.get(connectionId)) {
           throw new RpcError('CODEX_TURN_OWNED', 'Another Remote device owns this turn.')
         }
         return this.#callInternal(connectionId, call, assertCurrent)
@@ -448,6 +586,7 @@ export class CodexRemoteDomain extends UpstreamDomain {
       if (call.method === 'thread/resume' && result.thread?.id === threadId &&
           (typeof result.model === 'string' || (call.params.permissionPreset && result.thread.status?.type === 'idle'))) {
         this.#resumedBy.set(threadId, {connectionId, peerDeviceId:this.peerDeviceIds.get(connectionId)})
+        if (this.sharedAppServer && this.hasSubscriber(threadId)) this.#observedThreads.add(threadId)
       }
       if (call.method === 'thread/fork' && result.thread?.id && result.thread.turns?.length) {
         await this.releaseNativeWriter(result.thread.id)

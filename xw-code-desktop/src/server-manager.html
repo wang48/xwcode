@@ -79,6 +79,8 @@
       <div class="setting-row" id="password-editor" hidden><div><label for="new-password">新登录密码</label><p id="password-help">至少 12 个字符。保存并重启后，其他设备需用新密码登录。</p></div><div class="editor-actions"><input id="new-password" type="password" maxlength="1024" autocomplete="new-password" aria-describedby="password-help"><button id="cancel-password">取消</button></div></div>
     </section>
     <section><h3>网络与访问</h3>
+      <div class="setting-row"><div><label for="shared-codex">与 Codex 终端共享会话</label><p id="shared-help">开启后，手机、桌面和本机终端可以在同一条会话中接续输入。</p></div><label class="toggle"><input id="shared-codex" type="checkbox" role="switch"><span aria-hidden="true"></span></label></div>
+      <div class="setting-row" id="terminal-row" hidden><div><strong>连接本机终端</strong><p>在本机终端运行命令，选择要继续的会话。</p></div><button id="copy-terminal">复制连接命令</button></div>
       <div class="setting-row"><div><label for="enabled">允许局域网设备连接</label><p>请在可信网络中使用 HTTP，并允许该端口通过防火墙。</p></div><label class="toggle"><input id="enabled" type="checkbox" role="switch"><span aria-hidden="true"></span></label></div>
       <div class="setting-row"><label for="address">本机地址</label><select id="address"></select></div>
       <div class="setting-row"><label for="port">固定端口</label><input id="port" type="number" min="1024" max="65535" required></div>
@@ -159,7 +161,8 @@ function networkValues() {
   const password = el('new-password')
   password.setCustomValidity(password.value && password.value.length < 12 ? '请至少输入 12 个字符' : '')
   if (!password.reportValidity() || !el('port').reportValidity()) return
-  return { password: password.value, enabled: el('enabled').checked, address: el('address').value, port: Number(el('port').value) }
+  const shared = el('shared-codex')
+  return { password: password.value, enabled: el('enabled').checked, sharedCodex: shared.disabled ? undefined : shared.checked, address: el('address').value, port: Number(el('port').value) }
 }
 el('server-switch').onchange=()=>run(async()=>{
   const control=el('server-switch')
@@ -309,6 +312,12 @@ async function refresh() {
   el('save').textContent = ready ? '保存并重启服务' : '启动服务端'
   el('url').value = info.url || ''
   el('url').title = el('url').value
+  el('terminal-row').hidden = !info.sharedTerminal
+  el('copy-terminal').onclick = () => run(() => copy(info.sharedTerminal))
+  if (info.externalCodex) {
+    el('shared-help').textContent = '正在使用启动环境指定的共享 Codex 服务。'
+    el('shared-codex').disabled = true
+  }
   el('account').value = info.account
   el('account').title = el('account').value
   el('host-health').textContent = info.hostOnline ? '已连接' : '未连接'
@@ -322,6 +331,7 @@ async function refresh() {
     if (!pageSelected) selectPage(health.section)
     el('port').value = info.network.port
     el('enabled').checked = info.network.enabled
+    el('shared-codex').checked = Boolean(info.network.sharedCodex || info.externalCodex)
     el('address').replaceChildren(...info.addresses.map(address => new Option(address,address)))
     el('address').value = info.network.address || info.addresses[0] || ''
     initialized = true
