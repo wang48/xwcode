@@ -224,12 +224,12 @@ test('Codex writer recovery respects the precise turn, authenticated device and 
     const list = () => phone.call({method:'dsh/threadQueue/list',params:{threadId}})
     assert.equal((await list()).items[0].steerUnavailableReason, 'idle')
     state = 'active' // The terminal started a turn; its turn/started event was missed.
+    const read = () => phone.call({method:'thread/read', params:{threadId}})
+    assert.deepEqual((await read()).writeControl, {canRelease:false, canTakeOver:true, turnId})
     const recovered = (await list()).items[0]
     assert.equal(recovered.canSteer, true)
     assert.equal(recovered.turnId, turnId)
     assert.equal(calls.filter(method => method === 'thread/resume').length, 1)
-    const read = () => phone.call({method:'thread/read', params:{threadId}})
-    assert.deepEqual((await read()).writeControl, {canRelease:false, canTakeOver:true, turnId})
     await shared.handleInbound({kind:'notification', method:'item/agentMessage/delta', params:{threadId, turnId, delta:'native output'}})
     assert.deepEqual(frames.filter(frame => frame.method === 'item/agentMessage/delta').map(frame => frame.device).sort(), ['desktop', 'phone'])
     await shared.handleInbound({kind:'request', id:1, method:'item/commandExecution/requestApproval', params:{threadId, turnId}})
@@ -300,6 +300,9 @@ test('Codex writer recovery respects the precise turn, authenticated device and 
     state = 'idle'
     assert.equal((await list()).items[0].canSteer, false)
     state = 'active'
+    const read = () => peer.call({method:'thread/read', params:{threadId}})
+    assert.equal((await read()).writeControl.turnId, 'current')
+    await assert.rejects(peer.call({method:'dsh/threadWriteControl', params:{threadId, action:'takeover', expectedTurnId:'previous'}}), {code:'CODEX_CONTROL_CHANGED'})
     const row = (await list()).items[0]
     assert.deepEqual([row.canSteer, row.turnId], [true, 'current'])
     await assert.rejects(steer('previous'), {code:'CODEX_CONTROL_CHANGED'})

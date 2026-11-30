@@ -569,13 +569,22 @@ async function checkUsageFooter(page, mobile) {
 async function checkCodexLimitNotice(page) {
   const sessionId = 'codex:review-1'
   const notice = '[data-testid="codex-turn-error"]'
+  const stop = '[data-testid="composer-stop"]'
+  await page.evaluate(id => {
+    const client = window.__dshClient
+    client.emit({ type: 'session/writeControl', sessionId: id, control: { canRelease: false, canTakeOver: true, turnId: 'turn-1' } })
+    client.emit({ type: 'session/observed', sessionId: id, state: 'active' })
+    client.emit({ type: 'session/updated', sessionId: id, running: true })
+  }, sessionId)
+  await page.waitForSelector(stop + ':enabled', { visible: true })
   await page.evaluate(id => {
     const client = window.__dshClient
     const message = { id: id + ':turn-1:usage-limit', role: 'notice', noticeKind: 'codex-usage-limit',
       text: 'Codex 订阅额度已用完。请在额度重置后重试。' }
-    client.emit({ type: 'session/updated', sessionId: id, running: true })
+    // The Codex stream settles the observed turn before publishing its quota notice.
+    client.emit({ type: 'session/observed', sessionId: id, state: 'idle' })
     client.emit({ type: 'message/updated', sessionId: id, message })
-    client.emit({ type: 'assistant/done', sessionId: id })
+    client.emit({ type: 'assistant/done', sessionId: id, failed: true })
     client.emit({ type: 'session/updated', sessionId: id, running: false })
     // Reconnecting can deliver the same failed turn again.
     client.emit({ type: 'message/updated', sessionId: id, message })
@@ -586,7 +595,7 @@ async function checkCodexLimitNotice(page) {
   assert.deepEqual(await page.$eval(notice + ' a', el => [el.href, el.target, el.relList.contains('noopener')]),
     ['https://chatgpt.com/codex/settings/usage', '_blank', true])
   await page.waitForSelector('[data-testid="composer-send"]', { visible: true })
-  assert.equal(await page.$('[data-testid="composer-stop"]'), null)
+  assert.equal(await page.$(stop), null)
 }
 
 async function verifyRailPopover(page, selector) {

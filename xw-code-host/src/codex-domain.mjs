@@ -697,7 +697,7 @@ export class CodexRemoteDomain extends UpstreamDomain {
 
   // A stream first opened while an independent Codex held the writer may
   // still be open when the thread moves to our shared App Server. Reading
-  // the queue must not resume an idle thread or infer ownership from disk.
+  // controls must not resume an idle thread or infer ownership from disk.
   async #unobservedSharedTurn(threadId, thread, assertCurrent) {
     if (!this.sharedAppServer || thread.status?.type !== 'active' || !this.hasSubscriber(threadId) ||
         this.#observedThreads.has(threadId) || this.#runningTurns.has(threadId)) return
@@ -722,6 +722,19 @@ export class CodexRemoteDomain extends UpstreamDomain {
     } catch (error) {
       if (!['METHOD_NOT_FOUND','METHOD_NOT_ALLOWED'].includes(error.code)) throw error
     }
+  }
+
+  async #joinSharedTurn(threadId, thread, expectedTurnId, assertCurrent) {
+    if (!expectedTurnId || this.#runningTurns.has(threadId) ||
+        await this.#unobservedSharedTurn(threadId, thread, assertCurrent) !== expectedTurnId) return
+    const resumed = await this.#resumeWithLiveTurn(threadId, {threadId, excludeTurns:true}, assertCurrent)
+    if (resumed.thread.status?.type === 'idle') {
+      await this.releaseNativeWriter(threadId)
+    } else if (resumed.thread.status?.type === 'active' && this.hasSubscriber(threadId)) {
+      this.#observedThreads.add(threadId)
+      this.#externalQueues.delete(threadId)
+    }
+    assertCurrent()
   }
 
   async #manageQueue(connectionId, input, assertCurrent) {
@@ -766,17 +779,7 @@ export class CodexRemoteDomain extends UpstreamDomain {
           const entry = entries?.find(entry => entry.id === itemId)
           if (!entry) return {steered:false}
           const input = steerableInput(entry)
-          if (input && !this.#runningTurns.has(threadId) &&
-              await this.#unobservedSharedTurn(threadId, thread, assertCurrent) === expectedTurnId) {
-            const resumed = await this.#resumeWithLiveTurn(threadId, {threadId, excludeTurns:true}, assertCurrent)
-            if (resumed.thread.status?.type === 'idle') {
-              await this.releaseNativeWriter(threadId)
-            } else if (resumed.thread.status?.type === 'active' && this.hasSubscriber(threadId)) {
-              this.#observedThreads.add(threadId)
-              this.#externalQueues.delete(threadId)
-            }
-            assertCurrent()
-          }
+          if (input) await this.#joinSharedTurn(threadId, thread, expectedTurnId, assertCurrent)
           const initial = this.#control(connectionId, threadId, thread)
           if (initial.turnId !== expectedTurnId) throw new RpcError('CODEX_CONTROL_CHANGED', '当前轮次已变化，请重新查看队列。')
           if (!input || !initial.turnId || !(initial.canSteer || initial.canTakeOver)) {
@@ -869,6 +872,7 @@ export class CodexRemoteDomain extends UpstreamDomain {
     assertCurrent()
     const {thread, cwd} = await this.readKnownThread(threadId)
     assertCurrent()
+    if (action === 'takeover') await this.#joinSharedTurn(threadId, thread, expectedTurnId, assertCurrent)
     if (forInput && (['waitingApproval','waitingInput'].includes(observedState(thread)) ||
         [...this.approvals.values()].some(approval => approval.threadId === threadId))) {
       throw new RpcError('CODEX_INPUT_WAITING', '请先处理当前轮次的审批或输入请求，再发送消息。')
@@ -1170,8 +1174,20 @@ export class CodexRemoteDomain extends UpstreamDomain {
         db.prepare('SELECT rollout_path FROM threads WHERE id = ?').get(threadId)?.rollout_path, 'state_5.sqlite')
       const snapshot = await readCodexRolloutSnapshot(threadId, rollout, process.env.CODEX_HOME || join(homedir(), '.codex'), this.#usageCache)
       assertCurrent()
+      let control = this.#control(connectionId, threadId, thread)
+      if (this.sharedAppServer && thread.status?.type === 'active' && !control.turnId && this.hasSubscriber(threadId)) {
+        // A live subscription may have missed turn/started during reconnect.
+        // Inspect live server state without acquiring a writer just to display Stop.
+        try {
+          await this.#recoverObservedTurn(threadId, assertCurrent)
+          const loadedTurn = await this.#unobservedSharedTurn(threadId, thread, assertCurrent)
+          control = this.#control(connectionId, threadId, thread)
+          if (!control.turnId && loadedTurn) control = {...control, canTakeOver:true, turnId:loadedTurn}
+        } catch { /* A transient probe failure must not block reading history. */ }
+        assertCurrent()
+      }
       return { thread: { ...thread, turns: [] }, observedState: observedState(thread, recorded), observedTurnId: recorded?.id,
-        writeControl: this.#control(connectionId, threadId, thread), ...(snapshot && { historyRevision: snapshot.revision }),
+        writeControl: control, ...(snapshot && { historyRevision: snapshot.revision }),
         ...(snapshot?.usage && { tokenUsage: snapshot.usage }) }
     }
     if (call.method !== 'dsh/sessionAttachment' || !attachmentId.startsWith('clipboard:')) {

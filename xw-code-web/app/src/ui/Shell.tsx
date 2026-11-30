@@ -936,10 +936,10 @@ export function Shell({
     }
   }, [client, creatingSession, host, onOpenHostPicker, onReconnectHost, refreshCatalog, selectedSession?.workspaceId, selectedWorkspace, selectSession, workspaces])
 
-  const interrupt = useCallback(async (sessionId: string, turn: OutgoingTurn | undefined) => {
+  const interrupt = useCallback(async (sessionId: string, turn: OutgoingTurn | undefined, expectedTurnId?: string) => {
     const selection = requestRef.current
     try {
-      await client.cancel(sessionId)
+      await client.cancel(sessionId, expectedTurnId)
       if (turn && outgoingBySession.current.get(sessionId)?.user.id !== turn.user.id) return
       finishOutgoing(sessionId)
       setSessions(previous => previous.map(session => session.sessionId === sessionId ? { ...session, running: false } : session))
@@ -998,15 +998,15 @@ export function Shell({
 
   const handleCancel = useCallback(async (): Promise<void> => {
     const sessionId = selectedRef.current
-    if (sessionId === undefined) return
+    if (!sessionId || sessionId !== selectedId || client.getState() !== 'connected') return
     const turn = outgoingBySession.current.get(sessionId)
     if (turn && !turn.finished) {
       if (turn.stopping) return
       publishOutgoing(sessionId, { ...turn, stopping: true })
       if (!turn.acknowledged) return
     }
-    await interrupt(sessionId, turn?.finished ? undefined : turn)
-  }, [interrupt, publishOutgoing])
+    await interrupt(sessionId, turn?.finished ? undefined : turn, writeControl?.turnId)
+  }, [client, interrupt, publishOutgoing, selectedId, writeControl?.turnId])
 
   const handleSelectModel = useCallback(
     async (selection: ModelSelection): Promise<void> => {
@@ -1214,9 +1214,7 @@ export function Shell({
     onReloadModels: handleReloadModels,
     permission,
     onSend: handleSend,
-    onCancel: () => {
-      void handleCancel()
-    },
+    onCancel: handleCancel,
     onSelectModel: handleSelectModel,
     onSelectPermission: handleSelectPermission,
     onNewSession: handleNewSession,
@@ -1441,9 +1439,7 @@ export function Shell({
               composer={composerProps}
               onChromeAutoHide={handleChromeAutoHide}
               onSend={handleSend}
-              onCancel={() => {
-                void handleCancel()
-              }}
+              onCancel={handleCancel}
             />
           </section>
         )}

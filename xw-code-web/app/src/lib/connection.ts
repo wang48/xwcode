@@ -1222,14 +1222,24 @@ export class RemoteConnection {
     await this.requireAlpha().sessionPrompt(sessionId, text, undefined, images)
   }
 
-  async cancel(sessionId: string): Promise<void> {
+  async cancel(sessionId: string, expectedTurnId?: string): Promise<void> {
     const backend = sessionBackendFromId(sessionId)
     if (backend === 'codex') {
       const { nativeId } = splitAgentSessionId(sessionId)
-      const control = this.currentSessionId === sessionId ? this.lastWriteControl : undefined
-      if (control?.canTakeOver) throw new Error('请先接管本轮，再停止回复。')
-      const turnId = (control?.canRelease && control.turnId) || this.codexTurnByThread.get(nativeId)
-      if (turnId === undefined) throw new Error('No running Codex turn to interrupt.')
+      if (this.currentSessionId !== sessionId) throw new Error('会话已切换，请重新选择要停止的回复。')
+      const control = this.lastWriteControl
+      if (control?.canQueue && !control.canRelease && !control.canTakeOver) {
+        throw new Error('此轮由独立的 Codex 窗口运行，请在该窗口停止。')
+      }
+      const turnId = control?.turnId ?? this.codexTurnByThread.get(nativeId)
+      if (!turnId || expectedTurnId && expectedTurnId !== turnId) throw new Error('这一轮已变化，请重新确认运行状态。')
+      if (control?.canTakeOver) {
+        if (!control.turnId) throw new Error('当前主机尚未确认运行中的轮次。')
+        const generation = this.selectionGeneration
+        const claimed = await this.controlCodexSession(sessionId, 'takeover', turnId)
+        if (this.currentSessionId !== sessionId || this.selectionGeneration !== generation ||
+            !claimed.canRelease || claimed.turnId !== turnId) throw new Error('这一轮的输入权已变化，请重新确认运行状态。')
+      }
       await new CodexRemoteClient(this.requireCore()).interrupt(nativeId, turnId)
       if (this.codexTurnByThread.get(nativeId) === turnId) this.codexTurnByThread.delete(nativeId)
       return

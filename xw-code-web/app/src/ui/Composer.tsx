@@ -83,7 +83,7 @@ export interface ComposerProps {
   onSteer?: (text: string, images?: PromptImage[]) => Promise<boolean>
   onQueueExternal?: (text: string, images?: PromptImage[]) => Promise<void>
   onSend: (text: string, images?: PromptImage[], followUpBehavior?: CodexFollowUpBehavior) => Promise<boolean | 'queued'>
-  onCancel: () => void
+  onCancel: () => Promise<void>
   onSelectModel: (selection: ModelSelection) => Promise<void>
   onSelectPermission: (preset: string) => Promise<void>
   onNewSession: () => Promise<void>
@@ -251,6 +251,7 @@ export function Composer({
   const canAttach = connected && hasSession && !readOnly && (backend === 'codex' || backend === 'harness')
   const [menu, setMenu] = useState<Menu>(null)
   const [busy, setBusy] = useState(false)
+  const [stopping, setStopping] = useState(false)
   const [actionError, setActionError] = useState<string | undefined>(undefined)
   const [toast, setToast] = useState<ToastState | null>(null)
   const [queueReceipt, setQueueReceipt] = useState(0)
@@ -366,6 +367,11 @@ export function Composer({
   }, [])
 
   const canSubmit = canSend && !busy && (automaticInput || (blockedInput !== 'acquire' && (!running || !!onSteer)))
+  const followUpDraft = Boolean((automaticInput || onSteer) && (value.trim() || images.length))
+  const stopUnavailable = observingTurn && !(writeControl?.canTakeOver && writeControl.turnId)
+  const stopReason = writeControl?.canQueue
+    ? '此轮由独立的 Codex 窗口运行，请在该窗口停止。'
+    : '当前主机尚未确认此轮可以停止。'
   const alternateKey = /Mac|iPhone|iPad/.test(navigator.platform) ? '⌘' : 'Ctrl'
   const supportsQueue = client.hostRuntimeCapabilities?.()?.codexQueueManagement === 'supported'
   const canQueueDraft = automaticInput && running && supportsQueue
@@ -1001,19 +1007,24 @@ export function Composer({
             <IconChevronDown size={12} className="composer-model-chevron" />
           </button>)}
 
-          {running && !observingTurn && !((automaticInput || onSteer) && (value.trim() || images.length)) ? (
+          {running && (!stopUnavailable || !followUpDraft) && (
             <button
               type="button"
               className="send-btn stop"
               data-testid="composer-stop"
               data-state="running"
-              title="停止生成"
-              aria-label="停止生成"
-              onClick={onCancel}
+              title={stopUnavailable ? stopReason : '停止生成'}
+              aria-label={stopUnavailable ? stopReason : '停止生成'}
+              disabled={!connected || !hasSession || readOnly || stopping || stopUnavailable}
+              onClick={async () => {
+                setStopping(true)
+                try { await onCancel() } finally { setStopping(false) }
+              }}
             >
               <IconStop size={17} />
             </button>
-          ) : (
+          )}
+          {(!running || followUpDraft) && (
             <button
               type="submit"
               className={retrySend ? 'send-btn retry-send' : 'send-btn'}
@@ -1030,6 +1041,8 @@ export function Composer({
       </div>
 
       {backend !== 'codex' && (retrySend || onForkLockedSession || onControlSession) && writeOptions}
+      {stopUnavailable && !followUpDraft && !hint.warn && connected &&
+        <div className="composer-hint" role="status">{stopReason}</div>}
       {(hint.warn || !connected || (backend !== 'codex' && !inlineControl && notice)) && (
         <div className={hint.warn ? 'composer-hint warn' : 'composer-hint'} role="status">{hint.text}</div>
       )}

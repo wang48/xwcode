@@ -41,8 +41,8 @@ async function verifySharedTurns(desktop, phone) {
   await typeMessage(desktop, testText[0])
   await sendDraft(desktop)
   // Watching an active turn and typing a draft must not take it over.
-  await phone.waitFor(sendButton + '?.matches(":enabled") && ' + input + '.value === ' + JSON.stringify(testText[1])
-    + " && !document.querySelector('[data-testid=composer-stop]')", 10000, 'phone observes desktop turn with draft intact')
+  await phone.waitFor(sendButton + '?.matches(":enabled") && ' + input + '.value === ' + JSON.stringify(testText[1]),
+    10000, 'phone observes desktop turn with draft intact')
   await phone.waitFor(assistantCount + ' > ' + baseline, 25000, 'desktop reply delivered to phone')
   await sendDraft(phone)
   for (const page of [desktop, phone]) {
@@ -130,7 +130,20 @@ async function verifySharedControl(desktop, phone, target, {endpoint, profile}) 
     await waitForCompletion(turn.id)
     await assertSavedInTurn(turn.id, [prompt, additional])
     if (startedTurns().size !== 2) throw new Error('Steering started another native turn')
-    console.log('PASS  concurrent desktop Enter and phone Send were saved exactly once in one turn; phone also steered the live terminal turn using Send')
+    const nextPrompt = 'Shared turn from terminal for interruption'
+    const {turn: nextTurn} = await rpc('turn/start', {threadId,input:[{type:'text',text:nextPrompt}]})
+    const stopButton = "document.querySelector('[data-testid=composer-stop]')"
+    await desktop.waitFor(once(nextPrompt) + ' && ' + partial + ' && ' + stopButton + '?.matches(":enabled")', 16000, 'desktop can stop the terminal turn')
+    await typeMessage(desktop, 'keep this unsent draft')
+    await desktop.waitFor(stopButton + '?.matches(":enabled") && ' + sendButton + '?.matches(":enabled")', 5000, 'stop remains available next to draft send')
+    await desktop.evaluate(stopButton + '.click()')
+    await waitForCompletion(nextTurn.id)
+    await desktop.waitFor('!' + stopButton + ' && ' + sendButton + '?.matches(":enabled")', 5000, 'external completion restores send without a stop button')
+    const completion = events.find(e => e.method === 'turn/completed' && e.params.turn.id === nextTurn.id)
+    if (completion.params.turn.status !== 'interrupted' || await desktop.evaluate(input + '.value') !== 'keep this unsent draft') {
+      throw new Error('Desktop stop did not interrupt the observed turn while keeping its draft')
+    }
+    console.log('PASS  shared desktop and phone input, terminal steering and cross-device interruption with an unsent draft')
   } finally { terminal.close() }
 }
 

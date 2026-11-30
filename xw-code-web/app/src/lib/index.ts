@@ -325,8 +325,8 @@ class BrowserRemoteClient implements RemoteClient {
     return this.guard(() => this.requireConnection().prompt(sessionId, text, images))
   }
 
-  async cancel(sessionId: string): Promise<void> {
-    return this.guard(() => this.requireConnection().cancel(sessionId))
+  async cancel(sessionId: string, expectedTurnId?: string): Promise<void> {
+    return this.guard(() => this.requireConnection().cancel(sessionId, expectedTurnId))
   }
 
   async clipboardImage(sessionId: string, name: string): Promise<string> {

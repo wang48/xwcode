@@ -2539,8 +2539,23 @@ await checkAsync('peer takeover keeps the live turn and steers only with its cur
   assert.deepEqual(calls[2], { method: 'turn/interrupt', params: { threadId: 't1', turnId: 'turn-1' } })
   connection.publishWriteControl(session, { canRelease: false, canTakeOver: true, turnId: 'turn-1' })
   await assert.rejects(connection.steerCodexTurn(session, 'turn-1', 'draft'), /草稿/)
-  await assert.rejects(connection.cancel(session), /先接管/)
+  await assert.rejects(connection.cancel(session, 'stale-turn'), /这一轮已变化/)
   assert.equal(calls.length, 3)
+  await connection.cancel(session, 'turn-1')
+  assert.deepEqual(calls.slice(3), [
+    { method: 'dsh/threadWriteControl', params: { threadId: 't1', action: 'takeover', expectedTurnId: 'turn-1' } },
+    { method: 'turn/interrupt', params: { threadId: 't1', turnId: 'turn-1' } },
+  ])
+  connection.publishWriteControl(session, { canRelease: false, canTakeOver: true, turnId: 'turn-1' })
+  connection.core.rpc = async (_method, request) => {
+    assert.equal(request.method, 'dsh/threadWriteControl')
+    connection.selectionGeneration++
+    return { status: 'busy', canRelease: true, turnId: 'turn-1' }
+  }
+  await assert.rejects(connection.cancel(session, 'turn-1'), /重新确认/)
+  connection.publishWriteControl(session, { canRelease: false, canQueue: true })
+  connection.codexTurnByThread.set('t1', 'old-turn')
+  await assert.rejects(connection.cancel(session), /独立的 Codex 窗口/)
 })
 
 await checkAsync('Codex queue shows the selected thread, distinguishes old Hosts and rejects stale reads', async () => {

@@ -449,7 +449,7 @@ export interface RemoteClient {
   closeSession(): Promise<void>
 
   prompt(sessionId: string, text: string, images?: PromptImage[]): Promise<void>
-  cancel(sessionId: string): Promise<void>
+  cancel(sessionId: string, expectedTurnId?: string): Promise<void>
 
   /** Execute a Host slash command (e.g. `/plan`, `/compact`) in the session. */
   executeCommand(sessionId: string, line: string): Promise<CommandResult>

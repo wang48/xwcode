@@ -35,7 +35,7 @@ export interface ChatViewProps {
   composer: ComposerProps
   onChromeAutoHide: (hidden: boolean) => void
   onSend: ComposerProps['onSend']
-  onCancel: () => void
+  onCancel: ComposerProps['onCancel']
 }
 
 type DisplayGroup =
