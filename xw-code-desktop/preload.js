@@ -135,6 +135,7 @@ if (process.isMainFrame && !settingsDocument && supportsWorkspaceSettings) {
 }
 if (process.isMainFrame) contextBridge.exposeInMainWorld('desktopSettings', {
   open: openSettings,
+  reportPendingDrafts: pending => ipcRenderer.send('desktop:workspace-drafts', pending === true),
   close: () => ipcRenderer.invoke('desktop:close-settings'),
   onVisibilityChange: callback => {
     // A renderer may reload a new preload before its running main process is updated.
@@ -178,6 +179,8 @@ if (location.protocol === 'file:' || (!location.pathname.startsWith('/__dsh_cons
   getClientConnections: () => ipcRenderer.invoke('desktop:client-connections'),
   getAboutInfo: () => ipcRenderer.invoke('desktop:about'),
   ...(settingsDocument && process.isMainFrame ? {
+    getServerEndpoints: () => ipcRenderer.invoke('desktop:list-endpoints'),
+    forgetServerEndpoint: origin => ipcRenderer.invoke('desktop:forget-endpoint', origin),
     checkForUpdates: () => ipcRenderer.invoke('desktop:check-for-updates'),
     openUpdateRelease: () => ipcRenderer.invoke('desktop:open-update-release'),
   } : {}),
@@ -207,7 +210,7 @@ if (location.protocol === 'file:' || (!location.pathname.startsWith('/__dsh_cons
   openHostLog: () => ipcRenderer.invoke('desktop:host-open-log'),
   openPairingWindow: () => ipcRenderer.invoke('desktop:open-pairing'),
   pairingQr: () => ipcRenderer.invoke('desktop:pairing-qr'),
-  connectAddress: address => ipcRenderer.invoke('desktop:connect-remote', address),
+  connectAddress: (address, discardDrafts) => ipcRenderer.invoke('desktop:connect-remote', address, discardDrafts === true),
   showMainWindow: () => ipcRenderer.invoke('desktop:show-window'),
   onSettingsSection: callback => ipcRenderer.on('desktop:settings-section', (_event, section) => callback(section)),
   /** Copy arbitrary text to the system clipboard (pairing/code UI). */

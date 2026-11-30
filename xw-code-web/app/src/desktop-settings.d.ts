@@ -9,6 +9,7 @@ interface Window {
     openMenu?(menu: 'file' | 'edit' | 'view' | 'help', x: number, y: number): Promise<void>
   }
   desktopSettings?: {
+    reportPendingDrafts?(pending: boolean): void
     open(section?: string): Promise<void>
     close(): Promise<void>
     onVisibilityChange?(callback: (section: string | null) => void): () => void

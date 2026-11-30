@@ -214,6 +214,25 @@ async function checkAsync(name, run) {
   }
 }
 
+const { PromptDrafts } = await import(new URL('../ui/prompt-draft.ts', lib))
+check('switching servers tracks unsent content across hosts, sessions and attachment reads', () => {
+  const drafts = new PromptDrafts()
+  const transitions = []
+  const unwatch = drafts.watchPending(pending => transitions.push(pending))
+  const first = drafts.get('host-A', 'thread-1')
+  const second = drafts.get('host-B', 'thread-2')
+  first.update({ text: 'draft' })
+  second.update({ reading: true })
+  first.update({ text: '' })
+  drafts.moveToBranch('host-B', 'thread-2', 'branch')
+  second.update({ reading: false, images: [{ name: 'test.png', mediaType: 'image/png', data: 'AA==' }] })
+  second.update({ images: [] })
+  assert.deepEqual(transitions, [false, true, false])
+  unwatch()
+  first.update({ text: 'previous account' })
+  assert.deepEqual(transitions, [false, true, false])
+})
+
 const history = [
   { event: { type: 'user/message', seq: 1, time: 1000, data: { message: { content: [{ type: 'text', text: 'hello' }] } } } },
   { event: { type: 'assistant/chunk', seq: 2, time: 1100, data: { chunk: { type: 'text-delta', text: 'Hel' } } } },

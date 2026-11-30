@@ -1648,6 +1648,22 @@ button.chat-title:disabled { opacity: 1; cursor: default; }
 }
 .host-picker-dropdown header { padding: 0 2px 4px 10px; }
 .host-picker-dropdown header strong { font-size: var(--type-heading); font-weight: 600; }
+.endpoint-picker { padding: 6px 10px 10px; border-bottom: 1px solid var(--border); }
+.server-connect-dialog > .endpoint-picker, .server-connect-dropdown > .endpoint-picker { border: 0; padding-block: 4px; }
+.endpoint-current, .endpoint-bookmarks li, .endpoint-bookmarks a, .endpoint-address-input { display: flex; align-items: center; gap: 8px; }
+.endpoint-current > svg { flex-shrink: 0; color: var(--text-secondary); }
+.endpoint-current > span, .endpoint-bookmarks a { flex: 1; min-width: 0; }
+.endpoint-current small { display: block; font-size: var(--type-caption); color: var(--text-secondary); }
+.endpoint-current strong, .endpoint-bookmarks a span { display: block; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+.endpoint-current strong { font-size: var(--type-control); font-weight: 500; }
+.endpoint-current button, .endpoint-bookmarks a svg { flex-shrink: 0; }
+.endpoint-bookmarks ul { list-style: none; padding: 0; margin: 0; }
+.endpoint-bookmarks li { justify-content: space-between; }
+.endpoint-bookmarks a { min-height: 36px; color: var(--text); }
+.endpoint-bookmarks form { margin-block-start: 8px; }
+.endpoint-bookmarks label { display: block; font-size: var(--type-caption); margin-bottom: 4px; }
+.endpoint-address-input input { flex: 1; min-width: 0; padding: 6px 8px; background: var(--bg-subtle); border: 1px solid var(--border); border-radius: var(--radius-sm); color: inherit; }
+.endpoint-error { color: var(--danger); font-size: var(--type-caption); margin: 6px 0 0; }
 .picker-relay-state { display: inline-flex; align-items: center; gap: 5px; margin-inline: auto 4px; font-size: var(--type-caption); }
 .host-picker-dropdown header .dev-badge { margin-inline: 8px auto; }
 .host-picker-dropdown [data-testid="host-refresh"]:disabled svg { animation: spin 1s linear infinite; }
@@ -1702,7 +1718,9 @@ button.chat-title:disabled { opacity: 1; cursor: default; }
 .host-capabilities strong { color: var(--text); }
 .host-capabilities .link-btn { justify-self: start; }
 @media (pointer: coarse) {
-  .host-capabilities .link-btn { min-height: 44px; }
+  .host-capabilities .link-btn, .endpoint-picker button, .endpoint-bookmarks a,
+  .endpoint-address-input input { min-height: 44px; }
+  .endpoint-address-input input { font-size: 16px; }
   .host-picker-dropdown .icon-btn { width: 44px; height: 44px; }
   .host-picker-dropdown .host-preferences fieldset label,
   .host-picker-dropdown .host-preference-actions button { min-height: 44px; }

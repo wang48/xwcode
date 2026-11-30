@@ -764,6 +764,47 @@ try {
   })
   const desktop = await prepare(browser, false)
   const { page, root } = desktop
+  await check('Web / current server, saved endpoints and host directories stay separate', async () => {
+    const { ctx, page } = await prepare(browser, false)
+    try {
+      const current = new URL(url).origin
+      const target = new URL(current)
+      target.hostname = 'localhost'
+      const picker = '[data-testid="host-picker"]'
+      const endpoints = picker + ' .endpoint-picker'
+      await page.click('[data-testid="host-menu"]')
+      await page.waitForSelector(picker + ' .host-list[aria-busy="false"] [data-host-id="host-office"]', { visible: true })
+      assert.equal(await page.$eval(endpoints + ' strong', el => el.textContent), current)
+      await page.click(endpoints + ' .link-btn')
+      const input = endpoints + ' input'
+      await page.waitForSelector(input, { visible: true })
+      await page.type(input, target.origin + '/?token=discard')
+      await page.keyboard.press('Enter')
+      await page.waitForSelector(endpoints + ' [role="alert"]')
+      assert.equal(await page.$(endpoints + ' li'), null)
+      await page.$eval(input, el => el.select())
+      await page.type(input, target.origin)
+      await page.keyboard.press('Enter')
+      await page.waitForSelector(endpoints + ' li a')
+      await page.keyboard.press('Escape')
+      await page.waitForSelector(picker, { hidden: true })
+      await page.click('[data-testid="host-menu"]')
+      await page.waitForSelector(picker + ' .host-list[aria-busy="false"] [data-host-id="host-office"]', { visible: true })
+      await page.click(endpoints + ' .link-btn')
+      const opened = browser.waitForTarget(t => t.url() === target.href)
+      await page.click(endpoints + ' li a')
+      const targetPage = await (await opened).page()
+      try {
+        await targetPage.waitForSelector('[data-testid="login-email"]')
+        assert.equal(await targetPage.evaluate(() => window.opener), null)
+        assert.equal(await targetPage.evaluate(() => document.referrer), '')
+        assert.ok(await page.$(picker + ' [data-host-id="host-studio"]'))
+      } finally { await targetPage.close() }
+      await page.click(endpoints + ' li button')
+      assert.equal(await page.$(endpoints + ' li'), null)
+      await page.keyboard.press('Escape')
+    } finally { await ctx.close() }
+  })
   await check('Desktop / every visible frame of the host picker stays anchored as its contents resize', () =>
     verifyRailPopover(page, '[data-testid="host-picker"]'))
   await check('Desktop / Host capabilities and maintenance target only the connected device', () =>

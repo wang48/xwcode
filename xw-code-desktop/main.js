@@ -21,6 +21,7 @@ const { spawn } = require('node:child_process')
 const crypto = require('node:crypto')
 const fs = require('node:fs')
 const { probePort, checkWebPort, networkConfigReader } = require('./src/web-port.cjs')
+const { serverOrigin, restoreWorkspace } = require('./src/server-endpoints.cjs')
 const { trackHostFiles } = require('./src/host-update.cjs')
 const { checkForUpdates, requestRelease, RELEASES_PAGE } = require('./src/release-updates.cjs')
 const os = require('node:os')
@@ -960,6 +961,7 @@ function createWindow(url) {
       disposeSettingsView()
     }
   })
+  win.webContents.on('did-navigate', () => { workspaceHasDrafts = false })
   win.on('resize', sizeSettingsView)
   win.on('closed', () => {
     workspaceLayout = null
@@ -1009,7 +1011,7 @@ function settingsItems() {
       { label: '返回 XW Code 主页', click: () => settingsView ? closeSettings() : mainWindow.loadURL(workspaceUrl()) },
       { label: '开启服务端', type: 'checkbox', checked: state.phase === 'ready', enabled: !networkSaving && !servicesStarting,
         click: item => toggleServer(item.checked).catch(error => dialog.showErrorBox('服务端', error.message)).finally(buildTrayMenu) },
-      { label: '连接其他服务器…', click: () => { clientUrl = homeUrl; loadWorkspacePage(homeUrl + '#connect') } },
+      { label: '服务器端点…', click: () => openServerManager('endpoints') },
       { label: '打开控制台', enabled: state.phase === 'ready', click: openConsole },
       { label: '复制访问地址', click: () => clipboard.writeText(state.url || '') },
       { label: '服务端口、网络与密码…', click: () => openServerManager('network') },
@@ -1042,7 +1044,7 @@ function workspaceMenu(name, win) {
       return [
         { label: '设置…', click: () => openServerManager() },
         { label: '设备配对…', click: () => openServerManager('pairing') },
-        { label: '连接其他服务器…', click: () => { clientUrl = homeUrl; loadWorkspacePage(homeUrl + '#connect') } },
+        { label: '服务器端点…', click: () => openServerManager('endpoints') },
         { type: 'separator' },
         { label: '退出', click: () => app.quit() },
       ]
@@ -1194,25 +1196,55 @@ function installClientRoutes() {
     })
   }
 }
-ipcMain.handle('desktop:connect-remote', async (event, address) => {
+function requireEndpointEditor(event) {
   if (event.senderFrame?.url === settingsUrl) requireManager(event)
   else requireHome(event)
-  const target = new URL(address)
-  if (!['http:', 'https:'].includes(target.protocol) || target.username || target.password || target.pathname !== '/' || target.search || target.hash) throw new Error('请输入 HTTP 或 HTTPS 服务地址和端口')
-  if (state.phase === 'ready' && target.origin === state.url) return openConsole()
-  const response = await fetch(new URL('/healthz', target), { signal: AbortSignal.timeout(5000), redirect: 'error' })
-  if (!response.ok) throw new Error('服务健康检查失败，请确认地址和端口')
-  clientUrl = target.origin + clientPrefix + 'index.html'
-  installClientRoutes()
-  await loadWorkspacePage(clientUrl)
-  saveResume({ destination: target.origin })
+}
+let switchingEndpoint = false
+let workspaceHasDrafts = false
+ipcMain.on('desktop:workspace-drafts', (event, pending) => {
+  if (isWorkspaceFrame(event) && event.senderFrame.url !== settingsUrl) workspaceHasDrafts = pending === true
+})
+ipcMain.handle('desktop:connect-remote', async (event, address, discardDrafts) => {
+  requireEndpointEditor(event)
+  const target = serverOrigin(address)
+  if (!target) throw new Error('请输入 HTTP 或 HTTPS 服务地址和端口')
+  if (switchingEndpoint) throw new Error('正在连接服务器，请稍候')
+  if (settingsView && isManagerFrame(event) && managerConnection === target) {
+    if (target !== state.url && !resumeState.endpoints.includes(target)) {
+      saveResume({ endpoints: [target, ...resumeState.endpoints] })
+    }
+    return closeSettings()
+  }
+  const confirmDrafts = () => workspaceHasDrafts && !(isManagerFrame(event) && discardDrafts === true)
+  if (state.phase === 'ready' && target === state.url) {
+    if (confirmDrafts()) return { needsDraftConfirmation: true }
+    return openConsole()
+  }
+  switchingEndpoint = true
+  try {
+    const response = await fetch(new URL('/healthz', target), { signal: AbortSignal.timeout(5000), redirect: 'error' })
+      .catch(() => { throw new Error('无法连接服务器，请确认服务已启动并检查地址和端口') })
+    if (!response.ok) throw new Error('服务健康检查失败，请确认地址和端口')
+    requireEndpointEditor(event)
+    if (confirmDrafts()) return { needsDraftConfirmation: true }
+    // The settings view can reopen as soon as navigation commits, before
+    // loadURL resolves. Make the reachable origin available to its first read.
+    saveResume({ endpoints: [target, ...resumeState.endpoints.filter(origin => origin !== target)] })
+    clientUrl = target + clientPrefix + 'index.html'
+    installClientRoutes()
+    await loadWorkspacePage(clientUrl)
+    saveResume({ destination: target })
+  } finally {
+    switchingEndpoint = false
+  }
 })
 let networkSaving = false
 function localAddresses() {
   return [...new Set(Object.values(os.networkInterfaces()).flat().filter(item => item && item.family === 'IPv4' && !item.internal).map(item => item.address))]
 }
 // The first window and later settings views share this desktop appearance.
-let resumeState = { running: false, destination: 'home' }
+let resumeState = restoreWorkspace()
 function saveResume(patch) {
   const next = { ...resumeState, ...patch }
   const file = path.join(state.userData, 'resume.json')
@@ -1255,7 +1287,7 @@ function isManagerFrame(event) {
     (isWorkspaceFrame(event) || event.sender === settingsView?.webContents))
 }
 function normalizedSection(section) {
-  return ['network', 'clients', 'pairing', 'tools', 'about'].includes(section) ? section : 'overview'
+  return ['network', 'endpoints', 'clients', 'pairing', 'tools', 'about'].includes(section) ? section : 'overview'
 }
 function sendSettingsVisibility() {
   if (mainWindow && !mainWindow.isDestroyed() && !mainWindow.webContents.isDestroyed()) {
@@ -1341,6 +1373,7 @@ function openServerManager(section = 'overview') {
   }
 
   if (mainWindow?.webContents.getURL() === homeUrl) clientUrl = homeUrl
+  if (workspaceHasDrafts && !workspaceLayout) workspaceLayout = { left: 0, top: 0, sidebarWidth: 0 }
   if (!mainWindow || mainWindow.isDestroyed()) mainWindow = createWindow(settingsUrl)
   else if (workspaceLayout && current !== settingsUrl) showSettingsView()
   else if (current !== settingsUrl) mainWindow.loadURL(settingsUrl)
@@ -1361,6 +1394,7 @@ function requireManager(event) {
 ipcMain.on('desktop:workspace-layout', (event, layout) => {
   if (!isWorkspaceFrame(event) || event.senderFrame.url === settingsUrl) return
   if (layout === null) {
+    if (workspaceHasDrafts && settingsView) return
     workspaceLayout = null
     if (settingsView) loadWorkspacePage(settingsUrl)
   } else if (Number.isFinite(layout?.left) && layout.left >= 0 && Number.isFinite(layout.top) && layout.top >= 0) {
@@ -1397,8 +1431,15 @@ ipcMain.handle('desktop:open-server-manager', (event, section) => {
 })
 ipcMain.handle('desktop:connection-settings', event => {
   requireManager(event)
-  clientUrl = homeUrl
-  return loadWorkspacePage(homeUrl + '#connect')
+  openServerManager('endpoints')
+})
+ipcMain.handle('desktop:list-endpoints', event => {
+  requireManager(event)
+  return { current: managerConnection, local: state.phase === 'ready' ? state.url : '', saved: resumeState.endpoints }
+})
+ipcMain.handle('desktop:forget-endpoint', (event, origin) => {
+  requireManager(event)
+  if (resumeState.endpoints.includes(origin)) saveResume({ endpoints: resumeState.endpoints.filter(item => item !== origin) })
 })
 ipcMain.handle('desktop:service-health', async event => {
   requireManager(event)
@@ -1691,7 +1732,7 @@ if (!gotLock) {
       if (hasResume) {
         try {
           const saved = JSON.parse(fs.readFileSync(resumeFile, 'utf8'))
-          if (typeof saved.destination === 'string') resumeState = { destination: saved.destination, running: saved.running === true }
+          resumeState = restoreWorkspace(saved)
           if (saved.theme === 'dark' || saved.theme === 'light') {
             desktopTheme = saved.theme
             resumeState.theme = saved.theme
@@ -1704,8 +1745,13 @@ if (!gotLock) {
       if (hasResume) {
         try {
           if (resumeState.running) {
-            await startServices()
-            if (hostStartPromise) await hostStartPromise
+            try {
+              await startServices()
+              if (hostStartPromise) await hostStartPromise
+            } catch (error) {
+              if (!serverOrigin(resumeState.destination)) throw error
+              appLog('Could not restore local services: ' + error.message)
+            }
           }
           if (!shuttingDown && mainWindow && ['', homeUrl].includes(mainWindow.webContents.getURL())) {
             const url = workspaceUrl()

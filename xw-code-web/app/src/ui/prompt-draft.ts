@@ -1,4 +1,4 @@
-import { MAX_PROMPT_IMAGES, MAX_PROMPT_IMAGE_BYTES, MAX_PROMPT_TOTAL_BYTES, PROMPT_IMAGE_TYPES, type PromptImage } from '../lib/types'
+import { MAX_PROMPT_IMAGES, MAX_PROMPT_IMAGE_BYTES, MAX_PROMPT_TOTAL_BYTES, PROMPT_IMAGE_TYPES, type PromptImage } from '../lib/types.js'
 
 interface DraftValue {
   text: string
@@ -60,12 +60,32 @@ async function readImage(file: File): Promise<PromptImage> {
 // One store per signed-in account. Files stay in memory only.
 export class PromptDrafts {
   private drafts = new Map<string, PromptDraft>()
+  private pendingListener?: (pending: boolean) => void
+  private reported?: boolean
+  watchPending(listener: (pending: boolean) => void) {
+    this.pendingListener = listener
+    this.reported = undefined
+    this.reportPending()
+    return () => { this.pendingListener = undefined }
+  }
+  private reportPending = () => {
+    if (!this.pendingListener) return
+    const pending = [...this.drafts.values()].some(draft => {
+      const { text, images, reading, sending } = draft.snapshot()
+      return Boolean(text || images.length || reading || sending)
+    })
+    if (pending !== this.reported) {
+      this.reported = pending
+      this.pendingListener(pending)
+    }
+  }
   get(hostId?: string, sessionId?: string) {
     const key = JSON.stringify([hostId, sessionId])
     let draft = this.drafts.get(key)
     if (!draft) {
       draft = new PromptDraft()
       this.drafts.set(key, draft)
+      draft.subscribe(this.reportPending)
     }
     return draft
   }
@@ -73,5 +93,6 @@ export class PromptDrafts {
     const draft = this.get(hostId, source)
     this.drafts.set(JSON.stringify([hostId, destination]), draft)
     this.drafts.delete(JSON.stringify([hostId, source]))
+    this.reportPending()
   }
 }

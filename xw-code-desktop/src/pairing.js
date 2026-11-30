@@ -118,6 +118,6 @@ el('qr-file').onchange = async event => {
     if (generation === scanGeneration) el('scan-status').textContent = error.message
   } finally { bitmap?.close() }
 }
-action('connect-scan', () => bridge.connectAddress(el('scan-address').textContent))
+action('connect-scan', () => connectEndpoint(el('scan-address').textContent))
 window.addEventListener('pagehide', stopScanner)
 document.addEventListener('visibilitychange', () => { if (document.hidden) stopScanner() })

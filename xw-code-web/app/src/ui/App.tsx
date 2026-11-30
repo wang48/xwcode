@@ -71,6 +71,7 @@ export function App({ client, isMock }: AppProps) {
   const [loginHint, setLoginHint] = useState<AccountInfo>()
   const draftOwner = account ?? loginHint
   const drafts = useMemo(() => new PromptDrafts(), [draftOwner?.serverUrl, draftOwner?.account])
+  useEffect(() => settings?.reportPendingDrafts && drafts.watchPending(settings.reportPendingDrafts), [settings, drafts])
   const historyCache = useMemo(() => account ? new SessionHistoryCache(account, isMock) : undefined,
     [account?.serverUrl, account?.account, isMock])
   const [connection, setConnection] = useState<ConnectionState>(() => client.getState())

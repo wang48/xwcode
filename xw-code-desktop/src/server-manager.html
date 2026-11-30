@@ -41,6 +41,7 @@
     <div><h2>服务与连接</h2>
       <button data-page="overview" aria-current="page"><svg aria-hidden="true"><use href="#i-status"/></svg>运行概览</button>
       <button data-page="network"><svg aria-hidden="true"><use href="#i-server"/></svg>Web 与 Server</button>
+      <button data-page="endpoints"><svg aria-hidden="true"><use href="#i-server"/></svg>服务器端点</button>
       <button data-page="clients"><svg aria-hidden="true"><use href="#i-clients"/></svg>客户端连接</button>
       <button data-page="pairing"><svg aria-hidden="true"><use href="#i-phone"/></svg>设备配对</button>
     </div>
@@ -63,6 +64,20 @@
     <section><h3>控制台</h3>
       <div class="setting-row"><div><strong>本机控制台</strong><p>访问此设备上的会话。</p></div><button id="console" aria-label="打开本机控制台" disabled>打开控制台</button></div>
       <div class="setting-row"><strong>远程服务器</strong><button id="remote">连接其他服务器</button></div>
+    </section>
+  </div>
+  <div data-panel="endpoints" data-description="切换服务器后，可选择该服务器上的主机。" hidden>
+    <section><h3>服务器</h3>
+      <div id="endpoint-list"></div>
+      <p id="no-endpoints" hidden>尚未保存服务器端点。</p>
+    </section>
+    <section><h3>添加服务器</h3>
+      <form id="endpoint-form" class="setting-row">
+        <label for="endpoint-url">服务地址</label>
+        <div class="controls"><input type="url" id="endpoint-url" aria-label="服务地址" placeholder="http://192.168.1.10:8080" spellcheck="false" required>
+          <button type="submit" class="primary">连接并保存</button>
+        </div>
+      </form>
     </section>
   </div>
   <div data-panel="network" data-description="修改密码或网络设置后，保存会重启本机服务。" hidden>
@@ -136,6 +151,13 @@
     </section>
   </div>
 </div></main>
+<dialog id="switch-draft-confirmation" aria-labelledby="switch-draft-title" aria-describedby="switch-draft-detail">
+  <form method="dialog">
+    <h3 id="switch-draft-title">切换服务器？</h3>
+    <p id="switch-draft-detail">当前工作区有未发送的草稿。切换后，草稿中的文字和附件会丢失。</p>
+    <div class="actions"><button value="keep" autofocus>保留草稿</button><button value="discard">放弃并切换</button></div>
+  </form>
+</dialog>
 <p id="message" role="status" aria-atomic="true"></p>
 <script>
 
@@ -238,6 +260,7 @@ function selectPage(requested) {
     } else button.removeAttribute('aria-current')
   })
   if (page === 'clients') void refreshClients()
+  if (page === 'endpoints') void run(refreshEndpoints)
 }
 function navigatePage(page) {
   selectPage(page)
@@ -396,6 +419,65 @@ async function openPath(open) {
   const error = await open()
   if (error) throw new Error(error)
 }
+async function connectEndpoint(address) {
+  if (el('endpoint-form').dataset.busy) return
+  const buttons = [...document.querySelectorAll('[data-panel=endpoints] button')]
+  el('endpoint-form').dataset.busy = 'true'
+  buttons.forEach(button => { button.disabled = true })
+  try {
+    const result = await bridge.connectAddress(address)
+    if (result?.needsDraftConfirmation) {
+      const dialog = el('switch-draft-confirmation')
+      dialog.returnValue = ''
+      const decision = new Promise(resolve => dialog.addEventListener('close', () => resolve(dialog.returnValue), { once: true }))
+      dialog.showModal()
+      if (await decision === 'discard') await bridge.connectAddress(address, true)
+    }
+  } finally {
+    delete el('endpoint-form').dataset.busy
+    buttons.forEach(button => { button.disabled = false })
+  }
+}
+function endpointAction(label, handler) {
+  const button = document.createElement('button')
+  button.type = 'button'
+  button.textContent = label
+  button.onclick = () => run(handler)
+  return button
+}
+async function refreshEndpoints() {
+  const { current, local, saved } = await bridge.getServerEndpoints()
+  const origins = [...new Set([current, local, ...saved].filter(Boolean))]
+  const rows = origins.map(origin => {
+    const row = document.createElement('div')
+    row.className = 'setting-row endpoint-row'
+    const name = document.createElement('div')
+    const address = document.createElement('strong')
+    address.textContent = origin
+    name.append(address)
+    const labels = [current === origin && '当前端点', local === origin && '本机服务'].filter(Boolean)
+    if (labels.length) {
+      const info = document.createElement('p')
+      info.textContent = labels.join(' · ')
+      name.append(info)
+    }
+    const actions = document.createElement('div')
+    actions.className = 'actions'
+    if (origin !== current) actions.append(endpointAction('连接', () => connectEndpoint(origin)))
+    if (saved.includes(origin)) actions.append(endpointAction('从列表移除', async () => {
+      await bridge.forgetServerEndpoint(origin)
+      await refreshEndpoints()
+    }))
+    row.append(name, actions)
+    return row
+  })
+  el('endpoint-list').replaceChildren(...rows)
+  el('no-endpoints').hidden = rows.length > 0
+}
+el('endpoint-form').onsubmit = event => {
+  event.preventDefault()
+  void run(() => connectEndpoint(el('endpoint-url').value.trim()))
+}
 action('refresh', refresh)
 action('check-updates', async () => {
   const status = el('update-status')
@@ -428,7 +510,7 @@ action('host-log', () => openPath(bridge.openHostLog))
 action('logs', () => openPath(bridge.openLogsFolder))
 action('data', () => openPath(bridge.openDataFolder))
 action('restart', async () => { await bridge.restartServices(); await refresh() })
-action('remote', bridge.connectionSettings)
+el('remote').onclick = () => navigatePage('endpoints')
 action('console', bridge.openConsole)
 action('home', bridge.returnHome)
 action('show-main', bridge.showMainWindow)

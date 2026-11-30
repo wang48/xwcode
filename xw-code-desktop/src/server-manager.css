@@ -147,6 +147,17 @@ h3 { font-size: 16px; font-weight: 600; color: var(--ink); margin-bottom: 7px; }
 .setting-row p { margin-top: 3px; overflow-wrap: anywhere; }
 .setting-row > span { min-width: 0; text-align: end; color: var(--muted); overflow-wrap: anywhere; }
 .setting-row button { flex-shrink: 0; }
+.endpoint-row strong { overflow-wrap: anywhere; }
+.endpoint-row .actions { flex-shrink: 0; }
+#endpoint-form .controls { flex: 1; justify-content: flex-end; }
+#endpoint-url { width: min(320px, 100%); }
+#switch-draft-confirmation {
+  margin: auto; padding: 20px; max-width: min(400px, 90vw); color: var(--ink);
+  background: var(--page); border: 1px solid var(--line); border-radius: 12px;
+}
+#switch-draft-confirmation::backdrop { background: rgb(0 0 0 / 36%); }
+#switch-draft-confirmation p { margin: 9px 0 18px; }
+#switch-draft-confirmation .actions { justify-content: flex-end; }
 .status { display: inline-flex; align-items: center; gap: 7px; font-size: 13px; }
 .status::before { content: ''; flex: none; width: 6px; height: 6px; border-radius: 50%; background: var(--muted); }
 .status[data-state=online]::before { background: var(--positive); }

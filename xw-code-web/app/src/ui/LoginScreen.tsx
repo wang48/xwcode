@@ -1,4 +1,5 @@
 import { ConnectionCheck } from './ConnectionCheck'
+import { ServerEndpoints } from './ServerEndpoints'
 import { previewInstance } from './instance'
 import { hostMenuButton, useHostPopoverPosition } from './useHostPopoverPosition'
 import { useEffect, useRef, useState, type FormEvent } from 'react'
@@ -258,7 +259,7 @@ export function LoginScreen({
     <dialog data-testid="login-screen" ref={dialog} open={client ? true : undefined} className={client ? 'server-connect-dropdown' : 'server-connect-dialog'} aria-labelledby="login-title" onCancel={event => {
       event.preventDefault()
       if (!connecting && !loading) onDismiss?.()
-    }}>{form}</dialog>
+    }}>{form}<ServerEndpoints /></dialog>
   )
 
   return (

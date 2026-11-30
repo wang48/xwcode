@@ -4,6 +4,7 @@ import { CONNECTION_LABEL } from './host-connection'
 import { formatLastSeen } from './format'
 import type { ServerHealth } from './useServerHealth'
 import { hostMenuButton, useHostPopoverPosition } from './useHostPopoverPosition'
+import { ServerEndpoints } from './ServerEndpoints'
 import {
   IconAlertCircle,
   IconCheck,
@@ -143,6 +144,7 @@ export function HostPicker({
             disabled={loading} onClick={onRefresh}><IconRefresh size={15}/></button>
         )}
       </header>
+      <ServerEndpoints current={serverHealth.target} />
         {error !== undefined && error !== '' ? (
           <div className="banner-error" role="alert" data-testid="host-error">
             <IconAlertCircle size={15} />
