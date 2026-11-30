@@ -27,6 +27,7 @@ const { foldHistory } = await import(new URL('fold-history.ts', lib))
 const { waitForRelayCapacity } = await import(new URL('../vendor/webrtc/websocket-backpressure.ts', lib))
 const { turnAnswers, turnTiming } = await import(new URL('turn-presentation.ts', lib))
 const { codexQuestionReplies } = await import(new URL('codex-question-reply.ts', lib))
+const { codexMessageText } = await import(new URL('../ui/codex-message-text.ts', lib))
 const { HostReconnect, connectionIssue } = await import(new URL('../ui/host-reconnect.ts', lib))
 const { toReadableError, SignInRequiredError } = await import(new URL('errors.ts', lib))
 const { ServerApi, ServerApiError } = await import(new URL('server-api.ts', lib))
@@ -222,6 +223,13 @@ const history = [
   { event: { type: 'tool/result', seq: 6, time: 1500, data: { callId: 'c1' }, view: { for: 'result', view: { title: 'Run shell' } } } },
   { event: { type: 'assistant/message', seq: 7, time: 1600, data: { message: { content: [{ type: 'text', text: 'Hello done' }] } } } },
 ]
+
+check('Codex user bubbles decode prose entities once and preserve code and escaped literals', () => {
+  const code = ['`&#x20;`', '~~~html', '&lt;img&gt;', '~~~'].join('\n')
+  assert.equal(codexMessageText('提示&#x20;\n未打开 &amp; &#128077;\n' + code),
+    '提示 \n未打开 & 👍\n' + code)
+  assert.equal(codexMessageText('\\&nbsp; &amp;lt; &lt;tag&gt;'), '\\&nbsp; &lt; <tag>')
+})
 
 check('foldHistory produces user/assistant/tool rows with stable ids', () => {
   const messages = foldHistory(history, 's1')

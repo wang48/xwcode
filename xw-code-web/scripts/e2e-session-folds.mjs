@@ -1312,6 +1312,30 @@ try {
     await page.waitForSelector(row(root, 'Codex', 'codex:other'), { visible: true })
   })
   await empty.ctx.close()
+  await check('Codex / history and live messages decode character references once and preserve code', async () => {
+    const { ctx, page, root } = await prepare(browser, false)
+    try {
+      const source = '提示&#x20;\n未打开 XW Code &amp; 按钮。示例 `&#x20;`，原文 &amp;lt;。'
+      const expected = '提示 \n未打开 XW Code & 按钮。示例 `&#x20;`，原文 &lt;。'
+      await page.evaluate(text => {
+        window.__dshClient.history = async () => [
+          { id: 'entity-history', role: 'user', text, createdAt: 1 },
+          { id: 'entity-answer', role: 'assistant', text: '提示&#x20;正常，示例 `&#x20;`。', createdAt: 2 },
+        ]
+      }, source)
+      await page.click(row(root, 'Codex', 'codex:review-1'))
+      const message = id => `[data-message-id="${id}"] .user-message-text`
+      await page.waitForSelector(message('entity-history'))
+      assert.equal(await page.$eval(message('entity-history'), el => el.textContent), expected)
+      assert.equal(await page.$eval('[data-message-id="entity-answer"] .md p', el => el.textContent), '提示 正常，示例 &#x20;。')
+      await page.evaluate(text => window.__dshClient.emit({
+        type: 'message/updated', sessionId: 'codex:review-1',
+        message: { id: 'entity-live', role: 'user', text, createdAt: 3 },
+      }), source)
+      await page.waitForSelector(message('entity-live'))
+      assert.equal(await page.$eval(message('entity-live'), el => el.textContent), expected)
+    } finally { await ctx.close() }
+  })
   await check('Mobile / saved Codex dialog replies show the question and answer inside the message', async () => {
     const { ctx, page, root } = await prepare(browser, true)
     try {

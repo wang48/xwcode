@@ -13,6 +13,7 @@ import {
   IconWrench,
 } from './icons'
 import { Markdown } from './markdown'
+import { codexMessageText } from './codex-message-text'
 import { ImageGallery, MessageImageGallery } from './local-files'
 
 const TOOL_STATE_LABEL: Record<NonNullable<ChatMessage['toolState']>, string> = {
@@ -282,10 +283,10 @@ export function Message({ message, streaming = false }: MessageProps) {
           ))}
           {replies ? <dl className="codex-question-reply" aria-label="提问与回复">
             {replies.map(({ question, answer }, index) => <div key={index}>
-              <dt>{question}</dt>
-              <dd>{answer}</dd>
+              <dt>{codexMessageText(question)}</dt>
+              <dd>{codexMessageText(answer)}</dd>
             </div>)}
-          </dl> : body && <span className="user-message-text">{body}</span>}
+          </dl> : body && <span className="user-message-text">{sessionId?.startsWith('codex:') ? codexMessageText(body) : body}</span>}
         </div>
       </div>
     )
