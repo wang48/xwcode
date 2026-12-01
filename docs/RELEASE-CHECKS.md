@@ -1,5 +1,10 @@
 # XW Code 发布检查
 
+## v0.1.0-rc.3
+
+- 此版更新桌面、Web 与 Host。主机详情可查询 Codex 额度和 DSH 钱包余额，新建会话时可选择主机支持的后端和工作目录。跨端输入的适用范围及手机尺寸浏览器的实测结果见[兼容范围](COMPATIBILITY.md)和[手机网页实测](MOBILE-WEB-AUDIT.md)。
+- Windows x64 提供安装版和便携版。macOS 的 Apple 芯片与 Intel 架构各提供一份 DMG 和 ZIP。发布流程会核对两个架构的签名和启动结果，并校验安装包、FFmpeg 源码包与 SHA-256 清单。[候选版发布页](https://github.com/wang48/xwcode/releases/tag/v0.1.0-rc.3)
+
 ## v0.1.0-rc.2
 
 - 本次候选版支持调整侧栏的会话来源顺序，并通过支持会话共享的 Host 查看待发送的 Codex 消息、引导当前轮次或删除队列项。点输入框下方的用量可以查看后端提供的账号额度。[兼容范围](COMPATIBILITY.md)
