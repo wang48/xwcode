@@ -22,6 +22,7 @@ import {
   RemoteClientCore,
   RemoteTypertGateway,
   probeRemoteHostFeatures,
+  projectCodexThread,
   type HarnessClientFrame,
   type HarnessHistoryEntry,
   type HarnessRemoteSession,
@@ -41,6 +42,7 @@ import {
   agentCwdWorkspaceId,
   agentCwdWorkspacePath,
   codexCatalog,
+  codexSessionInfo,
   codexHistoryEntries,
   codexItemsToMessages,
   codexUserContent,
@@ -60,6 +62,7 @@ import { foldHistory } from './fold-history.js'
 import { executeHostFileRead, executeHostListDir } from './host-files.js'
 import { foldHistoryStats, mergeSessionStats } from './history-stats.js'
 import { randomUuid, type DeviceIdentity } from './identity.js'
+import { SessionPreferences } from './session-preferences.js'
 import { sha256 } from '@noble/hashes/sha256'
 import { bytesToHex } from '@noble/hashes/utils'
 import { SecureTransport } from './secure-transport.js'
@@ -120,6 +123,7 @@ const CLIENT_VERSION = '0.5.21-web'
 
 export interface RemoteConnectionOptions {
   serverUrl: string
+  account: string
   identity: DeviceIdentity
   host: RemoteHostInfo
   accessToken: string
@@ -198,12 +202,17 @@ export class RemoteConnection {
   private readonly catalogRequests = new Map<AgentBackend, Promise<SessionCatalog>>()
   private readonly lastCatalogs = new Map<AgentBackend, SessionCatalog>()
   private codexCatalogCache?: { head:string; refreshedAt:number; catalog:ReturnType<typeof codexCatalog> }
+  private codexCatalogVersion = 0
   /** Last turn started per Codex thread (needed for `turn/interrupt`). */
   private readonly codexTurnByThread = new Map<string, string>()
   /** Subagent sessions returned by `session/list` but not user-addressable. */
   private readonly hiddenSessionIds = new Set<string>()
 
-  constructor(private readonly options: RemoteConnectionOptions) {}
+  private readonly sidebarPreferences: SessionPreferences
+
+  constructor(private readonly options: RemoteConnectionOptions) {
+    this.sidebarPreferences = new SessionPreferences(options.serverUrl, options.account, options.host)
+  }
 
   getState(): ConnectionState {
     return this.state
@@ -338,12 +347,111 @@ export class RemoteConnection {
     return (await this.listCatalog()).sessions
   }
 
+  async listArchivedSessions(backend: AgentBackend): Promise<SessionInfo[]> {
+    const core = this.requireCore()
+    let sessions: SessionInfo[]
+    if (backend === 'harness') {
+      const alpha = this.requireAlpha()
+      const [list, rows] = await Promise.all([alpha.workspaceList(), alpha.sessionList()])
+      const byId = new Map(rows.map(row => [row.sessionId, row]))
+      sessions = list.archivedSessionIds.flatMap(sessionId => {
+        const row = byId.get(sessionId)
+        if (row && isSubagentSession(row)) return []
+        // Some Hosts omit archived rows from session/list. Their IDs still support restore.
+        return [row ? toSessionInfo(row, undefined) : {sessionId, title:sessionId}]
+      })
+    } else if (backend === 'codex') {
+      sessions = (await this.readCodexCatalog(true)).sessions
+    } else {
+      sessions = this.sidebarPreferences.archived(backend)
+    }
+    if (core !== this.core) throw new Error('连接的主机已发生变化。')
+    return sessions
+  }
+
+  async setSessionPinned(sessionId: string, pinned: boolean): Promise<void> {
+    const core = this.requireCore()
+    const backend = sessionBackendFromId(sessionId)
+    if (backend === 'harness') {
+      const alpha = this.requireAlpha()
+      if (pinned) await alpha.workspacePinSession(sessionId)
+      else await alpha.workspaceUnpinSession(sessionId)
+      const list = await alpha.workspaceList()
+      if (!list.pinnedSessionIds || list.pinnedSessionIds.includes(sessionId) !== pinned) {
+        throw new Error('主机未确认置顶设置，请刷新后重试。')
+      }
+    } else {
+      this.sidebarPreferences.setPinned(backend, sessionId, pinned)
+      return
+    }
+    this.invalidateSidebarCatalog(backend, core)
+  }
+
+  async setSessionArchived(sessionId: string, archived: boolean): Promise<void> {
+    const core = this.requireCore()
+    const {backend, nativeId} = splitAgentSessionId(sessionId)
+    if (!backend) {
+      const alpha = this.requireAlpha()
+      if (archived) await alpha.workspaceArchiveSession(nativeId, {stopActivity:false})
+      else await alpha.workspaceUnarchiveSession(nativeId)
+      const list = await alpha.workspaceList()
+      if (list.archivedSessionIds.includes(nativeId) !== archived) {
+        throw new Error('主机未确认归档设置，请刷新后重试。')
+      }
+    } else if (backend === 'codex') {
+      const codex = new CodexRemoteClient(core)
+      if (archived) {
+        // Older Hosts forward archive even while the native App Server is running a turn.
+        const metadata = await codex.request('thread/read', {threadId:nativeId, includeTurns:false})
+        if (!isRecord(metadata) || !isRecord(metadata.thread) || metadata.thread.id !== nativeId) {
+          throw new Error('无法核对这条 Codex 会话的状态，请刷新后重试。')
+        }
+        const state = codexObservedState(metadata)
+        if (state === 'active' || state === 'waitingApproval' || state === 'waitingInput') {
+          throw new Error('这条会话正在运行，请在本轮结束后归档。')
+        }
+        if (core !== this.core) throw new Error('连接的主机已发生变化。')
+      }
+      const result = await codex.request(archived ? 'thread/archive' : 'thread/unarchive', {threadId:nativeId})
+      if (!isRecord(result) || (!archived && (!isRecord(result.thread) || result.thread.id !== nativeId))) {
+        throw new Error('Codex 未确认归档设置，请刷新后重试。')
+      }
+      const catalog = this.lastCatalogs.get('codex')
+      if (catalog && this.core === core) {
+        // The next catalog poll can fail. Its fallback must reflect the acknowledged write.
+        const sessions = catalog.sessions.filter(item => item.sessionId !== sessionId)
+        const restored = archived ? undefined : projectCodexThread(result.thread)
+        const workspace = restored && catalog.workspaces.find(item => item.path === restored.cwd)
+        if (restored) sessions.push(codexSessionInfo(restored, workspace?.workspaceId))
+        const workspaces = catalog.workspaces.map(item => {
+          const ids = item.sessionIds.filter(id => id !== sessionId)
+          if (item === workspace) ids.push(sessionId)
+          return {...item, sessionIds:ids}
+        })
+        this.lastCatalogs.set('codex', {workspaces, sessions})
+      }
+    } else {
+      const title = this.lastCatalogs.get(backend)?.sessions.find(row => row.sessionId === sessionId)?.title
+      this.sidebarPreferences.setArchived(backend, sessionId, archived, title)
+    }
+    this.invalidateSidebarCatalog(backend ?? 'harness', core)
+  }
+
+  private invalidateSidebarCatalog(backend: AgentBackend, core: RemoteClientCore) {
+    if (core !== this.core) throw new Error('连接的主机已发生变化。')
+    this.catalogRequests.delete(backend)
+    if (backend === 'codex') {
+      this.codexCatalogCache = undefined
+      this.codexCatalogVersion++
+    }
+  }
+
   private async listCatalog(): Promise<SessionCatalog> {
     const available = (await this.agentBackends()).filter(status => status.available)
     const catalogs = await Promise.all(available.map(({ backend }) =>
       this.listBackendCatalog(backend).catch(error => {
         if (backend === 'harness') throw error
-        return this.lastCatalogs.get(backend) ?? { workspaces: [], sessions: [] }
+        return this.sidebarPreferences.apply(backend, this.lastCatalogs.get(backend) ?? {workspaces:[], sessions:[]})
       })))
     return mergeAgentCatalogs([], [], catalogs.flatMap(item => item.workspaces), catalogs.flatMap(item => item.sessions))
   }
@@ -357,8 +465,8 @@ export class RemoteConnection {
       : backend === 'codex' ? this.readCodexCatalog() : this.readAcpCatalog(backend)
     const request = read.then(catalog => {
       if (this.core !== core) throw new Error('The remote connection changed.')
-      this.lastCatalogs.set(backend, catalog)
-      return catalog
+      if (this.catalogRequests.get(backend) === request) this.lastCatalogs.set(backend, catalog)
+      return backend === 'harness' ? catalog : this.sidebarPreferences.apply(backend, catalog)
     }).finally(() => {
       if (this.catalogRequests.get(backend) === request) this.catalogRequests.delete(backend)
     })
@@ -374,6 +482,7 @@ export class RemoteConnection {
     const workspaceBySession = new Map<string, string>()
     const workspaceByPath = new Map<string, WorkspaceInfo>()
     const archivedIds = new Set(list.archivedSessionIds)
+    const pinnedIds = new Set(list.pinnedSessionIds)
     for (const item of list.items) {
       if (typeof item.workspaceId !== 'string') continue
       const sessionIds = Array.isArray(item.sessionIds) ? item.sessionIds.filter((id): id is string =>
@@ -404,7 +513,9 @@ export class RemoteConnection {
           workspace.sessionIds.push(row.sessionId)
           workspaceId = workspace.workspaceId
         }
-        sessions.push(toSessionInfo(row, workspaceId))
+        const info = toSessionInfo(row, workspaceId)
+        if (pinnedIds.has(row.sessionId)) info.pinned = true
+        sessions.push(info)
       }
     }
     return { workspaces, sessions }
@@ -418,13 +529,14 @@ export class RemoteConnection {
   }
 
   /** Read only the native Codex catalog; refreshing it never opens a conversation. */
-  private async readCodexCatalog() {
+  private async readCodexCatalog(archived = false): Promise<SessionCatalog> {
     const core = this.requireCore()
+    const version = this.codexCatalogVersion
     const codex = new CodexRemoteClient(core)
     const readPage = async (method: 'thread/list' | 'project/list', limit: number, cursor?: string) => {
       const result = await codex.request(method, {
         limit, ...(cursor ? {cursor} : {}),
-        ...(method === 'thread/list' ? {sortKey:'updated_at', sortDirection:'desc', archived:false} : {}),
+        ...(method === 'thread/list' ? {sortKey:'updated_at', sortDirection:'desc', archived} : {}),
       })
       if (!isRecord(result) || !Array.isArray(result.data)) throw new Error('Codex 列表格式无效。')
       return { rows:result.data.filter(isRecord), cursor:typeof result.nextCursor === 'string' ? result.nextCursor : undefined }
@@ -445,7 +557,15 @@ export class RemoteConnection {
 
     // Poll only the most recent rows in steady state. Rescan periodically for
     // older archives, renames or project changes outside this window.
-    const first = await readPage('thread/list', 20)
+    const first = await readPage('thread/list', archived ? 100 : 20)
+    if (archived) {
+      const threads = await collect('thread/list', first)
+      const sessions = threads.flatMap(thread => {
+        const item = projectCodexThread(thread)
+        return item && item.archived !== false ? [codexSessionInfo(item)] : []
+      })
+      return {workspaces:[], sessions}
+    }
     const head = JSON.stringify(first)
     const cached = this.codexCatalogCache
     if (cached && cached.head === head && Date.now() - cached.refreshedAt < 60000) return cached.catalog
@@ -457,7 +577,7 @@ export class RemoteConnection {
       }),
     ])
     const catalog = codexCatalog(threads, projects)
-    if (core === this.core) {
+    if (core === this.core && version === this.codexCatalogVersion) {
       this.codexCatalogCache = { head, refreshedAt:Date.now(), catalog }
     }
     return catalog

@@ -39,6 +39,7 @@ import { IconAlertCircle, IconX } from './icons'
 import { SessionsScreen } from './SessionsScreen'
 import { buildSessionGroups, sessionWorkspace, type CatalogSnapshot, type HostFilter } from './session-groups.js'
 import { Sidebar } from './Sidebar'
+import { ArchivedSessionsDialog } from './ArchivedSessionsDialog'
 import { SessionSearch } from './SessionSearch'
 import { AccountMenu, ThemeToggle } from './WorkspaceTools'
 import { ServerConnectionStatus } from './ServerConnectionStatus'
@@ -294,9 +295,13 @@ export function Shell({
 
   const [backendStatuses, setBackendStatuses] = useState<AgentBackendStatus[]>([])
   const [createDialogOpen, setCreateDialogOpen] = useState(false)
+  const [archiveOpen, setArchiveOpen] = useState(false)
+  const [organizing, setOrganizing] = useState(false)
+  const organizingRef = useRef(false)
   const hostGeneration = useRef(0)
   useEffect(() => {
     setCreateDialogOpen(false)
+    setArchiveOpen(false)
     return () => { hostGeneration.current++ }
   }, [host?.deviceId, connection])
 
@@ -1267,12 +1272,45 @@ export function Shell({
     onOpenHostPicker(mode)
   }
   const setFolds = searchTerm ? setSearchFolds : setCollapsedGroups
+  async function organizeSession(session: SessionInfo, action: 'pin' | 'archive' | 'restore') {
+    if (organizingRef.current || !host || switchingHostId || client.getState() !== 'connected') {
+      throw new Error('请在主机连接后重试。')
+    }
+    const generation = hostGeneration.current
+    organizingRef.current = true
+    setOrganizing(true)
+    try {
+      const id = session.sessionId
+      if (action === 'pin') await client.setSessionPinned(id, !session.pinned)
+      else await client.setSessionArchived(id, action === 'archive')
+      if (hostGeneration.current !== generation) return
+      // Discard catalog requests issued before this mutation.
+      ++catalogTokenRef.current
+      if (action === 'archive' && selectedRef.current === id) clearSession()
+      setSessions(rows => {
+        if (action === 'archive') return rows.filter(row => row.sessionId !== id)
+        if (action === 'restore') return rows.some(row => row.sessionId === id) ? rows : [...rows, session]
+        return rows.map(row => row.sessionId === id ? { ...row, pinned: !session.pinned } : row)
+      })
+      await refreshCatalog()
+    } finally {
+      organizingRef.current = false
+      setOrganizing(false)
+    }
+  }
   const listFolds = {
     collapsed: searchTerm ? searchFolds : collapsedGroups,
     toggle: (key: string) => setFolds(current => ({ ...current, [key]: !current[key] })),
   }
   const sidebar = (
     <Sidebar
+      wide={isMobile ? undefined : {
+        selectedHostId: host?.deviceId, connected: connection === 'connected' && !switchingHostId,
+        pending: organizing, searching: !!searchTerm,
+        togglePin: session => { void organizeSession(session, 'pin').catch(reason => setShellError(errorMessage(reason))) },
+        archive: session => { void organizeSession(session, 'archive').catch(reason => setShellError(errorMessage(reason))) },
+      }}
+      onShowArchive={() => setArchiveOpen(true)}
       showSettingsHeading={settingsVisible && !isMobile}
       showConnectionFooter={isMobile}
       searchField={!isMobile && !settingsVisible
@@ -1302,6 +1340,11 @@ export function Shell({
 
   return (
     <div ref={shellViewport} className={shellClass} data-testid="app-shell" data-mock={isMock ? 'true' : 'false'} data-settings-visible={settingsVisible || undefined}>
+      {archiveOpen && !isMobile && host && connection === 'connected' && <ArchivedSessionsDialog
+        client={client} hostName={host.name}
+        sources={visibleSources}
+        initialSource={selectedSession?.backend ?? 'codex'}
+        onClose={() => setArchiveOpen(false)} onRestore={session => organizeSession(session, 'restore')} />}
       {createDialogOpen && host && connection === 'connected' && <CreateSessionDialog key={host.deviceId}
         hostName={host.name} statuses={backendStatuses} visibleSources={visibleSources} workspaces={workspaces}
         currentWorkspace={selectedWorkspace} currentBackend={selectedSession?.backend} claudeWritable={claudeWritable}

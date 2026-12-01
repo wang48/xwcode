@@ -33,6 +33,88 @@ test('Codex writer recovery respects the precise turn, authenticated device and 
   })
   db.exec('CREATE TABLE thread_turns (thread_id,turn_id,status,rollout_ordinal,started_at,completed_at,duration_ms)')
   const {CodexRemoteDomain} = await import(pathToFileURL(entry).href)
+  await t.test('archive waits for concurrent starts and declines live native turns without interrupting them', async () => {
+    const instance = new CodexRemoteDomain({enabled:true}, {warn() {}})
+    const writes: string[] = []
+    let signalStart!: () => void
+    let allowStart!: () => void
+    const starting = new Promise<void>(resolve => { signalStart = resolve })
+    const proceed = new Promise<void>(resolve => { allowStart = resolve })
+    let status = 'idle'
+    let flags: string[] = []
+    instance.available = true
+    instance.readKnownThread = async (id: string) => {
+      if (id === 'private') throw Object.assign(new Error('denied'), {code:'CODEX_THREAD_NOT_ALLOWED'})
+      return {thread:{id, cwd:directory, status:{type:status, activeFlags:flags}}, cwd:directory}
+    }
+    instance.appServer = {
+      isReady: () => true,
+      async call(method: string, params: {threadId:string}) {
+        writes.push(method + ':' + params.threadId)
+        if (method === 'turn/start') {
+          signalStart()
+          await proceed
+          return {turn:{id:'pending'}}
+        }
+        assert.equal(method, 'thread/archive')
+        return {}
+      },
+    }
+    const peer = instance.createPeer({connectionId:'archive', peerDeviceId:'desktop'}, async () => {})
+    const archive = (threadId: string) => peer.call({method:'thread/archive', params:{threadId}})
+    const busy = {code:'CODEX_ARCHIVE_ACTIVE_TURN'}
+    await assert.rejects(archive('private'), {code:'CODEX_THREAD_NOT_ALLOWED'})
+    status = 'active'
+    for (flags of [[], ['waitingOnApproval'], ['waitingOnUserInput']]) await assert.rejects(archive('native'), busy)
+    status = 'notLoaded'
+    db.exec("INSERT INTO thread_turns VALUES ('indexed','last','inProgress',1,10,NULL,NULL)")
+    await assert.rejects(archive('indexed'), busy)
+    await archive('unloaded-old')
+    status = 'idle'
+    await archive('idle')
+    const turn = peer.call({method:'turn/start', params:{threadId:'race', input:[{type:'text', text:'test'}]}})
+    await starting
+    const concurrent = archive('race')
+    allowStart()
+    await turn
+    await assert.rejects(concurrent, busy)
+    assert.deepEqual(writes, ['thread/archive:unloaded-old','thread/archive:idle','turn/start:race'])
+  })
+  await t.test('restore of a cwd-only archive requires its ID in the authorized archived catalog', async () => {
+    const instance = new CodexRemoteDomain({enabled:true}, {warn() {}})
+    const writes: string[] = []
+    let registered = false
+    let restored = false
+    instance.available = true
+    instance.readKnownThread = async () => { throw Object.assign(new Error('unavailable'), {code:'CODEX_THREAD_NOT_ALLOWED'}) }
+    instance.readWorkspaceAuthority = async (listed?: unknown[]) => ({
+      projectIds: new Set(registered ? ['other-project'] : []), roots:listed || restored ? [directory] : [],
+    })
+    instance.appServer = {
+      isReady: () => true,
+      async call(method: string, params: {threadId:string; archived?: boolean}) {
+        if (method === 'thread/list') {
+          assert.equal(params.archived, true)
+          return {data:[{id:'visible', cwd:directory}, {id:'filtered',cwd:tmpdir()}]}
+        }
+        assert.equal(method, 'thread/unarchive')
+        writes.push(params.threadId)
+        restored = true
+        return {thread:{id:params.threadId, cwd:directory}}
+      },
+    }
+    const peer = instance.createPeer({connectionId:'restore', peerDeviceId:'desktop'}, async () => {})
+    const restore = (threadId: string) => peer.call({method:'thread/unarchive',params:{threadId}})
+    const denied = {code:'CODEX_THREAD_NOT_ALLOWED'}
+    await assert.rejects(restore('missing'), denied)
+    await assert.rejects(restore('filtered'), denied)
+    registered = true
+    await assert.rejects(restore('visible'), denied)
+    registered = false
+    assert.equal((await restore('visible')).thread.id, 'visible')
+    assert.deepEqual(writes, ['visible'])
+  })
+
   await t.test('concurrent sends start then steer, recover their receipts and respect approvals', async () => {
     const threadId = 'auto-thread'
     let state = 'idle'

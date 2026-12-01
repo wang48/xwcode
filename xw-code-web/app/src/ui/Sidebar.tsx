@@ -1,12 +1,14 @@
 import type { ReactNode } from 'react'
 import type { ConnectionState, RemoteHostInfo, SessionInfo } from '../lib/types.js'
 import { CONNECTION_LABEL } from './host-connection'
-import { IconPlus, IconX } from './icons'
-import { SessionList, type LiveSessionStatus, type SessionListFolds } from './SessionList'
+import { IconArchive, IconPlus, IconX } from './icons'
+import { SessionList, type LiveSessionStatus, type SessionListFolds, type WideListActions } from './SessionList'
 import { SourceOrderEditor, SourceOrderToggle, useSessionSourceOrder } from './SourceOrderControls'
 import type { SessionGroup } from './session-groups.js'
 
 export interface SidebarProps {
+  wide?: WideListActions | undefined
+  onShowArchive: () => void
   inert: boolean
   showSettingsHeading: boolean
   searchField?: ReactNode
@@ -30,6 +32,8 @@ export interface SidebarProps {
 }
 
 export function Sidebar({
+  wide,
+  onShowArchive,
   inert,
   showSettingsHeading,
   searchField,
@@ -87,12 +91,16 @@ export function Sidebar({
         <div className="sidebar-list-head">
           <div className="side-label">
             <span className="source-order-heading">会话<SourceOrderToggle order={order} /></span>
-            <span>{loading ? '…' : totalSessions}</span>
+            {wide ? <button type="button" className="source-order-toggle" disabled={!wide.connected || wide.pending}
+              data-testid="show-archived-sessions" aria-label="已归档会话" title="已归档会话" onClick={onShowArchive}>
+              <IconArchive size={16} />
+            </button> : <span>{loading ? '…' : totalSessions}</span>}
           </div>
           {searchField}
         </div>
         <div className="sidebar-scroll">
           {order.editing ? <SourceOrderEditor order={order} /> : <SessionList
+            wide={wide}
             sources={order.sources}
             harnessNotice={harnessNotice}
             folds={folds}

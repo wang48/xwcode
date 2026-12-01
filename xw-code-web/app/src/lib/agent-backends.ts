@@ -228,6 +228,7 @@ export function codexSessionInfo(display: DisplaySession, workspaceId?: string):
     title: display.title ?? display.preview ?? display.nativeId,
     ...(display.updatedAt > 0 ? { updatedAt: display.updatedAt } : {}),
     running: display.status === 'running' || display.status === 'waiting',
+    ...(display.pinned === undefined ? {} : {pinned:display.pinned}),
     blank: display.title === undefined && display.preview === undefined,
     backend: 'codex',
   }

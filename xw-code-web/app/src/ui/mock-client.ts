@@ -26,6 +26,8 @@ import type {
   WorkspaceEntry,
   WorkspaceInfo,
 } from '../lib/types.js'
+import { SessionPreferences } from '../lib/session-preferences.js'
+import { sessionBackendFromId } from '../lib/agent-backends.js'
 
 /**
  * In-browser demo transport used by `?mock=1`.
@@ -917,23 +919,48 @@ export class MockRemoteClient implements RemoteClient {
   }
 
   async listBackendCatalog(backend: AgentBackend) {
-    const [workspaces, sessions] = await Promise.all([this.listWorkspaces(), this.listSessions()])
-    return {
-      workspaces: workspaces.filter(workspace => (workspace.backend ?? 'harness') === backend),
-      sessions: sessions.filter(session => (session.backend ?? 'harness') === backend),
-    }
+    const catalog = this.requireCatalog()
+    const preferences = this.sidebarPreferences()
+    await sleep(200)
+    return preferences.apply(backend, {
+      workspaces: catalog.workspaces.filter(workspace => (workspace.backend ?? 'harness') === backend)
+        .map(workspace => ({...workspace, sessionIds:[...workspace.sessionIds]})),
+      sessions: catalog.sessions.filter(session => (session.backend ?? 'harness') === backend).map(row => ({...row})),
+    })
   }
 
   async listWorkspaces(): Promise<WorkspaceInfo[]> {
-    const catalog = this.requireCatalog()
-    await sleep(200)
-    return catalog.workspaces.map(workspace => ({ ...workspace, sessionIds: [...workspace.sessionIds] }))
+    return (await this.sidebarCatalogs()).flatMap(catalog => catalog.workspaces)
   }
 
   async listSessions(): Promise<SessionInfo[]> {
+    return (await this.sidebarCatalogs()).flatMap(catalog => catalog.sessions)
+  }
+
+  private sidebarCatalogs() {
     const catalog = this.requireCatalog()
-    await sleep(260)
-    return catalog.sessions.map(session => ({ ...session }))
+    const sources = new Set([...catalog.sessions, ...catalog.workspaces].map(item => item.backend ?? 'harness'))
+    return Promise.all([...sources].map(backend => this.listBackendCatalog(backend)))
+  }
+
+  private sidebarPreferences() {
+    if (!this.account || !this.connectedHost) throw new Error('请先连接主机。')
+    return new SessionPreferences('mock:' + this.account.serverUrl, this.account.account, this.connectedHost)
+  }
+
+  async setSessionPinned(sessionId: string, pinned: boolean): Promise<void> {
+    const row = this.requireSession(this.requireCatalog(), sessionId)
+    this.sidebarPreferences().setPinned(row.backend ?? sessionBackendFromId(sessionId), sessionId, pinned)
+  }
+
+  async setSessionArchived(sessionId: string, archived: boolean): Promise<void> {
+    const catalog = this.requireCatalog()
+    const row = archived ? this.requireSession(catalog, sessionId) : catalog.sessions.find(item => item.sessionId === sessionId)
+    this.sidebarPreferences().setArchived(row?.backend ?? sessionBackendFromId(sessionId), sessionId, archived, row?.title)
+  }
+
+  async listArchivedSessions(backend: AgentBackend): Promise<SessionInfo[]> {
+    return this.sidebarPreferences().archived(backend)
   }
 
   async agentBackends(): Promise<AgentBackendStatus[]> {

@@ -78,6 +78,7 @@ export interface SessionInfo {
   updatedAt?: number
   running?: boolean
   blank?: boolean
+  pinned?: boolean
   /** Agent surface that owns this session (absent = native Harness). */
   backend?: AgentBackend
 }
@@ -400,6 +401,9 @@ export interface RemoteClient {
   listBackendCatalog(backend: AgentBackend): Promise<SessionCatalog>
   listWorkspaces(): Promise<WorkspaceInfo[]>
   listSessions(): Promise<SessionInfo[]>
+  listArchivedSessions(backend: AgentBackend): Promise<SessionInfo[]>
+  setSessionPinned(sessionId: string, pinned: boolean): Promise<void>
+  setSessionArchived(sessionId: string, archived: boolean): Promise<void>
   /** Availability of the native Harness + optional Codex/ACP agent backends. */
   agentBackends(): Promise<AgentBackendStatus[]>
   history(sessionId: string, options?: { limit?: number }): Promise<ChatMessage[]>

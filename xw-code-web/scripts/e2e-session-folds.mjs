@@ -65,11 +65,14 @@ function installFixture(harnessState, includeClaude = false) {
   if (includeClaude) sessions.push({ sessionId: 'claude:sample', workspaceId: 'other', backend: 'claude', title: 'Claude sample', updatedAt: now })
   client.agentBackends = async () => backends.map(backend => ({ backend, available: backend !== 'harness' || nativeState() !== 'unavailable' }))
   client.listSessions = async () => sessions.filter(s => s.backend !== 'harness' || nativeState() === 'ready').map(session => ({ ...session }))
-  const readSource = client.listBackendCatalog.bind(client)
   window.failNativeRead = false
   client.listBackendCatalog = async backend => {
     if (backend === 'harness' && window.failNativeRead) throw new Error('Fixture: directory read failed')
-    return readSource(backend)
+    const [allWorkspaces, allSessions] = await Promise.all([client.listWorkspaces(), client.listSessions()])
+    return {
+      workspaces: allWorkspaces.filter(group => group.backend === backend),
+      sessions: allSessions.filter(session => session.backend === backend),
+    }
   }
   client.listWorkspaces = async () => groups.map(group => ({
     ...group,
@@ -104,7 +107,7 @@ async function prepare(browser, mobile, harnessState = 'ready', includeClaude = 
   page.setDefaultTimeout(12000)
   await page.goto(url)
   await page.waitForSelector('[data-testid="login-email"]')
-  await page.evaluate(installFixture, harnessState, includeClaude)
+  if (harnessState !== null) await page.evaluate(installFixture, harnessState, includeClaude)
   await page.type('[data-testid="login-email"]', 'reader@example.test')
   await page.type('[data-testid="login-password"]', 'local-fixture')
   await page.click('[data-testid="login-submit"]')
@@ -849,6 +852,80 @@ try {
     } finally { await ctx.close() }
   })
   await check('Desktop / compact source indent and aligned session titles', () => checkIndentation(page, root))
+  await check('Desktop / keyboard and pointer reveal session details and can pin, archive and restore', async () => {
+    // Exercise the full demo catalog and its mutations in a fresh browser profile.
+    const { ctx, page, root } = await prepare(browser, false, null)
+    try {
+      const id = 'codex:review-1'
+      const item = row(root, 'Codex', id)
+      const wrapper = root + ' .wide-session:has([data-session-id="' + id + '"])'
+      const pin = wrapper + ' [data-testid="session-pin"]'
+      const archive = wrapper + ' [data-testid="session-archive"]'
+      const preview = '[data-testid="session-preview"][role="tooltip"]'
+      const pinned = root + ' section[aria-label="置顶"] [data-session-id="' + id + '"]'
+      const title = await page.$eval(item + ' .session-row-title', el => el.textContent)
+
+      await page.mouse.move(1000, 700)
+      assert.equal(await page.$eval(pin, el => el.offsetWidth), 0)
+      await page.hover(item)
+      await page.waitForSelector(preview, { visible: true })
+      const info = await page.$eval(preview, el => ({ text: el.innerText, rect: el.getBoundingClientRect().toJSON() }))
+      assert.ok(info.text.includes(title))
+      assert.match(info.text, /项目[\s\S]*sample-web/)
+      const layout = await page.$eval(wrapper, el => {
+        const bounds = selector => el.querySelector(selector).getBoundingClientRect()
+        return {
+          right: el.getBoundingClientRect().right,
+          clear: bounds('.session-row-title').right <= bounds('[data-testid="session-pin"]').left
+            && bounds('[data-testid="session-pin"]').right <= bounds('[data-testid="session-archive"]').left,
+        }
+      })
+      assert.ok(layout.clear && layout.right <= info.rect.left && info.rect.right <= 1440 && info.rect.bottom <= 900)
+      await page.mouse.move(1000, 700)
+      await page.waitForSelector(preview, { hidden: true })
+
+      await page.keyboard.press('Tab')
+      await page.focus(item)
+      await page.waitForSelector(preview, { visible: true })
+      await page.keyboard.press('Tab')
+      assert.equal(await page.$eval(pin, el => el === document.activeElement), true)
+      await page.keyboard.press('Enter')
+      await page.waitForSelector(pinned, { visible: true })
+      assert.equal(await page.$(item), null)
+      await page.reload()
+      await page.waitForSelector(pinned, { visible: true })
+      await page.hover(pinned)
+      await (await page.waitForSelector(pin + ':not(:disabled)', { visible: true })).click()
+      await page.waitForSelector(item, { visible: true })
+      await page.hover(item)
+      await (await page.waitForSelector(archive + ':not(:disabled)', { visible: true })).click()
+      await page.waitForSelector(item, { hidden: true })
+      await (await page.waitForSelector('[data-testid="show-archived-sessions"]:not(:disabled)', { visible: true })).click()
+      const dialog = 'dialog[aria-label="已归档会话"]'
+      await page.waitForSelector(dialog, { visible: true })
+      await page.select(dialog + ' select', 'codex')
+      await page.waitForFunction((selector, title) => document.querySelector(selector)?.innerText.includes(title), {}, dialog, title)
+      await (await page.waitForSelector(dialog + ' li button:not(:disabled)', { visible: true })).click()
+      await page.waitForSelector(item)
+    } finally { await ctx.close() }
+  })
+  await check('Desktop / projects expand beyond five recent sessions and search finds older chats', async () => {
+    const { ctx, page, root } = await prepare(browser, false, null)
+    try {
+      const project = section(root, 'DSH') + ' .session-group:has([data-workspace-id="ws-web"])'
+      const recent = project + ' [data-testid="session-item"]'
+      const older = row(root, 'DSH', 's-19')
+      assert.equal((await page.$$(recent)).length, 5)
+      assert.equal(await page.$(older), null)
+      await page.click(project + ' .session-show-more')
+      await page.waitForSelector(older, { visible: true })
+      await page.click(project + ' .session-show-more')
+      await page.waitForSelector(older, { hidden: true })
+      await page.type(root + ' [data-testid="session-search"]', '骨架屏')
+      await page.waitForSelector(older, { visible: true })
+      assert.equal((await page.$$(recent)).length, 1)
+    } finally { await ctx.close() }
+  })
   await check('Desktop / each source shows its own path and rows for the same workspace ID', async () => {
     for (const [agent, backend] of [['DSH', 'harness'], ['Codex', 'codex']]) {
       for (const id of ['ws-web', 'other']) {
@@ -861,7 +938,14 @@ try {
     }
   })
   await check('Desktop / toggling a source or a same-named project leaves its sibling independent', async () => {
-    await page.click(group(root, 'DSH', 'ws-web'))
+    const project = group(root, 'DSH', 'ws-web')
+    const visibleFolder = () => page.$eval(project, el => [...el.querySelectorAll('svg:not(.chev) path')]
+      .filter(path => path.getBoundingClientRect().width && getComputedStyle(path).visibility === 'visible')
+      .map(path => path.getAttribute('d')).join(' '))
+    const openIcon = await visibleFolder()
+    assert.ok(openIcon)
+    await page.click(project)
+    assert.notEqual(await visibleFolder(), openIcon, 'Collapsing the project should close its folder icon')
     assert.equal(await expanded(page, group(root, 'DSH', 'ws-web')), false)
     assert.equal(await expanded(page, group(root, 'Codex', 'ws-web')), true)
     await page.click(source(root, 'Codex'))
@@ -909,16 +993,15 @@ try {
     const selector = row(root, 'Codex', 'codex:review-1')
     const measure = () => page.$eval(selector, button => {
       const title = button.querySelector('.session-row-title')
-      const status = button.querySelector('.session-row-time').getBoundingClientRect()
-      const box = button.getBoundingClientRect()
+      const box = button.closest('.wide-session').getBoundingClientRect()
       return {
         size: [button.closest('[data-testid="sidebar"]').clientWidth, box.width, box.height],
         truncated: title.scrollWidth > title.clientWidth && getComputedStyle(title).whiteSpace === 'nowrap',
-        statusFits: title.getBoundingClientRect().right <= status.left + 1 && status.right <= box.right,
+        titleFits: title.getBoundingClientRect().right <= box.right + 1,
       }
     })
     const before = await measure()
-    assert.ok(before.truncated && before.statusFits)
+    assert.ok(before.truncated && before.titleFits)
     await page.click(selector)
     await page.waitForSelector(selector + '[aria-current="true"]')
     assert.deepEqual(await measure(), before)
@@ -1284,6 +1367,17 @@ try {
   await check('Mobile / Host capabilities distinguish old and unsupported hosts before sending', () =>
     checkHostCapabilities(mobile.page, false))
   await check('Mobile / compact source indent and aligned session titles', () => checkIndentation(mobile.page, mobile.root))
+  await check('Mobile / session rows retain timestamps and open on a single tap', async () => {
+    const { ctx, page, root } = await prepare(browser, true)
+    try {
+      const item = row(root, 'Codex', 'codex:review-1')
+      assert.ok(await page.$eval(item + ' .session-row-time', el => el.offsetWidth > 0 && !!el.innerText))
+      assert.equal(await page.$(root + ' [data-testid="session-pin"]'), null)
+      await page.tap(item)
+      await page.waitForSelector('[data-testid="chat-header"]', { visible: true })
+      assert.equal(await page.$('[data-testid="session-preview"]'), null)
+    } finally { await ctx.close() }
+  })
   await check('Mobile / drawer reflects the list and changes propagate back to the list', async () => {
     const { page, root } = mobile
     const drawer = '[data-testid="sidebar"]'

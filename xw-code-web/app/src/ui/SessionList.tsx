@@ -4,6 +4,7 @@ import { BACKEND_META } from './backend.js'
 import { formatRelativeTime } from './format'
 import { isBackgroundBrowserTab } from '../lib/page-visibility.js'
 import { IconChevronRight, IconFolder } from './icons'
+import { WideProjectRow, WideSessionRow } from './WideSessionRow'
 import type { SessionGroup } from './session-groups.js'
 
 export interface SessionListFolds {
@@ -17,7 +18,17 @@ export interface LiveSessionStatus {
   state: 'running' | 'waitingApproval' | 'waitingInput' | 'idle'
 }
 
+export interface WideListActions {
+  selectedHostId: string | undefined
+  connected: boolean
+  pending: boolean
+  searching: boolean
+  togglePin: (session: SessionInfo) => void
+  archive: (session: SessionInfo) => void
+}
+
 export interface SessionListProps {
+  wide?: WideListActions | undefined
   sources: readonly AgentBackend[]
   harnessNotice?: string | undefined
   folds: SessionListFolds
@@ -33,6 +44,7 @@ export interface SessionListProps {
 }
 
 export function SessionList({
+  wide,
   sources,
   harnessNotice,
   folds: { collapsed, toggle },
@@ -46,6 +58,7 @@ export function SessionList({
   onSelect,
 }: SessionListProps) {
   const [now, setNow] = useState(Date.now)
+  const [expandedProjects, setExpandedProjects] = useState<Record<string, boolean>>({})
   const hasRows = !loading && groups.length > 0
 
   useEffect(() => {
@@ -87,8 +100,49 @@ export function SessionList({
     )
   }
 
+  function renderSession(group: SessionGroup, session: SessionInfo) {
+    const state = liveSession?.hostId === group.hostId && liveSession.sessionId === session.sessionId
+      ? liveSession.state : session.running ? 'running' : 'idle'
+    const selected = session.sessionId === selectedSessionId && (!wide || group.hostId === wide.selectedHostId)
+    if (wide) {
+      const editable = wide.connected && group.hostId === wide.selectedHostId
+      return <WideSessionRow key={JSON.stringify([group.key, session.sessionId])} group={group} session={session}
+        selected={selected} state={state} now={now} pinned={!!session.pinned} disabled={wide.pending}
+        onSelect={() => onSelect(group, session)}
+        {...(editable ? { onTogglePin: () => wide.togglePin(session) } : {})}
+        {...(editable && state === 'idle' ? { onToggleArchive: () => wide.archive(session) } : {})} />
+    }
+    const status = state === 'waitingApproval' ? '等待批准' : state === 'waitingInput' ? '等待输入'
+      : state === 'running' ? '运行中' : formatRelativeTime(session.updatedAt, now)
+    return (
+      <button
+        type="button"
+        key={session.sessionId}
+        className={selected ? 'session-row selected' : 'session-row'}
+        data-testid="session-item"
+        data-session-id={session.sessionId}
+        data-host-id={group.hostId}
+        data-backend={group.backend}
+        data-running={state !== 'idle'}
+        aria-current={selected ? 'true' : undefined}
+        title={session.title}
+        onClick={() => onSelect(group, session)}
+      >
+        <span className="session-row-title">{session.title}</span>
+        <span className="session-row-time">
+          {state === 'running' ? <span className="working-text">{status}</span> : status}
+        </span>
+      </button>
+    )
+  }
+
+  const pinned = wide ? groups.flatMap(group => group.sessions.filter(s => s.pinned).map(session => ({group, session}))) : []
   return (
     <div className="session-list" data-testid="session-list">
+      {pinned.length > 0 && <section className="pinned-sessions" aria-label="置顶">
+        <h3 className="side-label">置顶</h3>
+        <div className="session-rows">{pinned.map(({group, session}) => renderSession(group, session))}</div>
+      </section>}
       {sources.map(backend => {
         const sections = groups.filter(group => group.backend === backend)
         const notice = backend === 'harness' ? harnessNotice : undefined
@@ -104,10 +158,16 @@ export function SessionList({
           </button></h3>
           {notice && !collapsed[backend] && <p className="source-status-note">{notice}</p>}
           {!collapsed[backend] && sections.map(group => {
+            const rows = wide ? group.sessions.filter(session => !session.pinned) : group.sessions
+            const collapsedRows = wide && !wide.searching && rows.length > 5
+              ? rows.filter((session, i) => i < 5 || (session.sessionId === selectedSessionId && group.hostId === wide.selectedHostId)) : rows
+            const canExpand = collapsedRows.length < rows.length
+            const expanded = !!expandedProjects[group.key]
+            const visible = expanded ? rows : collapsedRows
             const open = collapsed[group.key] !== true
             return (
               <section className="session-group" key={group.key}>
-                <button
+                {wide ? <WideProjectRow group={group} open={open} showHost={showHost} onToggle={() => toggle(group.key)} /> : <button
                   type="button"
                   className="session-group-head"
                   data-testid="workspace-item"
@@ -122,37 +182,15 @@ export function SessionList({
                   <span className="session-group-title">{group.workspaceTitle}</span>
                   {showHost ? <span className="session-group-host" title={group.hostName}>{group.hostName}</span> : null}
                   <span className="ws-count">{group.sessions.length}</span>
-                </button>
+                </button>}
 
                 {open ? (
                   <div className="session-rows">
-                    {group.sessions.map(session => {
-                      const state = liveSession?.hostId === group.hostId && liveSession.sessionId === session.sessionId
-                        ? liveSession.state : session.running ? 'running' : 'idle'
-                      const status = state === 'waitingApproval' ? '等待批准' : state === 'waitingInput' ? '等待输入'
-                        : state === 'running' ? '运行中' : formatRelativeTime(session.updatedAt, now)
-                      const selected = session.sessionId === selectedSessionId
-                      return (
-                        <button
-                          type="button"
-                          key={session.sessionId}
-                          className={selected ? 'session-row selected' : 'session-row'}
-                          data-testid="session-item"
-                          data-session-id={session.sessionId}
-                          data-host-id={group.hostId}
-                          data-backend={backend}
-                          data-running={state !== 'idle'}
-                          aria-current={selected ? 'true' : undefined}
-                          title={session.title}
-                          onClick={() => onSelect(group, session)}
-                        >
-                          <span className="session-row-title">{session.title}</span>
-                          <span className="session-row-time">
-                            {state === 'running' ? <span className="working-text">{status}</span> : status}
-                          </span>
-                        </button>
-                      )
-                    })}
+                    {visible.map(session => renderSession(group, session))}
+                    {canExpand && <button type="button" className="session-show-more" aria-expanded={expanded}
+                      onClick={() => setExpandedProjects(previous => ({ ...previous, [group.key]: !expanded }))}>
+                      {expanded ? '收起' : '展开显示'}
+                    </button>}
                   </div>
                 ) : null}
               </section>

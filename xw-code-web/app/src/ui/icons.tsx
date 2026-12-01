@@ -308,6 +308,33 @@ export function IconFolder(props: IconProps) {
   )
 }
 
+export function IconFolderOpen(props: IconProps) {
+  return <Icon {...props}>
+    <path d="M3 16.5V7a2 2 0 0 1 2-2h4l2 2h6.5a2 2 0 0 1 2 2v1" />
+    <path d="M3 17.5 5.7 11a1.5 1.5 0 0 1 1.4-1h13a1 1 0 0 1 .9 1.4l-2.7 6.8a2 2 0 0 1-1.9 1.3H5a2 2 0 0 1-2-2Z" />
+  </Icon>
+}
+
+export function IconPin(props: IconProps) {
+  return <Icon {...props}>
+    <path d="m14.8 3.3 5.9 5.9-2.4.7-3 4 .1 2.4-1.2 1.2-7.7-7.7 1.2-1.2 2.4.1 4-3Z" />
+    <path d="m10.3 13.7-6.5 6.5" />
+  </Icon>
+}
+
+export function IconArchive(props: IconProps) {
+  return <Icon {...props}>
+    <rect x="3" y="4" width="18" height="4.5" rx="1.2" />
+    <path d="M4.5 8.5v10a1.5 1.5 0 0 0 1.5 1.5h12a1.5 1.5 0 0 0 1.5-1.5v-10M9.5 12H14.5" />
+  </Icon>
+}
+
+export function IconRestore(props: IconProps) {
+  return <Icon {...props}>
+    <path d="M8 6.5 4 10.5l4 4M4.5 10.5H14a5.5 5.5 0 0 1 0 11" transform="translate(0 -2)" />
+  </Icon>
+}
+
 export function IconCheck(props: IconProps) {
   return (
     <Icon {...props}>

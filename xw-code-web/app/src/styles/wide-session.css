@@ -1,0 +1,124 @@
+/* Wide desktop and browser session navigation share the same row geometry. */
+@media (min-width: 720px) {
+  .sidebar .session-group:has(.wide-project) { margin-inline-start: 3px; }
+  .sidebar .wide-project.session-group-head {
+    min-height: 31px;
+    gap: 6px;
+    padding: 4px 8px 4px 6px;
+    border-radius: 8px;
+    background: transparent;
+    font-size: .875rem;
+    font-weight: 450;
+  }
+  .sidebar .wide-project > svg { flex: none; }
+  .sidebar .wide-project:is(:hover, :focus-visible) { background: var(--bg-hover); }
+  .sidebar :is(.wide-project, .backend-section-toggle) .ws-count { visibility: hidden; }
+  .sidebar :is(.wide-project, .backend-section-toggle):is(:hover, :focus-visible) .ws-count {
+    visibility: visible;
+  }
+  .wide-session {
+    position: relative;
+    display: flex;
+    align-items: center;
+    min-width: 0;
+    border-radius: 8px;
+    color: var(--text-secondary);
+  }
+  .wide-session:is(:hover, :focus-within) { background: var(--bg-hover); }
+  .wide-session[data-selected="true"] { background: var(--selection-fill); color: var(--text); }
+  .sidebar .wide-session > .session-row {
+    flex: 1;
+    width: auto;
+    min-width: 0;
+    min-height: 31px;
+    margin: 0;
+    padding: 4px 8px 4px 28px;
+    color: inherit;
+    background: transparent;
+    -webkit-touch-callout: none;
+    user-select: none;
+  }
+  .wide-session-actions {
+    display: none;
+    align-items: center;
+    flex: none;
+    gap: 1px;
+    padding-inline-end: 3px;
+  }
+  .wide-session:is(:hover, :focus-within) .wide-session-actions { display: flex; }
+  .wide-session-action {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    width: 24px;
+    height: 24px;
+    border-radius: 6px;
+    color: var(--text-secondary);
+  }
+  .wide-session-pin[aria-pressed="true"] svg { fill: currentColor; }
+  .wide-session-action:is(:hover, :focus-visible) { color: var(--text); background: var(--selection-fill); }
+  .wide-session-action:disabled { opacity: .5; }
+  .wide-session-action:focus-visible, .wide-project:focus-visible, .wide-session > button:focus-visible {
+    outline: 2px solid var(--text-secondary);
+    outline-offset: -2px;
+  }
+  .wide-session-state {
+    flex: none;
+    width: 6px;
+    height: 6px;
+    border-radius: 50%;
+    background: var(--accent);
+  }
+  .wide-session:is([data-state="waitingApproval"], [data-state="waitingInput"]) .wide-session-state {
+    background: var(--warning);
+  }
+  .wide-session-preview {
+    position: fixed;
+    z-index: 100;
+    width: max-content;
+    max-width: min(320px, calc(100vw - 16px));
+    max-height: calc(100vh - 16px);
+    overflow: auto;
+    padding: 8px 11px;
+    border: 1px solid var(--border);
+    border-radius: 10px;
+    background: var(--material-popover);
+    box-shadow: var(--shadow-md);
+    color: var(--text);
+    line-height: 1.45;
+    overflow-wrap: anywhere;
+  }
+  .wide-preview-head, .wide-preview-project, .wide-preview-head time {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+  }
+  .wide-preview-head { align-items: baseline; gap: 12px; }
+  .wide-preview-head strong {
+    display: -webkit-box;
+    -webkit-line-clamp: 2;
+    -webkit-box-orient: vertical;
+    overflow: hidden;
+    font-size: .8125rem;
+    font-weight: 550;
+  }
+  .wide-preview-head time {
+    flex: none;
+    margin-inline-start: auto;
+    font-variant-numeric: tabular-nums;
+    white-space: nowrap;
+  }
+  .wide-preview-project, .wide-preview-head time {
+    color: var(--text-secondary);
+    font-size: .75rem;
+  }
+  .wide-preview-project { margin-block-start: 4px; }
+  .wide-preview-project svg, .wide-preview-project small { flex: none; }
+  .wide-preview-project > span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .wide-preview-project small { margin-inline-start: auto; font-size: inherit; }
+}
+@media (min-width: 720px) and (hover: none) and (pointer: coarse) {
+  .wide-session .wide-session-actions { display: flex; }
+  .wide-session .wide-session-action { width: 44px; height: 44px; }
+  .sidebar .wide-project.session-group-head, .sidebar .wide-session > .session-row { min-height: 44px; }
+}

@@ -248,6 +248,7 @@ class BrowserRemoteClient implements RemoteClient {
     this.identity = identity
     const connection = new RemoteConnection({
       serverUrl: credentials.serverUrl,
+      account: credentials.account,
       identity,
       host,
       accessToken: credentials.accessToken,
@@ -304,6 +305,18 @@ class BrowserRemoteClient implements RemoteClient {
 
   async listSessions(): Promise<SessionInfo[]> {
     return this.guard(() => this.requireConnection().listSessions())
+  }
+
+  async listArchivedSessions(backend: AgentBackend): Promise<SessionInfo[]> {
+    return this.guard(() => this.requireConnection().listArchivedSessions(backend))
+  }
+
+  async setSessionPinned(sessionId: string, pinned: boolean): Promise<void> {
+    return this.guard(() => this.requireConnection().setSessionPinned(sessionId, pinned))
+  }
+
+  async setSessionArchived(sessionId: string, archived: boolean): Promise<void> {
+    return this.guard(() => this.requireConnection().setSessionArchived(sessionId, archived))
   }
 
   async agentBackends(): Promise<AgentBackendStatus[]> {

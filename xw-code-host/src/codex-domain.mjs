@@ -1102,6 +1102,57 @@ export class CodexRemoteDomain extends UpstreamDomain {
   }
 
   async callInternal(connectionId, call, assertCurrent) {
+    if (call.method === 'thread/unarchive') {
+      const {threadId} = call.params
+      return this.#withWriter(threadId, async () => {
+        assertCurrent()
+        try {
+          await this.readKnownThread(threadId)
+        } catch (error) {
+          if (error.code !== 'CODEX_THREAD_NOT_ALLOWED') throw error
+          // Without registered projects, archiving the last thread of a cwd
+          // removes that directory from the active catalog. Use the very same
+          // authorized archive catalog the peer can see, including after restart.
+          const authority = await this.readWorkspaceAuthority()
+          if (authority.projectIds.size) throw error
+          const cursors = new Set()
+          let cursor
+          for (;;) {
+            assertCurrent()
+            const page = await super.callInternal(connectionId, {method:'thread/list',
+              params:{archived:true, limit:100, ...(cursor && {cursor})}}, assertCurrent)
+            if (page.data.some(row => row.id === threadId)) break
+            cursor = page.nextCursor
+            if (!cursor || cursors.has(cursor)) throw error
+            cursors.add(cursor)
+          }
+        }
+        assertCurrent()
+        const result = await this.callUpstream(call.method, call.params)
+        if (result?.thread?.id !== threadId) throw new RpcError('CODEX_INVALID_RESPONSE', 'Codex returned a different thread.')
+        await this.assertResultThreadAllowed(result)
+        return result
+      })
+    }
+    if (call.method === 'thread/archive') {
+      const {threadId} = call.params
+      // Native archive also accepts active turns. Serialize this check with Remote turn/start.
+      return this.#withWriter(threadId, async () => {
+        assertCurrent()
+        const {thread} = await this.readKnownThread(threadId)
+        const recorded = this.#checkedRecord(threadId, await readCodexIndex(db => latestTurnStatement(db).get(threadId)))
+        assertCurrent()
+        const state = observedState(thread, recorded)
+        const ownerTurn = this.#runningTurns.get(threadId)?.id ?? this.turnOwners.get(threadId)?.turnId
+        const finishedOwner = recorded?.id === ownerTurn && recorded?.completedAt != null &&
+          ['completed', 'failed', 'interrupted'].includes(recorded.status)
+        if (['active', 'waitingApproval', 'waitingInput'].includes(state) || (ownerTurn && !finishedOwner) ||
+            [...this.approvals.values()].some(approval => approval.threadId === threadId)) {
+          throw new RpcError('CODEX_ARCHIVE_ACTIVE_TURN', '这条会话正在运行，请在本轮结束后归档。')
+        }
+        return this.callUpstream(call.method, call.params)
+      })
+    }
     if (['turn/start', 'turn/interrupt', 'turn/steer', 'thread/resume', 'thread/unsubscribe'].includes(call.method)) {
       return this.#withWriter(call.params.threadId, async () => {
         assertCurrent()
