@@ -400,6 +400,10 @@ class BrowserRemoteClient implements RemoteClient {
     return this.guard(() => this.requireConnection().accountQuota(sessionId))
   }
 
+  async backendAccountQuota(backend: 'harness' | 'codex') {
+    return this.guard(() => this.requireConnection().backendAccountQuota(backend))
+  }
+
   async readFile(sessionId: string, path: string, options?: ReadFileOptions): Promise<HostFileRead> {
     return this.guard(() => this.requireConnection().readFile(sessionId, path, options))
   }

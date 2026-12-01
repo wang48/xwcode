@@ -641,6 +641,11 @@ async function verifyRailPopover(page, selector) {
 
 let browser
 
+const hostDetailsButton = id => `[data-testid="host-settings"][data-details-for="${id}"]`
+const hostDetails = '[data-testid="host-details"]'
+const hostSettings = '[data-testid="host-details-settings"]'
+const hostDetailsBack = '[data-testid="host-details-back"]'
+
 async function checkHostCapabilities(page, desktop) {
   const picker = '[data-testid="host-picker"]'
   const panel = '[data-testid="host-capabilities"]'
@@ -657,8 +662,24 @@ async function checkHostCapabilities(page, desktop) {
     }, capability, id, localId)
     await page.click('[data-testid="host-menu"]')
     await page.waitForSelector(picker, {visible: true})
+    assert.equal(await page.$(panel), null)
+    await page.waitForSelector(hostDetailsButton('host-studio'), {visible: true})
+    await page.click(hostDetailsButton('host-studio'))
+    await page.waitForSelector(hostSettings, {visible: true})
+    await page.click(hostSettings)
+    await page.waitForSelector('.host-preferences', {visible: true})
   }
   async function close() {
+    if (await page.$('.host-preferences')) {
+      await page.keyboard.press('Escape')
+      await page.waitForSelector('.host-preferences', {hidden: true})
+      await page.waitForSelector(hostDetails, {visible: true})
+    }
+    if (await page.$(hostDetails)) {
+      await page.keyboard.press('Escape')
+      await page.waitForSelector(hostDetails, {hidden: true})
+      await page.waitForSelector(hostDetailsButton('host-studio'), {visible: true})
+    }
     await page.keyboard.press('Escape')
     await page.waitForSelector(picker, {hidden: true})
   }
@@ -855,14 +876,28 @@ try {
   })
   await check('Desktop / a legacy source preference restores DSH without changing the other choices or alias', async () => {
     await page.click('[data-testid="host-menu"]')
-    const settings = '[aria-label="Studio alias 的主机设置"]'
-    await page.waitForSelector(settings, { visible: true })
-    await page.click(settings)
+    const details = hostDetailsButton('host-studio')
+    await page.waitForSelector(details, { visible: true })
+    await page.focus(details)
+    await page.keyboard.press('Enter')
+    await page.waitForSelector(hostSettings, { visible: true })
+    await page.click(hostSettings)
     assert.equal(await page.$eval('[data-source="harness"]', el => el.checked && el.disabled), true)
     await page.click('.host-preferences [type="submit"]')
     const saved = await page.evaluate(() => JSON.parse(localStorage.getItem(JSON.stringify(['remote.hostPreferences.v1', location.origin, 'reader@example.test']))))
     assert.deepEqual(saved['host-studio'], { alias: 'Studio alias', sources: ['harness', 'codex', 'pi'] })
     assert.deepEqual(saved['host-office'], { alias: 'Office alias', sources: ['harness', 'codex'] })
+    await page.waitForSelector(hostDetails + ' [data-testid="account-quota"]', { visible: true })
+    await page.click(hostSettings)
+    await page.type('.host-preferences input:not([type=checkbox])', ' discarded')
+    await page.click('.host-preferences button[type=button]')
+    await page.waitForSelector(hostDetails + ' [data-testid="account-quota"]', { visible: true })
+    await page.click(hostDetailsBack)
+    await page.waitForSelector(details, { visible: true })
+    assert.ok(await page.$eval(details, el => el === document.activeElement))
+    assert.ok(await page.$eval('[data-testid="host-item"][data-host-id="host-studio"]', el => !el.innerText.includes('discarded')))
+    await page.keyboard.press('Escape')
+    await page.waitForSelector('[data-testid="host-picker"]', { hidden: true })
   })
   await check('Desktop / selecting a long title keeps the same sidebar width and row height', async () => {
     const selector = row(root, 'Codex', 'codex:review-1')
@@ -883,6 +918,92 @@ try {
     assert.deepEqual(await measure(), before)
   })
   await check('Desktop / footer metrics open even with counts only and sit on one bottom row', () => checkUsageFooter(page, false))
+  await check('Mobile / host details query only the connected host and isolate account results after switching', async () => {
+    const { ctx, page, root } = await prepare(browser, true)
+    const picker = '[data-testid="host-picker"]'
+    const menu = '[data-testid="host-menu"]'
+    const host = id => picker + ' [data-testid="host-item"][data-host-id="' + id + '"]'
+    const result = hostDetails + ' [data-testid="account-quota"]'
+    const studio = hostDetailsButton('host-studio')
+    const office = hostDetailsButton('host-office')
+    const connect = '[data-testid="host-details-connect"]'
+    const waitText = (selector, text) => page.waitForFunction((selector, text) =>
+      document.querySelector(selector)?.innerText.includes(text), {}, selector, text)
+    try {
+      await page.setViewport({ width: 320, height: 640, isMobile: true, hasTouch: true })
+      await page.evaluate(() => {
+        const client = window.__dshClient
+        let connected = 'host-studio'
+        const connect = client.connect.bind(client)
+        client.connect = async host => { await connect(host); connected = host.deviceId }
+        window.quotaReads = []
+        client.backendAccountQuota = async source => {
+          window.quotaReads.push([connected, source])
+          if (source === 'harness') return new Promise(resolve => {
+            window.finishDsh = () => resolve({ status: 'unavailable', reason: 'custom-provider' })
+          })
+          if (connected === 'host-studio' && window.deferStudioCodex) {
+            return new Promise(resolve => { window.finishOldRead = () => resolve({ status: 'available', plan: 'Stale plan', windows: [], balances: [] }) })
+          }
+          return { status: 'available', plan: connected === 'host-studio' ? 'Studio plan' : 'Office plan', windows: [], balances: [] }
+        }
+      })
+      assert.equal(await page.$(root + ' [data-testid="host-quota"]'), null)
+      await page.tap(menu)
+      await page.waitForSelector(studio, { visible: true })
+      assert.deepEqual(await page.evaluate(() => window.quotaReads), [])
+      await page.tap(studio)
+      await waitText(result, 'Studio plan')
+      assert.equal(await page.$(host('host-office')), null)
+      assert.equal(await page.$(picker + ' .endpoint-picker'), null)
+      assert.equal(await page.$('.host-preferences'), null)
+      const dshButton = hostDetails + ' [data-testid="choose-harness"]'
+      await page.focus(dshButton)
+      await page.keyboard.press('Enter')
+      await waitText(result, '正在读取额度')
+      assert.doesNotMatch(await page.$eval(result, el => el.innerText), /Studio plan/)
+      assert.ok(await page.$eval(dshButton, el => el === document.activeElement))
+      await page.evaluate(() => window.finishDsh())
+      await waitText(result, '自定义 API 地址')
+      assert.ok(await page.$eval(result, el => el.scrollWidth <= el.clientWidth && el.getBoundingClientRect().right <= innerWidth))
+      const refresh = result + ' [aria-label="刷新账户额度"]'
+      await page.tap(refresh)
+      await waitText(result, '正在读取额度')
+      await page.tap(hostDetails + ' [data-testid="choose-codex"]')
+      await waitText(result, 'Studio plan')
+      await page.evaluate(async () => {
+        window.finishDsh()
+        await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)))
+        window.deferStudioCodex = true
+      })
+      assert.match(await page.$eval(result, el => el.innerText), /Studio plan/)
+      await page.tap(refresh)
+      await page.waitForFunction(() => typeof window.finishOldRead === 'function')
+
+      await page.tap(hostDetailsBack)
+      await page.waitForSelector(office, { visible: true })
+      await page.tap(hostDetailsButton('host-laptop'))
+      await waitText(hostDetails, '离线')
+      assert.equal(await page.$(result), null)
+      assert.equal(await page.$(connect), null)
+      await page.tap(hostDetailsBack)
+      await page.tap(office)
+      await page.waitForSelector(connect, { visible: true })
+      assert.equal(await page.$(result), null)
+      const studioReads = ['codex', 'harness', 'harness', 'codex', 'codex'].map(provider => ['host-studio', provider])
+      assert.deepEqual(await page.evaluate(() => window.quotaReads), studioReads)
+      await page.tap(connect)
+      await waitText(result, 'Office plan')
+      await page.evaluate(async () => {
+        window.finishOldRead()
+        await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)))
+      })
+      assert.match(await page.$eval(result, el => el.innerText), /Office plan/)
+      assert.deepEqual(await page.evaluate(() => window.quotaReads), [...studioReads, ['host-office', 'codex']])
+      await page.tap(hostDetailsBack)
+      await page.waitForSelector(host('host-office') + ' [data-current="true"]', { visible: true })
+    } finally { await ctx.close() }
+  })
   await check('Account quota / reads on demand and keeps each host session’s remaining allowance separate', async () => {
     const { ctx, page, root } = await prepare(browser, false)
     const trigger = '[data-testid="stats-detail-trigger"]'

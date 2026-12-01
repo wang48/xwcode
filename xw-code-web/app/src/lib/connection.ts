@@ -1422,6 +1422,11 @@ export class RemoteConnection {
 
   async accountQuota(sessionId: string): Promise<AccountQuota> {
     const backend = sessionBackendFromId(sessionId)
+    if (backend !== 'codex' && backend !== 'harness') return { status: 'unavailable', reason: 'unsupported' }
+    return this.backendAccountQuota(backend)
+  }
+
+  async backendAccountQuota(backend: 'codex' | 'harness'): Promise<AccountQuota> {
     const capabilities = this.hostRuntimeCapabilities()
     if ((backend === 'codex' && capabilities?.codexQuota === 'unsupported') ||
         (backend === 'harness' && capabilities?.dshQuota === 'unsupported')) {
@@ -1432,7 +1437,6 @@ export class RemoteConnection {
         const codex = new CodexRemoteClient(this.requireCore())
         return codexAccountQuota(await codex.request('account/rateLimits/read', {}))
       }
-      if (backend !== 'harness') return { status: 'unavailable', reason: 'unsupported' }
       const client = {
         version: appPackage.version,
         locale: globalThis.navigator?.language || 'zh-CN',

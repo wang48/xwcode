@@ -209,9 +209,11 @@ export interface RemoteUsage {
 /** Provider-reported account allowance, independent of any conversation's token counters. */
 export type AccountQuota =
   | { status: 'available'
+      plan?: string
+      walletSource?: 'dsh-platform' | 'deepseek-api'
       windows: { label: string; remainingPercent: number; windowMinutes?: number; resetsAt?: number }[]
       balances: { label: string; value: string; unit?: string }[] }
-  | { status: 'unavailable'; reason: 'unsupported' | 'not-reported' | 'authentication' | 'unsupported-host' }
+  | { status: 'unavailable'; reason: 'unsupported' | 'not-reported' | 'authentication' | 'unsupported-host' | 'custom-provider' | 'key-rejected' }
 
 /** One range read of a workspace file through the Host file viewer. */
 export interface HostFileRead {
@@ -417,6 +419,7 @@ export interface RemoteClient {
   /** Footer statistics: token usage, cache hit, context window, decode speed. */
   sessionUsage(sessionId: string): Promise<RemoteUsage>
   accountQuota?(sessionId: string): Promise<AccountQuota>
+  backendAccountQuota?(backend: 'harness' | 'codex'): Promise<AccountQuota>
 
   /**
    * Read a workspace file through the Host file viewer (used for markdown

@@ -12,7 +12,7 @@ test('authenticated quota reads use native account APIs and project only wallet 
   const root = resolve(import.meta.dirname, '..')
   const vendor = resolve(root, '../xw-code-web/app/src/vendor')
   await build({
-    absWorkingDir: root, entryPoints: ['src/codex-domain.mjs', 'src/harness-account-bridge.mjs'],
+    absWorkingDir: root, entryPoints: ['src/codex-domain.mjs', 'src/harness-account-bridge.mjs', 'src/account-quota.mjs'],
     outdir: directory, outExtension: {'.js': '.cjs'}, bundle: true, platform: 'node', format: 'cjs',
     alias: {
       '@dsh-remote/client-core': join(vendor, 'client-core/codex-client.ts'),
@@ -40,15 +40,17 @@ test('authenticated quota reads use native account APIs and project only wallet 
       if (rejectRead) throw new Error('private diagnostic')
       return {
         accountId: 'private', rateLimitUpsell: {url: 'private'},
-        rateLimits: {primary: {...limit, private: true}, credits: {hasCredits: true, unlimited: false, balance: '0.00', extra: 'private'}},
+        rateLimits: {planType: 'prolite', primary: {...limit, private: true}, credits: {hasCredits: true, unlimited: false, balance: '0.00', extra: 'private'}},
         rateLimitsByLimitId: {codex: {limitId: 'codex', secondary: {...limit, usedPercent: 100}, planType: 'private'}},
+        rateLimitResetCredits: {availableCount: 0, credits: [{id: 'private'}]},
       }
     },
   }
   domain.available = true
   assert.deepEqual(await peer.call(quota), {
-    rateLimits: {limitId: null, limitName: null, primary: limit, secondary: null, credits: {hasCredits: true, unlimited: false, balance: '0.00'}},
-    rateLimitsByLimitId: {codex: {limitId: 'codex', limitName: null, primary: null, secondary: {...limit, usedPercent: 100}, credits: null}},
+    rateLimits: {limitId: null, limitName: null, planType: 'prolite', primary: limit, secondary: null, credits: {hasCredits: true, unlimited: false, balance: '0.00'}},
+    rateLimitsByLimitId: {codex: {limitId: 'codex', limitName: null, planType: null, primary: null, secondary: {...limit, usedPercent: 100}, credits: null}},
+    rateLimitResetCredits: {availableCount: 0},
   })
   await assert.rejects(peer.call({...quota, params: {accountId: 'elsewhere'}}), {code: 'INVALID_MESSAGE'})
   await assert.rejects(domain.call('unpaired', quota), {code: 'CODEX_THREAD_NOT_ALLOWED'})
@@ -85,4 +87,25 @@ test('authenticated quota reads use native account APIs and project only wallet 
   await assert.rejects(bridge.call(input), {code: 'DSH_BALANCE_READ_FAILED'})
   await assert.rejects(bridge.call({...input, payload: {args: {...input.payload.args, key: 'private'}}}), {code: 'INVALID_MESSAGE'})
   await assert.rejects(bridge.call({...input, endpoint: 'account/getProfile'}), {code: 'METHOD_NOT_ALLOWED'})
+
+  // A third-party model server may also configure a credential named DEEPSEEK_API_KEY.
+  const {readDshApiWallet} = await import(pathToFileURL(join(directory, 'account-quota.cjs')).href)
+  const signal = new AbortController().signal
+  for (const baseURL of ['http://api.deepseek.com', 'https://api.deepseek.com.example.com', 'https://api.deepseek.com:8443',
+    'https://api.deepseek.com/other-service', 'https://api.deepseek.com/anthropic?tenant=custom']) {
+    assert.deepEqual(await readDshApiWallet({baseURL, readKey: assert.fail}, signal, assert.fail), {status: 'custom-provider'})
+  }
+  const official = {baseURL: 'https://api.deepseek.com/anthropic', readKey: () => 'fixture'}
+  assert.equal(await readDshApiWallet({...official, readKey: () => undefined}, signal, assert.fail), null)
+  assert.deepEqual(await readDshApiWallet(official, signal, (url: string, init: RequestInit) => {
+    assert.equal(url, 'https://api.deepseek.com/user/balance')
+    assert.equal(init.redirect, 'error')
+    assert.deepEqual(init.headers, {Authorization: 'Bearer fixture', Accept: 'application/json'})
+    return Response.json({accountId: 'private', balance_infos: [
+      {currency: 'USD', total_balance: '1.002', topped_up_balance: '1.002', granted_balance: '0.00', private: true},
+    ]})
+  }), {status: 'ready', source: 'deepseek-api', totalWallets: [{currency: 'USD', balance: '1.002'}],
+    value: [{currency: 'USD', balance: '1.002'}], bonusWallets: [{currency: 'USD', balance: '0.00'}]})
+  assert.deepEqual(await readDshApiWallet(official, signal, () => new Response(null, {status: 401})), {status: 'key-rejected'})
+  assert.deepEqual(await readDshApiWallet(official, signal, () => new Response(null, {status: 503})), {status: 'failed'})
 })

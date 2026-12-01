@@ -11,15 +11,26 @@ function amount(value: unknown): value is string {
 /** Convert native window usage to remaining allowance. Epoch seconds on the wire, milliseconds in the UI. */
 export function codexAccountQuota(response: unknown): AccountQuota {
   const source = record(response)
-  const buckets = record(source?.rateLimitsByLimitId)
-  const entries = Object.entries(buckets ?? {}).filter(([, bucket]) => record(bucket))
-  if (!entries.length && record(source?.rateLimits)) entries.push(['codex', source?.rateLimits])
+  const buckets = new Map<string, Record<string, unknown>>()
+  const primary = record(source?.rateLimits)
+  if (primary) buckets.set(typeof primary.limitId === 'string' && primary.limitId ? primary.limitId : 'codex', primary)
+  for (const [id, raw] of Object.entries(record(source?.rateLimitsByLimitId) ?? {})) {
+    const bucket = record(raw)
+    if (!bucket) continue
+    // The keyed view can omit the default bucket or leave its credits or windows empty.
+    const fallback = buckets.get(id)
+    buckets.set(id, fallback ? { ...fallback, ...Object.fromEntries(Object.entries(bucket).filter(([, field]) => field != null)) } : bucket)
+  }
   const windows: Extract<AccountQuota, { status: 'available' }>['windows'] = []
   const balances: Extract<AccountQuota, { status: 'available' }>['balances'] = []
-  for (const [id, value] of entries) {
-    const bucket = record(value)!
-    const name = typeof bucket.limitName === 'string' && bucket.limitName.trim() ? bucket.limitName : id
-    const prefix = entries.length === 1 && id === 'codex' ? '' : name + ' · '
+  let plan: string | undefined
+  for (const [id, bucket] of buckets) {
+    if (!plan && typeof bucket.planType === 'string' && /^[a-z][a-z\d_]{0,48}$/.test(bucket.planType) && bucket.planType !== 'unknown') {
+      plan = bucket.planType === 'prolite' ? 'Pro Lite' : bucket.planType === 'promax' ? 'Pro Max' :
+        bucket.planType.replaceAll('_', ' ').replace(/\b[a-z]/g, value => value.toUpperCase())
+    }
+    const name = typeof bucket.limitName === 'string' && bucket.limitName.trim() ? bucket.limitName : id === 'codex' ? 'Codex' : id
+    const prefix = buckets.size === 1 && id === 'codex' ? '' : name + ' · '
     for (const [key, label] of [['primary', '主要额度'], ['secondary', '次要额度']] as const) {
       const window = record(bucket[key])
       const used = window?.usedPercent
@@ -33,18 +44,27 @@ export function codexAccountQuota(response: unknown): AccountQuota {
     const credits = record(bucket.credits)
     if (credits?.unlimited === true || amount(credits?.balance)) {
       balances.push({ label: prefix + '账户点数', value: credits?.unlimited === true ? '不限' : String(credits?.balance) })
+    } else if (credits?.hasCredits === false) {
+      balances.push({ label: prefix + '账户点数', value: '无可用点数' })
     }
   }
-  return windows.length || balances.length ? { status: 'available', windows, balances } : { status: 'unavailable', reason: 'not-reported' }
+  const resets = record(source?.rateLimitResetCredits)?.availableCount
+  if (typeof resets === 'number' && Number.isSafeInteger(resets) && resets >= 0) {
+    balances.push({ label: '可用额度重置次数', value: String(resets), unit: '次' })
+  }
+  return windows.length || balances.length || plan ? { status: 'available', windows, balances, ...(plan && {plan}) } : { status: 'unavailable', reason: 'not-reported' }
 }
 
 export function dshAccountQuota(response: unknown): AccountQuota {
   if (response === null) return { status: 'unavailable', reason: 'authentication' }
   const wallet = record(response)
   if (wallet?.status === 'failed') throw new Error('DSH 暂时无法读取钱包余额。')
+  if (wallet?.status === 'custom-provider') return { status: 'unavailable', reason: 'custom-provider' }
+  if (wallet?.status === 'key-rejected') return { status: 'unavailable', reason: 'key-rejected' }
+  const walletSource = wallet?.source === 'deepseek-api' ? 'deepseek-api' : 'dsh-platform'
   const balances: Extract<AccountQuota, { status: 'available' }>['balances'] = []
   if (wallet?.status === 'ready') {
-    for (const [key, label] of [['value', '普通余额'], ['bonusWallets', '赠送余额']] as const) {
+    for (const [key, label] of [['totalWallets', '可用总余额'], ['value', walletSource === 'deepseek-api' ? '充值余额' : '普通余额'], ['bonusWallets', '赠送余额']] as const) {
       const rows = wallet[key]
       if (!Array.isArray(rows)) continue
       for (const row of rows.map(record)) {
@@ -54,5 +74,5 @@ export function dshAccountQuota(response: unknown): AccountQuota {
       }
     }
   }
-  return balances.length ? { status: 'available', windows: [], balances } : { status: 'unavailable', reason: 'not-reported' }
+  return balances.length ? { status: 'available', windows: [], balances, walletSource } : { status: 'unavailable', reason: 'not-reported' }
 }

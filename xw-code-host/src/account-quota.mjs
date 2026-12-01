@@ -3,6 +3,11 @@ import { RpcError } from '../vendor/ds-harness-remote/dist/safe-error.js'
 
 const amount = z.string().max(80).regex(/^-?(?:\d+(?:\.\d*)?|\.\d+)(?:e[+-]?\d+)?$/i)
 const label = z.string().trim().min(1).max(128)
+const planType = z.enum([
+  'free', 'go', 'plus', 'pro', 'prolite', 'promax', 'team', 'business', 'enterprise',
+  'self_serve_business_prolite', 'self_serve_business_usage_based', 'ent26',
+  'enterprise_cbp_automation', 'enterprise_cbp_usage_based', 'edu', 'edu_plus', 'edu_pro', 'sci', 'sci_plus',
+])
 const window = z.object({
   usedPercent: z.number().nonnegative(),
   windowDurationMins: z.number().int().positive().nullable().catch(null),
@@ -15,6 +20,7 @@ const bucket = z.object({
   limitId: label.nullable().catch(null), limitName: label.nullable().catch(null),
   primary: window.nullable().catch(null), secondary: window.nullable().catch(null),
   credits: credits.nullable().catch(null),
+  planType: planType.nullable().catch(null),
 })
 
 export const rateLimitsRequest = z.object({
@@ -52,7 +58,9 @@ export async function readCodexRateLimits(domain, assertCurrent) {
     }
   }
   if (!limits.success && !entries.length) throw new RpcError('CODEX_INVALID_RESPONSE', 'Codex returned an invalid account limit response.')
-  return {rateLimits: limits.data ?? null, rateLimitsByLimitId: entries.length ? Object.fromEntries(entries) : null}
+  const resetCount = result?.rateLimitResetCredits?.availableCount
+  return {rateLimits: limits.data ?? null, rateLimitsByLimitId: entries.length ? Object.fromEntries(entries) : null,
+    ...(Number.isSafeInteger(resetCount) && resetCount >= 0 && {rateLimitResetCredits: {availableCount: resetCount}})}
 }
 
 const wallet = z.object({currency: z.enum(['CNY', 'USD']), balance: amount})
@@ -60,3 +68,26 @@ export const dshBalance = z.discriminatedUnion('status', [
   z.object({status: z.literal('ready'), value: z.array(wallet), bonusWallets: z.array(wallet)}),
   z.object({status: z.literal('failed')}),
 ]).nullable()
+
+const apiWallets = z.object({balance_infos: z.array(z.object({
+  currency: wallet.shape.currency, total_balance: amount, topped_up_balance: amount, granted_balance: amount,
+}))})
+
+// Platform sign-in and API-key billing are separate supported Harness login modes.
+// Check the actual model route before resolving its key. A custom proxy may use the same key name.
+export async function readDshApiWallet(connection, signal, request = fetch) {
+  if (!connection) return null
+  const route = new URL(connection.baseURL)
+  if (route.origin !== 'https://api.deepseek.com' || route.username || route.password || route.search || route.hash ||
+      !['/', '/v1', '/v1/', '/anthropic', '/anthropic/'].includes(route.pathname)) return {status: 'custom-provider'}
+  const key = await connection.readKey()
+  if (!key) return null
+  const response = await request('https://api.deepseek.com/user/balance', {
+    headers: {Authorization: 'Bearer ' + key, Accept: 'application/json'}, redirect: 'error', signal,
+  })
+  if (response.status === 401 || response.status === 403) return {status: 'key-rejected'}
+  if (!response.ok) return {status: 'failed'}
+  const {balance_infos} = apiWallets.parse(await response.json())
+  const rows = field => balance_infos.map(row => ({currency: row.currency, balance: row[field]}))
+  return {status: 'ready', source: 'deepseek-api', totalWallets: rows('total_balance'), value: rows('topped_up_balance'), bonusWallets: rows('granted_balance')}
+}

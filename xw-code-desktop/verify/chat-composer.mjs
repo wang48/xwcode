@@ -240,8 +240,11 @@ export async function verifyComposer(cdp, target, marker) {
   const host = JSON.stringify('[data-testid="host-item"][data-host-id="' + target.hostId + '"]')
   await cdp.waitFor('Boolean(document.querySelector('+host+'))', 20000, 'test Host in picker')
   if (marker === 'REMOTE_CHAT_OK') {
-    const gear = 'document.querySelector('+host+').parentElement.querySelector("[data-testid=host-settings]")'
-    await cdp.evaluate(gear+'.click()')
+    const openSettings = async () => {
+      await cdp.evaluate('document.querySelector('+host+').parentElement.querySelector("[data-testid=host-settings]").click()')
+      await cdp.evaluate('document.querySelector("[data-testid=host-details-settings]").click()')
+    }
+    await openSettings()
     const codex = 'document.querySelector(".host-preferences [data-source=codex]")'
     const claude = 'document.querySelector(".host-preferences [data-source=claude]")'
     if (!await cdp.evaluate(codex+'.checked && !'+claude+'.checked')) throw new Error('Expected default Codex and opt-in Claude sources')
@@ -250,9 +253,10 @@ export async function verifyComposer(cdp, target, marker) {
     await cdp.evaluate("document.querySelector('.host-preferences button[type=submit]').click()")
     await reloadHostPicker(cdp)
     await cdp.waitFor('document.querySelector('+host+')?.textContent.includes("本机测试")',15000,'host alias survives reload')
-    await cdp.evaluate(gear+'.click()')
+    await openSettings()
     if (!await cdp.evaluate(codex+'.checked && !'+claude+'.checked')) throw new Error('Host sources not persisted')
     await cdp.evaluate("document.querySelector('.host-preferences button[type=button]').click()")
+    await cdp.evaluate('document.querySelector("[data-testid=host-details-back]").click()')
   }
   await cdp.evaluate('document.querySelector('+host+').click()')
   const session = JSON.stringify('[data-testid="session-item"][data-session-id="' + target.sessionId + '"]')

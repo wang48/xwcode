@@ -31,6 +31,7 @@ export interface AppProps {
 interface SwitchOptions {
   filter?: HostFilter
   sessionId?: string
+  keepPickerOpen?: boolean
 }
 
 function hostKey(account: AccountInfo) {
@@ -317,7 +318,7 @@ export function App({ client, isMock }: AppProps) {
   )
 
   const handleConnect = useCallback(
-    async (host: RemoteHostInfo): Promise<void> => {
+    async (host: RemoteHostInfo, keepPickerOpen = false): Promise<void> => {
       if (switching.current) return
       ++directoryRequest.current
       setHostsLoading(false)
@@ -328,7 +329,7 @@ export function App({ client, isMock }: AppProps) {
       setHostFilter('all')
       setSwitchError(undefined)
       setPendingSessionId(undefined)
-      setPhase('shell')
+      if (!keepPickerOpen) setPhase('shell')
       recovery.watch(host)
       await recovery.retry(host)
     },
@@ -342,7 +343,7 @@ export function App({ client, isMock }: AppProps) {
       if (target.deviceId === currentHost?.deviceId) {
         if (options?.filter !== undefined) setHostFilter(options.filter)
         if (options?.sessionId !== undefined) setPendingSessionId(options.sessionId)
-        setPhase('shell')
+        if (!options?.keepPickerOpen) setPhase('shell')
         if (client.getState() !== 'connected') await recovery.retry()
         return
       }
@@ -369,7 +370,7 @@ export function App({ client, isMock }: AppProps) {
         if (hostOperation.current !== operation) return
         recovery.watch(target)
         if (account) rememberChoice(hostKey(account), target.deviceId)
-        setPhase('shell')
+        if (!options?.keepPickerOpen) setPhase('shell')
         setCurrentHost(target)
         setHostFilter(options?.filter ?? 'all')
         if (options?.sessionId !== undefined) setPendingSessionId(options.sessionId)
@@ -401,7 +402,7 @@ export function App({ client, isMock }: AppProps) {
           }
           setReconnectError('切换主机失败，原主机也已断开。可以重试连接原主机。')
           setConnection('error')
-          setPhase('shell')
+          if (!options?.keepPickerOpen) setPhase('shell')
         }
       } finally {
         if (hostOperation.current === operation) {
@@ -531,6 +532,7 @@ export function App({ client, isMock }: AppProps) {
     />
     {phase === 'hosts' && (
       <HostPicker
+        client={client}
         serverHealth={serverHealth}
         capabilities={hostConnection === 'connected' ? client.hostRuntimeCapabilities?.() : undefined}
         currentHost={displayCurrent}
@@ -556,11 +558,12 @@ export function App({ client, isMock }: AppProps) {
         } : undefined}
         error={hostsError ?? switchError ?? (hostConnection === 'error' || hostConnection === 'disconnected' ? reconnectError ?? undefined : undefined)}
         connectingHostId={connectingHostId ?? switchingHostId}
-        onConnect={host => {
+        onConnect={(host, keepPickerOpen) => {
           if (currentHost) void switchHost(host, {
             filter: host.deviceId !== currentHost.deviceId || pickerMode === 'session-scope' ? host.deviceId : undefined,
+            keepPickerOpen,
           })
-          else void handleConnect(host)
+          else void handleConnect(host, keepPickerOpen)
         }}
         onRefresh={() => {
           serverHealth.retry()

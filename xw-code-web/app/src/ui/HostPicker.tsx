@@ -1,5 +1,6 @@
-import { useEffect, useRef, useState } from 'react'
-import type { ConnectionState, HostRuntimeCapabilities, RemoteHostInfo } from '../lib/types.js'
+import { useEffect, useLayoutEffect, useRef, useState } from 'react'
+import type { ConnectionState, HostRuntimeCapabilities, RemoteClient, RemoteHostInfo } from '../lib/types.js'
+import { HostDetails } from './HostDetails'
 import { CONNECTION_LABEL } from './host-connection'
 import { formatLastSeen } from './format'
 import type { ServerHealth } from './useServerHealth'
@@ -12,58 +13,19 @@ import {
   IconGlobe,
   IconMonitor,
   IconRefresh,
-  IconSettings,
 } from './icons'
 
-import { BACKEND_META, BACKEND_ORDER } from './backend'
 import { defaultHostPreferences, type HostPreferences } from './host-preferences'
 import type { CatalogSnapshot } from './session-groups'
 
-const capabilityNames = [
-  ['codexSubmit', 'Codex 多端发送'], ['codexNativeQueue', '原窗口排队'],
-  ['codexQuota', 'Codex 额度查询'], ['dshQuota', 'DSH 钱包查询'],
-  ['codexQueueManagement', '排队消息管理'],
-] as const
-
-function HostCapabilities({ hostId, capabilities, onDismiss }: {
-  hostId: string; capabilities?: HostRuntimeCapabilities; onDismiss: () => void
-}) {
-  const [updatePending, setUpdatePending] = useState(false)
-  const [settingsError, setSettingsError] = useState(false)
-  useEffect(() => {
-    let current = true
-    void window.desktopShell?.getHostStatus?.().then(status => {
-      if (current) setUpdatePending(status.hostDeviceId === hostId && status.updatePending === true)
-    }).catch(() => {})
-    return () => { current = false }
-  }, [hostId])
-
-  if (updatePending) return <div className="host-capabilities" data-testid="host-capabilities" role="status">
-    <strong>本机会话服务有更新待重启</strong>
-    <span>任务结束后，在「应用与维护」点「重启会话服务」。</span>
-    {window.desktopSettings && <button type="button" className="link-btn" onClick={async () => {
-      try {
-        await window.desktopSettings!.open('tools')
-        onDismiss()
-      } catch { setSettingsError(true) }
-    }}>打开维护设置</button>}
-    {settingsError && <span>未能打开设置，请从桌面设置进入「应用与维护」。</span>}
-  </div>
-
-  if (!capabilities || capabilities.hostDeviceId !== hostId) return null
-  const missing = capabilityNames.filter(([key]) => capabilities[key] === 'unsupported').map(([, name]) => name)
-  const unknown = capabilityNames.filter(([key]) => capabilities[key] === 'unknown').map(([, name]) => name)
-  const legacy = unknown.length === capabilityNames.length
-  return <div className="host-capabilities" data-testid="host-capabilities">
-    {legacy ? '主机未声明功能。如遇占用，请核对桌面服务地址。已更新 Host 的设备可在任务结束后重启会话服务。' :
-      missing.length || unknown.length ? <>
-        {missing.length > 0 && <span>当前主机未提供 {missing.join('、')}。</span>}
-        {unknown.length > 0 && <span>主机未声明是否支持{unknown.join('、')}。</span>}
-      </> : '支持多端发送、原窗口排队、排队消息管理和账户额度查询。'}
-  </div>
+function displayPlatform(platform: string) {
+  return platform.replace(/^win32\b/i, 'Windows').replace(/^darwin\b/i, 'macOS').replace(/^linux\b/i, 'Linux')
 }
 
+type DetailView = { id: string; settings: boolean }
+
 export interface HostPickerProps {
+  client: RemoteClient
   capabilities?: HostRuntimeCapabilities
   serverHealth: ServerHealth
   preferences: Record<string, HostPreferences>
@@ -81,14 +43,14 @@ export interface HostPickerProps {
   retryConnection: boolean
   error?: string
   connectingHostId?: string
-  onConnect: (host: RemoteHostInfo) => void
+  onConnect: (host: RemoteHostInfo, keepPickerOpen?: boolean) => void
   onDismiss: () => void
   onRefresh: () => void
   onSignIn?: () => void
 }
 
 export function HostPicker({
-  activeId, currentHost, connection, onReconnectHost, isMock, sessionFilter, onShowAll, serverHealth,
+  client, activeId, currentHost, connection, onReconnectHost, isMock, sessionFilter, onShowAll, serverHealth,
   preferences, catalogs, onSave, capabilities,
   hosts,
   loading,
@@ -100,26 +62,44 @@ export function HostPicker({
   onRefresh,
   onSignIn,
 }: HostPickerProps) {
-  const [editing, setEditing] = useState<string>()
-  const [draft, setDraft] = useState(defaultHostPreferences)
-  const [saveError, setSaveError] = useState('')
+  const [view, setView] = useState<DetailView>()
   const panel = useRef<HTMLDivElement>(null)
+  const listScroll = useRef(0)
+  const previousView = useRef<DetailView>(undefined)
   useHostPopoverPosition(panel)
-  const editorTrigger = useRef<HTMLButtonElement>(null)
   const missingHost = currentHost && !hosts.some(host => host.deviceId === currentHost.deviceId) ? currentHost : undefined
   const visibleHosts = missingHost ? [missingHost, ...hosts] : hosts
-  function closeEditor() {
-    setEditing(undefined)
-    editorTrigger.current?.focus({ preventScroll: true })
+  const detailHost = view && visibleHosts.find(host => host.deviceId === view.id)
+  const detailId = detailHost?.deviceId
+
+  function deviceLabel(id: string) {
+    const suffix = id.slice(-6)
+    return visibleHosts.some(other => other.deviceId !== id && other.deviceId.endsWith(suffix)) ? id : suffix
   }
-  useEffect(() => { panel.current?.focus({ preventScroll: true }) }, [])
+
+  function back() {
+    setView(value => value?.settings ? { ...value, settings: false } : undefined)
+  }
+  useLayoutEffect(() => {
+    const root = panel.current
+    if (!root) return
+    const previous = previousView.current
+    previousView.current = view
+    if (view && !detailId) { setView(undefined); return }
+    root.scrollTop = view ? 0 : listScroll.current
+    const selector = view
+      ? previous?.settings && !view.settings ? '[data-testid=host-details-settings]' : '[data-testid=host-details-back]'
+      : previous && `[data-details-for="${CSS.escape(previous.id)}"]`
+    const target = (selector && root.querySelector<HTMLButtonElement>(selector)) || root
+    target.focus({ preventScroll: true })
+  }, [view, detailId])
   useEffect(() => {
     const outside = (event: PointerEvent) => {
       if (event.target instanceof Node && !panel.current?.contains(event.target) && !hostMenuButton()?.contains(event.target)) onDismiss()
     }
     const escape = (event: KeyboardEvent) => {
       if (event.key !== 'Escape') return
-      if (editing) closeEditor()
+      if (view) back()
       else { onDismiss(); hostMenuButton()?.focus({ preventScroll: true }) }
     }
     document.addEventListener('pointerdown', outside)
@@ -128,9 +108,24 @@ export function HostPicker({
       document.removeEventListener('pointerdown', outside)
       document.removeEventListener('keydown', escape)
     }
-  }, [editing, onDismiss])
+  }, [view, onDismiss])
+  const errorBanner = error ? <div className="banner-error" role="alert" data-testid="host-error">
+    <IconAlertCircle size={15} /><span>{error}</span>
+    {onSignIn && <button type="button" className="connection-retry" onClick={onSignIn}>重新登录</button>}
+  </div> : null
+
   return (
     <div ref={panel} tabIndex={-1} role="dialog" className="host-picker-dropdown" aria-labelledby="picker-title" data-testid="host-picker">
+      {detailHost && view ? <HostDetails key={detailHost.deviceId} host={detailHost} platform={displayPlatform(detailHost.platform)}
+        deviceLabel={deviceLabel(detailHost.deviceId)}
+        preferences={preferences[view.id] ?? defaultHostPreferences} catalog={catalogs[view.id]}
+        client={activeId === view.id && connection === 'connected' && !connectingHostId ? client : undefined}
+        capabilities={capabilities} settingsOpen={view.settings} error={errorBanner}
+        canConnect={(detailHost !== missingHost && detailHost.online) || (detailHost.deviceId === currentHost?.deviceId && !!onReconnectHost)}
+        connecting={connectingHostId ? connectingHostId === view.id : connection === 'connecting' && currentHost?.deviceId === view.id}
+        switchingHost={!!connectingHostId}
+        onConnect={() => onConnect(detailHost, true)} onSettings={() => setView({ ...view, settings: true })}
+        onBack={back} onSave={onSave} onDismiss={onDismiss} /> : <>
       <header><strong id="picker-title">{sessionFilter === undefined ? '选择主机' : '会话范围'}</strong>
         {isMock && <span className="dev-badge">演示</span>}
         <span className="picker-relay-state connection-indicator" role="status" data-state={serverHealth.state}>
@@ -145,13 +140,7 @@ export function HostPicker({
         )}
       </header>
       <ServerEndpoints current={serverHealth.target} />
-        {error !== undefined && error !== '' ? (
-          <div className="banner-error" role="alert" data-testid="host-error">
-            <IconAlertCircle size={15} />
-            <span>{error}</span>
-            {onSignIn && <button type="button" className="connection-retry" onClick={onSignIn}>重新登录</button>}
-          </div>
-        ) : null}
+      {errorBanner}
 
         <div className="host-list" data-testid="host-list" aria-busy={loading}>
           {sessionFilter !== undefined && <button
@@ -176,7 +165,7 @@ export function HostPicker({
             </div>
           ) : (
             visibleHosts.map(host => {
-              const platform = host.platform.replace(/^win32\b/i, 'Windows').replace(/^darwin\b/i, 'macOS').replace(/^linux\b/i, 'Linux')
+              const platform = displayPlatform(host.platform)
               const HostIcon = /windows|mac|linux/i.test(platform) ? IconMonitor : IconGlobe
               const connecting = connectingHostId ? connectingHostId === host.deviceId
                 : connection === 'connecting' && host.deviceId === currentHost?.deviceId
@@ -186,9 +175,7 @@ export function HostPicker({
               const settings = preferences[host.deviceId] ?? defaultHostPreferences
               const name = settings.alias || host.name
               const sameName = visibleHosts.some(other => other.deviceId !== host.deviceId && (preferences[other.deviceId]?.alias || other.name) === name)
-              const deviceSuffix = host.deviceId.slice(-6)
-              const deviceLabel = visibleHosts.some(other => other.deviceId !== host.deviceId && other.deviceId.endsWith(deviceSuffix))
-                ? host.deviceId : deviceSuffix
+              const identifier = sameName ? deviceLabel(host.deviceId) : ''
               const selected = sessionFilter === host.deviceId
               return (
                 <div key={host.deviceId} className="host-settings-row">
@@ -202,7 +189,7 @@ export function HostPicker({
                   data-online={online}
                   data-reconnect={retry || undefined}
                   disabled={(!online && !current && !retry) || connecting || Boolean(connectingHostId)}
-                  aria-label={retry ? `重连主机 ${name} · ${sameName ? deviceLabel + ' · ' : ''}${CONNECTION_LABEL[connection]}` : undefined}
+                  aria-label={retry ? `重连主机 ${name} · ${sameName ? identifier + ' · ' : ''}${CONNECTION_LABEL[connection]}` : undefined}
                   aria-pressed={sessionFilter === undefined ? undefined : selected}
                   title={current ? `${name} · 已连接` : retry ? `重连主机 ${name}` : online ? `连接到 ${name}` : `${name} · 离线`}
                   onClick={() => {
@@ -216,7 +203,7 @@ export function HostPicker({
                   </span>
                   <span className="host-meta">
                     <span className="host-name">{name}</span>
-                    <span className="host-sub" title={sameName ? host.deviceId : undefined}>{sameName ? `${deviceLabel} · ${platform}` : platform}
+                    <span className="host-sub" title={sameName ? host.deviceId : undefined}>{sameName ? `${identifier} · ${platform}` : platform}
                       {retry && <> · <span className="connection-indicator" data-state={connection}>{CONNECTION_LABEL[connection]}</span></>}
                     </span>
                     {!current && host !== missingHost && !online && host.lastSeenAt !== undefined && (
@@ -235,47 +222,17 @@ export function HostPicker({
                     ) : '离线'}
                   </span>
                 </button>
-                <button type="button" className="icon-btn" aria-label={name + ' 的主机设置'} title={name + ' 的主机设置'} data-testid="host-settings"
-                  aria-expanded={editing === host.deviceId} onClick={event => {
-                    editorTrigger.current = event.currentTarget
-                    setEditing(editing === host.deviceId ? undefined : host.deviceId)
-                    setDraft(settings)
-                    setSaveError('')
-                  }}><IconSettings size={16}/></button>
-                {current && !connectingHostId && <HostCapabilities hostId={host.deviceId} capabilities={capabilities} onDismiss={onDismiss}/>}
-                {editing === host.deviceId && <form className="host-preferences" onSubmit={event => {
-                  event.preventDefault()
-                  try {
-                    onSave(host.deviceId, {...draft, alias:draft.alias.trim()})
-                    closeEditor()
-                  } catch { setSaveError('保存失败，请检查浏览器是否允许本地存储。') }
-                }}>
-                  {(host.harnessVersion || host.clientVersion) && (
-                    <p className="host-version">{[
-                      host.harnessVersion && `Harness ${host.harnessVersion}`,
-                      host.clientVersion && `Client ${host.clientVersion}`,
-                    ].filter(Boolean).join(' · ')}</p>
-                  )}
-                  <label>主机显示名称<input autoFocus maxLength={80} value={draft.alias} placeholder={host.name}
-                    onChange={event => setDraft({...draft, alias:event.target.value})}/></label>
-                  <fieldset><legend>显示的会话</legend>
-                    {BACKEND_ORDER.filter(source => ['harness','codex','claude'].includes(source) ||
-                      draft.sources.includes(source) || catalogs[host.deviceId]?.sessions.some(item => item.backend === source)
-                    ).map(source => <label key={source}><input type="checkbox" data-source={source}
-                      checked={draft.sources.includes(source)} disabled={source === 'harness'}
-                      onChange={event => setDraft({...draft, sources:event.target.checked ? [...draft.sources, source] : draft.sources.filter(item => item !== source)})}/>
-                      {BACKEND_META[source].label}</label>)}
-                  </fieldset>
-                  {saveError && <span role="alert">{saveError}</span>}
-                  <div className="host-preference-actions"><button type="button" className="btn-ghost" onClick={closeEditor}>取消</button>
-                    <button type="submit" className="btn-primary">保存</button></div>
-                </form>}
+                <button type="button" className="host-detail-link" data-testid="host-settings" data-details-for={host.deviceId}
+                  aria-label={name + ' 的主机详情'} onClick={() => {
+                    listScroll.current = panel.current?.scrollTop ?? 0
+                    setView({ id: host.deviceId, settings: false })
+                  }}>详情<IconChevronRight size={13}/></button>
                 </div>
               )
             })
           )}
         </div>
-
+      </>}
     </div>
   )
 }

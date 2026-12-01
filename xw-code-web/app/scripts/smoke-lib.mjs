@@ -1381,7 +1381,15 @@ await checkAsync('Codex account quota reads the current account once and respect
   ], balances: [{ label: '账户点数', value: '0.00' }] })
   response = { rateLimits: limits, rateLimitsByLimitId: { fast: { limitName: 'Fast', primary: { usedPercent: 75 } } } }
   assert.deepEqual(await connection.accountQuota('codex:s2'), { status: 'available',
-    windows: [{ label: 'Fast · 主要额度', remainingPercent: 25 }], balances: [] })
+    windows: [{ label: 'Codex · 主要额度', remainingPercent: 100, windowMinutes: 300, resetsAt: 1800000000000 },
+      { label: 'Codex · 次要额度', remainingPercent: 0 }, { label: 'Fast · 主要额度', remainingPercent: 25 }],
+    balances: [{ label: 'Codex · 账户点数', value: '0.00' }] })
+  response = { rateLimits: { ...limits, planType: 'prolite' }, rateLimitsByLimitId: {
+    codex: { limitId: 'codex', primary: { usedPercent: 40, windowDurationMins: 10080 }, secondary: null, credits: null, planType: null },
+  }, rateLimitResetCredits: { availableCount: 0 } }
+  assert.deepEqual(await connection.accountQuota('codex:s2'), { status: 'available', plan: 'Pro Lite',
+    windows: [{ label: '主要额度', remainingPercent: 60, windowMinutes: 10080 }, { label: '次要额度', remainingPercent: 0 }],
+    balances: [{ label: '账户点数', value: '0.00' }, { label: '可用额度重置次数', value: '0', unit: '次' }] })
   response = { rateLimits: { primary: { usedPercent: null }, credits: {} } }
   assert.deepEqual(await connection.accountQuota('codex:s1'), { status: 'unavailable', reason: 'not-reported' })
 })
@@ -1396,11 +1404,21 @@ await checkAsync('DSH account quota preserves wallet currency and precision and 
     assert.ok(request.payload.args.client.version)
     return { ok: true, value: wallet }
   } }
-  assert.deepEqual(await connection.accountQuota('dsh-session'), { status: 'available', windows: [], balances: [
+  assert.deepEqual(await connection.accountQuota('dsh-session'), { status: 'available', windows: [], walletSource: 'dsh-platform', balances: [
     { label: '普通余额', value: '1.002', unit: 'CNY' }, { label: '赠送余额', value: '0.00', unit: 'USD' },
   ] })
   wallet = null
   assert.deepEqual(await connection.accountQuota('dsh-session'), { status: 'unavailable', reason: 'authentication' })
+  wallet = { status: 'ready', source: 'deepseek-api', totalWallets: [{currency: 'CNY', balance: '9.25'}],
+    value: [{currency: 'CNY', balance: '9.25'}], bonusWallets: [{currency: 'CNY', balance: '0'}] }
+  assert.deepEqual(await connection.backendAccountQuota('harness'), { status: 'available', windows: [], walletSource: 'deepseek-api', balances: [
+    { label: '可用总余额', value: '9.25', unit: 'CNY' }, { label: '充值余额', value: '9.25', unit: 'CNY' },
+    { label: '赠送余额', value: '0', unit: 'CNY' },
+  ] })
+  for (const reason of ['custom-provider', 'key-rejected']) {
+    wallet = {status: reason}
+    assert.deepEqual(await connection.backendAccountQuota('harness'), {status: 'unavailable', reason})
+  }
   wallet = { status: 'failed' }
   await assert.rejects(connection.accountQuota('dsh-session'), /暂时无法读取/)
 })
