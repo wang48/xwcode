@@ -1004,6 +1004,57 @@ try {
       await page.waitForSelector(host('host-office') + ' [data-current="true"]', { visible: true })
     } finally { await ctx.close() }
   })
+  await check('Mobile / choose the agent and directory before creating a conversation', async () => {
+    const { ctx, page } = await prepare(browser, true, 'ready', true)
+    try {
+      await page.setViewport({ width: 320, height: 640, isMobile: true, hasTouch: true })
+      await page.evaluate(() => {
+        const client = window.__dshClient
+        client.createSession = async options => {
+          window.chosenOptions = options
+          return { sessionId:'codex:other', title:'Test', backend:'codex' }
+        }
+      })
+      await page.tap('.sessions-new-btn')
+      await page.tap('[data-testid="choose-claude"]')
+      await page.waitForFunction(() => document.querySelector('dialog')?.innerText.includes('ACP'))
+      assert.equal(await page.$('dialog form'), null)
+      await page.tap('[data-testid="choose-codex"]')
+      await page.select('dialog select', ':custom')
+      await page.type('dialog input', 'relative')
+      await page.tap('dialog [type=submit]')
+      await page.waitForSelector('dialog [role=alert]')
+      assert.equal(await page.evaluate(() => window.chosenOptions), undefined)
+      await page.select('dialog select', 'other')
+      await page.tap('dialog [type=submit]')
+      await page.waitForSelector('[data-testid=chat-screen]')
+      assert.deepEqual(await page.evaluate(() => window.chosenOptions), {backend:'codex', workspaceId:'other', cwd:'/codex/other'})
+    } finally { await ctx.close() }
+  })
+  await check('Mobile / a slow Claude response stays cancellable after the host accepts the message', async () => {
+    const { ctx, page, root } = await prepare(browser, true, 'ready', true)
+    try {
+      await page.evaluate(() => {
+        const client = window.__dshClient
+        const capabilities = client.hostRuntimeCapabilities?.bind(client)
+        client.hostRuntimeCapabilities = () => ({ ...capabilities?.(), claudeInput: 'supported' })
+        client.openSession = async () => {}
+        client.history = async () => []
+        client.sessionModels = async () => ({ current:{provider:'claude',model:''}, routable:false, groups:[] })
+        client.prompt = async () => {}
+        client.cancel = async () => { window.claudeStopped = true }
+        const startTimer = window.setTimeout.bind(window)
+        window.setTimeout = (callback, delay, ...args) => startTimer(callback, delay === 45000 ? 100 : delay, ...args)
+      })
+      await page.tap(row(root, 'Claude', 'claude:sample'))
+      await page.waitForSelector('[data-testid=composer-input]:not(:disabled)')
+      await page.type('[data-testid=composer-input]', 'mobile slow reply')
+      await page.tap('[data-testid=composer-send]')
+      await page.waitForFunction(() => document.querySelector('.chat-screen')?.textContent.includes('可继续等待或点停止'))
+      await page.tap('[data-testid=composer-stop]')
+      await page.waitForFunction(() => window.claudeStopped && !document.querySelector('[data-testid=composer-stop]'))
+    } finally { await ctx.close() }
+  })
   await check('Account quota / reads on demand and keeps each host session’s remaining allowance separate', async () => {
     const { ctx, page, root } = await prepare(browser, false)
     const trigger = '[data-testid="stats-detail-trigger"]'
@@ -1346,6 +1397,51 @@ try {
     await page.waitForFunction(selector => document.querySelector(selector)?.textContent.includes('Model 18'), {}, trigger)
   })
   await modelPhone.ctx.close()
+
+  await check('Mobile / DSH waits for the writer, preserves drafts on cancel, and accepts follow-ups during a turn', async () => {
+    const { ctx, page, root } = await prepare(browser, true)
+    const input = '[data-testid="composer-input"]'
+    const send = '[data-testid="composer-send"]'
+    const cancelWait = '[data-testid="cancel-writer-wait"]'
+    try {
+      await page.tap(row(root, 'DSH', 's-1'))
+      await page.waitForSelector(input)
+      await page.evaluate(() => {
+        const client = window.__dshClient
+        window.harnessMessages = []
+        client.cancel = () => { throw new Error('Cancelling a wait must not stop the turn') }
+        client.prompt = async (_id, text, _images, options) => {
+          if (!window.harnessReleased) {
+            options.onWriterWait()
+            await new Promise((resolve, reject) => {
+              window.releaseHarness = resolve
+              options.signal.addEventListener('abort', () => reject(new DOMException('Cancelled', 'AbortError')), { once: true })
+            })
+          }
+          window.harnessMessages.push(text)
+        }
+      })
+      await page.type(input, 'draft for DSH')
+      await page.waitForSelector(send + ':enabled', {visible: true})
+      await page.tap(send)
+      await page.waitForSelector(cancelWait, {visible: true})
+      assert.equal(await page.$('[data-testid="composer-stop"]'), null)
+      assert.equal(await page.$eval(input, node => node.value), 'draft for DSH')
+      await page.tap(cancelWait)
+      await page.waitForSelector(send + ':enabled')
+      assert.deepEqual(await page.evaluate(() => window.harnessMessages), [])
+      await page.tap(send)
+      await page.waitForSelector(cancelWait, {visible: true})
+      await page.evaluate(() => { window.harnessReleased = true; window.releaseHarness() })
+      await page.waitForFunction(css => document.querySelector(css)?.value === '', {}, input)
+      await page.evaluate(() => window.__dshClient.emit({type:'session/updated', sessionId:'s-1', running:true}))
+      await page.type(input, 'next DSH turn')
+      await page.waitForSelector(send + '[aria-label="排队发送"]:enabled')
+      await page.tap(send)
+      await page.waitForFunction(css => document.querySelector(css)?.value === '', {}, input)
+      assert.deepEqual(await page.evaluate(() => window.harnessMessages), ['draft for DSH', 'next DSH turn'])
+    } finally { await ctx.close() }
+  })
 
   const phoneChat = await prepare(browser, true)
   await check('Mobile / locked conversation options stay above the composer at all widths', async () => {

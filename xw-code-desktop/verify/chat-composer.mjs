@@ -247,7 +247,8 @@ export async function verifyComposer(cdp, target, marker) {
     await openSettings()
     const codex = 'document.querySelector(".host-preferences [data-source=codex]")'
     const claude = 'document.querySelector(".host-preferences [data-source=claude]")'
-    if (!await cdp.evaluate(codex+'.checked && !'+claude+'.checked')) throw new Error('Expected default Codex and opt-in Claude sources')
+    if (!await cdp.evaluate(codex+'.checked && '+claude+'.checked')) throw new Error('Expected Codex and Claude in the default sources')
+    await cdp.evaluate(claude+'.click()')
     await cdp.evaluate("document.querySelector('.host-preferences input:not([type=checkbox])').focus()")
     await cdp.send('Input.insertText',{text:'本机测试'})
     await cdp.evaluate("document.querySelector('.host-preferences button[type=submit]').click()")

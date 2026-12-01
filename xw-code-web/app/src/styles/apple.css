@@ -1403,8 +1403,13 @@ select:focus-visible {
 .about-dialog summary { cursor: pointer; width: fit-content; }
 .about-dialog pre { white-space: pre-wrap; font: 13px/1.5 var(--font-mono); }
 .host-source-picker { display: flex; align-items: center; gap: 4px; }
+.sessions-new-btn, .host-action-dialog button, .host-action-dialog select, .host-action-dialog input { min-height: 44px; }
 .host-source-picker button { flex: 1; min-height: 44px; border-radius: var(--radius-md); color: var(--text-secondary); }
 .host-source-picker button[aria-pressed=true] { background: var(--bg-hover); color: var(--text); font-weight: 600; }
+.host-action-dialog form, .host-action-dialog label { display: grid; min-width: 0; gap: 6px; }
+.host-action-dialog form { gap: 16px; }
+.host-action-dialog select, .host-action-dialog input { width: 100%; padding: 4px 8px; font: inherit; border: 1px solid var(--border); border-radius: var(--radius-md); background: var(--bg); color: var(--text); }
+.host-action-dialog [role=alert] { color: var(--danger); }
 .server-connect-dialog .auth-card { width: 100%; margin: 0; padding: 26px; gap: 18px; border: 0; box-shadow: none; }
 
 

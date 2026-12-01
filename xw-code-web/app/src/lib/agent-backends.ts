@@ -144,13 +144,13 @@ export function splitAgentSessionId(sessionId: string): { backend?: AgentBackend
 }
 
 /** Workspace id for a backend-owned directory (`claude:cwd:...`). */
-export function agentCwdWorkspaceId(backend: AcpAgentBackend, path: string): string {
+export function agentCwdWorkspaceId(backend: AcpAgentBackend | 'harness', path: string): string {
   return `${backend}:cwd:${encodeURIComponent(path)}`
 }
 
 /** Path of a backend-owned cwd workspace id, or undefined for other ids. */
 export function agentCwdWorkspacePath(workspaceId: string): { backend: AgentBackend; path: string } | undefined {
-  const match = /^(cursor|claude|opencode|pi|antigravity|hermes):cwd:(.+)$/u.exec(workspaceId)
+  const match = /^(harness|cursor|claude|opencode|pi|antigravity|hermes):cwd:(.+)$/u.exec(workspaceId)
   if (match === null) return undefined
   try {
     return { backend: match[1] as AgentBackend, path: decodeURIComponent(match[2]!) }

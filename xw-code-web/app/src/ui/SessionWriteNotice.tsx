@@ -7,6 +7,7 @@ import { IconLock } from './icons'
 interface Props {
   visible: boolean
   automaticInput?: boolean
+  harnessWriterHeld?: boolean
   control?: CodexWriteControl
   observed?: CodexObservedState
   connected: boolean
@@ -35,7 +36,7 @@ function waitForNextCheck(delay: number, signal: AbortSignal): Promise<void> {
   })
 }
 
-export function SessionWriteNotice({ visible, automaticInput, control, observed, connected, disabled, busy, setBusy, hasDraft, onQueue, onControl, onFork, showToast }: Props) {
+export function SessionWriteNotice({ visible, automaticInput, harnessWriterHeld, control, observed, connected, disabled, busy, setBusy, hasDraft, onQueue, onControl, onFork, showToast }: Props) {
   const [confirmTurn, setConfirmTurn] = useState<string>()
   const [feedback, setFeedback] = useState<CodexWriteControlResult>()
   const [waitState, setWaitState] = useState<'checking' | 'waiting' | 'expired' | 'backgrounded'>()
@@ -90,6 +91,9 @@ export function SessionWriteNotice({ visible, automaticInput, control, observed,
   } else if (feedback?.status === 'busy') {
     title = working ? '其他设备正在处理本轮' : '输入权在其他设备'
     description = working ? '等本轮结束，或在发起设备交还后再试。' : '在持有输入权的设备点「交还输入权」，或稍后再试。'
+  } else if (harnessWriterHeld) {
+    title = 'DSH 会话仍被占用，已停止等待'
+    description = '草稿已保留。可切换到持有会话的主机，或等任务完成、退出原 DSH 后重试。'
   } else if (!onControl && !working) {
     title = '等待其他窗口释放输入权'
   }

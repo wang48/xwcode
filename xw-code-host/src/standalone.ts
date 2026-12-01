@@ -102,7 +102,7 @@ function parseArgs(argv: string[], env: NodeJS.ProcessEnv): StandaloneOptions {
     logLevel: (str('log-level', env.DSH_HOST_LOG_LEVEL ?? 'info') as LogLevel),
     codexEnabled: bool('codex', env.DSH_HOST_CODEX !== '0'),
     codexBinary: str('codex-binary', env.DSH_HOST_CODEX_BINARY ?? 'codex'),
-    claudeEnabled: bool('claude', env.DSH_HOST_CLAUDE !== '0'),
+    claudeEnabled: bool('claude', env.DSH_HOST_CLAUDE !== '0') && (existsSync(adapter) || rawArgs !== ''),
     claudeCommand: resolve(str('claude-node', env.DSH_HOST_CLAUDE_NODE ?? process.execPath)),
     claudeArgs: rawArgs === '' ? [adapter] : rawArgs.split(' ').filter(Boolean),
   }

@@ -49,17 +49,8 @@ export function SessionsScreen({
     <section className="sessions-screen" data-testid="sessions-screen">
       <div className="sessions-head">
         <div className="source-order-heading"><h2>会话</h2><SourceOrderToggle order={order} /></div>
-        <button
-          type="button"
-          className="btn-ghost sessions-new-btn"
-          disabled={creatingSession}
-          onClick={onNewSession}
-        >
-          {creatingSession ? (
-            <span className="spinner" aria-hidden="true" />
-          ) : (
-            <IconPlus size={14} />
-          )}
+        <button type="button" className="btn-ghost sessions-new-btn" disabled={creatingSession} onClick={onNewSession}>
+          {creatingSession ? <span className="spinner" aria-hidden="true" /> : <IconPlus size={14} />}
           新建
         </button>
       </div>

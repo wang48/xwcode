@@ -748,6 +748,36 @@ await checkAsync('Codex model catalog follows every page for new mobile sessions
   ])
 })
 
+await checkAsync('DSH reopens cwd-only sessions in their directory and never sends a display workspace ID to the Host', async () => {
+  const connection = makeConnection()
+  const calls = []
+  connection.core = {}
+  connection.alpha = {
+    async workspaceList() { return { items: [{ workspaceId: 'official', path: 'D:\\Team', sessionIds: ['linked'] }], archivedSessionIds: ['archived'] } },
+    async sessionList() { return [
+      { sessionId: 'linked', cwd: 'D:\\Other' }, { sessionId: 'same', cwd: 'd:/team/' },
+      { sessionId: 'old', cwd: 'D:\\Unregistered' }, { sessionId: 'sibling', cwd: 'd:/UNREGISTERED/' },
+      { sessionId: 'archived', cwd: '/archive' }, { sessionId: 'default' },
+    ] },
+    async sessionCreate(id, cwd) { calls.push([id,cwd]); return { sessionId: 'created' } },
+  }
+  const {workspaces,sessions} = await connection.listBackendCatalog('harness')
+  assert.equal(workspaces.length, 2)
+  assert.deepEqual(workspaces[0].sessionIds, ['linked','same'])
+  const directory = workspaces[1]
+  assert.deepEqual(directory.sessionIds, ['old','sibling'])
+  assert.equal(directory.title, 'Unregistered')
+  assert.equal(sessions.find(s=>s.sessionId==='old').workspaceId, directory.workspaceId)
+  assert.equal(sessions.find(s=>s.sessionId==='default').workspaceId, undefined)
+  const newSession = await connection.createSession({ backend:'harness', cwd:directory.path })
+  assert.equal(newSession.workspaceId, directory.workspaceId)
+  assert.equal(newSession.cwd, directory.path)
+  await connection.createSession({ workspaceId:directory.workspaceId })
+  await connection.createSession({ workspaceId:'official' })
+  await connection.createSession()
+  assert.deepEqual(calls, [[undefined,directory.path],[undefined,directory.path],['official',undefined],[undefined,undefined]])
+})
+
 await checkAsync('A newly created Codex session keeps its confirmed model and loads every picker option before its first turn', async () => {
   const connection = makeConnection()
   let pageCount = 0
@@ -1335,7 +1365,154 @@ function makeConnection() {
   })
 }
 
+await checkAsync('DSH readers leave an idle writer alone; a refused send retries only the original input', async () => {
+  const client = makeConnection()
+  const calls = []
+  let reads = 0
+  const held = new RemoteGatewayError('session/writer-held', 'native owner')
+  const image = { name:'draft.png', mediaType:'image/png', data:'YQ==' }
+  client.alpha = {
+    async sessionHistory() { reads++; return { events:[], hasMore:false } },
+    async sessionPrompt(...args) {
+      calls.push(args)
+      if (calls.length === 1) throw held
+    },
+  }
+  await client.openSession('s1')
+  await client.openSession('s1')
+  assert.equal(reads, 1)
+  assert.deepEqual(calls, [])
+  let waits = 0
+  const first = client.prompt('s1', 'draft', [image], { onWriterWait:() => waits++ })
+  await assert.rejects(client.prompt('s1', 'draft', [image]), /正在提交/)
+  await first
+  assert.equal(waits, 1)
+  assert.equal(calls.length, 2)
+  assert.deepEqual(calls[0], calls[1])
+  assert.equal(calls[0][0], 's1')
+  assert.equal(calls[0][1], 'draft')
+  assert.ok(calls[0][2])
+  assert.deepEqual(calls[0][3], [image])
+  await client.prompt('s1', 'draft', [image])
+  assert.notEqual(calls[2][2], calls[1][2])
+})
+
+await checkAsync('DSH wait stops on caller abort, navigation, disconnect, or timeout; an accepted in-flight send stays accepted', async () => {
+  for (const operation of ['abort', 'switch', 'close', 'disconnect', 'timeout']) {
+    const client = makeConnection()
+    const control = new AbortController()
+    let attempts = 0
+    const waiting = Promise.withResolvers()
+    client.currentSessionId = 's1'
+    client.alpha = {
+      async sessionPrompt() { attempts++; throw new RemoteGatewayError('session/writer-held', 'refused') },
+      async sessionHistory() { return { events:[], hasMore:false } },
+      async close() {},
+    }
+    const realNow = Date.now
+    try {
+      const send = client.prompt('s1','keep me', [], { signal:control.signal, onWriterWait:() => {
+        if (operation === 'timeout') Date.now = () => realNow() + 60000
+        waiting.resolve()
+      } })
+      const observed = assert.rejects(send, error => operation === 'timeout' ? error.code === 'session/writer-held' :
+        toReadableError(error).name === 'AbortError')
+      await waiting.promise
+      if (operation === 'abort') control.abort()
+      if (operation === 'switch') await client.openSession('s2')
+      if (operation === 'close') await client.closeSession()
+      if (operation === 'disconnect') await client.close()
+      await observed
+      assert.equal(attempts, 1)
+    } finally { Date.now = realNow }
+  }
+  const client = makeConnection()
+  const control = new AbortController()
+  client.alpha = { async sessionPrompt() { control.abort() } }
+  await client.prompt('s1','already accepted', [], { signal:control.signal })
+})
+
+await checkAsync('DSH does not automatically replay an uncertain submission or other busy errors', async () => {
+  const client = makeConnection()
+  const ids = []
+  let failure = new RemoteGatewayError('RPC_TIMEOUT', 'ack lost')
+  client.alpha = { async sessionPrompt(_session, _text, id) { ids.push(id); if (failure) throw failure } }
+  const options = { onWriterWait() { throw Error('unexpected replay') } }
+  await assert.rejects(client.prompt('s1', 'same draft', [], options), error => error === failure)
+  failure = undefined
+  await client.prompt('s1', 'same draft', [], options)
+  assert.equal(ids[1], ids[0])
+  failure = new RemoteGatewayError('session/agent-busy', 'not an ownership refusal')
+  await assert.rejects(client.prompt('s1', 'another draft', [], options), error => error === failure)
+  assert.equal(ids.length, 3)
+})
+
 // --- session usage (footer statistics) --------------------------------------
+
+await checkAsync('Claude mobile requires an advertised writer and routes creation to the selected ACP workspace', async () => {
+  const client = makeConnection()
+  let created = 0
+  client.acpClient = () => ({
+    async call(method, params) { assert.equal(method, 'xw/releaseClaudeInput'); assert.deepEqual(params, { sessionId: 'native-1' }) },
+    async createSession(cwd, mode, backend) {
+      assert.deepEqual([cwd, mode, backend], ['/work', undefined, 'claude'])
+      created++
+      return { sessionId: 'native-1', cwd }
+    },
+  })
+  client.core = {}
+  client.state = 'connected'
+  client.features = { capabilities: ['agent.acp.claude.v1'] }
+  await assert.rejects(client.createSession({ backend: 'claude', cwd: '/work' }), /Host/)
+  client.features.capabilities.push('xw.claude.input.v1')
+  await assert.rejects(client.createSession({ backend: 'claude' }), /工作目录/)
+  const session = await client.createSession({ backend: 'claude', cwd: '/work' })
+  assert.equal(created, 1)
+  assert.deepEqual([session.sessionId, session.backend, session.cwd], ['claude:native-1', 'claude', '/work'])
+  assert.deepEqual(await client.history(session.sessionId), [])
+  assert.equal((await client.sessionModels('claude:another-device')).routable, false)
+})
+
+await checkAsync('Claude streams text, resolves only the current explicit approval, and ends failed or cancelled turns', async () => {
+  const { ClaudeSession } = await import(new URL('claude-session.ts', lib))
+  const events = [], actions = []
+  let frame
+  const acp = {
+    async call(method, params) { assert.equal(method, 'xw/releaseClaudeInput'); assert.equal(params.sessionId, 'x') },
+    async openStream(id, listener) { frame = listener; actions.push('stream'); return { close: async () => {} } },
+    async selectPermission(id, backend, preset) { actions.push(preset) },
+    async prompt() { actions.push('prompt'); return { accepted: true } },
+    async respond(handle, decision) { actions.push([handle, decision]); return { resolved: true } },
+    async cancel(id) { actions.push(['cancel', id]) },
+  }
+  const session = new ClaudeSession('claude:x', 'x', acp, event => events.push(event))
+  const permission = (handle, id = 'x', options = ['allow_once', 'reject_once']) => frame({ frame: { method: 'session/request_permission',
+    params: { sessionId: id, requestHandle: handle, toolCall: { title: 'Write file', rawInput: { path: 'hello.txt' } },
+      options: options.map(kind => ({ kind, optionId: kind + '-id' })) } } })
+  const update = data => frame({ frame: { method: 'session/update', params: { sessionId: 'x', update: data } } })
+  await session.prompt('hello')
+  assert.deepEqual(actions, ['stream', 'workspace-write', 'prompt'])
+  update({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'hello!' } })
+  assert.equal(events.at(-1).text, 'hello!')
+  permission('other', 'other-session'); await assert.rejects(session.respond('other', true))
+  permission('no-grants', 'x', ['allow_always', 'reject_once'])
+  await assert.rejects(session.respond('no-grants', true))
+  await session.respond('no-grants', false); assert.deepEqual(actions.at(-1), ['no-grants', 'reject-once'])
+  permission('one'); assert.match(events.at(-1).message.text, /hello.txt/)
+  await session.respond('one', true); await assert.rejects(session.respond('one', true))
+  assert.deepEqual(actions.at(-1), ['one', 'allow-once'])
+  session.setForeground(false); permission('hidden'); assert.deepEqual(actions.at(-1), ['hidden', 'cancel'])
+  session.setForeground(true); permission('expiring')
+  update({ sessionUpdate: 'prompt_failed', code: 'CLAUDE_UPSTREAM_TIMEOUT' })
+  assert.ok(events.some(event => event.message?.noticeKind === 'claude-error' && event.message.text.includes('超时')))
+  assert.equal(events.at(-1).running, false)
+  await assert.rejects(session.respond('expiring', true))
+  await session.prompt('again')
+  await session.cancel(); assert.deepEqual(actions.at(-1), ['cancel', 'x'])
+  update({ sessionUpdate: 'prompt_completed', stopReason: 'cancelled' }); assert.equal(session.running, false)
+  permission('closed'); await session.close()
+  assert.deepEqual(actions.at(-1), ['closed', 'cancel'])
+})
 
 await checkAsync('Host extensions come from the connected Host description and never require a trial send', async () => {
   const { probeRemoteHostFeatures } = await import(new URL('../vendor/client-core/remote-gateway.ts', lib))
@@ -1352,12 +1529,12 @@ await checkAsync('Host extensions come from the connected Host description and n
   connection.features = await probeRemoteHostFeatures(connection.core, '0.1.0-rc.1')
   connection.state = 'connected'
   assert.deepEqual(connection.hostRuntimeCapabilities(), {
-    hostDeviceId: 'host-1', codexSubmit: 'unknown', codexNativeQueue: 'unknown', codexQueueManagement: 'unknown', codexQuota: 'unknown', dshQuota: 'unknown',
+    hostDeviceId: 'host-1', codexSubmit: 'unknown', codexNativeQueue: 'unknown', codexQueueManagement: 'unknown', codexQuota: 'unknown', dshQuota: 'unknown', claudeInput: 'unknown',
   })
   flags = ['codex.appserver.v1', 'xw.host-capabilities.v1', 'xw.codex.submit-input.v1', 'xw.codex.account-quota.v1']
   connection.features = await probeRemoteHostFeatures(connection.core, '0.1.0-rc.1')
   assert.deepEqual(connection.hostRuntimeCapabilities(), {
-    hostDeviceId: 'host-1', codexSubmit: 'supported', codexNativeQueue: 'unsupported', codexQueueManagement: 'unsupported', codexQuota: 'supported', dshQuota: 'unsupported',
+    hostDeviceId: 'host-1', codexSubmit: 'supported', codexNativeQueue: 'unsupported', codexQueueManagement: 'unsupported', codexQuota: 'supported', dshQuota: 'unsupported', claudeInput: 'unsupported',
   })
   assert.deepEqual(await connection.accountQuota('harness-session'), { status: 'unavailable', reason: 'unsupported-host' })
   assert.deepEqual(queried, ['harness.transport.describe', 'harness.transport.describe'])

@@ -295,6 +295,29 @@
   text-underline-offset: .15em;
 }
 
+.claude-permission {
+  min-width: 0;
+  padding: 12px;
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  background: var(--bg-subtle);
+}
+
+.claude-permission pre {
+  max-height: 12rem;
+  overflow: auto;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.claude-permission button {
+  margin-inline-end: 8px;
+  padding: 7px 12px;
+  border-radius: 8px;
+  color: var(--text-primary);
+  background: var(--bg-hover);
+}
+
 .msg-notice {
   min-width: 0;
   overflow: hidden;

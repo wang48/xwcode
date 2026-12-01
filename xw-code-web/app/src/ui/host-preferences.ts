@@ -5,7 +5,7 @@ export interface HostPreferences {
   sources: AgentBackend[]
 }
 
-export const defaultHostPreferences: HostPreferences = { alias: '', sources: ['harness', 'codex'] }
+export const defaultHostPreferences: HostPreferences = { alias: '', sources: ['harness', 'codex', 'claude'] }
 
 export function withNativeSource(preference: HostPreferences): HostPreferences {
   return preference.sources.includes('harness')

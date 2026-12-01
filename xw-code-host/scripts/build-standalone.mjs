@@ -58,6 +58,14 @@ const result = await build({
   plugins: [codexUsageLimitPlugin, {
     name: 'config-shim',
     setup(api) {
+      api.onResolve({ filter: /^xw-local-claude-failure$/ }, () => ({ path: join(root, 'src', 'claude-failure.mjs') }))
+      api.onLoad({ filter: /[\\/]acp[\\/]adapters[\\/]cursor-process\.js$/ }, ({ path }) => {
+        const original = "new CursorAcpError('CURSOR_UPSTREAM_ERROR', safeUpstreamError(value.error))"
+        const source = readFileSync(path, 'utf8')
+        if (!source.includes(original)) throw new Error('Recheck Claude ACP error handling for the new Host version')
+        return { contents: "import { classifyClaudeFailure } from 'xw-local-claude-failure'\n" +
+          source.replace(original, "new CursorAcpError(this.options.modelBackend === 'claude' ? classifyClaudeFailure(value.error) : 'CURSOR_UPSTREAM_ERROR', safeUpstreamError(value.error))") }
+      })
       // Account for the actual encrypted Host fragment in the shared Relay
       // send budget, including concurrent clients on the same control socket.
       api.onLoad({ filter: /[\\/]server-connection\.js$/ }, ({path}) => {
@@ -76,6 +84,8 @@ const result = await build({
       })
       api.onResolve({ filter: /^\.\/codex\/domain\.js$/ }, args =>
         args.importer === join(pluginRuntime, 'service.js') ? { path: join(root, 'src', 'codex-domain.mjs') } : null)
+      api.onResolve({ filter: /^\.\/acp\/gateway\.js$/ }, args =>
+        args.importer === join(pluginRuntime, 'service.js') ? { path: join(root, 'src', 'claude-gateway.mjs') } : null)
       api.onResolve({ filter: /\/ds-harness-remote\/dist\/service\.js$/ }, args =>
         args.importer === join(root, 'src', 'standalone.ts') ? { path: join(root, 'src', 'host-runtime.mjs') } : null)
       api.onResolve({ filter: /^\.\/harness-remote-bridge\.js$/ }, args =>

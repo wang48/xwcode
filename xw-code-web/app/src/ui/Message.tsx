@@ -212,12 +212,44 @@ function AttachmentThumbnail({ name, reference }: { name: string; reference?: Im
   return <span ref={ref}>{uri ? <AttachmentPreview src={uri} name={name} /> : failed ? name + '（原图不可用）' : name}</span>
 }
 
+function ClaudePermission({ message }: { message: ChatMessage }) {
+  const { client, sessionId } = useFileContext()
+  const [pending, setPending] = useState(false)
+  const [error, setError] = useState('')
+  const request = message.claudePermission
+  const respond = async (allow: boolean) => {
+    if (!client?.respondClaudePermission || !sessionId || !request || pending) return
+    setPending(true)
+    setError('')
+    try {
+      await client.respondClaudePermission(sessionId, request.handle, allow)
+    } catch (reason) {
+      setError(reason instanceof Error ? reason.message : '无法提交权限选择。')
+    } finally {
+      setPending(false)
+    }
+  }
+  return <section className="claude-permission" aria-label="Claude 权限请求">
+    <strong>{message.noticeSummary || 'Claude 请求执行操作'}</strong>
+    <pre>{message.text}</pre>
+    {request && client?.respondClaudePermission && <div>
+      <button disabled={pending} onClick={() => void respond(false)}>拒绝</button>
+      {request.canAllow && <button disabled={pending} onClick={() => void respond(true)}>允许一次</button>}
+    </div>}
+    {error && <span role="alert">{error}</span>}
+  </section>
+}
+
 export function Message({ message, streaming = false }: MessageProps) {
   const { sessionId } = useFileContext()
   if (message.role === 'tool') {
     return <ToolMessage message={message} />
   }
 
+  if (message.role === 'notice' && message.noticeKind === 'claude-permission') return <ClaudePermission message={message} />
+  if (message.role === 'notice' && message.noticeKind === 'claude-error') {
+    return <p className="codex-turn-error" role="alert" data-testid="claude-turn-error">{message.text}</p>
+  }
   if (message.role === 'notice' && message.noticeKind === 'codex-usage-limit') {
     return <p className="codex-turn-error" data-testid="codex-turn-error" data-message-id={message.id}>
       {message.text}{' '}

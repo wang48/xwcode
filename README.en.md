@@ -15,7 +15,7 @@ Pick up a DSH or Codex session on another computer from your phone or desktop br
 | Multiple computers | Authorize each Host on the same server and switch between them after signing in. |
 | Native Codex and XW Code | On a Host with session sharing, continue the same conversation, see queued messages and steer the current turn. |
 
-You can start and continue conversations with DSH and Codex. For agents connected through ACP, including Claude, the Web client currently supports browsing sessions and reading their history. Install and authorize the agents you want to use on each host. [Backend compatibility](docs/COMPATIBILITY.md)
+You can start and continue conversations with DSH and Codex. Hosts with the Claude ACP adapter and Claude input support also accept new chats and follow-up messages from the Web client. Other ACP agents support browsing sessions and reading their history. Install and authorize the agents you want to use on each host. [Backend compatibility](docs/COMPATIBILITY.md)
 
 Desktop release candidate `v0.1.0-rc.2` offers a Windows x64 installer, a portable Windows app and separate disk images for Apple silicon and Intel Macs. Choose the file for your device. [GitHub release](https://github.com/wang48/xwcode/releases/tag/v0.1.0-rc.2)
 

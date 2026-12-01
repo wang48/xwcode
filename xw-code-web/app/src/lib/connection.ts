@@ -39,6 +39,7 @@ import {
   acpSessionInfo,
   agentBackendsFromFeatures,
   agentCwdWorkspaceId,
+  agentCwdWorkspacePath,
   codexCatalog,
   codexHistoryEntries,
   codexItemsToMessages,
@@ -49,6 +50,8 @@ import {
   splitAgentSessionId,
 } from './agent-backends.js'
 import { CodexPromptLimitError, usageLimitMessage } from './codex-usage-limit.js'
+import { ClaudeSession } from './claude-session.js'
+import { sendHarnessInput } from './harness-input.js'
 import { executeHostCommand } from './commands.js'
 import { composeContextBreakdown, foldSurfaceEstimate } from './context-estimate.js'
 import { MuxFrameMapper } from './events.js'
@@ -92,6 +95,7 @@ import type {
   ModelSelection,
   PermissionPreset,
   PromptImage,
+  PromptOptions,
   ImageReference,
   ReadFileOptions,
   RemoteHostInfo,
@@ -158,6 +162,11 @@ export class RemoteConnection {
   private state: ConnectionState = 'idle'
   private closedByUser = false
   private codexStream?: CodexStream
+  private claudeSession?: ClaudeSession
+  private claudeBackground = new Map<string, ClaudeSession>()
+  private newClaudeSessions = new Set<string>()
+  private ownedClaudeSessions = new Set<string>()
+  private lastClaudeFailure = new Map<string, ChatMessage>()
   private codexSubscriptionNotice?: ChatMessage
   private readonly codexModels = new Map<string, ModelSelection>()
   // An RPC can reject a prompt before Codex records a turn. Keep that
@@ -176,6 +185,7 @@ export class RemoteConnection {
   private readonly codexUsage = new Map<string, RemoteUsage>()
   private lastWriteControl?: CodexWriteControl
   private readonly pendingInputIds = new Map<string, string>()
+  private readonly harnessSubmissions = new Map<string, AbortController>()
   private observedCodexState?: CodexObservedState
   private writeControlVersion = 0
   private pendingWriteControls = new Map<string, Promise<CodexWriteControlResult>>()
@@ -281,6 +291,14 @@ export class RemoteConnection {
 
   async close(): Promise<void> {
     this.closedByUser = true
+    this.abortHarnessWaits()
+    await this.claudeSession?.close()
+    this.claudeSession = undefined
+    await Promise.allSettled([...this.claudeBackground.values()].map(session => session.close()))
+    this.claudeBackground.clear()
+    this.newClaudeSessions.clear()
+    this.ownedClaudeSessions.clear()
+    this.lastClaudeFailure.clear()
     ++this.selectionGeneration
     this.historyController?.abort()
     await this.codexStream?.close()
@@ -354,6 +372,7 @@ export class RemoteConnection {
     const workspaces: WorkspaceInfo[] = []
     const sessions: SessionInfo[] = []
     const workspaceBySession = new Map<string, string>()
+    const workspaceByPath = new Map<string, WorkspaceInfo>()
     const archivedIds = new Set(list.archivedSessionIds)
     for (const item of list.items) {
       if (typeof item.workspaceId !== 'string') continue
@@ -362,14 +381,30 @@ export class RemoteConnection {
       for (const id of sessionIds) workspaceBySession.set(id, item.workspaceId)
       const path = typeof item.path === 'string' ? item.path : ''
       const title = typeof item.title === 'string' && item.title.length > 0 ? item.title : path.split(/[\\/]/).filter(Boolean).at(-1) ?? item.workspaceId
-      workspaces.push({ workspaceId: item.workspaceId, title, path, sessionIds })
+      const workspace = { workspaceId: item.workspaceId, title, path, sessionIds }
+      workspaces.push(workspace)
+      if (path) workspaceByPath.set(harnessPathKey(path), workspace)
     }
     for (const row of rows) {
       if (isSubagentSession(row)) {
         // The Host requires a durable parent address to open a subagent's history.
         this.hiddenSessionIds.add(row.sessionId)
       } else if (!archivedIds.has(row.sessionId)) {
-        sessions.push(toSessionInfo(row, workspaceBySession.get(row.sessionId)))
+        let workspaceId = workspaceBySession.get(row.sessionId)
+        // DSH persists sessions created by cwd without adding them to its workspace registry.
+        if (!workspaceId && row.cwd) {
+          const key = harnessPathKey(row.cwd)
+          let workspace = workspaceByPath.get(key)
+          if (!workspace) {
+            workspace = { workspaceId: agentCwdWorkspaceId('harness', row.cwd), path: row.cwd,
+              title: row.cwd.split(/[\\/]/).filter(Boolean).at(-1) ?? row.cwd, sessionIds: [] }
+            workspaces.push(workspace)
+            workspaceByPath.set(key, workspace)
+          }
+          workspace.sessionIds.push(row.sessionId)
+          workspaceId = workspace.workspaceId
+        }
+        sessions.push(toSessionInfo(row, workspaceId))
       }
     }
     return { workspaces, sessions }
@@ -461,6 +496,31 @@ export class RemoteConnection {
     return new AgentAcpClient(this.requireCore(), capabilities)
   }
 
+  private canSendClaude(): boolean {
+    return this.hostRuntimeCapabilities()?.claudeInput === 'supported' && !!this.features &&
+      agentBackendsFromFeatures(this.features).some(status => status.backend === 'claude' && status.available)
+  }
+
+  private requireClaudeSession(id: string): ClaudeSession {
+    if (!this.canSendClaude() || this.currentSessionId !== id || this.claudeSession?.id !== id) {
+      throw new Error('当前主机无法接收这条 Claude 会话的输入，请检查 Claude ACP 和 Host 版本。')
+    }
+    return this.claudeSession
+  }
+
+  private async leaveClaudeSession(): Promise<void> {
+    const session = this.claudeSession
+    this.claudeSession = undefined
+    if (!session) return
+    session.setForeground(false)
+    if (session.running) this.claudeBackground.set(session.id, session)
+    else await session.close()
+  }
+
+  async respondClaudePermission(id: string, handle: string, allow: boolean): Promise<void> {
+    await this.requireClaudeSession(id).respond(handle, allow)
+  }
+
   /**
    * Load a session transcript. The first (unpaginated) call also opens the live
    * `session/follow` stream for that session, so live `session/event` frames
@@ -548,6 +608,7 @@ export class RemoteConnection {
     if (cached !== undefined && cached.limit >= limit) return cached.messages.map(message => ({ ...message }))
     const { nativeId } = splitAgentSessionId(sessionId)
     if (nativeId.length === 0 || (backend === 'codex' && this.newCodexThreads.has(nativeId))) return this.withRejectedPrompt(sessionId, [])
+    if (backend === 'claude' && this.newClaudeSessions.has(nativeId)) return []
     let messages: ChatMessage[] = []
     if (backend === 'codex') {
       const codex = new CodexRemoteClient(this.requireCore())
@@ -561,10 +622,13 @@ export class RemoteConnection {
         const result = await acp.transferCall('dsh/sessionHistory', { sessionId: nativeId, backend })
         messages = foldAgentHistory(acpHistoryEntries(result), sessionId)
         if (messages.length === 0) messages = acpEventsToMessages(result, sessionId)
-      } catch {
+      } catch (error) {
+        if (backend === 'claude') throw error
         messages = []
       }
     }
+    const failure = this.lastClaudeFailure.get(sessionId)
+    if (backend === 'claude' && failure) messages.push(failure)
     this.historyCache.set(sessionId, { messages, limit, hasMore: false })
     return messages.map(message => ({ ...message }))
   }
@@ -572,6 +636,8 @@ export class RemoteConnection {
   /** Mark a session active and preload its history + live follow stream. */
   async openSession(sessionId: string): Promise<void> {
     if (this.currentSessionId === sessionId) return
+    this.abortHarnessWaits()
+    void this.leaveClaudeSession()
     this.historyController?.abort()
     this.historyController = undefined
     this.historyModel = undefined
@@ -810,8 +876,28 @@ export class RemoteConnection {
       return
     }
     if (backend !== 'harness') {
-      // ACP live streams are not wired into the unified event surface yet;
-      // loading the transcript still gives the UI a usable read-only session.
+      if (backend === 'claude') {
+        this.historyCache.delete(sessionId)
+        if (this.canSendClaude()) {
+          this.claudeSession = this.claudeBackground.get(sessionId) ?? new ClaudeSession(sessionId, splitAgentSessionId(sessionId).nativeId,
+            this.acpClient(), event => {
+              this.historyCache.delete(sessionId)
+              if (event.type === 'message/added' && event.message.noticeKind === 'claude-error') this.lastClaudeFailure.set(sessionId, event.message)
+              if (event.type === 'session/updated' && event.running) this.lastClaudeFailure.delete(sessionId)
+              if (this.currentSessionId === sessionId || event.type === 'session/updated') this.options.onEvent(event)
+              if (event.type === 'session/updated' && event.running === false) {
+                const ended = this.claudeBackground.get(sessionId)
+                this.claudeBackground.delete(sessionId)
+                void ended?.close()
+              }
+            })
+          this.claudeBackground.delete(sessionId)
+          this.claudeSession.setForeground(true)
+        }
+        // Reading history must not claim another device's live turn. The first
+        // submission opens the owner stream before sending any prompt.
+        return
+      }
       await this.agentHistory(sessionId, backend, DEFAULT_HISTORY_LIMIT).catch(() => undefined)
       return
     }
@@ -930,6 +1016,8 @@ export class RemoteConnection {
 
   async closeSession(): Promise<void> {
     ++this.selectionGeneration
+    this.abortHarnessWaits()
+    const releaseClaude = this.leaveClaudeSession()
     this.historyController?.abort()
     const stream = this.codexStream
     this.codexStream = undefined
@@ -937,7 +1025,7 @@ export class RemoteConnection {
     const sessionId = this.currentSessionId
     this.currentSessionId = undefined
     this.mapper.reset(sessionId)
-    await stream?.close()
+    await Promise.all([stream?.close(), releaseClaude])
     if (alpha === undefined) return
     // HarnessAlphaClient keeps `closeSessionFollow` private. It is the only way
     // to release the follow stream (1 of 16 per connection) without tearing
@@ -1177,10 +1265,18 @@ export class RemoteConnection {
     throw new CodexPromptLimitError(notice.text)
   }
 
-  async prompt(sessionId: string, text: string, images: PromptImage[] = []): Promise<void> {
+  async prompt(sessionId: string, text: string, images: PromptImage[] = [], options: PromptOptions = {}): Promise<void> {
     const trimmed = text.trim()
     if (trimmed.length === 0 && images.length === 0) throw new Error('请添加文字或图片。')
     const backend = sessionBackendFromId(sessionId)
+    if (backend === 'claude') {
+      if (images.length) throw new Error('Claude 的远程连接目前支持文字消息。')
+      await this.requireClaudeSession(sessionId).prompt(text)
+      const { nativeId } = splitAgentSessionId(sessionId)
+      this.newClaudeSessions.delete(nativeId)
+      this.ownedClaudeSessions.add(nativeId)
+      return
+    }
     if (backend === 'codex') {
       const { nativeId } = splitAgentSessionId(sessionId)
       if (this.currentSessionId !== sessionId) throw new Error('请重新打开 Codex 会话后发送。')
@@ -1219,11 +1315,30 @@ export class RemoteConnection {
       await this.acpClient().prompt(nativeId, text, undefined, [], backend)
       return
     }
-    await this.requireAlpha().sessionPrompt(sessionId, text, undefined, images)
+    const alpha = this.requireAlpha()
+    if (this.harnessSubmissions.has(sessionId)) throw new Error('此会话已有一条消息正在提交。')
+    const controller = new AbortController()
+    const receipt = this.inputReceipt('xwCode.harnessInput.v1', sessionId, text, images)
+    const abort = () => controller.abort()
+    this.harnessSubmissions.set(sessionId, controller)
+    if (options.signal?.aborted) abort()
+    else options.signal?.addEventListener('abort', abort, { once: true })
+    try {
+      await sendHarnessInput(() => alpha.sessionPrompt(sessionId, text, receipt.id, images), controller.signal, options.onWriterWait)
+      receipt.clear()
+    } finally {
+      this.harnessSubmissions.delete(sessionId)
+      options.signal?.removeEventListener('abort', abort)
+    }
+  }
+
+  private abortHarnessWaits(): void {
+    for (const controller of this.harnessSubmissions.values()) controller.abort()
   }
 
   async cancel(sessionId: string, expectedTurnId?: string): Promise<void> {
     const backend = sessionBackendFromId(sessionId)
+    if (backend === 'claude') return this.requireClaudeSession(sessionId).cancel()
     if (backend === 'codex') {
       const { nativeId } = splitAgentSessionId(sessionId)
       if (this.currentSessionId !== sessionId) throw new Error('会话已切换，请重新选择要停止的回复。')
@@ -1260,6 +1375,18 @@ export class RemoteConnection {
   async createSession(options: CreateSessionOptions = {}): Promise<SessionInfo> {
     const workspaceId = options.workspaceId
     const cwd = options.cwd
+    if (options.backend === 'claude' || workspaceId?.startsWith('claude:')) {
+      if (!this.canSendClaude()) throw new Error('请在主机上启用 Claude ACP 并更新 XW Code Host。')
+      if (!cwd?.trim()) throw new Error('请选择 Claude 工作目录。')
+      const acp = this.acpClient()
+      const created = await acp.createSession(cwd, undefined, 'claude')
+      // Creation has already succeeded. Losing the release acknowledgement must not create a second chat on retry.
+      await acp.call('xw/releaseClaudeInput', { sessionId: created.sessionId }).catch(() => {})
+      this.newClaudeSessions.add(created.sessionId)
+      this.ownedClaudeSessions.add(created.sessionId)
+      return { sessionId: 'claude:' + created.sessionId, title: '新 Claude 对话', cwd,
+        workspaceId: workspaceId ?? agentCwdWorkspaceId('claude', cwd), updatedAt: Date.now(), running: false, backend: 'claude' }
+    }
     if (options.backend === 'codex' || workspaceId?.startsWith('codex:')) {
       if (!cwd) throw new Error('请选择 Codex 工作目录。')
       const thread = await new CodexRemoteClient(this.requireCore()).start(cwd)
@@ -1272,25 +1399,38 @@ export class RemoteConnection {
     }
     if (workspaceId !== undefined && workspaceId.length === 0) throw new Error('A workspace id is required to create a session in that workspace.')
     if (cwd !== undefined && cwd.length === 0) throw new Error('A working directory is required to create a session there.')
+    const directory = workspaceId ? agentCwdWorkspacePath(workspaceId) : undefined
+    const nativeWorkspaceId = directory?.backend === 'harness' ? undefined : workspaceId
+    const harnessCwd = cwd ?? (directory?.backend === 'harness' ? directory.path : undefined)
     let created: { sessionId: string }
     try {
-      created = await this.requireAlpha().sessionCreate(workspaceId, cwd)
+      created = await this.requireAlpha().sessionCreate(nativeWorkspaceId, harnessCwd)
     } catch (error) {
       throw toReadableError(error)
     }
     if (typeof created?.sessionId !== 'string' || created.sessionId.length === 0) {
       throw new Error('The Host returned an invalid session creation result.')
     }
-    const session = createdSessionInfo(created.sessionId, {
-      ...(workspaceId === undefined ? {} : { workspaceId }),
-      ...(cwd === undefined ? {} : { cwd }),
+    return createdSessionInfo(created.sessionId, {
+      workspaceId: workspaceId ?? (harnessCwd && agentCwdWorkspaceId('harness', harnessCwd)),
+      cwd: harnessCwd,
     })
-    return session
   }
 
   /** Model catalog of one session; throws a readable error when unsupported. */
   async sessionModels(sessionId: string): Promise<SessionModels> {
     const backend = sessionBackendFromId(sessionId)
+    if (backend === 'claude' && this.canSendClaude()) {
+      const { nativeId } = splitAgentSessionId(sessionId)
+      if (!this.ownedClaudeSessions.has(nativeId)) return { current: { provider: 'claude', model: '' }, routable: false, groups: [] }
+      const acp = this.acpClient()
+      try {
+        const result = await acp.sessionModels(nativeId, 'claude')
+        return { ...toSessionModels(result), permissionOptions: [], permissionPreset: 'workspace-write' }
+      } finally {
+        await acp.call('xw/releaseClaudeInput', { sessionId: nativeId }).catch(() => {})
+      }
+    }
     if (backend === 'codex') {
       const {nativeId} = splitAgentSessionId(sessionId)
       const codex = new CodexRemoteClient(this.requireCore())
@@ -1336,6 +1476,17 @@ export class RemoteConnection {
     if (typeof selection?.provider !== 'string' || selection.provider.length === 0
       || typeof selection.model !== 'string' || selection.model.length === 0) {
       throw new Error('Invalid model selection.')
+    }
+    if (sessionBackendFromId(sessionId) === 'claude') {
+      this.requireClaudeSession(sessionId)
+      const { nativeId } = splitAgentSessionId(sessionId)
+      if (!this.ownedClaudeSessions.has(nativeId)) throw new Error('请先在本设备继续此 Claude 会话。')
+      const acp = this.acpClient()
+      try {
+        return await acp.selectModel(nativeId, 'claude', selection)
+      } finally {
+        await acp.call('xw/releaseClaudeInput', { sessionId: nativeId }).catch(() => {})
+      }
     }
     if (sessionBackendFromId(sessionId) === 'codex') {
       if (selection.provider !== 'codex') throw new Error('请选择 Codex 模型。')
@@ -1778,6 +1929,14 @@ export class RemoteConnection {
 
   private handleCoreClose(core: RemoteClientCore, error?: Error): void {
     if (this.core !== core) return
+    this.abortHarnessWaits()
+    void this.claudeSession?.close()
+    this.claudeSession = undefined
+    for (const session of this.claudeBackground.values()) void session.close()
+    this.claudeBackground.clear()
+    this.newClaudeSessions.clear()
+    this.ownedClaudeSessions.clear()
+    this.lastClaudeFailure.clear()
     ++this.selectionGeneration
     this.historyController?.abort()
     this.currentSessionId = undefined
@@ -1817,6 +1976,11 @@ export class RemoteConnection {
       // ignore listener failures
     }
   }
+}
+
+function harnessPathKey(path: string): string {
+  if (/^(?:[a-z]:[\\/]|\\\\)/i.test(path)) return path.replaceAll('\\', '/').toLowerCase().replace(/\/+$/, '')
+  return path.replace(/\/+$/, '') || '/'
 }
 
 function toSessionInfo(session: HarnessRemoteSession, workspaceId: string | undefined): SessionInfo {

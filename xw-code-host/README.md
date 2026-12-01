@@ -1,6 +1,6 @@
 # XW Code Host
 
-Run the Host on the computer that owns the agent workspaces. It connects out to a self-hosted Relay and exposes authorized sessions to the XW Code web and desktop clients. Codex uses the locally installed App Server. The web client can browse Claude sessions if a compatible ACP adapter is installed. For DSH sessions, use a desktop installation that can load DeepSeek Harness, or pair the upstream DSH Remote plugin with the same Relay. [Compatibility](../docs/COMPATIBILITY.md)
+Run the Host on the computer that owns the agent workspaces. It connects out to a self-hosted Relay and exposes authorized sessions to the XW Code web and desktop clients. Codex uses the locally installed App Server. With an authorized Claude CLI and a compatible ACP adapter, the Web client can create, read and continue Claude conversations on a Host that advertises Claude input. For DSH sessions, use a desktop installation that can load DeepSeek Harness, or pair the upstream DSH Remote plugin with the same Relay. [Compatibility](../docs/COMPATIBILITY.md)
 
 ## Build and connect
 

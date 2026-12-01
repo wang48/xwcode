@@ -10,6 +10,7 @@ export class HostPluginRuntime extends UpstreamRuntime {
       capabilities.push(hostExtension.codexSubmit, hostExtension.codexNativeQueue, hostExtension.codexQueueManagement, hostExtension.codexQuota)
     }
     if (this.localGateway?.supportsCarrier === true) capabilities.push(hostExtension.dshQuota)
+    if (capabilities.includes('agent.acp.claude.v1')) capabilities.push(hostExtension.claudeInput)
     return capabilities
   }
 }

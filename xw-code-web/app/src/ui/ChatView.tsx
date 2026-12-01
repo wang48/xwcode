@@ -118,10 +118,20 @@ export function ChatView({
   const activeGroup = displayGroups[lastTurnIndex]
   const tail = activeGroup?.kind === 'turn' ? activeGroup.messages.at(-1) : undefined
   const streamingId = running && tail?.role === 'assistant' ? tail.id : undefined
+  const awaitingClaudeReply = backend === 'claude' && running && outgoing?.acknowledged && lastTurnIndex < 0
+    ? outgoing.user.id : undefined
+  const [slowClaudeTurn, setSlowClaudeTurn] = useState<string>()
+  useEffect(() => {
+    if (!awaitingClaudeReply) return
+    const timer = window.setTimeout(() => setSlowClaudeTurn(awaitingClaudeReply), 45000)
+    return () => window.clearTimeout(timer)
+  }, [awaitingClaudeReply])
   let statusLabel: string | undefined
   if (outgoing?.stopping) statusLabel = '正在停止…'
   else if (composer.observedState === 'waitingApproval') statusLabel = '等待批准'
   else if (composer.observedState === 'waitingInput') statusLabel = '等待输入'
+  else if (awaitingClaudeReply) statusLabel = slowClaudeTurn === awaitingClaudeReply
+    ? '主机已收到消息，Claude 仍未回复。可继续等待或点停止。' : '消息已送达主机，等待 Claude 回复…'
   else if (!outgoing && (composer.observingTurn || awaitingSync === 'active')) statusLabel = 'Codex 正在处理'
   const waitingForUser = !outgoing?.stopping &&
     (composer.observedState === 'waitingApproval' || composer.observedState === 'waitingInput')

@@ -4,6 +4,8 @@
  * (`RPC_TIMEOUT`, `TRANSPORT_CLOSED`, `FEATURE_NOT_SUPPORTED`) or empty.
  */
 import { CodexPromptLimitError, usageLimitMessage } from './codex-usage-limit.js'
+import { claudeFailureMessage } from './claude-session.js'
+import { HarnessWaitCancelled } from './harness-input.js'
 import { codexUsageLimit, RemoteClientError as ClientCoreError, RemoteGatewayError } from '@dsh-remote/client-core'
 import { ServerApiError } from './server-api.js'
 import type { AccountInfo } from './types.js'
@@ -39,7 +41,12 @@ export function sessionWriteConflict(error: unknown): 'remote-turn' | 'writer-he
 }
 
 export function toReadableError(error: unknown): Error {
+  if (error instanceof HarnessWaitCancelled) return error
   if (error instanceof SignInRequiredError) return error
+  if (error instanceof Error && 'code' in error && typeof error.code === 'string') {
+    if (error.code.startsWith('CLAUDE_')) return new Error(claudeFailureMessage(error.code))
+    if (error.code === 'CURSOR_SESSION_OWNED') return new Error('另一台设备连接着这条会话。请在那台设备断开主机后重试。')
+  }
   // Callers use the gateway code to invalidate a previously cached transcript.
   if (error instanceof Error && isSessionUnavailable(error)) return error
   if (error instanceof CodexPromptLimitError) return error

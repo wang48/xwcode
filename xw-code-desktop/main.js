@@ -399,7 +399,7 @@ const HOST_MANIFEST_FILE = path.join(HOST_DIR, 'host.json')
 // Locate a user-installed Claude ACP adapter. This project does not redistribute
 // the adapter or its proprietary Anthropic SDK; docs point users at `npm i -g`.
 function resolveClaudeAdapter() {
-  const override = process.env.DSH_CLAUDE_ACP_ENTRY
+  const override = process.env.DSH_CLAUDE_ACP_ENTRY || process.env.DSH_HOST_CLAUDE_COMMAND
   if (override && fs.existsSync(override)) return override
   const candidates = [
     path.join(

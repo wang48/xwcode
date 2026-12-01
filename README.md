@@ -15,7 +15,7 @@
 | 多台电脑 | 将各台 Host 授权到同一服务器，登录后按主机切换 |
 | 原生 Codex 与 XW Code 之间 | 通过支持会话共享的 Host 在同一条对话中继续发送消息，查看待发送队列，并向正在运行的一轮补充指令 |
 
-DSH 和 Codex 支持新建及续聊。Claude 等通过 ACP 接入的会话，目前在本 Web 客户端中提供列表和历史浏览。每台主机需自行安装并授权要使用的 Agent。[后端兼容性](docs/COMPATIBILITY.md)
+DSH 和 Codex 支持新建及续聊。安装 Claude ACP 适配器并启用 Claude 输入的主机也支持从网页新建和续聊。其他 ACP 后端可以浏览列表和历史。每台主机需自行安装并授权要使用的 Agent。[后端兼容性](docs/COMPATIBILITY.md)
 
 桌面候选版 `v0.1.0-rc.2` 提供 Windows x64 安装版、便携版，以及适用于两种 Mac 芯片的磁盘映像。下载时请选择与你的设备匹配的文件。[GitHub 发布页](https://github.com/wang48/xwcode/releases/tag/v0.1.0-rc.2)
 

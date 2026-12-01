@@ -22,6 +22,7 @@ import type {
   ModelGroup,
   ModelOption,
   ModelSelection,
+  PromptOptions,
   RemoteClient,
   RemoteUsage,
   SessionModels,
@@ -82,7 +83,7 @@ export interface ComposerProps {
   onControlSession?: (action: 'acquire' | 'release' | 'takeover', expectedTurnId?: string, signal?: AbortSignal) => Promise<CodexWriteControlResult>
   onSteer?: (text: string, images?: PromptImage[]) => Promise<boolean>
   onQueueExternal?: (text: string, images?: PromptImage[]) => Promise<void>
-  onSend: (text: string, images?: PromptImage[], followUpBehavior?: CodexFollowUpBehavior) => Promise<boolean | 'queued'>
+  onSend: (text: string, images?: PromptImage[], followUpBehavior?: CodexFollowUpBehavior, options?: PromptOptions) => Promise<boolean | 'queued'>
   onCancel: () => Promise<void>
   onSelectModel: (selection: ModelSelection) => Promise<void>
   onSelectPermission: (preset: string) => Promise<void>
@@ -252,6 +253,20 @@ export function Composer({
   const [menu, setMenu] = useState<Menu>(null)
   const [busy, setBusy] = useState(false)
   const [stopping, setStopping] = useState(false)
+  const harnessRequest = useRef<AbortController | null>(null)
+  const [waitingForWriter, setWaitingForWriter] = useState(false)
+  useEffect(() => {
+    if (backend !== 'harness') return
+    const cancel = () => harnessRequest.current?.abort()
+    const onVisibility = () => { if (document.hidden) cancel() }
+    document.addEventListener('visibilitychange', onVisibility)
+    window.addEventListener('pagehide', cancel)
+    return () => {
+      document.removeEventListener('visibilitychange', onVisibility)
+      window.removeEventListener('pagehide', cancel)
+      cancel()
+    }
+  }, [backend, sessionId, connected])
   const [actionError, setActionError] = useState<string | undefined>(undefined)
   const [toast, setToast] = useState<ToastState | null>(null)
   const [queueReceipt, setQueueReceipt] = useState(0)
@@ -366,8 +381,9 @@ export function Composer({
     setQueueReceipt(previous => previous + 1)
   }, [])
 
-  const canSubmit = canSend && !busy && (automaticInput || (blockedInput !== 'acquire' && (!running || !!onSteer)))
-  const followUpDraft = Boolean((automaticInput || onSteer) && (value.trim() || images.length))
+  const harnessQueue = backend === 'harness'
+  const canSubmit = canSend && !busy && (automaticInput || (blockedInput !== 'acquire' && (!running || harnessQueue || !!onSteer)))
+  const followUpDraft = Boolean((automaticInput || harnessQueue || onSteer) && (value.trim() || images.length))
   const stopUnavailable = observingTurn && !(writeControl?.canTakeOver && writeControl.turnId)
   const stopReason = writeControl?.canQueue
     ? '此轮由独立的 Codex 窗口运行，请在该窗口停止。'
@@ -382,10 +398,19 @@ export function Composer({
     if (!canSubmit || current.reading || current.sending || (!text && !current.images.length)) return
     setMenu(null)
     draft.update({ sending: true })
+    const request = harnessQueue ? new AbortController() : null
+    harnessRequest.current = request
+    const unsubscribe = request && draft.subscribe(() => {
+      const latest = draft.snapshot()
+      if (latest.text !== current.text || latest.images !== current.images) request.abort()
+    })
     try {
       const attachments = current.images.length ? current.images : undefined
       const receipt = !automaticInput && running && onSteer
-        ? await onSteer(text, attachments) : await onSend(text, attachments, behavior)
+        ? await onSteer(text, attachments) : await onSend(text, attachments, behavior, request ? {
+          signal: request.signal,
+          onWriterWait: () => { if (!request.signal.aborted) setWaitingForWriter(true) },
+        } : undefined)
       if (!receipt) return
       if (receipt === 'queued') refreshQueue()
       draft.update({
@@ -394,13 +419,18 @@ export function Composer({
         imageError: '',
       })
     } finally {
+      unsubscribe?.()
+      if (request && harnessRequest.current === request) {
+        harnessRequest.current = null
+        setWaitingForWriter(false)
+      }
       draft.update({ sending: false })
     }
     requestAnimationFrame(() => {
       resize()
       if (!window.matchMedia('(pointer: coarse)').matches) textareaRef.current?.focus()
     })
-  }, [automaticInput, canSubmit, onSend, onSteer, resize, running, draft, refreshQueue])
+  }, [automaticInput, canSubmit, harnessQueue, onSend, onSteer, resize, running, draft, refreshQueue])
 
   const handleKeyDown = (event: ReactKeyboardEvent<HTMLTextAreaElement>): void => {
     if (event.key !== 'Enter' || event.shiftKey || event.altKey) return
@@ -863,6 +893,7 @@ export function Composer({
   const writeOptions = (
     <SessionWriteNotice visible={inlineControl || menu === 'input-control'}
       control={writeControl} onControl={onControlSession} onFork={onForkLockedSession}
+      harnessWriterHeld={harnessQueue && retrySend}
       automaticInput={automaticInput}
       hasDraft={Boolean(value.trim() || images.length)} connected={connected} observed={observedState}
       onQueue={!automaticInput && onQueueExternal ? async () => {
@@ -1007,7 +1038,7 @@ export function Composer({
             <IconChevronDown size={12} className="composer-model-chevron" />
           </button>)}
 
-          {running && (!stopUnavailable || !followUpDraft) && (
+          {running && !waitingForWriter && !(harnessQueue && followUpDraft && !sending) && (!stopUnavailable || !followUpDraft) && (
             <button
               type="button"
               className="send-btn stop"
@@ -1024,14 +1055,16 @@ export function Composer({
               <IconStop size={17} />
             </button>
           )}
-          {(!running || followUpDraft) && (
+          {waitingForWriter && <button type="button" className="send-btn retry-send" data-testid="cancel-writer-wait"
+            onClick={() => harnessRequest.current?.abort()}>取消等待</button>}
+          {!waitingForWriter && (!running || (followUpDraft && !(harnessQueue && sending))) && (
             <button
               type="submit"
               className={retrySend ? 'send-btn retry-send' : 'send-btn'}
               data-testid="composer-send"
               data-state={automaticInput ? 'auto' : running && onSteer ? 'steer' : retrySend ? 'retry' : 'idle'}
-              title={canQueueDraft ? `发送消息（${alternateKey}+Enter 临时切换排队或引导）` : automaticInput ? '发送消息' : running && onSteer ? '追加指令到本轮' : blockedInput === 'acquire' ? '接回输入后可发送' : observingTurn ? '等待当前回复完成' : retrySend ? '向原会话重试发送' : '发送'}
-              aria-label={!automaticInput && running && onSteer ? '追加指令' : retrySend ? '重试发送' : '发送消息'}
+              title={canQueueDraft ? `发送消息（${alternateKey}+Enter 临时切换排队或引导）` : automaticInput ? '发送消息' : running && harnessQueue ? '排队发送，当前回复会继续' : running && onSteer ? '追加指令到本轮' : blockedInput === 'acquire' ? '接回输入后可发送' : observingTurn ? '等待当前回复完成' : retrySend ? '向原会话重试发送' : '发送'}
+              aria-label={running && harnessQueue ? '排队发送' : !automaticInput && running && onSteer ? '追加指令' : retrySend ? '重试发送' : '发送消息'}
               disabled={!canSubmit || reading || sending || (!value.trim() && !images.length)}
             >
               {retrySend ? '重试发送' : <IconSend size={17} />}
@@ -1040,7 +1073,8 @@ export function Composer({
         </div>
       </div>
 
-      {backend !== 'codex' && (retrySend || onForkLockedSession || onControlSession) && writeOptions}
+      {waitingForWriter && <div className="composer-hint" role="status">正在等待 DSH 释放输入权，释放后会自动发送。</div>}
+      {!waitingForWriter && backend !== 'codex' && (retrySend || onForkLockedSession || onControlSession) && writeOptions}
       {stopUnavailable && !followUpDraft && !hint.warn && connected &&
         <div className="composer-hint" role="status">{stopReason}</div>}
       {(hint.warn || !connected || (backend !== 'codex' && !inlineControl && notice)) && (

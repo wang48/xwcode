@@ -937,15 +937,16 @@ export class MockRemoteClient implements RemoteClient {
   }
 
   async agentBackends(): Promise<AgentBackendStatus[]> {
-    this.requireCatalog()
+    const catalog = this.requireCatalog()
+    const hasCodex = [...catalog.sessions, ...catalog.workspaces].some(row => row.backend === 'codex')
     await sleep(40)
     return [
       { backend: 'harness', available: true },
       { backend: 'claude', available: true },
       {
         backend: 'codex',
-        available: false,
-        reason: 'Host 未启用 Codex（codex.enabled=false，codex CLI 未就绪）',
+        available: hasCodex,
+        ...(!hasCodex && {reason:'Host 未启用 Codex（codex.enabled=false，codex CLI 未就绪）'}),
       },
     ]
   }

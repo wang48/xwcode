@@ -104,6 +104,7 @@ export function createdSessionInfo(
   return {
     sessionId,
     ...(options.workspaceId === undefined ? {} : { workspaceId: options.workspaceId }),
+    ...(options.cwd === undefined ? {} : { cwd: options.cwd }),
     title: NEW_SESSION_TITLE,
     updatedAt: options.now ?? Date.now(),
     running: false,

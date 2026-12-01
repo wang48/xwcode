@@ -33,6 +33,7 @@ export interface HostRuntimeCapabilities {
   codexQueueManagement: HostCapabilitySupport
   codexQuota: HostCapabilitySupport
   dshQuota: HostCapabilitySupport
+  claudeInput?: HostCapabilitySupport
 }
 
 /**
@@ -115,7 +116,7 @@ export interface SessionModels {
 }
 
 export interface CreateSessionOptions {
-  backend?: 'harness' | 'codex'
+  backend?: 'harness' | 'codex' | 'claude'
   workspaceId?: string
   cwd?: string
 }
@@ -255,6 +256,11 @@ export interface PromptImage {
   data: string
 }
 
+export interface PromptOptions {
+  signal?: AbortSignal
+  onWriterWait?: () => void
+}
+
 export interface ImageReference {
   attachmentId: string
   mediaType?: string
@@ -275,6 +281,7 @@ export interface ChatMessage {
   /** Subagent notification metadata (role === 'notice'). */
   noticeKind?: string
   noticeSummary?: string
+  claudePermission?: { handle: string; canAllow: boolean }
   senderId?: string
   /** Tool message metadata (role === 'tool'). */
   toolCallId?: string
@@ -451,8 +458,9 @@ export interface RemoteClient {
   openSession(sessionId: string): Promise<void>
   closeSession(): Promise<void>
 
-  prompt(sessionId: string, text: string, images?: PromptImage[]): Promise<void>
+  prompt(sessionId: string, text: string, images?: PromptImage[], options?: PromptOptions): Promise<void>
   cancel(sessionId: string, expectedTurnId?: string): Promise<void>
+  respondClaudePermission?(sessionId: string, handle: string, allow: boolean): Promise<void>
 
   /** Execute a Host slash command (e.g. `/plan`, `/compact`) in the session. */
   executeCommand(sessionId: string, line: string): Promise<CommandResult>

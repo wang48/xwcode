@@ -9,6 +9,7 @@ export const hostExtension = {
   codexQueueManagement: 'xw.codex.queue-management.v1',
   codexQuota: 'xw.codex.account-quota.v1',
   dshQuota: 'xw.dsh.account-quota.v1',
+  claudeInput: 'xw.claude.input.v1',
 } as const
 
 export function readHostRuntimeCapabilities(hostDeviceId: string, capabilities: readonly string[]): HostRuntimeCapabilities {
@@ -24,5 +25,6 @@ export function readHostRuntimeCapabilities(hostDeviceId: string, capabilities: 
     codexQueueManagement: support(hostExtension.codexQueueManagement),
     codexQuota: support(hostExtension.codexQuota),
     dshQuota: support(hostExtension.dshQuota),
+    claudeInput: support(hostExtension.claudeInput),
   }
 }

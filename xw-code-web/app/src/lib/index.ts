@@ -47,6 +47,7 @@ import type {
   ModelSelection,
   PermissionPreset,
   PromptImage,
+  PromptOptions,
   ImageReference,
   ReadFileOptions,
   RemoteClient,
@@ -321,12 +322,16 @@ class BrowserRemoteClient implements RemoteClient {
     return this.guard(() => this.requireConnection().closeSession())
   }
 
-  async prompt(sessionId: string, text: string, images?: PromptImage[]): Promise<void> {
-    return this.guard(() => this.requireConnection().prompt(sessionId, text, images))
+  async prompt(sessionId: string, text: string, images?: PromptImage[], options?: PromptOptions): Promise<void> {
+    return this.guard(() => this.requireConnection().prompt(sessionId, text, images, options))
   }
 
   async cancel(sessionId: string, expectedTurnId?: string): Promise<void> {
     return this.guard(() => this.requireConnection().cancel(sessionId, expectedTurnId))
+  }
+
+  async respondClaudePermission(sessionId: string, handle: string, allow: boolean): Promise<void> {
+    return this.guard(() => this.requireConnection().respondClaudePermission(sessionId, handle, allow))
   }
 
   async clipboardImage(sessionId: string, name: string): Promise<string> {

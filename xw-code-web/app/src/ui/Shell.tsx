@@ -9,8 +9,10 @@ import type {
   CodexWriteControl,
   CodexWriteControlResult,
   ConnectionState,
+  CreateSessionOptions,
   ModelSelection,
   PromptImage,
+  PromptOptions,
   RemoteClient,
   RemoteHostInfo,
   RemoteUsage,
@@ -29,6 +31,7 @@ import type { LiveSessionStatus } from './SessionList'
 import { echoesPrompt, outgoingTurn, reconcileOutgoingSnapshot, withOutgoingUser, type OutgoingTurn } from './outgoing-turn'
 import { DesktopMenuBar } from './DesktopMenuBar'
 import { HostMenuButton } from './HostMenuButton'
+import { CreateSessionDialog } from './CreateSessionDialog'
 import type { ComposerProps } from './Composer'
 import { errorMessage } from './errors'
 import { buildSessionMarkdown, downloadMarkdown } from './export-logs.js'
@@ -290,6 +293,12 @@ export function Shell({
   }, [])
 
   const [backendStatuses, setBackendStatuses] = useState<AgentBackendStatus[]>([])
+  const [createDialogOpen, setCreateDialogOpen] = useState(false)
+  const hostGeneration = useRef(0)
+  useEffect(() => {
+    setCreateDialogOpen(false)
+    return () => { hostGeneration.current++ }
+  }, [host?.deviceId, connection])
 
   const selectedRef = useRef<string | undefined>(undefined)
   const outgoingBySession = useRef(new Map<string, OutgoingTurn>())
@@ -602,7 +611,10 @@ export function Shell({
     [selectedSession, allWorkspaces],
   )
 
-  const waitingForCodexHistory = selectedSession?.backend === 'codex' && historyLoading
+  const selectedBackend = backendOf(selectedSession)
+  const claudeWritable = client.hostRuntimeCapabilities?.()?.claudeInput === 'supported' && backendStatuses.some(item => item.backend === 'claude' && item.available)
+  const supportsComposer = isHarnessBackend(selectedBackend) || selectedBackend === 'codex' || (selectedBackend === 'claude' && claudeWritable)
+  const waitingForCodexHistory = selectedBackend === 'codex' && historyLoading
   useEffect(() => {
     if (connection !== 'connected') {
       setModelsLoading(false)
@@ -610,8 +622,7 @@ export function Shell({
     }
     setPermission('')
     setModels(undefined)
-    if (selectedSession === undefined || (!isHarnessBackend(backendOf(selectedSession)) && backendOf(selectedSession) !== 'codex')) {
-      setModels(undefined)
+    if (selectedSession === undefined || !supportsComposer) {
       setModelsError(undefined)
       setModelsLoading(false)
       return
@@ -638,7 +649,7 @@ export function Shell({
     return () => {
       cancelled = true
     }
-  }, [client, connection, selectedSession?.sessionId, modelReload, waitingForCodexHistory])
+  }, [client, connection, selectedSession?.sessionId, supportsComposer, modelReload, waitingForCodexHistory])
 
   // Footer usage: load on session open, keep a per-session cache, poll as a
   // fallback and let usage/updated events arrive live.
@@ -914,27 +925,27 @@ export function Shell({
   const handleNewSession = useCallback(async (): Promise<void> => {
     if (!host) { onOpenHostPicker(); return }
     if (client.getState() !== 'connected') { onReconnectHost?.(); return }
-    if (creatingSession) return
+    setCreateDialogOpen(true)
+  }, [client, host, onOpenHostPicker, onReconnectHost])
+
+  const createChosenSession = async (options: CreateSessionOptions): Promise<void> => {
     setCreatingSession(true)
     setShellError(undefined)
     try {
-      const workspace = selectedSession?.workspaceId === undefined ? workspaces[0] : selectedWorkspace
-      const workspaceId = selectedSession?.workspaceId ?? workspace?.workspaceId
-      const created = await client.createSession(
-        workspaceId === undefined ? undefined : { workspaceId, cwd: workspace?.path },
-      )
-      await refreshCatalog()
+      const generation = hostGeneration.current
+      const created = await client.createSession(options)
+      if (generation !== hostGeneration.current || client.getState() !== 'connected') return
       // Some Hosts omit a new thread from the catalog until its first turn.
       setSessions(previous => previous.some(item => item.sessionId === created.sessionId) ? previous : [created, ...previous])
+      setCreateDialogOpen(false)
+      setDrawerOpen(false)
       setMobileScreen('chat')
-      await selectSession(created.sessionId)
-    } catch (error) {
-      setShellError(errorMessage(error, '新建会话失败'))
-      throw error
+      void selectSession(created.sessionId)
+      void refreshCatalog()
     } finally {
       setCreatingSession(false)
     }
-  }, [client, creatingSession, host, onOpenHostPicker, onReconnectHost, refreshCatalog, selectedSession?.workspaceId, selectedWorkspace, selectSession, workspaces])
+  }
 
   const interrupt = useCallback(async (sessionId: string, turn: OutgoingTurn | undefined, expectedTurnId?: string) => {
     const selection = requestRef.current
@@ -956,13 +967,16 @@ export function Shell({
   const inputReady = (!historyLoading && !cachedPreview) ||
     (selectedId !== undefined && subscribedInputSession === selectedId && !!client.submitCodexInput)
   const handleSend = useCallback(
-    async (text: string, images?: PromptImage[], followUpBehavior?: CodexFollowUpBehavior): Promise<boolean | 'queued'> => {
+    async (text: string, images?: PromptImage[], followUpBehavior?: CodexFollowUpBehavior, options?: PromptOptions): Promise<boolean | 'queued'> => {
       const sessionId = selectedRef.current
       if (!sessionId || sessionId !== selectedId || !inputReady || client.getState() !== 'connected') return false
       const existing = outgoingBySession.current.get(sessionId)
-      const automatic = sessionBackendFromId(sessionId) === 'codex' && !!client.submitCodexInput
-      if (!automatic && existing && !existing.finished) return false
-      const pending = !automatic || (!running && !writeControl?.canQueue && !writeControl?.canTakeOver)
+      const backend = sessionBackendFromId(sessionId)
+      const automatic = backend === 'codex' && !!client.submitCodexInput
+      const harnessFollowUp = backend === 'harness' && running
+      if (!automatic && !harnessFollowUp && existing && !existing.finished) return false
+      const selection = requestRef.current
+      const pending = !harnessFollowUp && (!automatic || (!running && !writeControl?.canQueue && !writeControl?.canTakeOver))
         ? outgoingTurn(messages, text, images) : undefined
       if (pending) publishOutgoing(sessionId, pending)
       setWriteConflict(undefined)
@@ -970,7 +984,14 @@ export function Shell({
       try {
         const result = automatic
           ? await client.submitCodexInput!(sessionId, text, images, followUpBehavior)
-          : await client.prompt(sessionId, text, images)
+          : await client.prompt(sessionId, text, images, backend === 'harness' ? {
+            signal: options?.signal,
+            onWriterWait: () => {
+              // The writer rejected this prompt before acceptance. Keep only the draft while waiting.
+              if (pending && outgoingBySession.current.get(sessionId)?.user.id === pending.user.id) publishOutgoing(sessionId, undefined)
+              options?.onWriterWait?.()
+            },
+          } : undefined)
         const current = outgoingBySession.current.get(sessionId)
         if (pending && current?.user.id === pending.user.id) {
           if (result === 'queued' || result === 'steered') publishOutgoing(sessionId, undefined)
@@ -983,7 +1004,8 @@ export function Shell({
       } catch (error) {
         const current = outgoingBySession.current.get(sessionId)
         if (pending && current?.user.id === pending.user.id) publishOutgoing(sessionId, undefined)
-        if (selectedRef.current === sessionId) {
+        if (selectedRef.current === sessionId && selection === requestRef.current) {
+          if (backend === 'harness' && error instanceof Error && error.name === 'AbortError') return false
           const conflict = sessionWriteConflict(error)
           setWriteConflict(conflict)
           if (conflict && !automatic && sessionBackendFromId(sessionId) === 'codex') {
@@ -1108,8 +1130,7 @@ export function Shell({
     .filter(Boolean)
     .join(' ')
 
-  const selectedBackend: AgentBackend = backendOf(selectedSession)
-  const selectedReadOnly = selectedSession !== undefined && !isHarnessBackend(selectedBackend) && selectedBackend !== 'codex'
+  const selectedReadOnly = selectedSession !== undefined && !supportsComposer
   const readOnlyReason = selectedReadOnly
     ? `${backendLabel(selectedBackend)} 会话仅支持查看历史`
     : undefined
@@ -1281,6 +1302,10 @@ export function Shell({
 
   return (
     <div ref={shellViewport} className={shellClass} data-testid="app-shell" data-mock={isMock ? 'true' : 'false'} data-settings-visible={settingsVisible || undefined}>
+      {createDialogOpen && host && connection === 'connected' && <CreateSessionDialog key={host.deviceId}
+        hostName={host.name} statuses={backendStatuses} visibleSources={visibleSources} workspaces={workspaces}
+        currentWorkspace={selectedWorkspace} currentBackend={selectedSession?.backend} claudeWritable={claudeWritable}
+        onCreate={createChosenSession} onClose={() => setCreateDialogOpen(false)} />}
       {window.desktopChrome && <DesktopMenuBar
         section={settingsSection}
         sessionId={isMobile && screen === 'sessions' ? undefined : selectedId}
@@ -1413,10 +1438,7 @@ export function Shell({
             creatingSession={creatingSession}
             onChromeAutoHide={handleChromeAutoHide}
             onSelect={handleSelectGroupSession}
-            onNewSession={() => {
-              if (!host) onOpenHostPicker()
-        else void handleNewSession().catch(() => undefined)
-            }}
+            onNewSession={() => void handleNewSession()}
           />
         ) : (
           <section className="chat-screen" data-testid="chat-screen">
