@@ -176,16 +176,18 @@ try {
   await page.goto(origin)
   await openHistory(page)
   await checkMessage(page, 'Acknowledged before upgrade')
+  // A cached transcript can appear before the browser reconnects. A new
+  // acknowledgement proves this browser has finished the authenticated handshake.
+  await send(page, 'after upgrade')
   if (!process.env.XW_BASELINE_HOST_ENTRY) {
     // This fixture has a DSH carrier and explicitly disables Codex. Exercise
     // the production Host bundle and the browser's authenticated describe RPC.
     const features = await page.evaluate(() => window.__dshClient.hostRuntimeCapabilities())
     assert.deepEqual(features, {
       hostDeviceId: hostId, codexSubmit: 'unsupported', codexNativeQueue: 'unsupported', codexQueueManagement: 'unsupported',
-      codexQuota: 'unsupported', dshQuota: 'supported',
+      codexQuota: 'unsupported', dshQuota: 'supported', claudeInput: 'unsupported',
     })
   }
-  await send(page, 'after upgrade')
   await page.goto('about:blank')
   await page.goto(origin)
   await openHistory(page)
