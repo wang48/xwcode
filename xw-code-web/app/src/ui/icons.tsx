@@ -36,6 +36,14 @@ export function IconFileText(props: IconProps) {
   )
 }
 
+export function IconImage(props: IconProps) {
+  return <Icon {...props}>
+    <rect x="3" y="3" width="18" height="18" rx="3" />
+    <circle cx="15.5" cy="8.5" r="1.5" />
+    <path d="m4 17 5-6 7 9" />
+  </Icon>
+}
+
 export function IconPencil(props: IconProps) {
   return (
     <Icon {...props}>

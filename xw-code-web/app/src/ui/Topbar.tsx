@@ -123,7 +123,7 @@ export function Topbar({
           </div>
         ) : session && !settingsVisible ? (
           <div className="topbar-chat-title" data-testid="chat-header">
-            <SessionTitle title={session.title} subtitle={subtitle} path={workspace?.path ?? session.cwd} />
+            <SessionTitle title={session.title} subtitle={subtitle} path={workspace?.path ?? session.cwd} singleLine={!isMobile} />
           </div>
         ) : null}
       </div>

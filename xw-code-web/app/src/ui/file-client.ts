@@ -1,3 +1,4 @@
+import { parse, postprocess, preprocess } from 'micromark'
 import type {
   HostFileRead,
   ReadFileOptions,
@@ -187,6 +188,21 @@ export function extractImagePathsFromBody(text: string, extraExcludes: string[] 
     if (paths.length >= 6) break
   }
   return paths
+}
+
+/** File references already rendered by Markdown need no additional preview below the reply. */
+export function bodyOutsideMarkdownLinks(text: string): string {
+  if (!text.includes('[') && !text.includes('<')) return text
+  const tokens = postprocess(parse().document().write(preprocess()(text, undefined, true)))
+  let remaining = ''
+  let cursor = 0
+  for (const [event, token] of tokens) {
+    if (event !== 'enter' || token.start.offset < cursor) continue
+    if (token.type !== 'link' && token.type !== 'image' && token.type !== 'definition' && token.type !== 'autolink') continue
+    remaining += text.slice(cursor, token.start.offset) + ' '
+    cursor = token.end.offset
+  }
+  return remaining + text.slice(cursor)
 }
 
 export function fileName(path: string): string {

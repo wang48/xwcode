@@ -874,8 +874,35 @@
 }
 .codex-question-reply dt { color: var(--text-secondary); font-size: .9em; }
 .codex-question-reply dd { margin: 2px 0 0; }
-.user-attachment + .user-attachment, .user-attachment + .user-message-text { display: block; margin-block-start: 8px; }
 .user-attachment img { display: block; max-width: min(100%, 16rem); max-height: 12rem; border-radius: var(--radius-md); object-fit: contain; }
+
+@media (max-width: 719px) {
+  .user-attachment + .user-attachment { margin-block-start: 8px; }
+  .user-attachments:has(+ .user-attachment-caption) { margin-block-end: 8px; }
+  .user-attachment-caption { display: contents; }
+}
+
+@media (min-width: 720px) {
+  .msg-user:has(.user-message-stack) { flex-direction: column; align-items: flex-end; gap: 8px; }
+  .user-message-stack { display: contents; }
+  .user-attachments {
+    display: flex;
+    flex-wrap: wrap;
+    justify-content: flex-end;
+    gap: 8px;
+    max-width: 70%;
+  }
+  .user-attachment { min-width: 0; max-width: 100%; overflow-wrap: anywhere; }
+  .user-attachment .attachment-preview {
+    width: 80px;
+    height: 80px;
+    overflow: hidden;
+    border: 1px solid var(--border);
+    border-radius: 9px;
+    background: var(--bg-subtle);
+  }
+  .user-attachment img { width: 100%; height: 100%; border-radius: 0; object-fit: cover; }
+}
 
 .composer-images {
   display: flex;

@@ -1133,6 +1133,45 @@ select:focus-visible {
 }
 .topbar .host-icon-button:is(:hover,[aria-expanded="true"]) { background: var(--bg-hover); color: var(--text); }
 
+@media (min-width: 720px) {
+  .session-heading {
+    flex-direction: row;
+    align-items: center;
+    justify-content: flex-start;
+    gap: 10px;
+    min-height: 32px;
+    margin-inline-start: -4px;
+    padding-inline: 4px 8px;
+    border-radius: 7px;
+  }
+  .session-heading:hover { background: var(--bg-hover); }
+  .session-heading > svg { flex-shrink: 0; color: var(--text-secondary); }
+  .topbar-chat-title .chat-title { min-width: 0; font-size: .875rem; font-weight: 600; }
+  .session-title-meta, .session-title-path {
+    margin-top: 4px;
+    color: var(--text-secondary);
+    font-size: .8125rem;
+  }
+  .session-title-path { font-family: var(--font-mono); }
+
+  .composer {
+    --composer-send: var(--text);
+    padding: 10px 10px 8px;
+    gap: 6px;
+    border-radius: 22px;
+    box-shadow: none;
+  }
+  .composer textarea {
+    min-height: 40px;
+    padding: 3px 2px;
+    font-size: .9375rem;
+  }
+  .composer-plus { background: transparent; color: var(--text); }
+  .composer-model { color: var(--text); }
+  .send-btn { color: var(--bg-content); }
+  .send-btn:disabled { background: var(--bg-hover); color: var(--text-tertiary); }
+}
+
 /* ---------------------------------------------------------------- mobile - */
 
 @media (max-width: 719px) {
@@ -1170,16 +1209,24 @@ select:focus-visible {
     .topbar:has(.avatar-btn) .theme-btn { display: none; }
   }
   .topbar-chat {
-    padding-inline: 4px 14px;
-    gap: 2px;
+    padding-inline: 10px;
+    gap: 6px;
   }
   .topbar-chat .session-heading { width: 100%; }
-  .topbar-chat-title .chat-title { font-size: var(--type-heading); }
+  .topbar-chat-title .chat-title { font-size: 1.125rem; font-weight: 600; line-height: 1.2; }
+  .topbar-chat-title .chat-sub { font-size: .75rem; color: var(--text-tertiary); }
   .topbar .host-btn { font-size: var(--type-control); }
-  .topbar-chat .topbar-left .icon-btn {
+  .topbar-chat .topbar-left .icon-btn,
+  .topbar-chat .host-icon-button {
     width: 44px;
     height: 44px;
+    border: 1px solid var(--workspace-input-edge);
+    border-radius: 50%;
+    background: var(--workspace-canvas);
+    color: var(--text);
   }
+  .topbar-chat .topbar-left .icon-btn:active,
+  .topbar-chat .host-icon-button:is(:active, [aria-expanded="true"]) { background: var(--selection-fill); }
   .scrim {
     background: rgba(0, 0, 0, 0.3);
     backdrop-filter: blur(2px);
@@ -1194,17 +1241,38 @@ select:focus-visible {
   }
 
   .chat-inner {
-    padding: 8px 14px 20px;
+    gap: 18px;
+    padding-block: 8px 16px;
   }
 
+  .msg-user .msg-bubble, .composer { border-radius: 22px; }
   .msg-user .msg-bubble {
     max-width: 88%;
-    border-radius: var(--radius-xl);
+    font-size: 1.0625rem;
+    line-height: 1.55;
   }
-  .msg-user .msg-bubble, .msg-body, .turn-body-segment, .turn-body .md, .msg-body .md {
-    font-size: var(--type-heading);
-    line-height: 1.6;
+  .msg-body, .turn-body-segment, .turn-body .md, .msg-body .md {
+    font-size: 1.125rem;
+    line-height: 1.72;
   }
+  .chat-inner .md p { margin-bottom: .85em; }
+  .chat-inner .md :is(h1, h2, h3, h4, h5, h6) {
+    margin-block: 1em .5em;
+    line-height: 1.4;
+  }
+  .chat-inner .md h1 { font-size: 1.38em; padding: 0; border: 0; }
+  .chat-inner .md h2 { font-size: 1.22em; }
+  .chat-inner .md h3 { font-size: 1.12em; }
+  .chat-inner .md :is(h4, h5, h6) { font-size: 1em; }
+  .chat-inner .md :is(ul, ol) { gap: .6em; margin-block: .65em .9em; }
+  .chat-inner .md ul { padding-inline-start: 1.05em; }
+  .chat-inner .md ol { padding-inline-start: 1.55em; }
+  .chat-inner .md ul > li::marker { font-size: .8em; }
+  .chat-inner .md li > :is(ul, ol) { gap: .25em; margin-block: .25em 0; }
+  .chat-inner .md li > p:last-of-type { margin-bottom: 0; }
+  .chat-inner .md > :first-child { margin-top: 0; }
+  .chat-inner .md > :last-child { margin-bottom: 0; }
+  .chat-inner .md :not(pre) > code { padding: .05em .25em; border: 0; }
   .turn-body .md pre code, .msg-body .md pre code { font-size: .875rem; }
   .turn-status, .turn-activity-summary, .activity-row { font-size: .875rem; }
   .message-actions, .turn-timing { font-size: var(--type-caption); }
@@ -1213,16 +1281,28 @@ select:focus-visible {
     padding: 6px 10px;
     padding-bottom: calc(8px + env(safe-area-inset-bottom, 0px));
   }
+  .composer-dock .scroll-bottom-btn {
+    right: var(--conversation-gutter);
+    transform: none;
+    width: 44px;
+    height: 44px;
+    margin-bottom: 2px;
+    background: var(--workspace-canvas);
+    color: var(--text);
+  }
 
   .composer {
     padding: 4px 8px;
-    border-radius: var(--radius-xl);
+    border-color: var(--border-input);
+    box-shadow: 0 3px 14px rgb(0 0 0 / 6%);
   }
-  .composer textarea {
+  .composer:focus-within { border-color: var(--border-strong); }
+  .composer-dock .composer textarea {
     min-height: 36px;
-    padding: 4px;
-    font-size: max(16px, var(--type-heading));
+    padding: 4px 8px;
+    font-size: max(16px, 1.125rem);
   }
+  .composer textarea::placeholder { color: color-mix(in srgb, var(--text-tertiary) 92%, var(--composer-surface)); }
   .composer-pill, .composer-model { min-height: 44px; min-width: 44px; }
   .composer-bar :is(.composer-pill, .composer-model)[aria-expanded="true"] { background: var(--selection-fill); }
   .composer-bar :is(.composer-pill, .composer-model):hover[aria-expanded="false"] { background: transparent; }
@@ -1273,8 +1353,14 @@ select:focus-visible {
 }
 
 @media (max-width: 719px), (pointer: coarse) and (max-height: 540px) {
+  .composer-dock:has(.composer-stats) { padding-bottom: env(safe-area-inset-bottom, 0px); }
   .composer-stats { margin-top: 0; column-gap: 4px; font-size: .8125rem; }
-  .composer-stats button { min-height: 44px; min-width: 44px; }
+  .composer-stats button {
+    min-height: 32px;
+    min-width: 48px;
+    padding-inline: 6px;
+    justify-content: center;
+  }
   .stats-detail-popover {
     max-width: none;
     border-radius: var(--radius-xl);
@@ -1617,8 +1703,54 @@ select:focus-visible {
   row-gap: 2px;
 }
 .chat-header-text .chat-title, .chat-header-text .chat-sub { max-width: 100%; }
+@media (min-width: 720px) {
+  .chat-area {
+    --chat-max: 46rem;
+    --conversation-gutter: 24px;
+    --reply-size: .875rem;
+    --reply-font: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+    container-type: inline-size;
+  }
+  .chat-scroll { scrollbar-gutter: stable both-edges; }
+  .chat-inner {
+    /* Use the same pane width as the composer, including on systems with classic scrollbars. */
+    width: min(var(--chat-max), calc(100cqi - 2 * var(--conversation-gutter)));
+    gap: 32px;
+    padding-block: 16px 24px;
+  }
+  .msg-user .msg-bubble {
+    max-width: 70%;
+    padding: 10px 16px;
+    border-radius: 20px;
+    font-size: var(--reply-size);
+  }
+  .msg-user .msg-bubble,
+  .msg-body, .turn-body-segment, :is(.turn-body-segment, .msg-body) > .md {
+    font-family: var(--reply-font);
+    font-size: var(--reply-size);
+    font-weight: 430;
+    line-height: 1.625;
+  }
+  .chat-inner .md :is(h1, h2, h3, h4, h5, h6) {
+    margin-block: 1em .4em;
+    line-height: 1.35;
+  }
+  .chat-inner .md h1 { font-size: 1.375em; padding: 0; border: 0; }
+  .chat-inner .md h2 { font-size: 1.25em; }
+  .chat-inner .md h3 { font-size: 1.125em; }
+  .chat-inner .md :is(h4, h5, h6) { font-size: 1em; }
+  .chat-inner .md p { margin-bottom: .65em; }
+  .chat-inner .md :is(ul, ol) { gap: .25em; margin-block: .5em .75em; padding-inline-start: 2em; }
+  .chat-inner .md li::marker { color: var(--text); }
+  .chat-inner .md li > :is(ul, ol) { margin-block: .25em 0; }
+  .chat-inner .md li > p:last-of-type { margin-bottom: 0; }
+  .chat-inner .md > :first-child { margin-top: 0; }
+  .chat-inner .md > :last-child { margin-bottom: 0; }
+  .chat-inner .md :not(pre) > code { padding: .08em .32em; border: 0; }
+}
 @media (max-width: 719px) {
   .chat-area { --conversation-gutter: 12px; }
+  .chat-scroll { --conversation-gutter: clamp(16px, 6vw, 24px); }
 }
 
 button.chat-title {

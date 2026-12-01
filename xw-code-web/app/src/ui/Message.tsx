@@ -298,6 +298,12 @@ export function Message({ message, streaming = false }: MessageProps) {
   if (message.role === 'user') {
     const body = message.text.trimEnd()
     const replies = codexQuestionReplies(sessionId, body)
+    const content = replies ? <dl className="codex-question-reply" aria-label="提问与回复">
+      {replies.map(({ question, answer }, index) => <div key={index}>
+        <dt>{codexMessageText(question)}</dt>
+        <dd>{codexMessageText(answer)}</dd>
+      </div>)}
+    </dl> : body && <span className="user-message-text">{sessionId?.startsWith('codex:') ? codexMessageText(body) : body}</span>
     return (
       <div
         className="msg msg-user"
@@ -307,19 +313,14 @@ export function Message({ message, streaming = false }: MessageProps) {
         data-role="user"
         data-message-id={message.id}
       >
-        <div className="msg-bubble msg-bubble-user">
-          {message.attachments?.map((file, index) => (
+        {message.attachments?.length ? <div className="msg-bubble msg-bubble-user user-message-stack">
+          <div className="user-attachments">{message.attachments.map((file, index) => (
             <div key={index} className="user-attachment">
               {file.uri ? <AttachmentPreview src={file.uri} name={file.name} /> : file.reference || /^codex-clipboard-[0-9a-f-]{36}\.png$/i.test(file.name) ? <AttachmentThumbnail name={file.name} reference={file.reference} /> : file.name}
             </div>
-          ))}
-          {replies ? <dl className="codex-question-reply" aria-label="提问与回复">
-            {replies.map(({ question, answer }, index) => <div key={index}>
-              <dt>{codexMessageText(question)}</dt>
-              <dd>{codexMessageText(answer)}</dd>
-            </div>)}
-          </dl> : body && <span className="user-message-text">{sessionId?.startsWith('codex:') ? codexMessageText(body) : body}</span>}
-        </div>
+          ))}</div>
+          {content && <div className="msg-bubble msg-bubble-user user-attachment-caption">{content}</div>}
+        </div> : <div className="msg-bubble msg-bubble-user">{content}</div>}
       </div>
     )
   }

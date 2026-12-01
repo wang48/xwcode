@@ -525,7 +525,8 @@ async function checkUsageFooter(page, mobile) {
   const openDetail = async (kind, text) => {
     const trigger = '[data-testid="stats-' + kind + '-trigger"]'
     const dialog = '[data-testid="stats-' + kind + '-popover"]'
-    await page.click(trigger)
+    if (mobile) await page.tap(trigger)
+    else await page.click(trigger)
     await page.waitForSelector(dialog + '[data-state="open"]', { visible: true })
     assert.match(await page.$eval(dialog, el => el.innerText), text)
     await page.keyboard.press('Escape')
@@ -554,10 +555,15 @@ async function checkUsageFooter(page, mobile) {
     top: el.getBoundingClientRect().top,
     bottomGap: innerHeight - el.getBoundingClientRect().bottom,
     composerGap: el.getBoundingClientRect().top - document.querySelector('.composer').getBoundingClientRect().bottom,
-    groups: [...el.querySelectorAll('button')].map(button => button.getBoundingClientRect().top),
+    groups: [...el.querySelectorAll('button')].map(button => button.getBoundingClientRect().toJSON()),
   }))
   assert.equal(bounds.groups.length, 3)
-  assert.ok(bounds.groups.every(top => Math.abs(top - bounds.top) <= 1))
+  assert.ok(bounds.groups.every(rect => Math.abs(rect.top - bounds.top) <= 1))
+  if (mobile) {
+    assert.ok(bounds.groups.every(rect => rect.width >= 48 && rect.height >= 32))
+    const footerHeight = bounds.composerGap + Math.max(...bounds.groups.map(rect => rect.height)) + bounds.bottomGap
+    assert.ok(footerHeight <= 34, 'Usage controls should fit in one compact strip below the composer')
+  }
   assert.ok(bounds.composerGap >= 0 && bounds.composerGap <= 3)
   assert.ok(bounds.bottomGap >= 0 && bounds.bottomGap <= 5)
   assert.equal(await page.$eval('.stat-cache', el => el.clientWidth > 0), !mobile)
@@ -1592,6 +1598,67 @@ try {
     await page.waitForSelector(row(root, 'Codex', 'codex:other'), { visible: true })
   })
   await empty.ctx.close()
+  await check('Desktop / shared reading column and attachment row fit both wide and narrow workspaces', async () => {
+    const { ctx, page, root } = await prepare(browser, false)
+    try {
+      await page.evaluate(() => {
+        const uri = 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+aB7sAAAAASUVORK5CYII='
+        window.__dshClient.history = async () => [
+          { id: 'wide-question', role: 'user', text: '请比较这两张图片', createdAt: 1,
+            attachments: ['one.png', 'two.png'].map(name => ({ name, uri })) },
+          { id: 'wide-answer', role: 'assistant', text: '## 总结\n\n两张图片展示了同一条对话。', createdAt: 2 },
+        ]
+      })
+      await page.click(row(root, 'Codex', 'codex:review-1'))
+      await page.waitForSelector('[data-message-id="wide-answer"] .md p', { visible: true })
+      for (const width of [1440, 720]) {
+        await page.setViewport({ width, height: 900 })
+        await page.waitForFunction(() => {
+          const rect = selector => document.querySelector(selector)?.getBoundingClientRect()
+          const [first, second] = [...document.querySelectorAll('[data-message-id="wide-question"] img')].map(img => img.getBoundingClientRect())
+          const copy = rect('.user-message-text')
+          const reply = rect('[data-message-id="wide-answer"] .md')
+          const input = rect('.composer')
+          return first?.width > 0 && second?.width > 0 && Math.abs(first.top - second.top) < 1
+            && first.right <= second.left && second.bottom <= copy.top
+            && Math.abs(reply.left - input.left) <= 1 && Math.abs(reply.right - input.right) <= 1
+            && input.width <= 740 && document.documentElement.scrollWidth === innerWidth
+        })
+      }
+      await page.click('[data-message-id="wide-question"] img[alt="two.png"]')
+      await page.waitForSelector('dialog[open]', { visible: true })
+      await page.keyboard.press('Escape')
+      await page.waitForSelector('dialog[open]', { hidden: true })
+    } finally { await ctx.close() }
+  })
+  await check('Mobile / Chinese Markdown keeps readable gutters and long code scrolls inside the reply', async () => {
+    const { ctx, page, root } = await prepare(browser, true)
+    try {
+      await page.evaluate(() => {
+        const text = ['## 会话设置', '', '点**「设置 → 客户端连接」**后继续。', '',
+          '- 查看当前设备和最近的连接记录。', '', '```text', 'abcdef'.repeat(60), '```'].join('\n')
+        window.__dshClient.history = async () => [{ id: 'reading-example', role: 'assistant', text, createdAt: 1 }]
+      })
+      await page.tap(row(root, 'Codex', 'codex:review-1'))
+      const reply = '[data-message-id="reading-example"] .md'
+      await page.waitForSelector(reply + ' strong')
+      assert.equal(await page.$eval(reply + ' strong', el => el.textContent), '「设置 → 客户端连接」')
+      assert.equal(await page.$eval(reply + ' p', el => el.textContent), '点「设置 → 客户端连接」后继续。')
+      for (const width of [320, 393, 430]) {
+        await page.setViewport({ width, height: 852, isMobile: true, hasTouch: true })
+        await page.waitForFunction(selector => {
+          const md = document.querySelector(selector)
+          const font = parseFloat(getComputedStyle(md.querySelector('p')).fontSize)
+          const rect = md.getBoundingClientRect()
+          const pre = md.querySelector('pre')
+          return font >= 18 && parseFloat(getComputedStyle(md.querySelector('h2')).fontSize) > font
+            && rect.left >= 18 && innerWidth - rect.right >= 18
+            && document.documentElement.scrollWidth === innerWidth
+            && pre.scrollWidth > pre.clientWidth && pre.clientWidth <= rect.width + 1
+        }, {}, reply)
+      }
+    } finally { await ctx.close() }
+  })
   await check('Codex / history and live messages decode character references once and preserve code', async () => {
     const { ctx, page, root } = await prepare(browser, false)
     try {

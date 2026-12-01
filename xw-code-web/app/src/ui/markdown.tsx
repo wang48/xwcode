@@ -1,5 +1,6 @@
 import { useMemo } from 'react'
-import ReactMarkdown, { type Components } from 'react-markdown'
+import ReactMarkdown, { defaultUrlTransform, type Components } from 'react-markdown'
+import remarkCjkFriendly from 'remark-cjk-friendly/parseOnly'
 import remarkGfm from 'remark-gfm'
 import { isExternalUrl } from './file-client'
 import { FileRef, LocalImage } from './local-files'
@@ -17,7 +18,12 @@ import { FileRef, LocalImage } from './local-files'
  * `#` headings and markdown tables appear as literal text in the transcript.
  */
 
-const REMARK_PLUGINS = [remarkGfm]
+const REMARK_PLUGINS = [remarkGfm, remarkCjkFriendly]
+
+// Drive paths are opened by our Host file preview. All other URLs use the Markdown sanitizer.
+function fileUrlTransform(url: string): string {
+  return /^[A-Za-z]:[\\/]/.test(url) ? url : defaultUrlTransform(url)
+}
 
 const BARE_URL_BEFORE_CJK =
   /(https?:\/\/[A-Za-z0-9\-._~:/?#[\]@!$&'()*+,;=%]+)(?=[\u4e00-\u9fff\u3000-\u303f\uff00-\uffef])/g
@@ -109,7 +115,7 @@ export function Markdown({ text, streaming = false }: MarkdownProps) {
   const normalized = useMemo(() => normalizeAutolinkSpacing(text), [text])
   return (
     <div className="md">
-      <ReactMarkdown remarkPlugins={REMARK_PLUGINS} components={COMPONENTS}>
+      <ReactMarkdown remarkPlugins={REMARK_PLUGINS} components={COMPONENTS} urlTransform={fileUrlTransform}>
         {normalized}
       </ReactMarkdown>
       {streaming ? <span className="typing-cursor" aria-hidden="true" /> : null}

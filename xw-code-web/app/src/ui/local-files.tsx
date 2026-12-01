@@ -3,6 +3,7 @@ import type { ChatMessage } from '../lib/types.js'
 import { useFileContext, useFilePreview } from './file-context'
 import {
   blobUrlFromBase64,
+  bodyOutsideMarkdownLinks,
   extractImagePathsFromBody,
   extractImagePathsFromMessage,
   fileName,
@@ -11,7 +12,8 @@ import {
   mimeForPath,
   readFileWithCandidates,
 } from './file-client'
-import { IconFileText } from './icons'
+import { IconFileText, IconImage } from './icons'
+import { useMediaQuery } from './useMediaQuery'
 
 interface LocalImageProps {
   path: string
@@ -155,16 +157,19 @@ export function LocalImage({ path, alt, variant = 'inline', preferredPaths }: Lo
 
 export function FileRef({ path, label }: { path: string; label?: ReactNode }) {
   const { openPreview } = useFilePreview()
+  const image = isImagePath(path)
+  const FileIcon = image ? IconImage : IconFileText
   return (
     <button
       type="button"
       className="file-ref"
+      data-image={image || undefined}
       data-testid="file-ref"
       data-path={path}
       title={path}
       onClick={() => openPreview(path)}
     >
-      <IconFileText size={13} />
+      <FileIcon size={13} />
       <span className="file-ref-name">{label ?? fileName(path)}</span>
     </button>
   )
@@ -173,23 +178,30 @@ export function FileRef({ path, label }: { path: string; label?: ReactNode }) {
 /** Body image references (plain text / inline code) rendered as blob cards. */
 export function MessageImageGallery({ text, streaming = false }: { text: string; streaming?: boolean }) {
   const paths = useMemo(() => extractImagePathsFromBody(text), [text])
+  if (streaming || !paths.length) return null
+  return <BodyImageGallery text={text} paths={paths} />
+}
+
+function BodyImageGallery({ text, paths }: { text: string; paths: string[] }) {
+  const wide = useMediaQuery('(min-width: 720px)')
   const items = useMemo(() => {
+    const bodyPaths = wide ? extractImagePathsFromBody(bodyOutsideMarkdownLinks(text)) : paths
     const directories = [
       ...new Set(
-        paths
+        bodyPaths
           .filter(path => path.includes('/') && !/^[A-Za-z]:\//.test(path))
           .map(path => path.slice(0, path.lastIndexOf('/'))),
       ),
     ]
-    return paths.map(path => ({
+    return bodyPaths.map(path => ({
       path,
       preferredPaths:
         path.includes('/') || directories.length === 0
           ? undefined
           : directories.map(directory => `${directory}/${path}`),
     }))
-  }, [paths])
-  if (streaming || items.length === 0) return null
+  }, [paths, text, wide])
+  if (!items.length) return null
   return (
     <div className="message-image-gallery" data-testid="message-image-gallery">
       {items.map(item => (
