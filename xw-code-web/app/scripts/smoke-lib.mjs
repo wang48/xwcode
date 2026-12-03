@@ -699,16 +699,27 @@ await checkAsync('rejected Codex prompt keeps one session notice and the connect
   connection.codexStream = {}
   connection.options.onEvent = event => events.push(event)
   let reject = true
+  let quotaReads = 0
   connection.core = { async rpc(_, request) {
+    if (request.method === 'account/rateLimits/read') {
+      quotaReads++
+      return { rateLimits: { primary: { usedPercent: quotaReads === 1 ? 70 : 100 } } }
+    }
     assert.equal(request.method, 'turn/start')
     if (reject) throw Object.assign(new Error('private'), { code: 'CODEX_USAGE_LIMIT_EXCEEDED' })
     return { turn: { id: 'new-turn' } }
   } }
+  assert.equal((await connection.accountQuota(session)).windows[0].remainingPercent, 30)
   for (let attempt = 0; attempt < 2; attempt++) await assert.rejects(connection.prompt(session, 'draft'), /订阅额度已用完/)
+  assert.ok(events.some(event => event.type === 'quota-invalidated' && event.backend === 'codex'))
+  assert.equal(quotaReads, 1, 'a closed quota panel should not fetch after a limit notice')
+  assert.equal((await connection.backendAccountQuota('codex')).windows[0].remainingPercent, 0)
   const messages = await connection.history(session)
   assert.equal(messages.length, 1)
   assert.equal(messages[0].noticeKind, 'codex-usage-limit')
-  assert.equal(events.at(-1).message.id, messages[0].id)
+  assert.equal(events.findLast(event => event.message)?.message.id, messages[0].id)
+  await connection.accountQuota(session)
+  assert.equal(quotaReads, 2, 'opening the same failure in history must not invalidate the current balance')
   assert.deepEqual(connection.withRejectedPrompt('codex:other', []), [])
   reject = false
   await connection.prompt(session, 'draft')
@@ -1352,11 +1363,11 @@ await checkAsync('RemoteConnection.executeCommand rejects an invalid Host result
   await assert.rejects(connection.executeCommand('s1', '/goal ship it'), /invalid command result/i)
 })
 
-function makeConnection() {
+function makeConnection(serverUrl = 'http://localhost:8080') {
   // A never-connected RemoteConnection: the command tests inject a fake
   // `alpha` client so no transport/RPC is involved.
   return new RemoteConnection({
-    serverUrl: 'http://localhost:8080',
+    serverUrl,
     identity: { deviceId: 'client-1', name: 'smoke', platform: 'web', publicKey: 'p'.repeat(43), privateKey: 'k'.repeat(43) },
     host: { deviceId: 'host-1', name: 'host', platform: 'web', identityKey: 'i'.repeat(43), membershipId: 'member-1', online: true },
     accessToken: 'test-token',
@@ -1557,18 +1568,18 @@ await checkAsync('Codex account quota reads the current account once and respect
     { label: '次要额度', remainingPercent: 0 },
   ], balances: [{ label: '账户点数', value: '0.00' }] })
   response = { rateLimits: limits, rateLimitsByLimitId: { fast: { limitName: 'Fast', primary: { usedPercent: 75 } } } }
-  assert.deepEqual(await connection.accountQuota('codex:s2'), { status: 'available',
+  assert.deepEqual(await connection.accountQuota('codex:s2', { force: true }), { status: 'available',
     windows: [{ label: 'Codex · 主要额度', remainingPercent: 100, windowMinutes: 300, resetsAt: 1800000000000 },
       { label: 'Codex · 次要额度', remainingPercent: 0 }, { label: 'Fast · 主要额度', remainingPercent: 25 }],
     balances: [{ label: 'Codex · 账户点数', value: '0.00' }] })
   response = { rateLimits: { ...limits, planType: 'prolite' }, rateLimitsByLimitId: {
     codex: { limitId: 'codex', primary: { usedPercent: 40, windowDurationMins: 10080 }, secondary: null, credits: null, planType: null },
   }, rateLimitResetCredits: { availableCount: 0 } }
-  assert.deepEqual(await connection.accountQuota('codex:s2'), { status: 'available', plan: 'Pro Lite',
+  assert.deepEqual(await connection.accountQuota('codex:s2', { force: true }), { status: 'available', plan: 'Pro Lite',
     windows: [{ label: '主要额度', remainingPercent: 60, windowMinutes: 10080 }, { label: '次要额度', remainingPercent: 0 }],
     balances: [{ label: '账户点数', value: '0.00' }, { label: '可用额度重置次数', value: '0', unit: '次' }] })
   response = { rateLimits: { primary: { usedPercent: null }, credits: {} } }
-  assert.deepEqual(await connection.accountQuota('codex:s1'), { status: 'unavailable', reason: 'not-reported' })
+  assert.deepEqual(await connection.accountQuota('codex:s1', { force: true }), { status: 'unavailable', reason: 'not-reported' })
 })
 
 await checkAsync('DSH account quota preserves wallet currency and precision and distinguishes a signed-out host', async () => {
@@ -1584,6 +1595,13 @@ await checkAsync('DSH account quota preserves wallet currency and precision and 
   assert.deepEqual(await connection.accountQuota('dsh-session'), { status: 'available', windows: [], walletSource: 'dsh-platform', balances: [
     { label: '普通余额', value: '1.002', unit: 'CNY' }, { label: '赠送余额', value: '0.00', unit: 'USD' },
   ] })
+  let reason = 'Too many requests'
+  connection.alpha = { async sessionPrompt() { throw new Error(reason) } }
+  await assert.rejects(connection.prompt('dsh-session', 'test'), /Too many requests/)
+  assert.ok(connection.cachedAccountQuota('harness'), 'a temporary rate limit is unrelated to the account balance')
+  reason = 'Insufficient Balance'
+  await assert.rejects(connection.prompt('dsh-session', 'test'), /Insufficient Balance/)
+  assert.equal(connection.cachedAccountQuota('harness'), undefined)
   wallet = null
   assert.deepEqual(await connection.accountQuota('dsh-session'), { status: 'unavailable', reason: 'authentication' })
   wallet = { status: 'ready', source: 'deepseek-api', totalWallets: [{currency: 'CNY', balance: '9.25'}],
@@ -1592,9 +1610,27 @@ await checkAsync('DSH account quota preserves wallet currency and precision and 
     { label: '可用总余额', value: '9.25', unit: 'CNY' }, { label: '充值余额', value: '9.25', unit: 'CNY' },
     { label: '赠送余额', value: '0', unit: 'CNY' },
   ] })
+  const observed = []
+  connection.options.onEvent = event => observed.push(event)
+  const failure = { rpcId: '', payload: { type: 'session/event', sessionId: 'dsh-session',
+    event: { type: 'turn/end', seq: 1, time: 1, data: { reason: { kind: 'error', error: { code: 'insufficient_balance' } } } } } }
+  connection.handleFrame(failure)
+  assert.equal(connection.cachedAccountQuota('harness'), undefined)
+  const readWallet = connection.core.rpc
+  const gate = Promise.withResolvers()
+  connection.core.rpc = async (...args) => { await gate.promise; return readWallet(...args) }
+  const refreshing = connection.backendAccountQuota('harness')
+  connection.handleFrame(failure)
+  gate.resolve()
+  await refreshing
+  connection.core.rpc = readWallet
+  assert.ok(connection.cachedAccountQuota('harness'), 'replaying the same failed turn must preserve the refreshed wallet')
+  assert.deepEqual(observed.filter(event => event.type === 'quota-invalidated').map(event => event.backend), ['harness'])
+  for (const type of ['session/updated', 'assistant/done']) assert.equal(observed.filter(event => event.type === type).length, 2)
   for (const reason of ['custom-provider', 'key-rejected']) {
     wallet = {status: reason}
-    assert.deepEqual(await connection.backendAccountQuota('harness'), {status: 'unavailable', reason})
+    assert.deepEqual(await connection.backendAccountQuota('harness', { force: true }), {status: 'unavailable', reason})
+    assert.deepEqual(observed.at(-1), {type: 'quota-updated', backend: 'harness', value: {status: 'unavailable', reason}})
   }
   wallet = { status: 'failed' }
   await assert.rejects(connection.accountQuota('dsh-session'), /暂时无法读取/)
@@ -1609,6 +1645,53 @@ await checkAsync('Account quota distinguishes old hosts, unsupported providers, 
   }
   connection.core = { rpc: async () => { throw new Error('test transport interruption') } }
   await assert.rejects(connection.accountQuota('codex:s1'), /transport interruption/)
+})
+
+await checkAsync('Host details and sessions share quota reads per backend and connection', async () => {
+  const reads = []
+  function quotaRpc(server, usedPercent) {
+    return { async rpc(method) {
+      reads.push([server, method])
+      if (method === 'codex.app.call') return { rateLimits: { primary: { usedPercent } } }
+      assert.equal(method, 'harness.remote.call')
+      return { ok: true, value: { status: 'ready', value: [{ currency: 'CNY', balance: '2.00' }] } }
+    } }
+  }
+  // Both endpoints advertise the same host identifier.
+  const office = makeConnection('https://office.example.test')
+  const studio = makeConnection('https://studio.example.test')
+  const updates = []
+  office.options.onEvent = event => {
+    if (event.type === 'quota-updated') updates.push(event.backend)
+  }
+  office.core = quotaRpc('office', 10)
+  studio.core = quotaRpc('studio', 80)
+  const [fromHost, fromSession] = await Promise.all([
+    office.backendAccountQuota('codex'), office.accountQuota('codex:first'),
+  ])
+  assert.equal(fromHost.windows[0].remainingPercent, 90)
+  assert.deepEqual(fromSession, fromHost)
+  assert.equal((await office.accountQuota('s-dsh')).balances[0].value, '2.00')
+  assert.deepEqual(await office.accountQuota('codex:second'), fromHost)
+  assert.equal((await office.backendAccountQuota('harness')).balances[0].value, '2.00')
+  assert.equal((await studio.backendAccountQuota('codex')).windows[0].remainingPercent, 20)
+  assert.deepEqual(reads, [['office', 'codex.app.call'], ['office', 'harness.remote.call'], ['studio', 'codex.app.call']])
+  assert.deepEqual(updates, ['codex', 'harness'])
+
+  // Drop a pending refresh with the transport. It must not replace the new connection's value.
+  const late = Promise.withResolvers()
+  office.core.rpc = () => late.promise
+  const pending = office.accountQuota('codex:first', { force: true })
+  await new Promise(resolve => setImmediate(resolve))
+  office.handleCoreClose(office.core)
+  office.core = quotaRpc('reconnected', 60)
+  assert.equal((await office.accountQuota('codex:first')).windows[0].remainingPercent, 40)
+  late.resolve({ rateLimits: { primary: { usedPercent: 95 } } })
+  await Promise.allSettled([pending])
+  assert.equal((await office.backendAccountQuota('codex')).windows[0].remainingPercent, 40)
+  assert.deepEqual(reads.at(-1), ['reconnected', 'codex.app.call'])
+  assert.equal(reads.length, 4)
+  assert.deepEqual(updates, ['codex', 'harness', 'codex'], 'late responses cannot publish a snapshot to a new connection')
 })
 
 check('Codex footer separates all-time tokens, cache hits and last request context', () => {

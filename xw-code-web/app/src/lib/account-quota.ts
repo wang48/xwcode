@@ -8,6 +8,15 @@ function amount(value: unknown): value is string {
   return typeof value === 'string' && value.length <= 80 && /^-?(?:\d+(?:\.\d*)?|\.\d+)(?:e[+-]?\d+)?$/i.test(value)
 }
 
+/** DSH reports provider failures on turn/end or on a rejected prompt RPC. */
+export function isDshQuotaFailure(error: unknown): boolean {
+  const failure = record(error)
+  const rows = [failure, record(failure?.details), record(failure?.error)].filter(row => row !== undefined)
+  return rows.some(row => [row.status, row.statusCode, row.httpStatus, row.code].some(value => String(value) === '402') ||
+    [row.code, row.type, row.message].some(value => typeof value === 'string' &&
+      /\binsufficient[ _-](?:balance|quota|credits?)\b|\bpayment[ _-]required\b|\bquota[ _-](?:exceeded|exhausted)\b|(?:余额|额度)不足|(?:余额|额度)已用[完尽]/i.test(value)))
+}
+
 /** Convert native window usage to remaining allowance. Epoch seconds on the wire, milliseconds in the UI. */
 export function codexAccountQuota(response: unknown): AccountQuota {
   const source = record(response)

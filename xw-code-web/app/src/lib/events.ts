@@ -37,6 +37,8 @@
  * open.
  */
 import { projectedLimitNotice } from './codex-usage-limit.js'
+import { isDshQuotaFailure } from './account-quota.js'
+import { sessionBackendFromId } from './agent-backends.js'
 import type { HarnessClientFrame, HarnessHistoryEntry, HarnessSessionEvent } from '@dsh-remote/client-core'
 import {
   hostMessageId,
@@ -65,6 +67,7 @@ export class MuxFrameMapper {
   /** Assistant reasoning (thinking) streamed as deltas, kept apart from text. */
   private readonly streamedReasoning = new Map<string, string>()
   private readonly turnStarts = new Map<string, number>()
+  private readonly recentWalletFailures: string[] = []
   /** Tool row (full message) per `${sessionId}\0${callId}` so a result can update it. */
   private readonly toolMessages = new Map<string, ChatMessage>()
   /** Accumulated usage projections per session (merged into usage/updated). */
@@ -93,6 +96,7 @@ export class MuxFrameMapper {
       this.streamedText.clear()
       this.streamedReasoning.clear()
       this.turnStarts.clear()
+      this.recentWalletFailures.length = 0
       this.toolMessages.clear()
       this.usageParts.clear()
       this.usageContext.clear()
@@ -140,7 +144,9 @@ export class MuxFrameMapper {
         const start = this.turnStarts.get(sessionId)
         this.turnStarts.delete(sessionId)
         const notice = projectedLimitNotice(sessionId, data.reason)
+        const walletFailure = this.newWalletFailure(sessionId, event.seq, data.reason)
         return [
+          ...(walletFailure ? [{ type: 'quota-invalidated' as const, backend: 'harness' as const }] : []),
           ...(notice ? [{ type: 'message/updated' as const, sessionId, message: notice }] : []),
           { type: 'session/updated', sessionId, running: false, ...(typeof event.time === 'number' ? { updatedAt: event.time } : {}) },
           { type: 'assistant/done', sessionId, ...(notice && { failed: true as const }), ...(start === undefined ? {} : { turnStartedAt: start }),
@@ -152,6 +158,16 @@ export class MuxFrameMapper {
         // outside this app's first-version scope.
         return []
     }
+  }
+
+  private newWalletFailure(sessionId: string, seq: number, reason: unknown): boolean {
+    if (!isRecord(reason) || reason.kind !== 'error' || sessionBackendFromId(sessionId) !== 'harness' ||
+        !isDshQuotaFailure(reason.error)) return false
+    const key = `${sessionId}\0${seq}`
+    if (this.recentWalletFailures.includes(key)) return false
+    this.recentWalletFailures.push(key)
+    if (this.recentWalletFailures.length > 32) this.recentWalletFailures.shift()
+    return true
   }
 
   private assistantChunk(sessionId: string, event: HarnessSessionEvent, data: Record<string, unknown>): ChatEvent[] {

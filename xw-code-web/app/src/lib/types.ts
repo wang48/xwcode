@@ -211,6 +211,9 @@ export interface RemoteUsage {
   historyStats?: HistoryStats
 }
 
+export type AccountQuotaBackend = 'codex' | 'harness'
+export interface AccountQuotaOptions { force?: boolean }
+
 /** Provider-reported account allowance, independent of any conversation's token counters. */
 export type AccountQuota =
   | { status: 'available'
@@ -352,6 +355,8 @@ export interface CodexQueueSnapshot {
 }
 
 export type ChatEvent =
+  | { type: 'quota-invalidated'; backend: AccountQuotaBackend }
+  | { type: 'quota-updated'; backend: AccountQuotaBackend; value: AccountQuota }
   | { type: 'session/queueChanged'; sessionId: string }
   | { type: 'session/writeControl'; sessionId: string; control: CodexWriteControl }
   | { type: 'session/inputSubscription'; sessionId: string; connected: boolean }
@@ -433,8 +438,9 @@ export interface RemoteClient {
 
   /** Footer statistics: token usage, cache hit, context window, decode speed. */
   sessionUsage(sessionId: string): Promise<RemoteUsage>
-  accountQuota?(sessionId: string): Promise<AccountQuota>
-  backendAccountQuota?(backend: 'harness' | 'codex'): Promise<AccountQuota>
+  accountQuota?(sessionId: string, options?: AccountQuotaOptions): Promise<AccountQuota>
+  backendAccountQuota?(backend: AccountQuotaBackend, options?: AccountQuotaOptions): Promise<AccountQuota>
+  cachedAccountQuota?(backend: AccountQuotaBackend): AccountQuota | undefined
 
   /**
    * Read a workspace file through the Host file viewer (used for markdown

@@ -1026,8 +1026,8 @@ try {
         const connect = client.connect.bind(client)
         client.connect = async host => { await connect(host); connected = host.deviceId }
         window.quotaReads = []
-        client.backendAccountQuota = async source => {
-          window.quotaReads.push([connected, source])
+        client.backendAccountQuota = async (source, options) => {
+          window.quotaReads.push([connected, source, options?.force === true])
           if (source === 'harness') return new Promise(resolve => {
             window.finishDsh = () => resolve({ status: 'unavailable', reason: 'custom-provider' })
           })
@@ -1049,7 +1049,7 @@ try {
       const dshButton = hostDetails + ' [data-testid="choose-harness"]'
       await page.focus(dshButton)
       await page.keyboard.press('Enter')
-      await waitText(result, '正在读取额度')
+      await page.waitForSelector(result + ' [aria-busy="true"]')
       assert.doesNotMatch(await page.$eval(result, el => el.innerText), /Studio plan/)
       assert.ok(await page.$eval(dshButton, el => el === document.activeElement))
       await page.evaluate(() => window.finishDsh())
@@ -1057,7 +1057,7 @@ try {
       assert.ok(await page.$eval(result, el => el.scrollWidth <= el.clientWidth && el.getBoundingClientRect().right <= innerWidth))
       const refresh = result + ' [aria-label="刷新账户额度"]'
       await page.tap(refresh)
-      await waitText(result, '正在读取额度')
+      await page.waitForSelector(result + ' [aria-busy="true"]')
       await page.tap(hostDetails + ' [data-testid="choose-codex"]')
       await waitText(result, 'Studio plan')
       await page.evaluate(async () => {
@@ -1079,7 +1079,8 @@ try {
       await page.tap(office)
       await page.waitForSelector(connect, { visible: true })
       assert.equal(await page.$(result), null)
-      const studioReads = ['codex', 'harness', 'harness', 'codex', 'codex'].map(provider => ['host-studio', provider])
+      const studioReads = [['codex', false], ['harness', false], ['harness', true], ['codex', false], ['codex', true]]
+        .map(([provider, force]) => ['host-studio', provider, force])
       assert.deepEqual(await page.evaluate(() => window.quotaReads), studioReads)
       await page.tap(connect)
       await waitText(result, 'Office plan')
@@ -1088,7 +1089,7 @@ try {
         await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)))
       })
       assert.match(await page.$eval(result, el => el.innerText), /Office plan/)
-      assert.deepEqual(await page.evaluate(() => window.quotaReads), [...studioReads, ['host-office', 'codex']])
+      assert.deepEqual(await page.evaluate(() => window.quotaReads), [...studioReads, ['host-office', 'codex', false]])
       await page.tap(hostDetailsBack)
       await page.waitForSelector(host('host-office') + ' [data-current="true"]', { visible: true })
     } finally { await ctx.close() }
@@ -1144,7 +1145,7 @@ try {
       await page.waitForFunction(() => window.claudeStopped && !document.querySelector('[data-testid=composer-stop]'))
     } finally { await ctx.close() }
   })
-  await check('Account quota / reads on demand and keeps each host session’s remaining allowance separate', async () => {
+  await check('Account quota / session details refresh on demand and only for the affected backend', async () => {
     const { ctx, page, root } = await prepare(browser, false)
     const trigger = '[data-testid="stats-detail-trigger"]'
     const section = '[data-testid="account-quota"]'
@@ -1153,8 +1154,8 @@ try {
     try {
       await page.evaluate(() => {
         window.quotaReads = []
-        window.__dshClient.accountQuota = async id => {
-          window.quotaReads.push(id)
+        window.__dshClient.accountQuota = async (id, options) => {
+          window.quotaReads.push([id, options?.force === true])
           if (id === 's-1') return { status: 'available', windows: [], balances: [{ label: '钱包余额', value: '21.50', unit: 'CNY' }] }
           return { status: 'available', windows: [
             { label: '主额度', remainingPercent: 0, windowMinutes: 300, resetsAt: 1800000000000 },
@@ -1169,27 +1170,60 @@ try {
       await hasText('剩余 0%')
       const text = await page.$eval(section, el => el.innerText)
       for (const label of ['Codex 账户额度', '5 小时', '7 天', '重置于', '剩余 100%']) assert.ok(text.includes(label), text)
+      await page.evaluate(async () => {
+        window.__dshClient.emit({ type: 'quota-invalidated', backend: 'harness' })
+        await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)))
+      })
+      assert.deepEqual(await page.evaluate(() => window.quotaReads), [['codex:review-1', false]])
+      await page.evaluate(() => window.__dshClient.emit({ type: 'quota-invalidated', backend: 'codex' }))
+      await page.waitForFunction(() => window.quotaReads.length === 2)
       await page.evaluate(() => {
         const readQuota = window.__dshClient.accountQuota
-        window.__dshClient.accountQuota = id => id === 's-1' ? readQuota(id) : new Promise(resolve => { window.finishOldQuota = resolve })
+        window.__dshClient.accountQuota = (id, options) => {
+          if (id === 's-1') return readQuota(id, options)
+          window.quotaReads.push([id, options?.force === true])
+          return new Promise(resolve => { window.finishOldQuota = resolve })
+        }
       })
       await page.click('[aria-label="刷新账户额度"]')
-      await hasText('正在读取额度')
+      await page.waitForSelector(section + ' [aria-busy="true"]')
+      assert.deepEqual(await page.evaluate(() => window.quotaReads.at(-1)), ['codex:review-1', true])
       await page.keyboard.press('Escape')
       await page.waitForSelector(section, { hidden: true })
+      await page.evaluate(async () => {
+        window.__dshClient.emit({ type: 'quota-invalidated', backend: 'codex' })
+        await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)))
+      })
+      assert.equal(await page.evaluate(() => window.quotaReads.length), 3)
       await page.click(row(root, 'DSH', 's-1'))
       await page.waitForSelector(row(root, 'DSH', 's-1') + '.selected')
       await page.click(trigger)
       await hasText('21.50 CNY')
       await page.evaluate(() => window.finishOldQuota({ status: 'unavailable', reason: 'authentication' }))
       assert.match(await page.$eval(section, el => el.innerText), /DSH 账户额度[\s\S]*21.50 CNY/)
+      await page.evaluate(() => {
+        const client = window.__dshClient
+        const value = { status: 'available', windows: [], balances: [{ label: '钱包余额', value: '19.75', unit: 'CNY' }] }
+        client.cachedAccountQuota = backend => backend === 'harness' ? value : undefined
+        client.emit({ type: 'quota-updated', backend: 'harness', value })
+      })
+      await hasText('19.75 CNY')
+      assert.equal(await page.evaluate(() => window.quotaReads.length), 4, 'a published snapshot updates an open panel without another read')
       await page.evaluate(() => { window.__dshClient.accountQuota = async () => { throw new Error('fixture connection error') } })
       await page.click('[aria-label="刷新账户额度"]')
-      await hasText('未能读取额度')
+      await hasText('刷新失败')
+      assert.match(await page.$eval(section, el => el.innerText), /19\.75 CNY/)
+      await page.evaluate(() => {
+        const client = window.__dshClient
+        client.cachedAccountQuota = () => undefined
+        client.emit({ type: 'quota-updated', backend: 'harness', value: { status: 'unavailable', reason: 'authentication' } })
+      })
+      await hasText('登录 DeepSeek')
+      assert.doesNotMatch(await page.$eval(section, el => el.innerText), /19\.75/)
       await page.evaluate(() => { window.__dshClient.accountQuota = async () => ({ status: 'unavailable', reason: 'not-reported' }) })
       await page.click('[aria-label="刷新账户额度"]')
       await hasText('服务商暂未返回账户额度')
-      assert.doesNotMatch(await page.$eval(section, el => el.innerText), /0%|21.50/)
+      assert.doesNotMatch(await page.$eval(section, el => el.innerText), /0%|19\.75|21\.50/)
     } finally { await ctx.close() }
   })
   await check('Desktop / automatic Enter, image queue receipts and manual release on the original thread', () => checkInputHandoff(browser, false))

@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState, type ReactNode } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from 'react'
 import type { AccountQuota, RemoteClient } from '../lib/types'
 import { IconRefresh, IconX } from './icons'
 
@@ -20,25 +20,43 @@ export function AccountQuotaSection({ client, sessionId, name, onClose, provider
   onClose?: () => void
   providerPicker?: ReactNode
 }) {
-  const [revision, setRevision] = useState(0)
-  const request = useMemo(() => ({ client, name, sessionId, revision }), [client, name, sessionId, revision])
-  const [response, setResponse] = useState<{ request: typeof request; value: AccountQuota | 'error' }>()
-  const result = response?.request === request ? response.value : 'loading'
-  useEffect(() => {
-    let current = true
-    async function readQuota() {
-      const { client, name, sessionId } = request
-      try {
-        const query = sessionId ? client.accountQuota?.(sessionId) : client.backendAccountQuota?.(name === 'Codex' ? 'codex' : 'harness')
-        const value = await query ?? { status: 'unavailable', reason: 'unsupported-host' } as const
-        if (current) setResponse({ request, value })
-      } catch {
-        if (current) setResponse({ request, value: 'error' })
-      }
+  const backend = name === 'Codex' ? 'codex' : 'harness'
+  const scope = useMemo(() => ({ client, backend, sessionId } as const), [client, backend, sessionId])
+  const sequence = useRef(0)
+  const [response, setResponse] = useState<{
+    scope: typeof scope; status: 'loading' | 'ready' | 'error'; value?: AccountQuota
+  }>()
+  const current = response?.scope === scope ? response : undefined
+  const result = current?.value ?? client.cachedAccountQuota?.(backend)
+  const loading = current ? current.status === 'loading' : !result
+  const readQuota = useCallback(async (force = false) => {
+    const { client, backend, sessionId } = scope
+    const id = ++sequence.current
+    const cached = client.cachedAccountQuota?.(backend)
+    setResponse({ scope, status: 'loading', value: cached })
+    try {
+      const options = force ? { force: true } : undefined
+      const query = sessionId ? client.accountQuota?.(sessionId, options) : client.backendAccountQuota?.(backend, options)
+      const value = await query ?? { status: 'unavailable', reason: 'unsupported-host' } as const
+      if (sequence.current === id) setResponse({ scope, status: 'ready', value })
+    } catch {
+      if (sequence.current === id) setResponse({ scope, status: 'error', value: cached })
     }
+  }, [scope])
+  useEffect(() => {
+    const unsubscribe = client.onEvent(event => {
+      if (event.type === 'quota-invalidated' && event.backend === backend) void readQuota()
+      if (event.type === 'state' && event.state === 'connected') void readQuota()
+      if (event.type === 'quota-updated' && event.backend === backend) {
+        setResponse({ scope, status: 'ready', value: event.value })
+      }
+    })
     void readQuota()
-    return () => { current = false }
-  }, [request])
+    return () => {
+      sequence.current++
+      unsubscribe()
+    }
+  }, [scope, client, backend, readQuota])
 
   const unavailable = {
     authentication: name === 'DSH' ? '请在主机的 DSH 登录 DeepSeek 账户或配置官方 API Key。' : '请在主机上检查 Codex 的登录状态。',
@@ -53,16 +71,16 @@ export function AccountQuotaSection({ client, sessionId, name, onClose, provider
       <div className={providerPicker ? 'stats-detail-head host-quota-heading' : 'stats-detail-head'}>
         {providerPicker ? <h3>账户额度</h3> : <span className="stats-detail-title">{name} 账户额度</span>}
         <button type="button" className="icon-btn quota-refresh" aria-label="刷新账户额度" title="刷新账户额度"
-          disabled={result === 'loading'} onClick={() => setRevision(value => value + 1)}>
+          disabled={loading} onClick={() => void readQuota(true)}>
           <IconRefresh size={14} />
         </button>
         {!providerPicker && onClose && <button type="button" className="icon-btn stats-detail-close" data-testid="stats-detail-close"
           aria-label="关闭用量明细" title="关闭" onClick={onClose}><IconX size={14} /></button>}
       </div>
       {providerPicker}
-      <div className="stats-detail-rows" aria-live="polite" aria-busy={result === 'loading'}>
-        {result === 'loading' ? '正在读取额度…' : result === 'error' ? '未能读取额度，请重试。'
-          : result.status === 'unavailable' ? unavailable[result.reason] : <>
+      <div className="stats-detail-rows" aria-live="polite" aria-busy={loading}>
+        {current?.status === 'error' && <p>{result ? '刷新失败，显示上次查询的额度。' : '未能读取额度，请重试。'}</p>}
+        {!result ? loading && '正在读取额度…' : result.status === 'unavailable' ? unavailable[result.reason] : <>
             {result.walletSource && <div className="stats-detail-row"><span>钱包来源</span><span>{result.walletSource === 'deepseek-api' ? '主机的 DeepSeek API Key' : '主机的 DSH 登录账户'}</span></div>}
             {result.plan && <div className="stats-detail-row"><span>套餐</span><span className="stats-detail-value">{result.plan}</span></div>}
             {!result.windows.length && !result.balances.length && <p>服务商未返回可用额度。</p>}

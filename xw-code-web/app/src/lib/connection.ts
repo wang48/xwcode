@@ -30,7 +30,7 @@ import {
 } from '@dsh-remote/client-core'
 import { AdaptiveTransport } from '@dsh-remote/webrtc'
 import appPackage from '../../package.json' with { type: 'json' }
-import { codexAccountQuota, dshAccountQuota } from './account-quota.js'
+import { codexAccountQuota, dshAccountQuota, isDshQuotaFailure } from './account-quota.js'
 import { readHostRuntimeCapabilities } from './host-runtime-capabilities.js'
 import { isBackgroundBrowserTab } from './page-visibility.js'
 import {
@@ -79,6 +79,8 @@ import {
 } from './usage.js'
 import type {
   AccountQuota,
+  AccountQuotaBackend,
+  AccountQuotaOptions,
   AgentBackend,
   AgentBackendStatus,
   ChatEvent,
@@ -182,6 +184,11 @@ export class RemoteConnection {
   private historyModel?: { sessionId: string; model?: string; reasoningEffort?: string; permissionPreset?: string }
   private currentSessionId?: string
   private readonly historyCache = new Map<string, HistorySnapshot>()
+  private readonly accountQuotas = new Map<AccountQuotaBackend, {
+    snapshot?: AccountQuota
+    pending?: Promise<AccountQuota>
+    retry?: boolean
+  }>()
   /** Model selection/context window per session (avoids a catalog RPC per usage poll). */
   private readonly modelWindowCache = new Map<string, ModelWindowCacheEntry>()
   /** Latest usage-chunk context size per session (avoids repeated history reads). */
@@ -226,6 +233,7 @@ export class RemoteConnection {
   /** Open the Relay + Noise + Typert Remote stack. Throws a readable Error. */
   async connect(): Promise<void> {
     if (this.core !== undefined) return
+    this.accountQuotas.clear()
     this.closedByUser = false
     this.setState('connecting')
     const { serverUrl, identity, host, accessToken } = this.options
@@ -279,7 +287,7 @@ export class RemoteConnection {
           ...(host.harnessVersion === undefined ? {} : { harnessVersion: host.harnessVersion }),
           ...(features.sessionFormat === undefined ? {} : { sessionFormat: features.sessionFormat }),
         },
-        frame => this.handleFrame(frame),
+        frame => { if (this.core === core && !this.closedByUser) this.handleFrame(frame) },
       )
       this.alpha = alpha
       alpha.start()
@@ -300,6 +308,7 @@ export class RemoteConnection {
 
   async close(): Promise<void> {
     this.closedByUser = true
+    this.accountQuotas.clear()
     this.abortHarnessWaits()
     await this.claudeSession?.close()
     this.claudeSession = undefined
@@ -825,6 +834,7 @@ export class RemoteConnection {
         const alreadyEnded = this.lastTerminalCodexTurn?.sessionId === sessionId && this.lastTerminalCodexTurn.turnId === turnId
         const terminal = (completion || quotaFailure) && !timeline.activeTurnId && !alreadyEnded
         if (terminal && typeof turnId === 'string') this.lastTerminalCodexTurn = { sessionId, turnId }
+        if (terminal && quotaFailure) this.invalidateAccountQuota('codex')
         if (frame.method === 'thread/status/changed' && isRecord(frame.params)) {
           const state = codexObservedState({thread: {status: frame.params.status}})
           if (state !== 'unknown') observe(state)
@@ -881,6 +891,7 @@ export class RemoteConnection {
             if (selected()) {
               const text = usageLimitMessage(quota)
               if (this.codexSubscriptionNotice?.text !== text) {
+                this.invalidateAccountQuota('codex')
                 const notice: ChatMessage = { id: `${sessionId}:rejected-prompt:usage-limit`, role: 'notice', noticeKind: 'codex-usage-limit', text }
                 this.codexSubscriptionNotice = notice
                 this.historyCache.delete(sessionId)
@@ -1315,14 +1326,16 @@ export class RemoteConnection {
       return 'started'
     }
     if (this.hostRuntimeCapabilities()?.codexSubmit === 'unsupported') return sendWithLegacyControl()
+    const core = this.requireCore()
     let result: unknown
     try {
-      result = await new CodexRemoteClient(this.requireCore()).request('dsh/submitInput', {
+      result = await new CodexRemoteClient(core).request('dsh/submitInput', {
         threadId: nativeId, clientUserMessageId: receipt.id, input,
         ...(followUpBehavior ? {followUpBehavior} : {}),
         ...(selected ? {model:selected.model, effort:selected.reasoningEffort} : {}),
       })
     } catch (error) {
+      if (this.core !== core || this.closedByUser) throw error
       const code = isRecord(error) ? error.code : undefined
       // A timeout or disconnect may follow a successful dispatch. Only an explicit
       // rejection of the method itself permits a second, legacy protocol request.
@@ -1381,6 +1394,7 @@ export class RemoteConnection {
       role: 'notice', noticeKind: 'codex-usage-limit', text: usageLimitMessage(limit) }
     this.rejectedCodexPrompts.set(sessionId, notice)
     this.historyCache.delete(sessionId)
+    this.invalidateAccountQuota('codex')
     this.options.onEvent({ type: 'message/updated', sessionId, message: notice })
     throw new CodexPromptLimitError(notice.text)
   }
@@ -1404,7 +1418,8 @@ export class RemoteConnection {
         if (this.codexSubscriptionNotice) throw new CodexPromptLimitError(this.codexSubscriptionNotice.text)
         throw new Error('正在重新连接 Codex。草稿已保留，请稍后重试发送。')
       }
-      const codex = new CodexRemoteClient(this.requireCore())
+      const core = this.requireCore()
+      const codex = new CodexRemoteClient(core)
       const selected = this.codexModels.get(nativeId)
       let turn: Record<string, unknown> | undefined
       try {
@@ -1420,7 +1435,7 @@ export class RemoteConnection {
         if (turn && codexUsageLimit(turn.error)) throw turn.error
       } catch (error) {
         const limit = codexUsageLimit(error)
-        if (!limit) throw error
+        if (!limit || this.core !== core || this.closedByUser) throw error
         this.rejectCodexPrompt(sessionId, limit, typeof turn?.id === 'string' ? turn.id : undefined)
       }
       if (this.rejectedCodexPrompts.delete(sessionId)) this.historyCache.delete(sessionId)
@@ -1446,6 +1461,9 @@ export class RemoteConnection {
     try {
       await sendHarnessInput(() => alpha.sessionPrompt(sessionId, text, receipt.id, images), controller.signal, options.onWriterWait)
       receipt.clear()
+    } catch (error) {
+      if (this.alpha === alpha && !this.closedByUser && isDshQuotaFailure(error)) this.invalidateAccountQuota('harness')
+      throw error
     } finally {
       this.harnessSubmissions.delete(sessionId)
       options.signal?.removeEventListener('abort', abort)
@@ -1691,13 +1709,51 @@ export class RemoteConnection {
     }
   }
 
-  async accountQuota(sessionId: string): Promise<AccountQuota> {
+  async accountQuota(sessionId: string, options?: AccountQuotaOptions): Promise<AccountQuota> {
     const backend = sessionBackendFromId(sessionId)
     if (backend !== 'codex' && backend !== 'harness') return { status: 'unavailable', reason: 'unsupported' }
-    return this.backendAccountQuota(backend)
+    return this.backendAccountQuota(backend, options)
   }
 
-  async backendAccountQuota(backend: 'codex' | 'harness'): Promise<AccountQuota> {
+  cachedAccountQuota(backend: AccountQuotaBackend): AccountQuota | undefined {
+    return this.accountQuotas.get(backend)?.snapshot
+  }
+
+  private invalidateAccountQuota(backend: AccountQuotaBackend): void {
+    this.accountQuotas.delete(backend)
+    this.options.onEvent({ type: 'quota-invalidated', backend })
+  }
+
+  async backendAccountQuota(backend: AccountQuotaBackend, options?: AccountQuotaOptions): Promise<AccountQuota> {
+    if (this.closedByUser) throw new Error('尚未连接主机，请先连接后再试。')
+    const entry = this.accountQuotas.get(backend) ?? {}
+    if (entry.pending) return entry.pending
+    if (!options?.force && !entry.retry && entry.snapshot) return entry.snapshot
+    entry.pending = this.readAccountQuota(backend)
+    this.accountQuotas.set(backend, entry)
+    let quota: AccountQuota
+    try {
+      quota = await entry.pending
+    } catch (error) {
+      entry.retry = true
+      if (!entry.snapshot && this.accountQuotas.get(backend) === entry) this.accountQuotas.delete(backend)
+      throw error
+    } finally {
+      entry.pending = undefined
+    }
+    // Invalidating an entry detaches its request from all later reads and notices.
+    if (this.accountQuotas.get(backend) !== entry) return quota
+    if (quota.status === 'available') {
+      entry.snapshot = quota
+      entry.retry = false
+    } else {
+      this.accountQuotas.delete(backend)
+    }
+    this.options.onEvent({ type: 'quota-updated', backend, value: quota })
+    return quota
+  }
+
+  private async readAccountQuota(backend: AccountQuotaBackend): Promise<AccountQuota> {
     const capabilities = this.hostRuntimeCapabilities()
     if ((backend === 'codex' && capabilities?.codexQuota === 'unsupported') ||
         (backend === 'harness' && capabilities?.dshQuota === 'unsupported')) {
@@ -2034,6 +2090,7 @@ export class RemoteConnection {
       return
     }
     for (const event of events) {
+      if (event.type === 'quota-invalidated') this.accountQuotas.delete(event.backend)
       // Cache the live context size (usage chunk / projection) so later
       // `sessionUsage()` calls need no history read of their own.
       if (event.type === 'usage/updated' && event.usage.contextTokens !== undefined) {
@@ -2049,6 +2106,8 @@ export class RemoteConnection {
 
   private handleCoreClose(core: RemoteClientCore, error?: Error): void {
     if (this.core !== core) return
+    this.accountQuotas.clear()
+    this.mapper.reset()
     this.abortHarnessWaits()
     void this.claudeSession?.close()
     this.claudeSession = undefined

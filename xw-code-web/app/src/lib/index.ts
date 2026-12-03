@@ -29,6 +29,8 @@ import { RemoteConnection } from './connection.js'
 import { SignInRequiredError, toReadableError } from './errors.js'
 import type {
   AccountInfo,
+  AccountQuotaBackend,
+  AccountQuotaOptions,
   AgentBackend,
   AgentBackendStatus,
   ChatEvent,
@@ -261,7 +263,9 @@ class BrowserRemoteClient implements RemoteClient {
         if (next === undefined) throw new Error('Your session expired. Sign in again.')
         return next.accessToken
       },
-      onEvent: event => this.emitEvent(event),
+      onEvent: event => {
+        if (this.connection === connection) this.emitEvent(event)
+      },
       onState: (state, detail) => {
         if (this.connection === connection) this.publishState(state, detail)
       },
@@ -417,13 +421,17 @@ class BrowserRemoteClient implements RemoteClient {
     return this.guard(() => this.requireConnection().sessionUsage(sessionId))
   }
 
-  async accountQuota(sessionId: string) {
+  async accountQuota(sessionId: string, options?: AccountQuotaOptions) {
     if (!sessionId.trim()) throw new Error('请先选择会话。')
-    return this.guard(() => this.requireConnection().accountQuota(sessionId))
+    return this.guard(() => this.requireConnection().accountQuota(sessionId, options))
   }
 
-  async backendAccountQuota(backend: 'harness' | 'codex') {
-    return this.guard(() => this.requireConnection().backendAccountQuota(backend))
+  async backendAccountQuota(backend: AccountQuotaBackend, options?: AccountQuotaOptions) {
+    return this.guard(() => this.requireConnection().backendAccountQuota(backend, options))
+  }
+
+  cachedAccountQuota(backend: AccountQuotaBackend) {
+    return this.connection?.cachedAccountQuota(backend)
   }
 
   async readFile(sessionId: string, path: string, options?: ReadFileOptions): Promise<HostFileRead> {
