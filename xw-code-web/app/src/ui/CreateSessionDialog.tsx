@@ -3,6 +3,7 @@ import type { AgentBackend, AgentBackendStatus, CreateSessionOptions, WorkspaceI
 import { backendLabel } from './backend'
 import { errorMessage } from './errors'
 import { IconX } from './icons'
+import { isDialogBackdrop } from './dialog-backdrop'
 
 type Source = NonNullable<CreateSessionOptions['backend']>
 const sources: Source[] = ['codex', 'harness', 'claude']
@@ -81,7 +82,7 @@ export function CreateSessionDialog(props: Props) {
 
   return <dialog ref={dialog} className="about-dialog host-action-dialog" aria-labelledby="host-action-title"
     onClose={props.onClose} onCancel={event => { if (pending) event.preventDefault() }}
-    onClick={event => { if (!pending && event.target === event.currentTarget) dialog.current?.close() }}>
+    onClick={event => { if (!pending && isDialogBackdrop(event)) dialog.current?.close() }}>
     <article>
       <header>
         <div><h2 id="host-action-title">新建会话</h2><p>{hostName}</p></div>

@@ -232,69 +232,25 @@ export function Shell({
     const viewport = window.visualViewport
     const shell = shellViewport.current
     if (!viewport || !shell || navigator.maxTouchPoints === 0) return
-    let frame = 0
-    let restoreTimer = 0
-    const isEditor = (el: EventTarget | null) => el instanceof HTMLElement &&
-      (el.isContentEditable || el instanceof HTMLTextAreaElement ||
-        (el instanceof HTMLInputElement && ['text', 'email', 'search', 'tel', 'url', 'number', 'password'].includes(el.type)))
-    const sync = () => {
-      cancelAnimationFrame(frame)
-      frame = requestAnimationFrame(() => {
-        // WebKit can retain keyboard-sized VisualViewport metrics after Done.
-        // Let CSS track the browser chrome again as soon as editing ends.
-        const keyboardShrankViewport = isEditor(document.activeElement) && viewport.height < window.innerHeight - 1
-        if ((keyboardShrankViewport || viewport.scale !== 1) && viewport.height > 0) {
-          shell.style.setProperty('--visible-height', viewport.height + 'px')
-          shell.style.setProperty('--visible-top', viewport.offsetTop + 'px')
-        } else {
-          shell.style.removeProperty('--visible-height')
-          shell.style.removeProperty('--visible-top')
-        }
-      })
-    }
-    const restore = () => {
-      sync()
-      // iOS also pans the document to reveal an editor. Only reset the outer
-      // document; the conversation and drawer keep their own scroll positions.
-      if (!isEditor(document.activeElement) && viewport.scale === 1 && window.scrollY !== 0) window.scrollTo(0, 0)
-    }
-    const endEditing = (event: FocusEvent) => {
-      if (!isEditor(event.target)) return
-      restore()
-      clearTimeout(restoreTimer)
-      restoreTimer = window.setTimeout(restore, 400)
-    }
     const resized = () => {
       holdChrome.current = true
       setChromeHidden(false)
-      sync()
     }
     const allowScrollHide = () => { holdChrome.current = false }
     const onTouchMove = (event: TouchEvent) => {
       if (event.touches.length === 1 && viewport.scale === 1) allowScrollHide()
     }
-    sync()
     shell.addEventListener('touchmove', onTouchMove, { passive: true })
     shell.addEventListener('wheel', allowScrollHide, { passive: true })
     viewport.addEventListener('resize', resized)
-    viewport.addEventListener('scroll', sync)
-    document.addEventListener('focusin', sync)
-    document.addEventListener('focusout', endEditing)
     window.addEventListener('resize', resized)
     window.addEventListener('pageshow', resized)
     return () => {
-      cancelAnimationFrame(frame)
-      clearTimeout(restoreTimer)
       shell.removeEventListener('touchmove', onTouchMove)
       shell.removeEventListener('wheel', allowScrollHide)
       viewport.removeEventListener('resize', resized)
-      viewport.removeEventListener('scroll', sync)
-      document.removeEventListener('focusin', sync)
-      document.removeEventListener('focusout', endEditing)
       window.removeEventListener('resize', resized)
       window.removeEventListener('pageshow', resized)
-      shell.style.removeProperty('--visible-height')
-      shell.style.removeProperty('--visible-top')
     }
   }, [])
 
@@ -1385,7 +1341,7 @@ export function Shell({
 
   return (
     <div ref={shellViewport} className={shellClass} data-testid="app-shell" data-mock={isMock ? 'true' : 'false'} data-settings-visible={settingsVisible || undefined}>
-      {archiveOpen && !isMobile && host && connection === 'connected' && <ArchivedSessionsDialog
+      {archiveOpen && host && connection === 'connected' && <ArchivedSessionsDialog
         client={client} hostName={host.name}
         sources={visibleSources}
         initialSource={selectedSession?.backend ?? 'codex'}
@@ -1468,6 +1424,7 @@ export function Shell({
             query={query}
             onToggleSidebar={toggleSidebar}
             onBack={() => setMobileScreen('sessions')}
+            onShowArchive={() => setArchiveOpen(true)}
             onToggleSearch={() => void toggleSearch()}
             onQueryChange={value => {
               setSearchOpen(true)
@@ -1515,6 +1472,8 @@ export function Shell({
 
         {isMobile && screen === 'sessions' ? (
           <SessionsScreen
+            selectedHostId={deviceId}
+            searching={!!searchTerm}
             folds={listFolds}
             harnessNotice={harnessNotice}
             groups={groups}

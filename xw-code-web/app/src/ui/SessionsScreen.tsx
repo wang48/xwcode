@@ -12,9 +12,11 @@ export interface SessionsScreenProps {
   groups: SessionGroup[]
   loading: boolean
   selectedSessionId: string | undefined
+  selectedHostId: string | undefined
   liveSession: LiveSessionStatus | undefined
   unreadSessions: ReadonlySet<string>
   showHost: boolean
+  searching: boolean
   searchEmptyText?: string | undefined
   creatingSession: boolean
   onChromeAutoHide: (hidden: boolean) => void
@@ -29,9 +31,11 @@ export function SessionsScreen({
   groups,
   loading,
   selectedSessionId,
+  selectedHostId,
   liveSession,
   unreadSessions,
   showHost,
+  searching,
   searchEmptyText,
   creatingSession,
   onChromeAutoHide,
@@ -51,10 +55,6 @@ export function SessionsScreen({
     <section className="sessions-screen" data-testid="sessions-screen">
       <div className="sessions-head">
         <div className="source-order-heading"><h2>会话</h2><SourceOrderToggle order={order} /></div>
-        <button type="button" className="btn-ghost sessions-new-btn" disabled={creatingSession} onClick={onNewSession}>
-          {creatingSession ? <span className="spinner" aria-hidden="true" /> : <IconPlus size={14} />}
-          新建
-        </button>
       </div>
 
       <div
@@ -67,6 +67,7 @@ export function SessionsScreen({
       >
         {order.editing ? <SourceOrderEditor order={order} /> : <SessionList
           sources={order.sources}
+          mobileHome={{ hostId: selectedHostId, searching }}
           harnessNotice={harnessNotice}
           folds={folds}
           groups={groups}
@@ -79,6 +80,12 @@ export function SessionsScreen({
           emptyText={searchEmptyText ?? '还没有会话，点击「新建」开始一段新对话。'}
           onSelect={onSelect}
         />}
+      </div>
+      <div className="sessions-footer">
+        <button type="button" className="sessions-new-btn" disabled={creatingSession} onClick={onNewSession}>
+          {creatingSession ? <span className="spinner" aria-hidden="true" /> : <IconPlus size={18} />}
+          新建会话
+        </button>
       </div>
     </section>
   )

@@ -129,6 +129,165 @@ async function check(name, run) {
   }
 }
 
+async function checkMobileControls(browser, width, theme) {
+  const ctx = await browser.createBrowserContext()
+  const page = await ctx.newPage()
+  const viewport = { width, height: width === 320 ? 640 : 852, isMobile: true, hasTouch: true }
+  await page.setViewport(viewport)
+  await page.emulateMediaFeatures([{name: 'prefers-reduced-motion', value: width === 430 ? 'reduce' : 'no-preference'}])
+  const tid = id => '[data-testid="' + id + '"]'
+  const buttons = async (...selectors) => {
+    for (const selector of selectors) {
+      await page.waitForSelector(selector, { visible: true })
+      const box = await page.$eval(selector, el => {
+        const rect = el.getBoundingClientRect()
+        return { width: el.offsetWidth, height: el.offsetHeight, left: rect.left, right: rect.right }
+      })
+      assert.ok(box.width >= 43.9 && box.height >= 43.9, selector + ' touch target: ' + JSON.stringify(box))
+      assert.ok(box.left >= -1 && box.right <= width + 1, selector + ' must stay in the viewport')
+    }
+  }
+  const fits = async selector => {
+    const overflow = await page.$eval(selector, el => Math.max(el.scrollWidth - el.clientWidth,
+      document.documentElement.scrollWidth - innerWidth))
+    assert.ok(overflow <= 1, selector + ' horizontal overflow: ' + overflow)
+  }
+  const onScreen = selector => page.waitForFunction(css => {
+    const bounds = document.querySelector(css)?.getBoundingClientRect()
+    return bounds && bounds.top >= -1 && bounds.bottom <= window.visualViewport.height + 1
+  }, {}, selector)
+  try {
+    await page.goto(url + '&theme=' + theme)
+    await buttons(tid('login-submit'), '[aria-label="显示密码"]')
+    await page.tap('[aria-label="显示密码"]')
+    assert.equal(await page.$eval(tid('login-password'), el => el.type), 'text')
+    await page.tap('[aria-label="隐藏密码"]')
+    await page.evaluate(installFixture, 'ready', true)
+    await page.evaluate(() => {
+      const client = window.__dshClient
+      const list = client.listSessions.bind(client)
+      client.listSessions = async () => {
+        const rows = (await list()).map(s => s.sessionId === 'codex:other' ? {...s, pinned: true} : s)
+        const sample = rows.find(s => s.sessionId === 'codex:review-1')
+        return [...rows, ...Array.from({length: 6}, (_, i) =>
+          ({ ...sample, sessionId: 'codex:older-' + i, title: '较早的会话 ' + i, updatedAt: sample.updatedAt - i - 1 }))]
+      }
+    })
+    await page.type(tid('login-email'), 'reader@example.test')
+    await page.type(tid('login-password'), 'local-fixture')
+    await page.tap(tid('login-submit'))
+    const studio = tid('host-item') + '[data-host-id="host-studio"]'
+    await buttons(studio)
+    await page.tap(studio)
+    const root = tid('sessions-screen')
+    const session = row(root, 'Codex', 'codex:review-1')
+    await buttons(tid('sidebar-toggle'), tid('search-toggle'), '.sessions-new-btn', session)
+    await fits(root)
+    await page.waitForSelector(root + ' [aria-label="置顶"] [data-session-id="codex:other"]', {visible: true})
+    assert.equal(await page.$(row(root, 'Codex', 'codex:other')), null, 'Show the pinned chat once')
+    const moreRows = section(root, 'Codex') + ' .session-show-more'
+    await buttons(moreRows)
+    const older = row(root, 'Codex', 'codex:older-5')
+    assert.equal(await page.$(older), null)
+    await page.tap(moreRows)
+    await page.waitForSelector(older, {visible: true})
+    await page.tap(moreRows)
+    await page.$eval(root + ' .sessions-scroll', el => { el.scrollTop = 0 })
+    const more = tid('account-menu')
+    await buttons(more)
+    await onScreen(more)
+    await page.tap(more)
+    await buttons(tid('mobile-show-archived-sessions'))
+    await page.tap(tid('mobile-show-archived-sessions'))
+    const archive = 'dialog[aria-label="已归档会话"]'
+    await buttons(archive + ' [aria-label="关闭"]')
+    await fits(archive)
+    await page.keyboard.press('Escape')
+    await page.waitForSelector(archive, { hidden: true })
+    await page.tap(more)
+    await page.locator('::-p-aria(关于 XW Code[role="menuitem"])').click()
+    await buttons('dialog [aria-label="关闭关于窗口"]')
+    await page.tap('dialog [aria-label="关闭关于窗口"]')
+    await page.tap('.sessions-new-btn')
+    const create = 'dialog[open][aria-labelledby="host-action-title"]'
+    await buttons(create + ' [aria-label="关闭"]', create + ' [data-testid="choose-codex"]')
+    await page.tap(create + ' [data-testid="choose-codex"]')
+    await buttons(create + ' [type="submit"]')
+    await fits(create)
+    await page.select(create + ' select', ':custom')
+    await page.focus(create + ' input')
+    await page.setViewport({ ...viewport, height: 440 })
+    await onScreen(create)
+    await page.type(create + ' input', '/workspace')
+    await page.setViewport(viewport)
+    await page.keyboard.press('Escape')
+    await page.waitForSelector(create, { hidden: true })
+    await page.tap(tid('host-menu'))
+    await buttons(hostDetailsButton('host-studio'))
+    await page.tap(hostDetailsButton('host-studio'))
+    await buttons(tid('host-details-back'), tid('host-details-settings'), tid('choose-codex'))
+    await page.tap(tid('host-details-settings'))
+    await buttons('.host-preferences [type="submit"]')
+    await fits(tid('host-picker'))
+    await page.keyboard.press('Escape')
+    await page.waitForSelector(tid('host-details-settings'), { visible: true })
+    await page.keyboard.press('Escape')
+    await page.waitForSelector(studio, { visible: true })
+    const backdrop = await page.$eval(tid('host-picker'), el => {
+      const rect = el.getBoundingClientRect()
+      return rect.top >= 4 ? {x: innerWidth / 2, y: rect.top / 2} : null
+    })
+    assert.ok(backdrop, 'The handset host sheet should leave a visible backdrop')
+    await page.touchscreen.tap(backdrop.x, backdrop.y)
+    await page.waitForSelector(tid('host-picker'), { hidden: true })
+    await page.tap(tid('search-toggle'))
+    await page.type(tid('session-search'), 'C shared')
+    await page.waitForSelector(row(root, 'DSH', 's-3'), { hidden: true })
+    await page.tap(session)
+    await page.waitForSelector(tid('composer-input'))
+    await page.tap(tid('chat-title'))
+    const fullTitle = '.full-session-title:popover-open'
+    await page.waitForSelector(fullTitle, { visible: true })
+    assert.match(await page.$eval(fullTitle, el => el.textContent), /\/codex\/ws-web/)
+    await fits(fullTitle)
+    await page.keyboard.press('Escape')
+    await page.type(tid('composer-input'), '查看最近的修改')
+    await buttons(tid('back-button'), tid('host-menu'), tid('composer-plus'), tid('composer-model'),
+      tid('composer-permission'), tid('composer-send'))
+    await fits(tid('chat-screen'))
+    await page.setViewport({ ...viewport, height: 440 })
+    await onScreen(tid('composer-input'))
+    await onScreen(tid('composer-send'))
+    await page.setViewport(viewport)
+    // setViewport can resolve a frame before visualViewport.resize has laid
+    // out the dock at its expanded height. Tap the button at its final position.
+    await page.waitForFunction(height => {
+      const button = document.querySelector('[data-testid="composer-plus"]').getBoundingClientRect()
+      return button.bottom > height - 96 && button.bottom <= height
+    }, {}, viewport.height)
+    for (const [trigger, panel] of [['composer-permission', 'permissions'], ['composer-model', 'models']]) {
+      await page.tap(tid(trigger))
+      const close = '.composer-pop[data-kind="' + panel + '"] [aria-label="关闭"]'
+      await buttons(close)
+      await page.tap(close)
+      await page.waitForSelector(close, {hidden: true})
+    }
+    await page.tap(tid('composer-plus'))
+    await page.waitForSelector(tid('composer-plus-menu'), {visible: true})
+    await page.tap(tid('menu-model'))
+    const returnToActions = '.composer-pop[data-kind="models"] [aria-label="返回"]'
+    await buttons(returnToActions)
+    await page.tap(returnToActions)
+    await page.waitForSelector(tid('composer-plus-menu'), {visible: true})
+    await page.keyboard.press('Escape')
+    await page.waitForSelector(tid('composer-plus-menu'), {hidden: true})
+    assert.equal(await page.$eval(tid('composer-input'), el => el.value), '查看最近的修改')
+    assert.equal(await page.evaluate(() => document.documentElement.dataset.theme), theme)
+  } finally {
+    await ctx.close()
+  }
+}
+
 async function checkCompletionBadges(browser, mobile) {
   const { ctx, page, root } = await prepare(browser, mobile)
   try {
@@ -646,6 +805,27 @@ async function checkCodexLimitNotice(page) {
     client.emit({ type: 'session/updated', sessionId: id, running: true })
   }, sessionId)
   await page.waitForSelector(stop + ':enabled', { visible: true })
+  const formHeight = await page.$eval('form.composer', form => form.getBoundingClientRect().height)
+  await page.evaluate(id => window.__dshClient.emit({
+    type: 'session/writeControl', sessionId: id, control: { canRelease: false },
+  }), sessionId)
+  await page.waitForSelector(stop + ':disabled', { visible: true })
+  const stopHint = '.composer-dock .composer-hint[role="status"]'
+  await page.waitForSelector(stopHint, { visible: true })
+  const hintLayout = await page.$eval(stopHint, hint => {
+    const form = document.querySelector('form.composer')
+    const box = hint.getBoundingClientRect()
+    const formBox = form.getBoundingClientRect()
+    return {
+      text: hint.textContent,
+      aboveForm: !form.contains(hint) && box.bottom <= formBox.top,
+      onScreen: box.top >= 0 && box.left >= 0 && box.right <= innerWidth,
+      height: formBox.height,
+    }
+  })
+  assert.equal(hintLayout.text, '当前主机尚未确认此轮可以停止。')
+  assert.ok(hintLayout.aboveForm && hintLayout.onScreen, 'The stop hint must be visible above the input card')
+  assert.ok(Math.abs(hintLayout.height - formHeight) <= 1, 'A stop hint must not enlarge the input card')
   await page.evaluate(id => {
     const client = window.__dshClient
     const message = { id: id + ':turn-1:usage-limit', role: 'notice', noticeKind: 'codex-usage-limit',
@@ -665,6 +845,7 @@ async function checkCodexLimitNotice(page) {
     ['https://chatgpt.com/codex/settings/usage', '_blank', true])
   await page.waitForSelector('[data-testid="composer-send"]', { visible: true })
   assert.equal(await page.$(stop), null)
+  await page.waitForSelector(stopHint, { hidden: true })
 }
 
 async function verifyRailPopover(page, selector) {
@@ -792,6 +973,10 @@ try {
     ...(process.env.CHROME_PATH ? { executablePath: process.env.CHROME_PATH } : { channel: 'chrome' }),
     headless: true,
   })
+  for (const [width, theme] of [[320, 'light'], [393, 'dark'], [430, 'light']]) {
+    await check('Mobile / ' + width + 'px ' + theme + ' touch controls across login, list, sheets and chat',
+      () => checkMobileControls(browser, width, theme))
+  }
   await check('Desktop / source order persists across a reload and keeps the selected chat and folds', () => checkSourceOrder(browser, false))
   await check('Desktop / running rings, unread completions and taskbar count stay in sync', () => checkCompletionBadges(browser, false))
   await check('Mobile / opening a finished chat clears only its unread dot', () => checkCompletionBadges(browser, true))
@@ -1657,22 +1842,33 @@ try {
   await mobile.ctx.close()
 
   const modelPhone = await prepare(browser, true)
-  await check('Mobile / a long Codex model catalog scrolls to the last selectable option', async () => {
+  await check('Mobile / a loading model catalog keeps its dismiss button in place and scrolls to the last option', async () => {
     const { page, root } = modelPhone
     await page.setViewport({ width: 320, height: 700, isMobile: true, hasTouch: true })
     await page.evaluate(() => {
       const client = window.__dshClient
       const options = Array.from({ length: 18 }, (_, i) => ({ id: 'm' + i, name: 'Model ' + (i + 1) }))
       let current = { provider: 'codex', model: options[0].id }
-      client.sessionModels = async () => ({ current, groups: [{ id: 'codex', name: 'Codex', models: options }], routable: true })
+      const ready = new Promise(resolve => { window.releaseModelCatalog = resolve })
+      client.sessionModels = async () => {
+        await ready
+        return { current, groups: [{ id: 'codex', name: 'Codex', models: options }], routable: true }
+      }
       client.selectModel = async (_session, selection) => (current = selection)
     })
     await page.tap(row(root, 'Codex', 'codex:review-1'))
     const trigger = '[data-testid="composer-model"]'
-    await page.waitForFunction(selector => document.querySelector(selector)?.textContent.includes('Model 1'), {}, trigger)
+    await page.waitForSelector(trigger, {visible: true})
     await page.tap(trigger)
     const menu = '.composer-pop[data-kind="models"]'
     const last = menu + ' [data-model-id="m17"]'
+    await page.waitForSelector(menu + ' .pop-loading', {visible: true})
+    const close = menu + ' [aria-label="关闭"]'
+    const closeY = () => page.$eval(close, el => el.getBoundingClientRect().y)
+    const beforeCatalog = await closeY()
+    await page.evaluate(() => window.releaseModelCatalog())
+    await page.waitForSelector(last)
+    assert.ok(Math.abs(await closeY() - beforeCatalog) <= 1, 'Loading the model list must keep its close button under the finger')
     await page.$eval(menu, panel => {
       const list = panel.querySelector('.pop-scroll')
       if (list.scrollHeight <= list.clientHeight) throw new Error('Expected a scrollable model catalog')
@@ -1990,7 +2186,7 @@ try {
       assert.deepEqual(rendered, {question:'如何处理这次发送？', answer:'先排队\n下一轮继续。', fits:true})
     } finally { await ctx.close() }
   })
-  await check('Mobile / history images are fetched when scrolled into view', async () => {
+  await check('Mobile / scrolling loads history images and both file previews support touch dismissal', async () => {
     const { ctx, page, root } = await prepare(browser, true)
     try {
       await page.evaluate(() => {
@@ -1998,10 +2194,11 @@ try {
         const paragraphs = Array.from({ length: 60 }, (_, i) => '历史段落 ' + i).join('\n\n')
         client.history = async () => [
           { id: 'prompt', role: 'user', text: '查看历史', createdAt: 1 },
-          { id: 'answer', role: 'assistant', text: [paragraphs, '![附件](middle.png)', paragraphs].join('\n\n'), createdAt: 2 },
+          { id: 'answer', role: 'assistant', text: [paragraphs, '![附件](middle.png)', '[文件](./notes.md)', paragraphs].join('\n\n'), createdAt: 2 },
         ]
         window.imageReads = []
         client.readFile = async (_id, path) => {
+          if (path.endsWith('notes.md')) return { path, offset: 0, eof: true, data: btoa('sample document') }
           window.imageReads.push(path)
           return { path, offset: 0, eof: true, data: 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jm8kAAAAASUVORK5CYII=' }
         }
@@ -2014,6 +2211,18 @@ try {
       await page.$eval(placeholder, element => element.scrollIntoView({ block: 'center' }))
       await page.waitForSelector('[data-testid="local-image"][data-path="middle.png"] img')
       assert.deepEqual(await page.evaluate(() => window.imageReads), ['middle.png'])
+      const close = '[data-testid="file-preview-close"]'
+      await page.tap('[data-testid="local-image"][data-path="middle.png"]')
+      await page.waitForSelector('dialog:modal .file-preview-image', { visible: true })
+      const touchTarget = await page.$eval(close, el => [el.offsetWidth, el.offsetHeight])
+      assert.ok(touchTarget.every(size => size >= 44), 'Preview close target: ' + touchTarget.join('×'))
+      await page.tap(close)
+      await page.waitForSelector('[data-testid="file-preview"]', { hidden: true })
+      await page.tap('[data-testid="file-ref"][data-path$="notes.md"]')
+      await page.waitForSelector('[data-testid="file-preview-text"]', { visible: true })
+      assert.equal(await page.$eval('[data-testid="file-preview-text"]', el => el.textContent), 'sample document')
+      await page.keyboard.press('Escape')
+      await page.waitForSelector('[data-testid="file-preview"]', { hidden: true })
     } finally {
       await ctx.close()
     }

@@ -3,6 +3,7 @@ import { useId, useLayoutEffect, useRef } from 'react'
 import appPackage from '../../package.json' with { type: 'json' }
 import license from '../../LICENSE?raw'
 import { BrandMark, IconX } from './icons'
+import { isDialogBackdrop } from './dialog-backdrop'
 
 export function AboutDialog({ onClose }: { onClose: () => void }) {
   const dialog = useRef<HTMLDialogElement>(null)
@@ -10,7 +11,7 @@ export function AboutDialog({ onClose }: { onClose: () => void }) {
   useLayoutEffect(() => { dialog.current?.showModal() }, [])
 
   return <dialog className="about-dialog" aria-labelledby={titleId} ref={dialog} onClose={onClose}
-    onClick={event => { if (event.target === event.currentTarget) event.currentTarget.close() }}>
+    onClick={event => { if (isDialogBackdrop(event)) event.currentTarget.close() }}>
     <article>
       <header>
         <BrandMark size={44} />

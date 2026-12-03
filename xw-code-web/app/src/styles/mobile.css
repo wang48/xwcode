@@ -1,0 +1,94 @@
+@media (max-width: 719px) {
+  :root {
+    --mobile-target: 44px;
+    --mobile-icon: 20px;
+    --mobile-gutter: 16px;
+    --mobile-radius: 16px;
+    --mobile-control-bg: var(--workspace-input);
+    --mobile-action-bg: var(--text);
+    --mobile-action-fg: var(--workspace-canvas);
+    --mobile-viewport-height: 100dvh;
+    --mobile-viewport-bottom: 0px;
+    --mobile-viewport-top: 0px;
+  }
+  .shell-main {
+    padding-block-start: env(safe-area-inset-top, 0px);
+    padding-inline: env(safe-area-inset-left, 0px) env(safe-area-inset-right, 0px);
+  }
+  .fatal-screen .btn-primary {
+    min-height: var(--mobile-target);
+    border-radius: 999px;
+    background: var(--mobile-action-bg);
+    color: var(--mobile-action-fg);
+  }
+
+  /* A compact glyph can have the same touch and focus area as a labeled action. */
+  :is(.mobile-more-button, .sidebar-close, .source-order-toggle, .source-order-step,
+      .file-preview-close, .banner-dismiss, .input-action) {
+    min-width: var(--mobile-target);
+    min-height: var(--mobile-target);
+    touch-action: manipulation;
+  }
+  :is(.mobile-more-button, .sidebar-close, .file-preview-close) svg {
+    width: var(--mobile-icon);
+    height: var(--mobile-icon);
+  }
+  :is(.mobile-more-button, .sidebar-close, .file-preview-close):is(:active, [aria-expanded="true"]) {
+    background: var(--mobile-control-bg);
+  }
+  .sidebar {
+    background: var(--workspace-canvas);
+    padding-block: env(safe-area-inset-top, 0px) env(safe-area-inset-bottom, 0px);
+  }
+  .sidebar-actions, .sidebar-foot {
+    padding-inline: var(--mobile-gutter);
+  }
+  .sidebar-actions .new-session-btn {
+    min-height: var(--mobile-target);
+    color: var(--text);
+    font-size: 1rem;
+  }
+  .sidebar-close, .file-preview-close { border-radius: 50%; }
+  .sidebar .side-label { letter-spacing: normal; }
+  .sidebar .connection-retry { min-height: var(--mobile-target); }
+  .scrim { background: var(--bg-overlay); backdrop-filter: none; }
+
+  /* The overflow menu stays anchored to its trigger, including on small phones. */
+  .topbar .menu-panel {
+    width: min(280px, calc(100vw - 2 * var(--mobile-gutter)));
+    max-height: calc(var(--mobile-viewport-height) - var(--topbar-h) - 52px - env(safe-area-inset-bottom, 0px));
+    overflow-y: auto;
+    overscroll-behavior: contain;
+    border: 1px solid var(--border);
+    border-radius: var(--mobile-radius);
+    background: var(--bg-elevated);
+  }
+  .topbar .menu-item {
+    min-height: var(--mobile-target);
+    padding: 8px 12px;
+    gap: 12px;
+    font-size: var(--type-control);
+  }
+  .topbar .menu-item svg { flex: none; width: var(--mobile-icon); height: var(--mobile-icon); }
+  .topbar .menu-account-sub { overflow-wrap: anywhere; white-space: normal; }
+  .topbar .menu-sep { margin-block: 4px; }
+
+  /* A document or photo opens as a reader with its own scroll area. */
+  .file-preview-overlay {
+    top: var(--mobile-viewport-top);
+    bottom: auto;
+    height: var(--mobile-viewport-height);
+    background: var(--workspace-canvas);
+  }
+  .file-preview-head {
+    min-height: 52px;
+    padding: 4px 8px 4px var(--mobile-gutter);
+    gap: 10px;
+    border-bottom: 1px solid var(--border);
+  }
+  .file-preview-title { font-size: 1rem; }
+  .file-preview-panel { background: var(--workspace-canvas); box-shadow: none; }
+  .file-preview-body { min-height: 0; overscroll-behavior: contain; }
+  .file-preview-foot { padding-inline: var(--mobile-gutter); }
+  .local-image-retry { min-height: var(--mobile-target); min-width: var(--mobile-target); }
+}

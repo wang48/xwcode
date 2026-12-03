@@ -589,6 +589,11 @@ select:focus-visible {
   color: var(--text-tertiary);
   font-size: 11px;
 }
+.composer-dock > .composer-hint {
+  width: min(100%, var(--chat-max));
+  margin: 0 auto 4px;
+  overflow-wrap: anywhere;
+}
 
 .composer-stats {
   color: var(--text-tertiary);

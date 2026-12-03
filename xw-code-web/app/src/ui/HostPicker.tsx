@@ -5,6 +5,8 @@ import { CONNECTION_LABEL } from './host-connection'
 import { formatLastSeen } from './format'
 import type { ServerHealth } from './useServerHealth'
 import { hostMenuButton, useHostPopoverPosition } from './useHostPopoverPosition'
+import { useMediaQuery } from './useMediaQuery'
+import { isDialogBackdrop } from './dialog-backdrop'
 import { ServerEndpoints } from './ServerEndpoints'
 import {
   IconAlertCircle,
@@ -13,6 +15,7 @@ import {
   IconGlobe,
   IconMonitor,
   IconRefresh,
+  IconX,
 } from './icons'
 
 import { defaultHostPreferences, type HostPreferences } from './host-preferences'
@@ -64,10 +67,19 @@ export function HostPicker({
 }: HostPickerProps) {
   const [view, setView] = useState<DetailView>()
   const [manageError, setManageError] = useState(false)
-  const panel = useRef<HTMLDivElement>(null)
+  const panel = useRef<HTMLElement>(null)
+  const restoreSheet = useRef(false)
+  const mobile = useMediaQuery('(max-width: 719px)')
+  const Surface = mobile ? 'dialog' : 'div'
   const listScroll = useRef(0)
   const previousView = useRef<DetailView>(undefined)
-  useHostPopoverPosition(panel)
+  useHostPopoverPosition(panel, !mobile)
+  useLayoutEffect(() => {
+    const sheet = panel.current
+    if (!(sheet instanceof HTMLDialogElement)) return
+    sheet.showModal()
+    return () => sheet.close()
+  }, [mobile])
   const missingHost = currentHost && !hosts.some(host => host.deviceId === currentHost.deviceId) ? currentHost : undefined
   const visibleHosts = missingHost ? [missingHost, ...hosts] : hosts
   const detailHost = view && visibleHosts.find(host => host.deviceId === view.id)
@@ -93,8 +105,9 @@ export function HostPicker({
       : previous && `[data-details-for="${CSS.escape(previous.id)}"]`
     const target = (selector && root.querySelector<HTMLButtonElement>(selector)) || root
     target.focus({ preventScroll: true })
-  }, [view, detailId])
+  }, [view, detailId, mobile])
   useEffect(() => {
+    if (mobile) return
     const outside = (event: PointerEvent) => {
       if (event.target instanceof Node && !panel.current?.contains(event.target) && !hostMenuButton()?.contains(event.target)) onDismiss()
     }
@@ -109,14 +122,38 @@ export function HostPicker({
       document.removeEventListener('pointerdown', outside)
       document.removeEventListener('keydown', escape)
     }
-  }, [view, onDismiss])
+  }, [view, onDismiss, mobile])
   const errorBanner = error ? <div className="banner-error" role="alert" data-testid="host-error">
     <IconAlertCircle size={15} /><span>{error}</span>
     {onSignIn && <button type="button" className="connection-retry" onClick={onSignIn}>重新登录</button>}
   </div> : null
 
   return (
-    <div ref={panel} tabIndex={-1} role="dialog" className="host-picker-dropdown" aria-labelledby="picker-title" data-testid="host-picker">
+    <Surface ref={(element: HTMLElement | null) => { panel.current = element }} tabIndex={-1} role="dialog"
+      className="host-picker-dropdown" aria-labelledby="picker-title" data-testid="host-picker"
+      onKeyDown={event => {
+        if (!mobile || event.key !== 'Escape' || event.defaultPrevented) return
+        event.preventDefault()
+        event.stopPropagation()
+        if (view) back()
+        else onDismiss()
+      }}
+      onCancel={event => {
+        event.preventDefault()
+        // Repeated system back requests can force a native close. Finish the
+        // inner navigation in the same sheet as a tap on its back button.
+        restoreSheet.current = Boolean(view) && !event.cancelable
+        if (view) back()
+        else onDismiss()
+      }}
+      onClose={event => {
+        const sheet = event.currentTarget
+        if (restoreSheet.current && sheet instanceof HTMLDialogElement && sheet.isConnected && !sheet.open) sheet.showModal()
+        restoreSheet.current = false
+      }}
+      onClick={event => {
+        if (mobile && isDialogBackdrop(event)) onDismiss()
+      }}>
       {detailHost && view ? <HostDetails key={detailHost.deviceId} host={detailHost} platform={displayPlatform(detailHost.platform)}
         deviceLabel={deviceLabel(detailHost.deviceId)}
         preferences={preferences[view.id] ?? defaultHostPreferences} catalog={catalogs[view.id]}
@@ -139,6 +176,7 @@ export function HostPicker({
           <button type="button" className="icon-btn" data-testid="host-refresh" aria-label="刷新主机列表" title="刷新主机列表"
             disabled={loading} onClick={onRefresh}><IconRefresh size={15}/></button>
         )}
+        {mobile && <button type="button" className="icon-btn" aria-label="关闭主机列表" onClick={onDismiss}><IconX size={20}/></button>}
       </header>
       <ServerEndpoints current={serverHealth.target} />
       {errorBanner}
@@ -243,6 +281,6 @@ export function HostPicker({
           {manageError && <span role="alert">无法打开主机设置，请重试。</span>}
         </div>}
       </>}
-    </div>
+    </Surface>
   )
 }

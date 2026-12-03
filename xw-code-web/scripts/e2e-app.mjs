@@ -171,7 +171,7 @@ try {
 
   const accountButton = await page.evaluateHandle(() => [...document.querySelectorAll('[data-testid=account-menu]')].find(el => el.checkVisibility()))
   await accountButton.asElement().click()
-  await page.locator('[role=menuitem][aria-haspopup=dialog]').click()
+  await page.locator('::-p-aria(关于 XW Code[role="menuitem"])').click()
   await waitFor('dialog.about-dialog:modal')
   await click('.about-dialog summary')
   const packageInfo = JSON.parse(await fs.readFile(path.join(import.meta.dirname, '../app/package.json'), 'utf8'))

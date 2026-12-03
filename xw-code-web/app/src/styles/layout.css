@@ -6,9 +6,9 @@
 
 .shell {
   position: relative;
-  top: var(--visible-top, 0px);
+  top: var(--mobile-viewport-top, 0px);
   display: flex;
-  height: var(--visible-height, 100dvh);
+  height: var(--mobile-viewport-height, 100dvh);
   overflow: hidden;
   background: var(--bg);
 }
@@ -18,7 +18,7 @@
   flex: 1;
   flex-direction: column;
   min-width: 0;
-  height: var(--visible-height, 100dvh);
+  height: var(--mobile-viewport-height, 100dvh);
 }
 
 /* ------------------------------------------------------------- sidebar --- */
@@ -28,7 +28,7 @@
   flex: 0 0 auto;
   flex-direction: column;
   width: var(--sidebar-w);
-  height: var(--visible-height, 100dvh);
+  height: var(--mobile-viewport-height, 100dvh);
   overflow: hidden;
   background: var(--bg-sidebar);
   border-right: 1px solid var(--border);
@@ -739,12 +739,12 @@
 @media (max-width: 719px) {
   .sidebar {
     position: fixed;
-    top: var(--visible-top, 0px);
+    top: var(--mobile-viewport-top, 0px);
     bottom: auto;
     left: 0;
     z-index: 60;
     width: min(320px, 86vw);
-    height: var(--visible-height, 100dvh);
+    height: var(--mobile-viewport-height, 100dvh);
     border-right: 1px solid var(--border);
     transform: translateX(-103%);
     transition: transform 0.26s var(--ease);
@@ -883,8 +883,8 @@
 .desktop-arrow-forward { transform: rotate(-90deg); }
 @media (max-width: 719px) {
   .with-desktop-menu > .sidebar {
-    top: calc(var(--visible-top, 0px) + var(--desktop-menu-height));
-    height: calc(var(--visible-height, 100dvh) - var(--desktop-menu-height));
+    top: calc(var(--mobile-viewport-top, 0px) + var(--desktop-menu-height));
+    height: calc(var(--mobile-viewport-height, 100dvh) - var(--desktop-menu-height));
   }
   .with-desktop-menu > .scrim { top: var(--desktop-menu-height); }
 }

@@ -21,6 +21,7 @@ import { clearCatalogPreviews } from './catalog-preview'
 import type { CatalogSnapshot, HostFilter } from './session-groups.js'
 import { useTheme } from './theme'
 import { useServerHealth } from './useServerHealth'
+import { useMobileViewport } from './useMobileViewport'
 
 type Phase = 'boot' | 'login' | 'hosts' | 'shell'
 
@@ -56,6 +57,7 @@ function rememberChoice(key: string, value: string) {
  * host-switch rollback state and a pending session to open after switching.
  */
 export function App({ client, isMock }: AppProps) {
+  useMobileViewport()
   const { theme, toggleTheme } = useTheme()
   const desktopHome = 'desktopClient' in window
   const settings = window.desktopSettings

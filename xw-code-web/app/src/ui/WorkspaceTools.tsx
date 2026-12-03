@@ -3,7 +3,7 @@ import { createPortal } from 'react-dom'
 import type { AccountInfo, RemoteHostInfo } from '../lib/types'
 import type { Theme } from './theme'
 import { AboutDialog } from './AboutDialog'
-import { IconInfo, IconLogOut, IconMonitor, IconMoon, IconSearch, IconSettings, IconSun, IconWifiOff } from './icons'
+import { IconArchive, IconInfo, IconLogOut, IconMonitor, IconMoon, IconMore, IconSearch, IconSettings, IconSun, IconWifiOff } from './icons'
 import { useToolPopup } from './useToolPopup'
 
 export function ThemeToggle({ theme, onToggleTheme, placement = 'toolbar' }: {
@@ -16,14 +16,13 @@ export function ThemeToggle({ theme, onToggleTheme, placement = 'toolbar' }: {
   </button>
 }
 
-export function SearchToggle({ searchOpen, onToggleSearch, ref }: {
-  searchOpen: boolean
+export function SearchToggle({ onToggleSearch, ref }: {
   onToggleSearch: () => void
   ref?: Ref<HTMLButtonElement>
 }) {
-  return <button type="button" className={searchOpen ? 'icon-btn active' : 'icon-btn'} data-testid="search-toggle"
-    ref={ref} aria-expanded={searchOpen} title="搜索会话" aria-label="搜索会话" onClick={onToggleSearch}>
-    <IconSearch size={17} />
+  return <button type="button" className="mobile-search-button" data-testid="search-toggle"
+    ref={ref} aria-expanded={false} aria-label="搜索会话" onClick={onToggleSearch}>
+    <IconSearch size={17} />搜索会话或工作区
   </button>
 }
 
@@ -37,11 +36,12 @@ interface AccountMenuProps {
   beforeOpen?: () => Promise<boolean | void> | boolean | void
   onToggleTheme: () => void
   onOpenHostPicker: () => void
+  onShowArchive?: (() => void) | undefined
   onDisconnect: () => void
   onLogout: () => void
 }
 
-export function AccountMenu({ placement, account, theme, host, isMock, settingsSelected, beforeOpen, onToggleTheme, onOpenHostPicker, onDisconnect, onLogout }: AccountMenuProps) {
+export function AccountMenu({ placement, account, theme, host, isMock, settingsSelected, beforeOpen, onToggleTheme, onOpenHostPicker, onShowArchive, onDisconnect, onLogout }: AccountMenuProps) {
   const settings = window.desktopSettings
   const [open, setOpen] = useState(false)
   const [aboutOpen, setAboutOpen] = useState(false)
@@ -73,6 +73,11 @@ export function AccountMenu({ placement, account, theme, host, isMock, settingsS
         </span>
       </div>
       <div className="menu-sep" />
+      {onShowArchive && <button type="button" className="menu-item" role="menuitem"
+        data-testid="mobile-show-archived-sessions" aria-haspopup="dialog"
+        onClick={() => { setOpen(false); buttonRef.current?.focus(); onShowArchive() }}>
+        <IconArchive size={16} />已归档会话
+      </button>}
       {settings ? <button type="button" className="menu-item" role="menuitem" data-testid="account-settings"
         onClick={() => { setOpen(false); void settings.open() }}>
         <IconSettings size={15} />设置
@@ -128,15 +133,15 @@ export function AccountMenu({ placement, account, theme, host, isMock, settingsS
     </div>
   )
   return <div className={rail ? 'rail-account' : 'menu'} data-menu-root>
-    <button type="button" className={rail ? 'rail-button avatar-btn' : 'avatar-btn'} ref={buttonRef} data-testid="account-menu"
+    <button type="button" className={rail ? 'rail-button avatar-btn' : 'icon-btn mobile-more-button'} ref={buttonRef} data-testid="account-menu"
       aria-current={settingsSelected ? 'page' : undefined}
       aria-haspopup="menu" aria-expanded={open} aria-controls={open ? menuId : undefined}
-      aria-label="账号菜单" title={'账号 · ' + name}
+      aria-label={rail ? '账号菜单' : '更多选项'} title={rail ? '账号 · ' + name : '更多选项'}
       onClick={async () => {
         if (open) { setOpen(false); return }
         if (beforeOpen && await beforeOpen() === false) return
         setOpen(true)
-      }}><span aria-hidden="true">{account ? name.slice(0, 1).toUpperCase() : '?'}</span></button>
+      }}>{rail ? <span aria-hidden="true">{account ? name.slice(0, 1).toUpperCase() : '?'}</span> : <IconMore size={20} />}</button>
     {rail && panel ? createPortal(panel, document.body) : panel}
     {aboutOpen && <AboutDialog onClose={() => { setAboutOpen(false); buttonRef.current?.focus() }} />}
   </div>

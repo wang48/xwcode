@@ -31,6 +31,7 @@ export interface WideListActions {
 
 export interface SessionListProps {
   wide?: WideListActions | undefined
+  mobileHome?: { hostId: string | undefined; searching: boolean }
   sources: readonly AgentBackend[]
   harnessNotice?: string | undefined
   folds: SessionListFolds
@@ -48,6 +49,7 @@ export interface SessionListProps {
 
 export function SessionList({
   wide,
+  mobileHome,
   sources,
   harnessNotice,
   folds: { collapsed, toggle },
@@ -104,12 +106,13 @@ export function SessionList({
     )
   }
 
-  function renderSession(group: SessionGroup, session: SessionInfo) {
+  function renderSession(group: SessionGroup, session: SessionInfo, includeProject = false) {
     const active = liveSession?.hostId === group.hostId && liveSession.sessionId === session.sessionId
       ? liveSession.state : session.running ? 'running' : 'idle'
     const state: SessionIndicatorState = active === 'idle' && unreadSessions.has(sessionActivityKey(group.hostId, session.sessionId))
       ? 'unread' : active
-    const selected = session.sessionId === selectedSessionId && (!wide || group.hostId === wide.selectedHostId)
+    const selectedHost = wide?.selectedHostId ?? mobileHome?.hostId
+    const selected = session.sessionId === selectedSessionId && (!selectedHost || group.hostId === selectedHost)
     if (wide) {
       const editable = wide.connected && group.hostId === wide.selectedHostId
       return <WideSessionRow key={JSON.stringify([group.key, session.sessionId])} group={group} session={session}
@@ -121,7 +124,7 @@ export function SessionList({
     return (
       <button
         type="button"
-        key={session.sessionId}
+        key={JSON.stringify([group.key, session.sessionId])}
         className={selected ? 'session-row selected' : 'session-row'}
         data-testid="session-item"
         data-session-id={session.sessionId}
@@ -133,22 +136,28 @@ export function SessionList({
         title={session.title}
         onClick={() => onSelect(group, session)}
       >
-        <span className="session-row-title">{session.title}</span>
+        {includeProject ? <span className="pinned-row-label">
+          <span className="session-row-title">{session.title}</span>
+          <small>{[group.workspaceTitle, showHost && group.hostName, BACKEND_META[group.backend].label].filter(Boolean).join(' · ')}</small>
+        </span> : <span className="session-row-title">{session.title}</span>}
         {state === 'idle' ? <span className="session-row-time">{formatRelativeTime(session.updatedAt, now)}</span>
           : <SessionIndicator state={state} />}
       </button>
     )
   }
 
-  const pinned = wide ? groups.flatMap(group => group.sessions.filter(s => s.pinned).map(session => ({group, session}))) : []
+  const pinned = wide || mobileHome ? groups.flatMap(group => group.sessions.filter(s => s.pinned).map(session => ({group, session}))) : []
+  const projects = mobileHome && pinned.length ? groups.map(group => ({
+    ...group, sessions: group.sessions.filter(session => !session.pinned),
+  })).filter(group => group.sessions.length) : groups
   return (
     <div className="session-list" data-testid="session-list">
       {pinned.length > 0 && <section className="pinned-sessions" aria-label="置顶">
         <h3 className="side-label">置顶</h3>
-        <div className="session-rows">{pinned.map(({group, session}) => renderSession(group, session))}</div>
+        <div className="session-rows">{pinned.map(({group, session}) => renderSession(group, session, !!mobileHome))}</div>
       </section>}
       {sources.map(backend => {
-        const sections = groups.filter(group => group.backend === backend)
+        const sections = projects.filter(group => group.backend === backend)
         const notice = backend === 'harness' ? harnessNotice : undefined
         if (!sections.length) return notice && (
           <section className="backend-section" key={backend} aria-label={BACKEND_META[backend].label}>
@@ -163,8 +172,10 @@ export function SessionList({
           {notice && !collapsed[backend] && <p className="source-status-note">{notice}</p>}
           {!collapsed[backend] && sections.map(group => {
             const rows = wide ? group.sessions.filter(session => !session.pinned) : group.sessions
-            const collapsedRows = wide && !wide.searching && rows.length > 5
-              ? rows.filter((session, i) => i < 5 || (session.sessionId === selectedSessionId && group.hostId === wide.selectedHostId)) : rows
+            const limitRows = wide ? !wide.searching : mobileHome && !mobileHome.searching
+            const currentHost = wide?.selectedHostId ?? mobileHome?.hostId
+            const collapsedRows = limitRows && rows.length > 5
+              ? rows.filter((session, i) => i < 5 || (session.sessionId === selectedSessionId && group.hostId === currentHost)) : rows
             const canExpand = collapsedRows.length < rows.length
             const expanded = !!expandedProjects[group.key]
             const visible = expanded ? rows : collapsedRows

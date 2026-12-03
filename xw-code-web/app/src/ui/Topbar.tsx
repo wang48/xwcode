@@ -39,6 +39,7 @@ export interface TopbarProps {
   onQueryChange: (query: string) => void
   scopeLabel: string | undefined
   onOpenHostPicker: (mode?: 'session-scope') => void
+  onShowArchive: () => void
   onToggleTheme: () => void
   onDisconnect: () => void
   onLogout: () => void
@@ -66,6 +67,7 @@ export function Topbar({
   onQueryChange,
   scopeLabel,
   onOpenHostPicker,
+  onShowArchive,
   onToggleTheme,
   onDisconnect,
   onLogout,
@@ -76,13 +78,14 @@ export function Topbar({
   const hostLabel = (showScope ? scopeLabel : host?.name) ?? (account ? '选择主机' : '连接服务器')
   const hostDescription = showScope ? '选择会话范围与主机，当前范围：' + hostLabel : host ? '切换主机，当前主机：' + host.name : hostLabel
   const hostStatus = isMobile && connection !== 'connected' && host ? '主机' + CONNECTION_LABEL[connection] : undefined
-  const subtitle = [isChatScreen && previewInstance && '预览', hostStatus, workspace?.title, session && backendLabel(backendOf(session))].filter(Boolean).join(' · ')
+  const subtitle = [isChatScreen && previewInstance && '预览', workspace?.title,
+    isChatScreen && host?.name, session && backendLabel(backendOf(session)), hostStatus].filter(Boolean).join(' · ')
   const hostState = host ? connection : 'idle'
   const indicatorState = !host || serverHealth.state === 'error' ? serverHealth.state : hostState
   const indicatorLabel = host ? `${serverHealth.label}，主机${CONNECTION_LABEL[hostState]}` : serverHealth.label
 
   return (
-    <header className={isChatScreen ? 'topbar topbar-chat' : 'topbar'}>
+    <header className={isChatScreen ? 'topbar topbar-chat' : 'topbar'} data-mobile-home={isMobile && !isChatScreen || undefined}>
       <div className="topbar-left">
         {isChatScreen ? (
           <button
@@ -110,12 +113,7 @@ export function Topbar({
       </div>
 
       <div className="topbar-center">
-        {isMobile && searchOpen && !isChatScreen ? (
-          <SessionSearch query={query} onQueryChange={onQueryChange} onClose={() => {
-            onToggleSearch()
-            searchButton.current?.focus()
-          }} />
-        ) : isMobile && !isChatScreen ? (
+        {isMobile && !isChatScreen ? (
           <div className="menu host-dropdown" data-testid="host-dropdown" data-menu-root>
             <HostMenuButton placement="toolbar" label={hostLabel} description={hostDescription}
               connection={indicatorState} statusLabel={indicatorLabel}
@@ -132,10 +130,16 @@ export function Topbar({
         open={pickerOpen} busy={switchingHostId !== undefined} onClick={() => onOpenHostPicker()} />}
 
       {isMobile && !isChatScreen && <div className="topbar-right">
-        <ThemeToggle theme={theme} onToggleTheme={onToggleTheme} />
-        <SearchToggle searchOpen={searchOpen} onToggleSearch={onToggleSearch} ref={searchButton} />
+        {window.desktopSettings && <ThemeToggle theme={theme} onToggleTheme={onToggleTheme} />}
         {!window.desktopSettings && <AccountMenu account={account} theme={theme} host={host} isMock={isMock}
+          onShowArchive={connection === 'connected' && !switchingHostId ? onShowArchive : undefined}
           onToggleTheme={onToggleTheme} onOpenHostPicker={onOpenHostPicker} onDisconnect={onDisconnect} onLogout={onLogout} />}
+      </div>}
+      {isMobile && !isChatScreen && <div className="mobile-session-search">
+        {searchOpen ? <SessionSearch query={query} onQueryChange={onQueryChange} onClose={() => {
+          onToggleSearch()
+          requestAnimationFrame(() => searchButton.current?.focus())
+        }} /> : <SearchToggle onToggleSearch={onToggleSearch} ref={searchButton} />}
       </div>}
     </header>
   )

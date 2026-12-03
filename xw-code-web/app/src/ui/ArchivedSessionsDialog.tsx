@@ -3,6 +3,7 @@ import type { AgentBackend, RemoteClient, SessionInfo } from '../lib/types.js'
 import { backendLabel } from './backend'
 import { errorMessage } from './errors'
 import { IconX } from './icons'
+import { isDialogBackdrop } from './dialog-backdrop'
 
 interface Props {
   client: RemoteClient
@@ -45,7 +46,7 @@ export function ArchivedSessionsDialog({ client, hostName, sources, initialSourc
   }
 
   return <dialog ref={dialog} className="about-dialog host-action-dialog archived-sessions" aria-label="已归档会话"
-    onClose={onClose} onClick={event => { if (event.target === event.currentTarget) dialog.current?.close() }}>
+    onClose={onClose} onClick={event => { if (isDialogBackdrop(event)) dialog.current?.close() }}>
     <article>
       <header><div><h2>已归档会话</h2><p>{hostName}</p></div>
         <button type="button" className="icon-btn" aria-label="关闭" onClick={() => dialog.current?.close()}><IconX size={18} /></button>

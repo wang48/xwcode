@@ -251,6 +251,8 @@ export function Composer({
   const imageInput = useRef<HTMLInputElement>(null)
   const canAttach = connected && hasSession && !readOnly && (backend === 'codex' || backend === 'harness')
   const [menu, setMenu] = useState<Menu>(null)
+  const menuTrigger = useRef<HTMLButtonElement | null>(null)
+  const [directMobileMenu, setDirectMobileMenu] = useState(false)
   const [busy, setBusy] = useState(false)
   const [stopping, setStopping] = useState(false)
   const harnessRequest = useRef<AbortController | null>(null)
@@ -360,7 +362,10 @@ export function Composer({
       setMenu(null)
     }
     const handleKeyDown = (event: KeyboardEvent): void => {
-      if (event.key === 'Escape') setMenu(null)
+      if (event.key === 'Escape') {
+        setMenu(null)
+        menuTrigger.current?.focus({ preventScroll: true })
+      }
     }
     document.addEventListener('pointerdown', handlePointerDown)
     document.addEventListener('keydown', handleKeyDown)
@@ -449,11 +454,32 @@ export function Composer({
     setActionError(undefined)
   }
 
-  const toggleMenu = (next: Menu): void => {
+  const dismissMenu = () => {
+    closeMenu()
+    menuTrigger.current?.focus({ preventScroll: true })
+  }
+
+  const toggleMenu = (next: Menu, trigger: HTMLButtonElement): void => {
     if (window.matchMedia('(pointer: coarse)').matches) textareaRef.current?.blur()
+    menuTrigger.current = trigger
+    setDirectMobileMenu(next !== 'plus' && window.matchMedia('(max-width: 719px)').matches)
     setActionError(undefined)
     setMenu(current => (current === next ? null : next))
   }
+
+  const pickerHeading = (title: string) => (
+    <div className="pop-head">
+      {directMobileMenu ? <span className="pop-head-spacer" /> :
+        <button type="button" className="icon-btn pop-back" aria-label="返回" onClick={() => setMenu('plus')}>
+          <IconChevronRight size={16} style={{ transform: 'rotate(180deg)' }} />
+        </button>}
+      <span className="pop-title">{title}</span>
+      {directMobileMenu ?
+        <button type="button" className="icon-btn pop-close" aria-label="关闭" onClick={dismissMenu}>
+          <IconX size={16} />
+        </button> : <span className="pop-head-spacer" />}
+    </div>
+  )
 
   /** Insert a slash command at the caret and focus the input. */
   const insertCommand = (command: string): void => {
@@ -1001,7 +1027,7 @@ export function Composer({
             aria-label="添加与操作"
             aria-haspopup="menu"
             aria-expanded={plusOpen}
-            onClick={() => plusOpen ? closeMenu() : toggleMenu('plus')}
+            onClick={event => plusOpen ? closeMenu() : toggleMenu('plus', event.currentTarget)}
           >
             <IconPlus size={17} />
           </button>
@@ -1014,7 +1040,7 @@ export function Composer({
             aria-label={permission ? `选择权限模式：${permissionLabel}` : '选择权限模式'}
             aria-haspopup="menu"
             aria-expanded={menu === 'permissions'}
-            onClick={() => toggleMenu('permissions')}
+            onClick={event => toggleMenu('permissions', event.currentTarget)}
           >
             <IconShield size={13} />
             <span className="composer-pill-label">{permissionLabel}</span>
@@ -1031,7 +1057,7 @@ export function Composer({
             aria-label={modelHint}
             aria-haspopup="menu"
             aria-expanded={menu === 'models'}
-            onClick={() => toggleMenu('models')}
+            onClick={event => toggleMenu('models', event.currentTarget)}
           >
             <span className="composer-model-label">{modelLabel.name}</span>
             {modelLabel.detail && <span className="composer-model-effort">{modelLabel.detail}</span>}
@@ -1075,8 +1101,6 @@ export function Composer({
 
       {waitingForWriter && <div className="composer-hint" role="status">正在等待 DSH 释放输入权，释放后会自动发送。</div>}
       {!waitingForWriter && backend !== 'codex' && (retrySend || onForkLockedSession || onControlSession) && writeOptions}
-      {stopUnavailable && !followUpDraft && !hint.warn && connected &&
-        <div className="composer-hint" role="status">{stopReason}</div>}
       {(hint.warn || !connected || (backend !== 'codex' && !inlineControl && notice)) && (
         <div className={hint.warn ? 'composer-hint warn' : 'composer-hint'} role="status">{hint.text}</div>
       )}
@@ -1294,7 +1318,7 @@ export function Composer({
             <>
               <div className="pop-head">
                 <span className="pop-title">添加与操作</span>
-                <button type="button" className="icon-btn pop-close" title="关闭" onClick={closeMenu}>
+                <button type="button" className="icon-btn pop-close" title="关闭" aria-label="关闭" onClick={dismissMenu}>
                   <IconX size={15} />
                 </button>
               </div>
@@ -1438,20 +1462,8 @@ export function Composer({
             </>
           ) : menu === 'models' ? (
             <>
-              <div className="pop-head">
-                <button
-                  type="button"
-                  className="icon-btn pop-back"
-                  title="返回"
-                  aria-label="返回"
-                  onClick={() => setMenu('plus')}
-                >
-                  <IconChevronRight size={16} style={{ transform: 'rotate(180deg)' }} />
-                </button>
-                <span className="pop-title">选择模型{models && !modelsLoading && !modelsError
-                  ? ` · ${models.groups.reduce((total, group) => total + group.models.length, 0)}` : ''}</span>
-                <span className="pop-head-spacer" />
-              </div>
+              {pickerHeading('选择模型' + (models && !modelsLoading && !modelsError
+                ? ` · ${models.groups.reduce((total, group) => total + group.models.length, 0)}` : ''))}
 
               {modelsLoading ? (
                 <div className="pop-loading">
@@ -1526,19 +1538,7 @@ export function Composer({
             </>
           ) : (
             <>
-              <div className="pop-head">
-                <button
-                  type="button"
-                  className="icon-btn pop-back"
-                  title="返回"
-                  aria-label="返回"
-                  onClick={() => setMenu('plus')}
-                >
-                  <IconChevronRight size={16} style={{ transform: 'rotate(180deg)' }} />
-                </button>
-                <span className="pop-title">权限模式</span>
-                <span className="pop-head-spacer" />
-              </div>
+              {pickerHeading('权限模式')}
 
               <div className="pop-scroll">
                 {permissionOptions.map(option => {
@@ -1577,6 +1577,8 @@ export function Composer({
 
   return (
     <>
+      {stopUnavailable && !followUpDraft && !hint.warn && connected &&
+        <div className="composer-hint" role="status">{stopReason}</div>}
       {backend === 'codex' && hasSession && sessionId && connected && (
         <CodexQueue key={sessionId} client={client} sessionId={sessionId} receipt={queueReceipt} />
       )}

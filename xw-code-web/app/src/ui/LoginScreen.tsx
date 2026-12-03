@@ -2,7 +2,9 @@ import { ConnectionCheck } from './ConnectionCheck'
 import { ServerEndpoints } from './ServerEndpoints'
 import { previewInstance } from './instance'
 import { hostMenuButton, useHostPopoverPosition } from './useHostPopoverPosition'
-import { useEffect, useRef, useState, type FormEvent } from 'react'
+import { useMediaQuery } from './useMediaQuery'
+import { isDialogBackdrop } from './dialog-backdrop'
+import { useEffect, useLayoutEffect, useRef, useState, type FormEvent } from 'react'
 import type { AccountInfo, LoginInput } from '../lib/types.js'
 import type { Theme } from './theme'
 import {
@@ -14,6 +16,7 @@ import {
   IconMoon,
   IconServer,
   IconSun,
+  IconX,
 } from './icons'
 
 export interface LoginScreenProps {
@@ -52,23 +55,24 @@ export function LoginScreen({
   const client = (window as Window & { desktopClient?: { connect(address: string): Promise<void>; settings(): Promise<void>; status(): Promise<{ defaultAddress: string }> } }).desktopClient
   const guideOpen = location.hash === '#setup'
   const modal = !(client && guideOpen)
+  const mobile = useMediaQuery('(max-width: 719px)')
   const dialog = useRef<HTMLDialogElement>(null)
-  useHostPopoverPosition(dialog, Boolean(client && modal))
+  useHostPopoverPosition(dialog, Boolean(client && modal && !mobile))
   const serverInput = useRef<HTMLInputElement>(null)
   const emailInput = useRef<HTMLInputElement>(null)
   const passwordInput = useRef<HTMLInputElement>(null)
   const [connecting, setConnecting] = useState(false)
-  useEffect(() => {
-    if (client && modal && !suspended) serverInput.current?.focus({ preventScroll: true })
-  }, [client, modal, suspended])
-  useEffect(() => {
+  useLayoutEffect(() => {
     const element = dialog.current
-    if (suspended || !modal || client || !element) return
-    element.showModal()
-    if (emailInput.current?.value) passwordInput.current?.focus()
+    if (suspended || !modal || !element) return
+    if (client && !mobile) element.show()
+    else element.showModal()
+    if (mobile) element.querySelector<HTMLElement>('#login-title')?.focus({ preventScroll: true })
+    else if (client) serverInput.current?.focus({ preventScroll: true })
+    else if (emailInput.current?.value) passwordInput.current?.focus()
     else emailInput.current?.focus()
     return () => element.close()
-  }, [modal, client, suspended])
+  }, [modal, client, suspended, mobile])
   const [server, setServer] = useState(() => client ? '' : previousAccount?.serverUrl ?? initialServer())
   useEffect(() => {
     if (!client) return
@@ -86,7 +90,7 @@ export function LoginScreen({
   const [localError, setLocalError] = useState<string | undefined>(undefined)
 
   useEffect(() => {
-    if (!client || !modal || connecting) return
+    if (!client || !modal || mobile || connecting) return
     const outside = (event: PointerEvent) => {
       if (event.target instanceof Node && !dialog.current?.contains(event.target) && !hostMenuButton()?.contains(event.target)) onDismiss?.()
     }
@@ -99,7 +103,7 @@ export function LoginScreen({
       document.removeEventListener('pointerdown', outside)
       document.removeEventListener('keydown', escape)
     }
-  }, [client, modal, connecting, onDismiss])
+  }, [client, modal, mobile, connecting, onDismiss])
 
   const message = localError ?? error
 
@@ -150,7 +154,9 @@ export function LoginScreen({
   const form = (
     <form className="auth-card" onSubmit={handleSubmit} onChange={() => setLocalError(undefined)} noValidate>
         <div className="auth-brand">
-          <h1 id="login-title">{client ? '连接已有服务器' : previewInstance ? '登录预览实例' : '登录服务器'}</h1>
+          <h1 id="login-title" tabIndex={mobile ? -1 : undefined}>{client ? '连接已有服务器' : previewInstance ? '登录预览实例' : '登录服务器'}</h1>
+          {mobile && onDismiss && <button type="button" className="icon-btn" aria-label="关闭登录" disabled={connecting || loading}
+            onClick={onDismiss}><IconX size={20}/></button>}
           <p>{client ? '服务地址可在那台电脑的「设置 → 本机服务」中查看。' : '使用这台服务器的账号和密码登录。'}</p>
         </div>
 
@@ -252,13 +258,15 @@ export function LoginScreen({
           </div>
         ) : null}
 
-        {onDismiss && <button type="button" className="link-btn" disabled={connecting || loading} onClick={onDismiss}>取消</button>}
+        {!mobile && onDismiss && <button type="button" className="link-btn" disabled={connecting || loading} onClick={onDismiss}>取消</button>}
       </form>
   )
   if (modal) return (
-    <dialog data-testid="login-screen" ref={dialog} open={client ? true : undefined} className={client ? 'server-connect-dropdown' : 'server-connect-dialog'} aria-labelledby="login-title" onCancel={event => {
+    <dialog data-testid="login-screen" ref={dialog} className={client && !mobile ? 'server-connect-dropdown' : 'server-connect-dialog'} aria-labelledby="login-title" onCancel={event => {
       event.preventDefault()
       if (!connecting && !loading) onDismiss?.()
+    }} onClick={event => {
+      if (mobile && !connecting && !loading && isDialogBackdrop(event)) onDismiss?.()
     }}>{form}<ServerEndpoints /></dialog>
   )
 
