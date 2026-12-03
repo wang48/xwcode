@@ -499,6 +499,8 @@ action('check-updates', async () => {
       download.hidden = false
     } else if (result.recentOnly) {
       status.textContent = '近期发布中没有发现更新版本。'
+      download.textContent = '查看全部发布'
+      download.hidden = false
     } else {
       status.textContent = result.latestVersion ? '当前已是最新版本。' : '暂时没有适用于此版本的发布。'
     }

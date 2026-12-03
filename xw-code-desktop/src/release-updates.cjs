@@ -94,39 +94,65 @@ async function checkPublishedReleases(installed, request, signal) {
   return { ...resultFor(installed, best), recentOnly: true }
 }
 
+async function readCatalogPage(page, request, signal) {
+  let response
+  let releases
+  try {
+    response = await request(RELEASES_API + '?per_page=100&page=' + page, {
+      headers: { Accept: 'application/vnd.github+json', 'User-Agent': 'XW-Code-Desktop' },
+      credentials: 'omit', redirect: 'error', signal,
+    })
+    if (response.ok) releases = await response.json()
+  } catch {
+    if (signal.aborted) throw new Error('连接 GitHub 超时，请稍后重试。')
+    throw new Error('无法读取 GitHub 发布列表，请检查网络或代理设置。')
+  }
+  if (response.status === 429 || response.status === 403) {
+    throw new Error('GitHub API 暂时限制了更新检查。请稍后重试或查看发布页。')
+  }
+  if (!response.ok) throw new Error('GitHub 更新检查失败（HTTP ' + response.status + '），可查看发布页。')
+  if (!Array.isArray(releases)) throw new Error('GitHub 返回的发布列表格式异常。')
+  return { releases, hasNext: /;\s*rel="next"/.test(response.headers.get('link') || '') }
+}
+
+async function checkReleaseCatalog(installed, request, signal) {
+  let best
+  try {
+    for (let page = 1; page <= MAX_PAGES; page++) {
+      const {releases, hasNext} = await readCatalogPage(page, request, signal)
+      for (const release of releases) {
+        const candidate = releaseCandidate(release, installed.prerelease.length > 0)
+        if (candidate && (!best || semver.gt(candidate.version, best.version))) best = candidate
+      }
+      if (!hasNext) return resultFor(installed, best)
+    }
+    throw new Error('发布记录过多，无法确认最新版本，请查看发布页。')
+  } catch (error) {
+    const partial = resultFor(installed, best)
+    if (partial.updateAvailable) return { ...partial, recentOnly: true }
+    throw error
+  }
+}
+
 async function checkForUpdates(currentVersion, request = fetch) {
   const installed = semver.parse(currentVersion)
   if (!installed) throw new Error('无法识别当前应用的版本。')
-  const signal = AbortSignal.timeout(15000)
-  let best
-  for (let page = 1; page <= MAX_PAGES; page++) {
-    let response
-    let releases
-    try {
-      response = await request(RELEASES_API + '?per_page=100&page=' + page, {
-        headers: { Accept: 'application/vnd.github+json', 'User-Agent': 'XW-Code-Desktop' },
-        credentials: 'omit', redirect: 'error', signal,
-      })
-      if (response.ok) releases = await response.json()
-    } catch {
-      if (signal.aborted) throw new Error('连接 GitHub 超时，请稍后重试。')
-      throw new Error('无法读取 GitHub 发布列表，请检查网络或代理设置。')
-    }
-    if (response.status === 429 || response.status === 403) {
-      try { return await checkPublishedReleases(installed, request, signal) }
-      catch { throw new Error('GitHub 限制了更新检查，备用发布渠道也暂时不可用。请稍后重试或查看发布页。') }
-    }
-    if (!response.ok) throw new Error('GitHub 更新检查失败（HTTP ' + response.status + '），可查看发布页。')
-    if (!Array.isArray(releases)) throw new Error('GitHub 返回的发布列表格式异常。')
-    for (const release of releases) {
-      const candidate = releaseCandidate(release, installed.prerelease.length > 0)
-      if (candidate && (!best || semver.gt(candidate.version, best.version))) best = candidate
-    }
-    if (!/;\s*rel="next"/.test(response.headers.get('link') || '')) {
-      return resultFor(installed, best)
-    }
+  let published
+  try {
+    published = await checkPublishedReleases(installed, request, AbortSignal.timeout(5000))
+  } catch {
+    // The GitHub website and REST API can be reached independently.
   }
-  throw new Error('发布记录过多，无法确认最新版本，请查看发布页。')
+  if (published && (!published.recentOnly || published.updateAvailable)) return published
+
+  // Atom contains only recent releases. Look further back before declaring an
+  // RC up to date, and keep the limited result if the catalog is unavailable.
+  try {
+    return await checkReleaseCatalog(installed, request, AbortSignal.timeout(10000))
+  } catch (error) {
+    if (published) return published
+    throw error
+  }
 }
 
 module.exports = { checkForUpdates, requestRelease, RELEASES_PAGE }

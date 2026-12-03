@@ -3,37 +3,149 @@ const test = require('node:test')
 const { EventEmitter } = require('node:events')
 const { checkForUpdates, requestRelease, RELEASES_PAGE } = require('../src/release-updates.cjs')
 
+const atomUrl = RELEASES_PAGE + '.atom'
+const latestUrl = RELEASES_PAGE + '/latest'
+const catalogUrl = page => 'https://api.github.com/repos/wang48/xwcode/releases?per_page=100&page=' + page
+
 function release(tag, extra = {}) {
   return { tag_name: tag, html_url: RELEASES_PAGE + '/tag/' + tag, draft: false, prerelease: false, ...extra }
 }
 
-test('RCs use semantic precedence across pages and only request the fixed repository', async () => {
-  const pages = [
-    [release('v1.0.0-rc.2', { prerelease: true }), release('v2.0.0', { draft: true })],
-    [release('v1.0.0-rc.10+build.3', { prerelease: true }), release('v0.9.8')],
-  ]
-  let requests = 0
-  const result = await checkForUpdates('1.0.0-rc.9', (url, options) => {
-    const page = ++requests
-    assert.equal(url, 'https://api.github.com/repos/wang48/xwcode/releases?per_page=100&page=' + page)
-    assert.equal(options.redirect, 'error')
+function atomFeed(...tags) {
+  const entries = tags.map(tag => `<entry><link rel="alternate" href="${RELEASES_PAGE}/tag/${tag}"/>` +
+    `<content><link rel="alternate" href="${RELEASES_PAGE}/tag/v9.0.0"/></content></entry>`)
+  return new Response('<feed xmlns="http://www.w3.org/2005/Atom">' + entries.join('') + '</feed>')
+}
+
+// Record requests outside the transport so retries cannot swallow assertions about request order.
+function replies(...responses) {
+  const calls = []
+  return {
+    calls,
+    urls: () => calls.map(call => call.url),
+    request(url, options) {
+      const reply = responses[calls.length]
+      calls.push({ url, options })
+      if (reply === undefined) throw new Error('Unexpected request for ' + url)
+      if (reply instanceof Error) throw reply
+      return reply
+    },
+  }
+}
+
+test('RC installs use a newer Atom release immediately, applying semantic order only to direct entry links', async () => {
+  const feed = replies(atomFeed('v1.0.0-rc.10', 'v1.0.0-rc.2'))
+  const result = await checkForUpdates('1.0.0-rc.9', feed.request)
+  assert.deepEqual(feed.urls(), [atomUrl])
+  assert.equal(feed.calls[0].options.credentials, 'omit')
+  assert.equal(feed.calls[0].options.redirect, 'error')
+  assert.deepEqual(result, { currentVersion: '1.0.0-rc.9', latestVersion: '1.0.0-rc.10',
+    updateAvailable: true, releaseUrl: RELEASES_PAGE + '/tag/v1.0.0-rc.10', recentOnly: true })
+})
+
+test('an RC install graduates to the stable release in Atom', async () => {
+  const feed = replies(atomFeed('v1.0.0', 'v1.0.0-rc.12'))
+  const result = await checkForUpdates('1.0.0-rc.10', feed.request)
+  assert.equal(result.latestVersion, '1.0.0')
+  assert.equal(result.updateAvailable, true)
+  assert.equal(result.recentOnly, true)
+  assert.deepEqual(feed.urls(), [atomUrl])
+})
+
+test('stable installs use a trusted latest redirect without consulting REST', async () => {
+  for (const [location, latestVersion, updateAvailable] of [
+    [RELEASES_PAGE + '/tag/v1.0.1', '1.0.1', true],
+    [RELEASES_PAGE + '/tag/v1.0.0', '1.0.0', false],
+    [RELEASES_PAGE, null, false],
+  ]) {
+    const feed = replies(Response.redirect(location))
+    const result = await checkForUpdates('1.0.0', feed.request)
+    assert.deepEqual(feed.urls(), [latestUrl])
+    const { method, credentials, redirect } = feed.calls[0].options
+    assert.deepEqual({ method, credentials, redirect }, { method: 'HEAD', credentials: 'omit', redirect: 'manual' })
+    assert.deepEqual(result, { currentVersion: '1.0.0', latestVersion, updateAvailable, releaseUrl: latestVersion ? location : null })
+  }
+})
+
+test('an RC with no newer Atom entry checks the complete catalog across pages of the fixed repository', async () => {
+  const feed = replies(
+    atomFeed('v1.0.0-rc.9'),
+    Response.json([release('v1.0.0-rc.2', { prerelease: true }), release('v2.0.0', { draft: true })], {
+      headers: { Link: '<https://elsewhere.invalid/next>; rel="next"' },
+    }),
+    Response.json([release('v1.0.0-rc.10+build.3', { prerelease: true }), release('v0.9.8')]),
+  )
+  const result = await checkForUpdates('1.0.0-rc.9', feed.request)
+  assert.deepEqual(feed.urls(), [atomUrl, catalogUrl(1), catalogUrl(2)])
+  for (const { options } of feed.calls.slice(1)) {
     assert.equal(options.credentials, 'omit')
-    const headers = page === 1 ? { Link: '<https://elsewhere.invalid/next>; rel="next"' } : {}
-    return Response.json(pages[page - 1], { headers })
-  })
+    assert.equal(options.redirect, 'error')
+  }
   assert.deepEqual(result, { currentVersion: '1.0.0-rc.9', latestVersion: '1.0.0-rc.10+build.3',
     updateAvailable: true, releaseUrl: RELEASES_PAGE + '/tag/v1.0.0-rc.10%2Bbuild.3' })
 })
 
-test('RC installs graduate to stable and stable installs ignore both kinds of prerelease', async () => {
-  const rows = [release('v1.0.0'), release('v1.0.0-rc.12'), release('v9.0.0', { prerelease: true })]
-  const before = await checkForUpdates('1.0.0-rc.10', () => Response.json(rows.slice(0, 2)))
-  assert.equal(before.latestVersion, '1.0.0')
-  assert.equal(before.updateAvailable, true)
-  rows.push(release('v2.0.0-beta.1'))
-  const stable = await checkForUpdates('1.0.0+build.8', () => Response.json(rows))
-  assert.equal(stable.latestVersion, '1.0.0')
-  assert.equal(stable.updateAvailable, false)
+test('a completed catalog confirms an RC is current; a rate-limited catalog preserves the recent Atom snapshot', async () => {
+  const currentVersion = '1.0.0-rc.9'
+  const tag = 'v' + currentVersion
+  const expected = { currentVersion, latestVersion: currentVersion, updateAvailable: false, releaseUrl: RELEASES_PAGE + '/tag/' + tag }
+  const complete = replies(atomFeed(tag), Response.json([release(tag, { prerelease: true })]))
+  assert.deepEqual(await checkForUpdates(currentVersion, complete.request), expected)
+  assert.deepEqual(complete.urls(), [atomUrl, catalogUrl(1)])
+
+  const limited = replies(atomFeed(tag), new Response(null, { status: 429 }))
+  assert.deepEqual(await checkForUpdates(currentVersion, limited.request), { ...expected, recentOnly: true })
+  assert.deepEqual(limited.urls(), [atomUrl, catalogUrl(1)])
+})
+
+test('a verified newer release on an incomplete REST catalog survives a later page failure', async () => {
+  for (const publicReply of [new Error('Offline'), atomFeed('v1.0.0-rc.8')]) {
+    const feed = replies(publicReply, Response.json([release('v1.0.0-rc.10', { prerelease: true })], {
+      headers: { Link: '<https://elsewhere.invalid/next>; rel="next"' },
+    }), new Response(null, { status: 503 }))
+    const result = await checkForUpdates('1.0.0-rc.9', feed.request)
+    assert.deepEqual(feed.urls(), [atomUrl, catalogUrl(1), catalogUrl(2)])
+    assert.deepEqual(result, { currentVersion: '1.0.0-rc.9', latestVersion: '1.0.0-rc.10', updateAvailable: true,
+      releaseUrl: RELEASES_PAGE + '/tag/v1.0.0-rc.10', recentOnly: true })
+  }
+})
+
+test('invalid stable redirects fall back to REST, filtering prerelease flags and prerelease tags', async () => {
+  for (const location of [RELEASES_PAGE + '/tag/v9.0.0-rc.1', 'https://example.com/v9.0.0']) {
+    const feed = replies(Response.redirect(location), Response.json([
+      release('v1.0.0'), release('v2.0.0-beta.1'), release('v9.0.0', { prerelease: true }),
+    ]))
+    const result = await checkForUpdates('1.0.0+build.8', feed.request)
+    assert.equal(result.latestVersion, '1.0.0')
+    assert.equal(result.updateAvailable, false)
+    assert.deepEqual(feed.urls(), [latestUrl, catalogUrl(1)])
+  }
+})
+
+test('an invalid or unreachable Atom feed falls back to REST without reporting recent-only results', async () => {
+  for (const publicReply of [new Response('<html/>'), new Error('Offline')]) {
+    const feed = replies(publicReply, Response.json([release('v1.0.0')]))
+    const result = await checkForUpdates('1.0.0-rc.9', feed.request)
+    assert.deepEqual(result, { currentVersion: '1.0.0-rc.9', latestVersion: '1.0.0',
+      updateAvailable: true, releaseUrl: RELEASES_PAGE + '/tag/v1.0.0' })
+    assert.deepEqual(feed.urls(), [atomUrl, catalogUrl(1)])
+  }
+})
+
+test('a public request timeout leaves REST with a fresh time budget', async t => {
+  const expired = AbortSignal.abort(new DOMException('Timed out', 'TimeoutError'))
+  const available = new AbortController().signal
+  t.mock.method(AbortSignal, 'timeout', () => available).mock.mockImplementationOnce(() => expired)
+  const feed = replies(atomFeed('v2.0.0'), Response.json([release('v1.0.0')]))
+  const result = await checkForUpdates('1.0.0-rc.9', (url, options) => {
+    const reply = feed.request(url, options)
+    options.signal.throwIfAborted()
+    return reply
+  })
+  assert.equal(result.latestVersion, '1.0.0')
+  assert.deepEqual(feed.urls(), [atomUrl, catalogUrl(1)])
+  assert.equal(feed.calls[0].options.signal, expired)
+  assert.equal(feed.calls[1].options.signal, available)
 })
 
 test('invalid tags, unpublished entries and links to another repository or tag are excluded', async () => {
@@ -43,47 +155,30 @@ test('invalid tags, unpublished entries and links to another repository or tag a
     release('v4.0.0', { html_url: RELEASES_PAGE + '/tag/v1.0.0' }),
     release('v5.0.0', { html_url: RELEASES_PAGE + '/tag/v5.0.0?redirect=x' }),
   ]
-  assert.deepEqual(await checkForUpdates('1.0.0', () => Response.json(rows)), {
+  const feed = replies(new Response(null, { status: 503 }), Response.json(rows))
+  assert.deepEqual(await checkForUpdates('1.0.0', feed.request), {
     currentVersion: '1.0.0', latestVersion: null, updateAvailable: false, releaseUrl: null,
   })
+  assert.deepEqual(feed.urls(), [latestUrl, catalogUrl(1)])
 })
 
-test('expired rate limits, transport failures and incomplete lists never look like a completed check', async () => {
-  await assert.rejects(checkForUpdates('1.0.0', () => new Response('', { status: 403,
-    headers: { 'X-RateLimit-Remaining': '0' } })), /限制/)
-  await assert.rejects(checkForUpdates('1.0.0', () => { throw new Error('Offline') }), /网络/)
-  await assert.rejects(checkForUpdates('1.0.0', () => Response.json([], { headers: {
-    Link: '<https://api.github.com/example>; rel="next"',
-  } })), /无法确认最新版本/)
+test('when both sources fail, rate limits, transport failures and incomplete catalogs surface as errors', async () => {
+  for (const [catalogReply, error] of [
+    [new Response(null, { status: 403, headers: { 'X-RateLimit-Remaining': '0' } }), /限制/],
+    [new Error('Offline'), /网络/],
+    [new Response(null, { status: 503 }), /503/],
+    [Response.json({}), /格式/],
+  ]) {
+    const feed = replies(new Error('Offline'), catalogReply)
+    await assert.rejects(checkForUpdates('1.0.0', feed.request), error)
+    assert.deepEqual(feed.urls(), [latestUrl, catalogUrl(1)])
+  }
+  const page = () => Response.json([], { headers: { Link: '<https://api.github.com/example>; rel="next"' } })
+  const feed = replies(new Error('Offline'), ...Array.from({ length: 10 }, page))
+  await assert.rejects(checkForUpdates('1.0.0', feed.request), /无法确认最新版本/)
+  assert.deepEqual(feed.urls(), [latestUrl, ...Array.from({ length: 10 }, (_, i) => catalogUrl(i + 1))])
 })
 
-test('a rate-limited RC check reads only release links from the public Atom feed', async () => {
-  const xml = '<feed xmlns="http://www.w3.org/2005/Atom">' +
-    ['v1.0.0-rc.2', 'v1.0.0-rc.10'].map(tag => '<entry><link rel="alternate" href="' + RELEASES_PAGE + '/tag/' + tag + '"/>' +
-      '<content><link rel="alternate" href="' + RELEASES_PAGE + '/tag/v9.0.0"/></content></entry>').join('') + '</feed>'
-  const result = await checkForUpdates('1.0.0-rc.9', (url, options) => {
-    if (url.startsWith('https://api.github.com/')) return new Response(null, {status: 429})
-    assert.equal(url, RELEASES_PAGE + '.atom')
-    assert.equal(options.credentials, 'omit')
-    return new Response(xml)
-  })
-  assert.equal(result.latestVersion, '1.0.0-rc.10')
-  assert.equal(result.updateAvailable, true)
-  assert.equal(result.recentOnly, true)
-})
-
-test('a rate-limited stable check follows only the official stable permalink', async () => {
-  const check = location => checkForUpdates('1.0.0', (url, options) => {
-    if (url.startsWith('https://api.github.com/')) return new Response(null, {status: 403})
-    assert.equal(url, RELEASES_PAGE + '/latest')
-    assert.equal(options.method, 'HEAD')
-    return Response.redirect(location)
-  })
-  assert.equal((await check(RELEASES_PAGE + '/tag/v1.0.1')).updateAvailable, true)
-  assert.equal((await check(RELEASES_PAGE)).latestVersion, null)
-  await assert.rejects(check(RELEASES_PAGE + '/tag/v9.0.0-rc.1'), /备用发布渠道/)
-  await assert.rejects(check('https://example.com/v9.0.0'), /备用发布渠道/)
-})
 test('Electron reads the stable permalink redirect without following it', async () => {
   const location = RELEASES_PAGE + '/tag/v2.0.0'
   const signal = new AbortController().signal
