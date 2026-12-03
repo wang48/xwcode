@@ -249,7 +249,7 @@ export function Composer({
   const { text: value, images, reading, sending, imageError } = useSyncExternalStore(draft.subscribe, draft.snapshot)
   const setValue = (text: string) => draft.update({ text })
   const imageInput = useRef<HTMLInputElement>(null)
-  const canAttach = connected && hasSession && !readOnly && (backend === 'codex' || backend === 'harness')
+  const canAttach = hasSession && !readOnly && (backend === 'codex' || backend === 'harness')
   const [menu, setMenu] = useState<Menu>(null)
   const menuTrigger = useRef<HTMLButtonElement | null>(null)
   const [directMobileMenu, setDirectMobileMenu] = useState(false)
@@ -438,6 +438,7 @@ export function Composer({
   }, [automaticInput, canSubmit, harnessQueue, onSend, onSteer, resize, running, draft, refreshQueue])
 
   const handleKeyDown = (event: ReactKeyboardEvent<HTMLTextAreaElement>): void => {
+    if (!connected) return
     if (event.key !== 'Enter' || event.shiftKey || event.altKey) return
     if (event.nativeEvent.isComposing || event.nativeEvent.keyCode === 229) return
     event.preventDefault()
@@ -1003,7 +1004,7 @@ export function Composer({
             ? readOnlyReason ?? '此会话仅支持查看历史'
             : placeholder
         }
-        disabled={!connected || readOnly}
+        disabled={readOnly || (!connected && !hasSession)}
         onChange={event => setValue(event.target.value)}
         onKeyDown={handleKeyDown}
         onPaste={event => {
@@ -1101,7 +1102,7 @@ export function Composer({
 
       {waitingForWriter && <div className="composer-hint" role="status">正在等待 DSH 释放输入权，释放后会自动发送。</div>}
       {!waitingForWriter && backend !== 'codex' && (retrySend || onForkLockedSession || onControlSession) && writeOptions}
-      {(hint.warn || !connected || (backend !== 'codex' && !inlineControl && notice)) && (
+      {connected && (hint.warn || (backend !== 'codex' && !inlineControl && notice)) && (
         <div className={hint.warn ? 'composer-hint warn' : 'composer-hint'} role="status">{hint.text}</div>
       )}
 
@@ -1577,6 +1578,7 @@ export function Composer({
 
   return (
     <>
+      {!connected && <div className="composer-hint" role="status">{hint.text}</div>}
       {stopUnavailable && !followUpDraft && !hint.warn && connected &&
         <div className="composer-hint" role="status">{stopReason}</div>}
       {backend === 'codex' && hasSession && sessionId && connected && (

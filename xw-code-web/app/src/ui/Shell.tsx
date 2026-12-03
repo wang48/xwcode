@@ -255,6 +255,7 @@ export function Shell({
   }, [])
 
   const [backendStatuses, setBackendStatuses] = useState<AgentBackendStatus[]>([])
+  const [claudeDraftHost, setClaudeDraftHost] = useState<string>()
   const [createDialogOpen, setCreateDialogOpen] = useState(false)
   const [archiveOpen, setArchiveOpen] = useState(false)
   const [organizing, setOrganizing] = useState(false)
@@ -413,18 +414,21 @@ export function Shell({
     let cancelled = false
     setBackendStatuses([])
     if (connection !== 'connected' || host === undefined) return undefined
+    const applyStatuses = (statuses: AgentBackendStatus[]) => {
+      if (cancelled) return
+      setBackendStatuses(statuses)
+      const canWriteClaude = statuses.some(item => item.backend === 'claude' && item.available)
+        && client.hostRuntimeCapabilities?.()?.claudeInput === 'supported'
+      setClaudeDraftHost(canWriteClaude ? host.deviceId : undefined)
+    }
     if (typeof client.agentBackends !== 'function') {
-      setBackendStatuses([{ backend: 'harness', available: true }])
+      applyStatuses([{ backend: 'harness', available: true }])
       return undefined
     }
     void client
       .agentBackends()
-      .then(statuses => {
-        if (!cancelled) setBackendStatuses(statuses)
-      })
-      .catch(() => {
-        if (!cancelled) setBackendStatuses([{ backend: 'harness', available: true }])
-      })
+      .then(applyStatuses)
+      .catch(() => applyStatuses([{ backend: 'harness', available: true }]))
     return () => {
       cancelled = true
     }
@@ -1132,7 +1136,10 @@ export function Shell({
     .filter(Boolean)
     .join(' ')
 
-  const selectedReadOnly = selectedSession !== undefined && !supportsComposer
+  // A dropped connection shouldn't replace an editable Claude draft with a
+  // read-only notice while the same host is negotiating its capabilities again.
+  const keepClaudeDraft = selectedBackend === 'claude' && host !== undefined && host.deviceId === claudeDraftHost
+  const selectedReadOnly = selectedSession !== undefined && !supportsComposer && !keepClaudeDraft
   const readOnlyReason = selectedReadOnly
     ? `${backendLabel(selectedBackend)} 会话仅支持查看历史`
     : undefined
@@ -1149,13 +1156,13 @@ export function Shell({
     connected: connection === 'connected',
     hasSession: selectedSession !== undefined,
     canSend:
-      connection === 'connected' && selectedSession !== undefined && !selectedReadOnly && inputReady,
+      connection === 'connected' && selectedSession !== undefined && supportsComposer && inputReady,
     disabledReason: selectedReadOnly
       ? readOnlyReason
       : connection !== 'connected'
         ? connection === 'connecting'
-          ? '正在建立连接…'
-          : reconnectError || '主机未连接，连接后可继续发送。'
+          ? '正在重连，可继续编辑草稿。'
+          : reconnectError || '主机已断开。可继续编辑草稿，重连后点发送。'
         : undefined,
     readOnly: selectedReadOnly,
     readOnlyReason,
