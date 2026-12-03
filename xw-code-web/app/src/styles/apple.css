@@ -1817,6 +1817,8 @@ button.chat-title:disabled { opacity: 1; cursor: default; }
 .endpoint-current > svg { flex-shrink: 0; color: var(--text-secondary); }
 .endpoint-current > span, .endpoint-bookmarks a { flex: 1; min-width: 0; }
 .endpoint-current small { display: block; font-size: var(--type-caption); color: var(--text-secondary); }
+.host-manager-link { border-top: 1px solid var(--border); padding: 6px 8px 0; }
+.host-manager-link button { display: inline-flex; align-items: center; gap: 4px; min-height: 32px; }
 .endpoint-current strong, .endpoint-bookmarks a span { display: block; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
 .endpoint-current strong { font-size: var(--type-control); font-weight: 500; }
 .endpoint-current button, .endpoint-bookmarks a svg { flex-shrink: 0; }

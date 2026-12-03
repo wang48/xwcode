@@ -35,6 +35,7 @@ interface StandaloneOptions {
   serverUrl: string
   email: string
   password: string
+  reauthorize: boolean
   deviceName: string
   dataDir: string
   healthPort: number
@@ -95,6 +96,7 @@ function parseArgs(argv: string[], env: NodeJS.ProcessEnv): StandaloneOptions {
     serverUrl: str('server-url', env.DSH_SERVER_URL ?? DEFAULT_REMOTE_SERVER_URL).replace(/\/+$/, ''),
     email: str('email', env.DSH_SERVER_ACCOUNT ?? ''),
     password: str('password', env.DSH_SERVER_PASSWORD ?? ''),
+    reauthorize: bool('reauthorize', false),
     deviceName: str('name', env.DSH_HOST_NAME ?? hostname()),
     dataDir,
     healthPort: num('health-port', Number(env.DSH_HOST_HEALTH_PORT ?? '0')),
@@ -215,9 +217,9 @@ export async function startHost(localGateway?: import('../vendor/ds-harness-remo
     const api = new HostServerApi(options.serverUrl, store, fetch, 'host')
     api.bindIdentity(identity)
     const stored = await store.load(options.serverUrl, identity.deviceId)
-    if (stored === undefined) {
+    if (stored === undefined || options.reauthorize) {
       if (options.email === '' || options.password === '') {
-        throw new Error('Host is not authorized. Pass --email/--password (or DSH_SERVER_ACCOUNT/DSH_SERVER_PASSWORD) on first run.')
+        throw new Error('Host authorization requires --email/--password or DSH_SERVER_ACCOUNT/DSH_SERVER_PASSWORD.')
       }
       logger.info('authorizing Host with account')
       await api.authorizeWithAccount(identity, options.email, options.password)

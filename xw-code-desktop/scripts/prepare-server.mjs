@@ -27,6 +27,7 @@ import { execFileSync } from 'node:child_process'
 import fs from 'node:fs'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
+import { prepareHostDirectory } from '../../xw-code-web/app/deploy/prepare-relay.mjs'
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..')
 const RESOURCES = path.join(ROOT, 'resources')
@@ -446,6 +447,7 @@ function main() {
   log(`resources:    ${RESOURCES}`)
   fs.mkdirSync(RESOURCES, { recursive: true })
   prepareServer()
+  prepareHostDirectory(path.join(SERVER_DIR, 'dist'))
   // The Relay API works without its optional administration SPA. XW Code
   // serves its own Web client, including login and device registration.
   rmrf(path.join(SERVER_DIR, 'dist', 'public'))

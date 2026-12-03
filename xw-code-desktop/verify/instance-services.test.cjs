@@ -25,7 +25,7 @@ test('first setup keeps the daily default even when startup cannot bind 8080', a
   }
   const read = networkConfigReader(file, 'daily')
   assert.equal(read().port, 8080)
-  await assert.rejects(checkWebPort(8080, '127.0.0.1'), /端口 8080.*Web 与 Server.*重试/)
+  await assert.rejects(checkWebPort(8080, '127.0.0.1'), /端口 8080.*本机服务.*重试/)
   assert.equal(read().port, 8080)
   assert.equal(networkConfigReader(file, 'preview')().port, 24872)
   assert.equal(fs.existsSync(file), false)

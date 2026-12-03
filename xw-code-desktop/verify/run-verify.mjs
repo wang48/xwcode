@@ -17,6 +17,7 @@
 // Screenshots: verify/desktop-window.png (real window), verify/desktop-page.png (page)
 // Result:      verify/verify-result.json
 import { spawn, spawnSync } from 'node:child_process'
+import { randomBytes, randomUUID } from 'node:crypto'
 import fs from 'node:fs'
 import net from 'node:net'
 import os from 'node:os'
@@ -261,6 +262,131 @@ function captureRenderedWindow(pid, name) {
   return destination
 }
 
+async function verifyManagedHosts(manager, workspace, endpoint, credentials, remote = false) {
+  const scope = remote ? 'remote server' : 'local server'
+  const post = async (route, data, token) => {
+    const response = await fetch(endpoint + route, { method: 'POST', body: JSON.stringify(data),
+      headers: { 'Content-Type': 'application/json', ...(token && { Authorization: 'Bearer ' + token }) },
+    })
+    if (!response.ok) throw new Error(route + ' returned ' + response.status)
+    return response.json()
+  }
+  const { token } = await post('/api/v1/auth/login', { email: credentials.account, password: credentials.password })
+  const sameName = 'Test Workstation'
+  const ids = [randomUUID(), randomUUID()]
+  const register = deviceId => post('/api/v1/devices/register', { v: 1, device: { role: 'host', platform: 'windows', name: sameName,
+    deviceId, identityKey: randomBytes(32).toString('base64url'), clientVersion: '0.6.4', harnessVersion: '0.2.2' } }, token)
+  for (const deviceId of ids) await register(deviceId)
+  const query = selector => 'document.querySelector(' + JSON.stringify(selector) + ')'
+  const click = selector => clickSetting(manager, selector)
+  const visible = selector => manager.waitFor(query(selector) + '?.checkVisibility()', 10000, selector)
+  const row = id => '#managed-host-list > [data-host-id="' + id + '"]'
+  const [target, sibling] = ids.map(row)
+  await click('[data-page=hosts]')
+  await visible(target)
+  await visible(sibling)
+  if (remote) {
+    const { data } = await manager.send('Page.captureScreenshot', { format: 'png' })
+    fs.writeFileSync(path.join(VERIFY_DIR, 'desktop-host-list.png'), Buffer.from(data, 'base64'))
+  }
+  if (!remote) {
+    const current = await manager.evaluate("window.desktopShell.getManagedHosts().then(directory => directory.activeHostId)")
+    if (current) {
+      const active = row(current)
+      await click(active + ' [data-host-details]')
+      await visible('#managed-host-properties')
+      record('connected host details identify the selected host and offer a return to its list',
+        await manager.evaluate(query('#managed-host-properties') + ".textContent.includes('已连接') && " +
+          query('#managed-host-properties') + '.textContent.includes(' + JSON.stringify(current) + ')'))
+      await click('#host-back')
+      await visible(active)
+    }
+  }
+  const rejectedScopes = await manager.evaluate(`(async () => {
+    const { endpoint, account } = await window.desktopShell.getManagedHosts()
+    const target = { endpoint, account, deviceId: ${JSON.stringify(ids[0])} }
+    const rejects = change => window.desktopShell.removeManagedHost({ ...target, ...change }).then(() => false, () => true)
+    return await rejects({ endpoint: 'https://other.invalid' }) && await rejects({ account: 'other@example.invalid' })
+  })()`)
+  record(scope + ': settings reject a removal scoped to a different endpoint or account', rejectedScopes)
+  await click('#add-host')
+  await visible('#add-host-dialog[open]')
+  const add = await manager.evaluate(`(() => {
+    const command = document.getElementById('host-command')
+    const shell = document.getElementById('host-shell')
+    shell.value = 'powershell'
+    shell.dispatchEvent(new Event('change'))
+    const powershell = command.textContent
+    shell.value = 'bash'
+    shell.dispatchEvent(new Event('change'))
+    return { powershell, bash: command.textContent, loopback: document.getElementById('host-loopback').checkVisibility() }
+  })()`)
+  record(scope + ': add host offers shell-specific commands and identifies loopback-only addresses',
+    add.powershell && add.bash && add.powershell !== add.bash &&
+    !add.bash.includes(credentials.password) && !add.powershell.includes(credentials.password) &&
+    (new URL(endpoint).hostname !== '127.0.0.1' || add.loopback))
+  await click('#close-add-host')
+  await click(target + ' [data-host-details]')
+  await visible('#managed-host-detail')
+  record(scope + ': offline host details show its full unique ID and name', await manager.evaluate(
+    '(' + query('#managed-host-detail') + '.textContent.includes(' + JSON.stringify(ids[0]) + ') && ' +
+    query('#managed-host-name') + '.textContent === ' + JSON.stringify(sameName) + ')'))
+  if (remote) {
+    const { data } = await manager.send('Page.captureScreenshot', { format: 'png' })
+    fs.writeFileSync(path.join(VERIFY_DIR, 'desktop-host-detail.png'), Buffer.from(data, 'base64'))
+    const titlebarButton = direction => 'document.querySelector(\'[data-testid="desktop-' + direction + '"]\')'
+    await clickControl(workspace, titlebarButton('back'))
+    await visible(target)
+    await clickControl(workspace, titlebarButton('forward'))
+    await visible('#host-back')
+    record('titlebar Back returns to the host list and Forward reopens the same host', await manager.evaluate(
+      query('#managed-host-properties') + '.textContent.includes(' + JSON.stringify(ids[0]) + ')'))
+    await manager.send('Input.dispatchKeyEvent', {type:'keyDown', key:'Escape', code:'Escape', windowsVirtualKeyCode:27})
+    await manager.send('Input.dispatchKeyEvent', {type:'keyUp', key:'Escape', code:'Escape', windowsVirtualKeyCode:27})
+    await visible(target)
+    record('Escape goes up one level inside Settings', true)
+    await click(target + ' [data-host-details]')
+    await visible('#host-back')
+  }
+  await click('#host-back')
+  await visible(target)
+  const arrivingId = randomUUID()
+  await register(arrivingId)
+  await visible(row(arrivingId))
+  record(scope + ': host list and original keyboard focus survive the next live directory refresh', await manager.evaluate(
+    query('#managed-host-overview') + '.checkVisibility() && document.activeElement.dataset.hostDetails === ' + JSON.stringify(ids[0])))
+  await click(target + ' [data-host-details]')
+  await visible('#managed-host-detail')
+  await click('#remove-host')
+  await visible('#remove-host-dialog[open]')
+  await click('#cancel-remove-host')
+  await visible('#remove-host')
+  await click('#remove-host')
+  await visible('#remove-host-dialog[open]')
+  if (remote) {
+    const passwordField = query('#remove-host-password')
+    await visible('#remove-host-password')
+    await manager.evaluate(passwordField + '.value = "intentionally-wrong"')
+    await click('#confirm-remove-host')
+    await manager.waitFor(query('#remove-host-error') + '.textContent && !' + query('#confirm-remove-host') + '.disabled', 10000, 'password rejection')
+    record('remote server: failed authentication keeps the confirmation open and clears the password',
+      await manager.evaluate(query('#remove-host-dialog') + '.open && ' + passwordField + '.value === ""'))
+    await manager.evaluate(passwordField + '.value = ' + JSON.stringify(credentials.password))
+  }
+  await click('#confirm-remove-host')
+  const removed = '!' + query(target) + ' && ' + query(sibling) + '?.checkVisibility()'
+  await manager.waitFor('(' + removed + ') || ' + query('#remove-host-error') + '.textContent', 10000, 'offline host removal response')
+  const error = await manager.evaluate(query('#remove-host-error') + '.textContent')
+  if (error) throw new Error(scope + ' host removal failed: ' + error)
+  await click('#refresh-hosts')
+  const directory = await fetch(endpoint + '/api/v1/account/devices', { headers: { Authorization: 'Bearer ' + token } })
+  if (!directory.ok) throw new Error('account device list returned ' + directory.status)
+  const { items } = await directory.json()
+  record(scope + ': removing an offline host persists and leaves its same-name sibling registered',
+    !items.some(d => d.deviceId === ids[0]) && items.some(d => d.deviceId === ids[1]))
+  return ids
+}
+
 async function verifyRestoredStartup() {
   const port = await getFreePort()
   const child = startElectron(USER_DATA, port)
@@ -319,6 +445,12 @@ async function clickControl(page, expression) {
   for (const type of ['mousePressed', 'mouseReleased']) {
     await page.send('Input.dispatchMouseEvent', { type, ...point, button: 'left', clickCount: 1 })
   }
+}
+
+async function clickSetting(manager, selector) {
+  const control = 'document.querySelector(' + JSON.stringify(selector) + ')'
+  await manager.evaluate(control + '?.scrollIntoView({ block: "nearest" })')
+  await clickControl(manager, control)
 }
 
 async function verifyTitleNavigation(page, debugPort, pid) {
@@ -614,6 +746,29 @@ async function main() {
       record('remote Relay login with embedded services stopped', login === 200 && (await readJson(statusFile)).phase === 'stopped')
       await setup.waitFor("document.querySelector('[data-testid=server-menu] [data-testid=connection-state]')?.textContent === '本机服务未启动'", 7000, 'remote Relay online, local server stopped')
       record('remote connectivity cannot turn on the local Server indicator', true)
+      await setup.evaluate(`(() => {
+        const setValue = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set
+        for (const [id, value] of [['login-email', 'verify@example.com'], ['login-password', ${JSON.stringify(remotePassword)}]]) {
+          const input = document.getElementById(id)
+          setValue.call(input, value)
+          input.dispatchEvent(new Event('input', { bubbles: true }))
+        }
+        document.querySelector('[data-testid=login-submit]').click()
+      })()`)
+      const manageHostsLink = `[...document.querySelectorAll('[data-testid=host-picker] button')].find(b => b.textContent.trim() === '管理主机')`
+      await clickControl(setup, manageHostsLink)
+      const remoteManager = await settingsView(debugPort, 'hosts')
+      let managed
+      try {
+        managed = await verifyManagedHosts(remoteManager, setup, remoteOrigin, { account: 'verify@example.com', password: remotePassword }, true)
+      } finally { remoteManager.close() }
+      await clickRail(setup, '会话')
+      if (!await setup.evaluate("document.querySelector('[data-testid=host-picker]')?.checkVisibility()")) {
+        await clickControl(setup, "document.querySelector('[data-testid=host-menu]')")
+      }
+      const hostRow = id => `document.querySelector('[data-testid=host-item][data-host-id="${id}"]')`
+      await setup.waitFor(hostRow(managed[1]) + '?.checkVisibility() && !' + hostRow(managed[0]), 10000, 'picker lists only the retained host')
+      record('remote workspace host picker reflects the confirmed removal', true)
       await setup.send('Page.navigate', { url: setupTarget.url })
       await setup.waitFor(`location.href === ${JSON.stringify(setupTarget.url)} && Boolean(document.querySelector('[data-testid=account-menu]'))`, 15000, 'client home')
     } finally { remote.kill() }
@@ -632,7 +787,50 @@ async function main() {
     ))
     await searchSettings('无匹配分类123')
     record('empty settings search reports no matches', await manager.evaluate("document.getElementById('no-results').checkVisibility()"))
+    for (const [legacy, category, control] of [
+      ['Web 与 Server', 'network', '#server-switch'],
+      ['服务器端点', 'hosts', '#endpoint-url'],
+    ]) {
+      await searchSettings(legacy)
+      await clickSetting(manager, '[data-page=' + category + ']')
+      await manager.waitFor('document.querySelector(' + JSON.stringify(control) + ')?.checkVisibility()', 5000, 'search destination ' + legacy)
+      record('searching the former setting name ' + legacy + ' opens its current destination', true)
+    }
     await searchSettings('')
+    const categories = await manager.evaluate(`Array.from(document.querySelectorAll('#categories > div'), group =>
+      [group.querySelector('h2').textContent.trim(), ...Array.from(group.querySelectorAll('[data-page]'), b => b.textContent.trim())])`)
+    record('Settings separates workspace connections from services on this computer',
+      JSON.stringify(categories.slice(0, 2)) === JSON.stringify([
+        ['工作区', '运行概览', '服务器与主机'], ['这台电脑', '本机服务', '客户端连接', '设备配对'],
+      ]))
+    await clickSetting(manager, '[data-page=hosts]')
+    await clickSetting(manager, '#manage-endpoints')
+    const serverListOpen = "document.querySelector('#endpoint-url')?.checkVisibility() && !!document.querySelector('[data-page=hosts][aria-current]')"
+    await manager.waitFor(serverListOpen, 5000, 'server switcher under the workspace hosts category')
+    await manager.evaluate("document.getElementById('endpoint-url').value = 'ftp://localhost'")
+    await clickSetting(manager, '#endpoint-form button[type=submit]')
+    await manager.waitFor("document.getElementById('message').textContent.includes('HTTPS')", 5000, 'server URL validation')
+    const bookmark = `[...document.querySelectorAll('#endpoint-list .endpoint-row')].find(row =>
+      row.querySelector('strong').textContent === ${JSON.stringify(remoteOrigin)})`
+    await clickControl(manager, bookmark + "?.querySelector('button:last-child')")
+    await manager.waitFor(`window.desktopShell.getServerEndpoints().then(list => !list.saved.includes(${JSON.stringify(remoteOrigin)}))`,
+      5000, 'removing the isolated server bookmark')
+    record('server switcher validates addresses and removes a saved test server', true)
+    await clickSetting(manager, '#endpoints-back')
+    await manager.waitFor("document.querySelector('#managed-host-overview')?.checkVisibility() && !document.querySelector('#endpoint-url')?.checkVisibility()",
+      5000, 'return from the server switcher to the current host list')
+    await clickControl(setup, "document.querySelector('[data-testid=desktop-forward]')")
+    await manager.waitFor(serverListOpen, 5000, 'Forward restores server switcher after inline Back')
+    record('titlebar Forward reopens the server switcher after returning to its host list', true)
+    await clickSetting(manager, '[data-page=network]')
+    await setup.evaluate("window.desktopSettings.open('endpoints')")
+    await manager.waitFor(serverListOpen, 5000, 'legacy endpoint route opens the switcher')
+    record('existing endpoint shortcuts still open the server switcher', true)
+    await clickSetting(manager, '[data-page=network]')
+    await clickSetting(manager, '.terminal-settings summary')
+    record('local service exposes terminal sharing when its controls are expanded', await manager.evaluate(
+      "document.querySelector('.terminal-settings[open] #shared-codex')?.checkVisibility()"))
+    await clickSetting(manager, '.terminal-settings summary')
     await manager.evaluate("document.querySelector('[data-page=network]').click(); document.querySelector('main').scrollTop = 80")
     const settingsPosition = `JSON.stringify([document.querySelector('main').scrollTop,
       document.getElementById('account').closest('.setting-row').getBoundingClientRect().top])`
@@ -688,24 +886,28 @@ async function main() {
       await manager.evaluate("document.querySelector('[data-page=network]').click()")
       await manager.waitFor("document.getElementById('server-switch')?.checkVisibility()", 5000, 'visible server switch')
       if (sharedControl) await manager.evaluate("document.getElementById('shared-codex').click()")
-      await manager.evaluate(`document.getElementById('port').value = ${port}; document.getElementById('server-switch').click()`)
       const enabledConsole = `document.getElementById('server-switch')?.checked &&
         !document.getElementById('server-switch').disabled && !document.getElementById('console').disabled &&
         Number(document.getElementById('port').value) === ${port}`
-      try {
-        await manager.waitFor(enabledConsole, 60000, 'manual server start')
-      } catch (error) {
-        if (manager.ws.readyState === WebSocket.OPEN) throw error
-        // The native settings document can disappear while the workspace opens
-        // the newly started service. Inspect the current document for the same
-        // enabled switch and port without submitting a second start.
-        await setup.waitFor("Boolean(window.desktopSettings && document.querySelector('.desktop-rail'))", 15000, 'workspace after service startup')
-        await setup.evaluate("window.desktopSettings.open('network')")
-        manager = await settingsView(debugPort, 'network')
-        await manager.waitFor(enabledConsole, 60000, 'manual server start in reopened settings')
+      async function startAndReadSettings(start) {
+        const read = async () => {
+          await manager.waitFor(enabledConsole, 60000, 'local server controls ready')
+          return manager.evaluate(`Promise.all([window.desktopShell.getServerInfo(),
+            window.desktopShell.getServerPassword(), window.desktopShell.serviceHealth()])`)
+        }
+        try {
+          await manager.evaluate(start)
+          return await read()
+        } catch (error) {
+          if (manager.ws.readyState === WebSocket.OPEN) throw error
+          // Workspace navigation can dispose the settings view during the IPC
+          // reply or the reads that follow it. Only repeat the reads.
+          manager = await settingsView(debugPort, 'network')
+          return read()
+        }
       }
-      const generated = await manager.evaluate('window.desktopShell.getServerPassword()')
-      const health = await manager.evaluate('window.desktopShell.serviceHealth()')
+      const [, generated, health] = await startAndReadSettings(
+        `document.getElementById('port').value = ${port}; document.getElementById('server-switch').click()`)
       record('settings probes Web and Server independently', health.web === true && health.server === true)
       record('switch creates a random password', generated.length >= 32)
       await manager.evaluate('window.desktopShell.toggleServer(false)')
@@ -713,9 +915,8 @@ async function main() {
       record('stopping the local service clears health and never reports an expected Web exit as a failure',
         stoppedService.phase === 'stopped' && !stoppedService.lastError &&
         await manager.evaluate("window.desktopShell.serviceHealth().then(health => health.localServer === 'stopped')"))
-      await manager.evaluate('window.desktopShell.toggleServer(true)')
-      const restarted = await manager.evaluate('window.desktopShell.getServerInfo()')
-      record('switch preserves password and fixed port', restarted.network.port === port && generated === await manager.evaluate('window.desktopShell.getServerPassword()'))
+      const [restarted, restartedPassword] = await startAndReadSettings('window.desktopShell.toggleServer(true)')
+      record('switch preserves password and fixed port', restarted.network.port === port && generated === restartedPassword)
       const replacement = 'changed-' + (await import('node:crypto')).randomUUID()
       await manager.evaluate("document.querySelector('[data-page=network]').click(); document.getElementById('change-password').click()")
       record('change password focuses editable field', await manager.evaluate("document.activeElement.id === 'new-password'"))
@@ -1062,6 +1263,7 @@ async function main() {
           JSON.stringify(names('client-history')) === JSON.stringify(history.map(client => client.name || '未命名客户端')) &&
           (${hostManifest.mode !== 'real'} || history.length > 0)
       })()`))
+      await verifyManagedHosts(managerCdp, cdp, status.url, credentials)
       await managerCdp.evaluate('setTimeout(() => window.desktopShell.openConsole(), 50); true')
     } finally { managerCdp.close() }
     await cdp.waitFor("location.protocol === 'http:' && document.querySelector('.desktop-rail [aria-current=page]')?.textContent.trim() === '会话'", 15000, 'return to console')

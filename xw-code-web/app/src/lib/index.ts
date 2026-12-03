@@ -220,6 +220,10 @@ class BrowserRemoteClient implements RemoteClient {
     return this.authorized(api => api.hosts())
   }
 
+  listHostSummaries() {
+    return this.authorized(api => api.hostSummaries())
+  }
+
   hostRuntimeCapabilities() {
     return this.connection?.hostRuntimeCapabilities()
   }

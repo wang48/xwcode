@@ -20,6 +20,8 @@ Set `DSH_SERVER_URL` to the Server URL used by the clients. The default is `http
 npm run standalone
 ```
 
+To add the same Host again after removing it from the server, stop its process, supply the account and password in the environment and run `npm run standalone -- --reauthorize`. This registers its existing device identity with fresh credentials.
+
 The Host stores its device identity and authorization under `DSH_HOST_DATA_DIR` (default `~/.xw-code-host`; existing installations automatically reuse `~/.dsh-remote-host` if the new directory does not exist). Keep this directory across restarts, and give each computer its own identity. `DSH_HOST_NAME` overrides the displayed machine name. `DSH_HOST_CODEX_BINARY` selects a specific Codex executable when needed. Actual model calls require the agent's own local credentials.
 
 ## Inspect local agents

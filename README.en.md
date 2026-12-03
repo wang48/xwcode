@@ -43,7 +43,7 @@ npm run dev
 
 To connect to sessions on your own computer, choose one of these setups.
 
-- **Desktop app.** Build Web and Host, then launch the desktop app. To connect a phone, enable LAN access under **Settings → Web and Server**. Open the address shown there on your phone and sign in. [Desktop build guide](xw-code-desktop/README.md) · [Services and cross-device sign-in](docs/SERVER-MANAGEMENT.md)
+- **Desktop app.** Build Web and Host, then launch the desktop app. To connect a phone, enable LAN access under **Settings → Local Service (本机服务)**. Open the address shown there on your phone and sign in. [Desktop build guide](xw-code-desktop/README.md) · [Services and cross-device sign-in](docs/SERVER-MANAGEMENT.md)
 - **Self-hosted Web.** Run Web and Relay with Docker Compose. Start XW Code Host on the computer where the sessions live and authorize it with the same Relay. Use your own server account to pair devices and resume conversations. The original DSH Remote plugin can also connect to that Relay for the versions and features covered by the compatibility tests. [Container deployment](xw-code-web/DEPLOYMENT.md) · [Standalone Host](xw-code-host/README.md) · [Compatibility](docs/COMPATIBILITY.md)
 
 ## Relationship to DSH Remote

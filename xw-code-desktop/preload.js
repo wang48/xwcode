@@ -135,6 +135,24 @@ if (process.isMainFrame && !settingsDocument && supportsWorkspaceSettings) {
 }
 if (process.isMainFrame) contextBridge.exposeInMainWorld('desktopSettings', {
   open: openSettings,
+  ...(!settingsDocument && supportsWorkspaceSettings && {
+    onReadHostDirectory: callback => {
+      const listener = async event => {
+        const [reply] = event.ports
+        if (!reply) return
+        try { reply.postMessage({ directory: await callback() }) }
+        catch (error) { reply.postMessage({ error: error?.message || '读取主机列表失败。' }) }
+        finally { reply.close() }
+      }
+      ipcRenderer.on('desktop:read-workspace-hosts', listener)
+      return () => ipcRenderer.removeListener('desktop:read-workspace-hosts', listener)
+    },
+    onManagedHostRemoved: callback => {
+      const listener = (_event, target) => callback(target)
+      ipcRenderer.on('desktop:managed-host-removed', listener)
+      return () => ipcRenderer.removeListener('desktop:managed-host-removed', listener)
+    },
+  }),
   reportPendingDrafts: pending => ipcRenderer.send('desktop:workspace-drafts', pending === true),
   close: () => ipcRenderer.invoke('desktop:close-settings'),
   localServerState: () => ipcRenderer.invoke('desktop:local-server-state'),
@@ -180,6 +198,8 @@ if (location.protocol === 'file:' || (!location.pathname.startsWith('/__dsh_cons
   getClientConnections: () => ipcRenderer.invoke('desktop:client-connections'),
   getAboutInfo: () => ipcRenderer.invoke('desktop:about'),
   ...(settingsDocument && process.isMainFrame ? {
+    getManagedHosts: () => ipcRenderer.invoke('desktop:managed-hosts'),
+    removeManagedHost: target => ipcRenderer.invoke('desktop:remove-managed-host', target),
     getServerEndpoints: () => ipcRenderer.invoke('desktop:list-endpoints'),
     forgetServerEndpoint: origin => ipcRenderer.invoke('desktop:forget-endpoint', origin),
     checkForUpdates: () => ipcRenderer.invoke('desktop:check-for-updates'),

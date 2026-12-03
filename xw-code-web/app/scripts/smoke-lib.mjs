@@ -3130,6 +3130,22 @@ await checkAsync('a rate-limited presence read reports the server failure, not a
   assert.match(connectionIssue(toReadableError(limited), 'directory'), /过于频繁/)
 })
 
+await checkAsync('settings reads one directory snapshot and the picker tolerates a host removed mid-read', async () => {
+  const api = new ServerApi('http://127.0.0.1')
+  const rows = ['previous', 'current'].map(deviceId => ({ deviceId, role: 'host', name: 'studio', online: false }))
+  const calls = []
+  api.request = async path => {
+    calls.push(path)
+    if (path === '/api/v1/devices') return { items: rows }
+    if (path.endsWith('/previous')) throw new ServerApiError(404, 'DEVICE_NOT_FOUND', 'Removed')
+    if (path.endsWith('/presence')) return { deviceId: 'current', online: true }
+    return { name: 'studio', identityKey: 'key', membershipId: 'membership' }
+  }
+  assert.deepEqual((await api.hostSummaries()).map(row => row.deviceId), ['previous', 'current'])
+  assert.deepEqual(calls, ['/api/v1/devices'])
+  assert.deepEqual((await api.hosts()).map(row => [row.deviceId, row.online]), [['current', true]])
+})
+
 await checkAsync('explicit disconnect cancels delayed retries and ignores a stale directory response', async () => {
   const host = { deviceId: 'studio', online: true }
   const reading = Promise.withResolvers(), directory = Promise.withResolvers()

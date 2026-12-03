@@ -14,7 +14,7 @@ async function renderShare(info) {
   el('check-host').dataset.state = info.hostOnline ? 'online' : 'idle'
   const address = info.phase === 'ready' && info.network.enabled && info.url && info.addresses.includes(new URL(info.url).hostname) ? info.url : ''
   el('share-help').textContent = address ? '用手机系统相机扫码，首次登录只需输入密码。'
-    : info.phase === 'ready' ? '当前仅限本机访问。请在网络设置中允许局域网设备连接，然后保存。' : '开启本机服务并允许局域网连接后，这里会显示二维码。'
+    : info.phase === 'ready' ? '当前仅限本机访问。请在「本机服务」中允许局域网设备连接，然后保存。' : '开启本机服务并允许局域网连接后，这里会显示二维码。'
   el('share-address').textContent = address && info.instanceKind === 'preview' ? '预览服务地址 · ' + address : address
   el('share-account').textContent = address ? '登录账号 · ' + info.account : ''
   if (address === shareAddress && !el('qr').hidden) return

@@ -33,6 +33,10 @@ export function DesktopMenuBar({ section, sessionId, sessions, sidebarExpanded, 
     setHistory(previous => {
       if (index !== null && samePage(previous.pages[index], page)) return { ...previous, index }
       if (samePage(previous.pages[previous.index], page)) return previous
+      // Returning within either connection subpage reuses its existing parent entry.
+      const current = previous.pages[previous.index].section
+      if (page.section === 'hosts' && (current === 'endpoints' || current?.startsWith('hosts/')) &&
+        previous.pages[previous.index - 1]?.section === 'hosts') return { ...previous, index: previous.index - 1 }
       const pages = [...previous.pages.slice(0, previous.index + 1), page]
       return { pages, index: pages.length - 1 }
     })

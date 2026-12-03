@@ -9,9 +9,14 @@
 #
 # Copy only the backend and its production dependency closure from the pinned
 # Relay. Its optional administration UI has a separate upstream provenance.
-FROM ghcr.io/liguobao/ds-harness-remote/server@sha256:0ff0f2b6569c5919c1c6c21d9d2dbcc13f86e6caf3cf5962cc030838088c729f AS relay
+FROM ghcr.io/liguobao/ds-harness-remote/server@sha256:0ff0f2b6569c5919c1c6c21d9d2dbcc13f86e6caf3cf5962cc030838088c729f AS managed-relay
+COPY deploy/host-directory.mjs deploy/prepare-relay.mjs /tmp/xw-setup/
+RUN node /tmp/xw-setup/prepare-relay.mjs /app/dist
+
+FROM managed-relay AS relay
 RUN mkdir -p /tmp/xw-relay/dist /tmp/xw-relay/node_modules/@dsh-remote \
     && cp /app/dist/*.js /tmp/xw-relay/dist/ \
+    && cp /app/dist/xw-host-directory.mjs /tmp/xw-relay/dist/ \
     && cp /app/package.json /tmp/xw-relay/ \
     && cp -RL /app/node_modules/@dsh-remote/protocol /tmp/xw-relay/node_modules/@dsh-remote/ \
     && cp -RL /app/node_modules/ws /app/node_modules/zod /tmp/xw-relay/node_modules/ \

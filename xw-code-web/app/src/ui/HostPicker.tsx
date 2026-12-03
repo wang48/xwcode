@@ -63,6 +63,7 @@ export function HostPicker({
   onSignIn,
 }: HostPickerProps) {
   const [view, setView] = useState<DetailView>()
+  const [manageError, setManageError] = useState(false)
   const panel = useRef<HTMLDivElement>(null)
   const listScroll = useRef(0)
   const previousView = useRef<DetailView>(undefined)
@@ -232,6 +233,15 @@ export function HostPicker({
             })
           )}
         </div>
+        {window.desktopSettings?.onReadHostDirectory && <div className="host-manager-link">
+          <button type="button" className="link-btn" onClick={async () => {
+            try {
+              await window.desktopSettings!.open('hosts')
+              onDismiss()
+            } catch { setManageError(true) }
+          }}>管理主机<IconChevronRight size={13}/></button>
+          {manageError && <span role="alert">无法打开主机设置，请重试。</span>}
+        </div>}
       </>}
     </div>
   )

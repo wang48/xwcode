@@ -11,16 +11,19 @@ export interface AccountInfo {
   serverUrl: string
 }
 
-export interface RemoteHostInfo {
+export interface HostDirectoryEntry {
   deviceId: string
   name: string
   platform: string
-  identityKey: string
-  membershipId: string
   online: boolean
   lastSeenAt?: number
   clientVersion?: string
   harnessVersion?: string
+}
+
+export interface RemoteHostInfo extends HostDirectoryEntry {
+  identityKey: string
+  membershipId: string
 }
 
 export type HostCapabilitySupport = 'supported' | 'unsupported' | 'unknown'
@@ -392,6 +395,7 @@ export interface RemoteClient {
   logout(): Promise<void>
 
   listHosts(): Promise<RemoteHostInfo[]>
+  listHostSummaries?(): Promise<HostDirectoryEntry[]>
 
   connect(host: RemoteHostInfo): Promise<void>
   disconnect(): Promise<void>

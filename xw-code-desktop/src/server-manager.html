@@ -38,10 +38,12 @@
   <h1>设置</h1>
   <label class="search-field"><svg aria-hidden="true"><use href="#i-search"/></svg><input id="settings-search" type="search" aria-label="搜索设置" placeholder="搜索设置"></label>
   <nav id="categories" aria-label="设置分类">
-    <div><h2>服务与连接</h2>
+    <div><h2>工作区</h2>
       <button data-page="overview" aria-current="page"><svg aria-hidden="true"><use href="#i-status"/></svg>运行概览</button>
-      <button data-page="network"><svg aria-hidden="true"><use href="#i-server"/></svg>Web 与 Server</button>
-      <button data-page="endpoints"><svg aria-hidden="true"><use href="#i-server"/></svg>服务器端点</button>
+      <button data-page="hosts" data-keywords="主机管理"><svg aria-hidden="true"><use href="#i-clients"/></svg>服务器与主机</button>
+    </div>
+    <div><h2>这台电脑</h2>
+      <button data-page="network" data-keywords="Web 与 Server"><svg aria-hidden="true"><use href="#i-server"/></svg>本机服务</button>
       <button data-page="clients"><svg aria-hidden="true"><use href="#i-clients"/></svg>客户端连接</button>
       <button data-page="pairing"><svg aria-hidden="true"><use href="#i-phone"/></svg>设备配对</button>
     </div>
@@ -53,7 +55,10 @@
   <p id="no-results" role="status" hidden>没有匹配的设置</p>
 </aside>
 <main><div class="detail">
-  <header><h2 id="page-title">运行概览</h2><p id="page-description">状态每 5 秒自动更新。</p></header>
+  <header id="settings-page-header">
+    <button type="button" id="endpoints-back" class="settings-back" hidden><svg viewBox="0 0 24 24" aria-hidden="true"><path d="m14 6-6 6 6 6"/></svg>返回服务器与主机</button>
+    <h2 id="page-title">运行概览</h2><p id="page-description">状态每 5 秒自动更新。</p>
+  </header>
   <div data-panel="overview" data-description="状态每 5 秒自动更新。">
     <section><div class="section-heading"><h3>连接状态</h3><button id="refresh">刷新状态</button></div>
       <div class="setting-row"><strong>本机 Web</strong><span class="status" id="web-health">检测中</span></div>
@@ -66,39 +71,62 @@
       <div class="setting-row"><strong>远程服务器</strong><button id="remote">连接其他服务器</button></div>
     </section>
   </div>
-  <div data-panel="endpoints" data-description="切换服务器后，可选择该服务器上的主机。" hidden>
-    <section><h3>服务器</h3>
+  <div data-panel="endpoints" data-parent="hosts" data-title="切换服务器" data-keywords="服务器端点" data-description="" hidden>
+    <section><h3>服务器列表</h3>
       <div id="endpoint-list"></div>
-      <p id="no-endpoints" hidden>尚未保存服务器端点。</p>
+      <p id="no-endpoints" hidden>还没有可用的服务器。</p>
     </section>
     <section><h3>添加服务器</h3>
       <form id="endpoint-form" class="setting-row">
-        <label for="endpoint-url">服务地址</label>
-        <div class="controls"><input type="url" id="endpoint-url" aria-label="服务地址" placeholder="http://192.168.1.10:8080" spellcheck="false" required>
+        <label for="endpoint-url">服务器地址</label>
+        <div class="controls"><input type="url" id="endpoint-url" placeholder="http://192.168.1.10:8080" spellcheck="false" required>
           <button type="submit" class="primary">连接并保存</button>
         </div>
       </form>
     </section>
   </div>
-  <div data-panel="network" data-description="修改密码或网络设置后，保存会重启本机服务。" hidden>
-    <section><h3>服务</h3><div class="setting-row">
-      <div><strong>开启本机服务</strong><p>首次开启会生成随机密码，并记住所选端口。</p></div>
+  <div data-panel="hosts" data-description="" hidden>
+    <section id="managed-host-overview">
+      <div class="server-scope">
+        <div><h3>当前服务器</h3><p id="managed-host-scope"></p><p id="managed-host-account"></p></div>
+        <button type="button" id="manage-endpoints">切换服务器</button>
+      </div>
+      <div class="section-heading"><h3>主机列表</h3><div class="actions">
+        <button type="button" id="refresh-hosts">刷新</button><button type="button" class="primary" id="add-host" disabled>添加主机</button>
+      </div></div>
+      <p id="managed-host-message" role="status">正在读取主机…</p>
+      <button type="button" id="host-server-login" hidden>打开工作区登录</button>
+      <ul class="client-list" id="managed-host-list" aria-label="已授权主机"></ul>
+    </section>
+    <section id="managed-host-detail" hidden>
+      <button type="button" id="host-back" class="settings-back"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="m14 6-6 6 6 6"/></svg>返回主机列表</button>
+      <h2 id="managed-host-name"></h2>
+      <p id="managed-host-detail-status" role="status" hidden></p>
+      <dl class="host-properties" id="managed-host-properties"></dl>
+      <div class="actions"><button type="button" class="danger" id="remove-host" hidden>移除主机</button></div>
+    </section>
+  </div>
+  <div data-panel="network" data-description="让手机和其他电脑通过浏览器访问这台电脑上的 XW Code。" hidden>
+    <section><div class="setting-row">
+      <div><strong>开启本机服务</strong><p>首次启动时会生成登录密码。</p></div>
       <label class="toggle"><input type="checkbox" id="server-switch" role="switch" aria-label="开启本机服务"><span aria-hidden="true"></span></label>
     </div></section>
-    <section><h3>连接信息</h3>
-      <div class="setting-row"><strong>客户端连接</strong><button id="open-clients">查看在线设备与记录</button></div>
+    <section><div class="section-heading"><h3>登录信息</h3><button id="open-clients">查看连接记录</button></div>
       <div class="setting-row"><label id="url-label" for="url">服务地址</label><div class="controls"><input id="url" readonly placeholder="启动后显示"><button data-copy="url" aria-label="复制服务地址">复制</button></div></div>
       <div class="setting-row"><label for="account">登录账号</label><div class="controls"><input id="account" readonly><button data-copy="account" aria-label="复制登录账号">复制</button></div></div>
       <div class="setting-row"><label for="password">登录密码</label><div class="controls"><input id="password" type="password" readonly placeholder="密码已隐藏"><button id="reveal" aria-controls="password" aria-pressed="false">显示</button><button id="copy-password" aria-label="复制登录密码">复制</button><button id="change-password" aria-label="修改登录密码" aria-controls="password-editor" aria-expanded="false">修改</button></div></div>
       <div class="setting-row" id="password-editor" hidden><div><label for="new-password">新登录密码</label><p id="password-help">至少 12 个字符。保存并重启后，其他设备需用新密码登录。</p></div><div class="editor-actions"><input id="new-password" type="password" maxlength="1024" autocomplete="new-password" aria-describedby="password-help"><button id="cancel-password">取消</button></div></div>
     </section>
-    <section><h3>网络与访问</h3>
-      <div class="setting-row"><div><label for="shared-codex">与 Codex 终端共享会话</label><p id="shared-help">开启后，手机、桌面和本机终端可以在同一条会话中接续输入。</p></div><label class="toggle"><input id="shared-codex" type="checkbox" role="switch"><span aria-hidden="true"></span></label></div>
-      <div class="setting-row" id="terminal-row" hidden><div><strong>连接本机终端</strong><p>在本机终端运行命令，选择要继续的会话。</p></div><button id="copy-terminal">复制连接命令</button></div>
+    <section><h3>局域网访问</h3>
       <div class="setting-row"><div><label for="enabled">允许局域网设备连接</label><p>请在可信网络中使用 HTTP，并允许该端口通过防火墙。</p></div><label class="toggle"><input id="enabled" type="checkbox" role="switch"><span aria-hidden="true"></span></label></div>
       <div class="setting-row"><label for="address">本机地址</label><select id="address"></select></div>
       <div class="setting-row"><label for="port">固定端口</label><input id="port" type="number" min="1024" max="65535" required></div>
-      <div class="actions"><button id="save" class="primary">启动服务端</button></div>
+    </section>
+    <section><details class="terminal-settings"><summary>Codex 终端连接</summary>
+      <div class="setting-row"><div><label for="shared-codex">与本机终端共享会话</label><p id="shared-help">在手机、桌面或 Codex 终端继续同一条会话。</p></div><label class="toggle"><input id="shared-codex" type="checkbox" role="switch"><span aria-hidden="true"></span></label></div>
+      <div class="setting-row" id="terminal-row" hidden><div><strong>连接本机终端</strong><p>在本机终端运行命令，选择要继续的会话。</p></div><button id="copy-terminal">复制连接命令</button></div>
+    </details>
+      <div class="actions"><button id="save" class="primary">保存并启动服务</button></div>
     </section>
   </div>
   <div data-panel="clients" data-description="显示本机服务的在线客户端和最近 100 条连接记录，每 5 秒更新。" hidden>
@@ -113,7 +141,7 @@
       <div class="setting-row"><strong>局域网访问</strong><span class="status" id="check-lan"></span></div>
       <div class="setting-row"><strong>本机会话服务</strong><span class="status" id="check-host"></span></div>
       <div class="pair-share"><img id="qr" width="160" height="160" alt="本机 Web 访问地址二维码" hidden>
-        <div><p id="share-help"></p><p id="share-address"></p><p id="share-account"></p><button id="pair-network">网络与登录信息</button></div>
+        <div><p id="share-help"></p><p id="share-address"></p><p id="share-account"></p><button id="pair-network">打开本机服务设置</button></div>
       </div>
     </section>
     <section><h3>扫描其他设备</h3><p>扫描对方设置页里的二维码，确认地址后连接。</p>
@@ -151,7 +179,29 @@
     </section>
   </div>
 </div></main>
-<dialog id="switch-draft-confirmation" aria-labelledby="switch-draft-title" aria-describedby="switch-draft-detail">
+<dialog class="settings-dialog" id="add-host-dialog" aria-labelledby="add-host-title">
+  <h3 id="add-host-title">添加主机</h3>
+  <div class="setting-row"><label for="host-shell">目标电脑</label><select id="host-shell">
+    <option value="powershell">Windows 桌面版</option><option value="bash">macOS 桌面版</option>
+    <option value="source-powershell">源码版 · PowerShell</option><option value="source-bash">源码版 · Bash / Zsh</option>
+  </select></div>
+  <p id="host-setup-instructions"></p>
+  <p>输入当前服务器账号的密码并保持终端开启。主机上线后会自动出现在列表中。</p>
+  <p id="host-loopback" hidden>当前地址仅限本机。请在目标电脑上输入可访问的服务器地址。</p>
+  <details class="host-command-preview"><summary>查看连接命令</summary><pre id="host-command"></pre><p>要重新添加已移除的主机，请先停止那台电脑上的旧 Host，并使用支持重新授权的新版 Host。</p></details>
+  <div class="actions"><button type="button" id="close-add-host">关闭</button><button type="button" id="copy-host-command" class="primary">复制连接命令</button></div>
+</dialog>
+<dialog class="settings-dialog" id="remove-host-dialog" aria-labelledby="remove-host-title" aria-describedby="remove-host-description">
+  <form id="remove-host-form">
+    <h3 id="remove-host-title">移除离线主机？</h3>
+    <p id="remove-host-description"></p>
+    <div id="remove-host-auth" hidden><label for="remove-host-password">当前服务器账号密码</label>
+      <input type="password" id="remove-host-password" autocomplete="current-password"></div>
+    <p id="remove-host-error" role="alert"></p>
+    <div class="actions"><button type="button" id="cancel-remove-host" autofocus>取消</button><button type="submit" id="confirm-remove-host" class="danger">确认移除</button></div>
+  </form>
+</dialog>
+<dialog class="settings-dialog" id="switch-draft-confirmation" aria-labelledby="switch-draft-title" aria-describedby="switch-draft-detail">
   <form method="dialog">
     <h3 id="switch-draft-title">切换服务器？</h3>
     <p id="switch-draft-detail">当前工作区有未发送的草稿。切换后，草稿中的文字和附件会丢失。</p>
@@ -218,13 +268,22 @@ const categoryButtons = [...document.querySelectorAll('[data-page]')]
 const panels = [...document.querySelectorAll('[data-panel]')]
 const searchField = el('settings-search')
 // Index only the static setting names and descriptions, before live values are filled in.
-const searchIndex = categoryButtons.map(button => {
-  const panel = panels.find(item => item.dataset.panel === button.dataset.page)
-  return (button.textContent + ' ' + panel.dataset.description + ' ' + panel.textContent).toLowerCase()
-})
+const searchIndex = new Map(panels.map(panel => {
+  const page = panel.dataset.panel
+  const button = categoryButtons.find(item => item.dataset.page === page)
+  const terms = [button?.textContent, button?.dataset.keywords, panel.dataset.title,
+    panel.dataset.keywords, panel.dataset.description, panel.textContent]
+  return [page, terms.filter(Boolean).join(' ').toLowerCase()]
+}))
 function filterCategories() {
   const query = searchField.value.trim().toLowerCase()
-  categoryButtons.forEach((button, index) => { button.hidden = !searchIndex[index].includes(query) })
+  for (const button of categoryButtons) {
+    const page = button.dataset.page
+    const child = query && panels.find(panel => panel.dataset.parent === page && searchIndex.get(panel.dataset.panel).includes(query))
+    const matchesPage = searchIndex.get(page).includes(query)
+    button.hidden = !matchesPage && !child
+    button.dataset.destination = child && (!matchesPage || child.dataset.title === query) ? child.dataset.panel : page
+  }
   for (const group of el('categories').children) group.hidden = !group.querySelector('button:not([hidden])')
   el('no-results').hidden = categoryButtons.some(button => !button.hidden)
 }
@@ -234,7 +293,13 @@ searchField.onkeydown = event => {
 }
 let pageSelected = false
 function selectPage(requested) {
-  const page = categoryButtons.some(button => button.dataset.page === requested) ? requested : 'overview'
+  const section = requested
+  if (isHostDetailsRoute(section)) requested = 'hosts'
+  const selectedPanel = panels.find(panel => panel.dataset.panel === requested) ?? panels[0]
+  const page = selectedPanel.dataset.panel
+  const category = selectedPanel.dataset.parent || page
+  el('settings-page-header').hidden = isHostDetailsRoute(section)
+  el('endpoints-back').hidden = page !== 'endpoints'
   notice()
   if (page === 'about' && !el('about-version').textContent) void run(async () => {
     const info = await bridge.getAboutInfo()
@@ -254,19 +319,23 @@ function selectPage(requested) {
   })
   document.querySelector('main').scrollTop = 0
   categoryButtons.forEach(button => {
-    if (button.dataset.page === page) {
+    if (button.dataset.page === category) {
       button.setAttribute('aria-current','page')
-      el('page-title').textContent = button.textContent
+      el('page-title').textContent = selectedPanel.dataset.title || button.textContent
     } else button.removeAttribute('aria-current')
   })
   if (page === 'clients') void refreshClients()
   if (page === 'endpoints') void run(refreshEndpoints)
+  if (page === 'hosts') selectHostManagement(section)
+  else resetHostManagement()
 }
 function navigatePage(page) {
   selectPage(page)
   settingsView?.selectSection(page)
 }
-categoryButtons.forEach(button => button.onclick = () => navigatePage(button.dataset.page))
+categoryButtons.forEach(button => button.onclick = () => navigatePage(button.dataset.destination || button.dataset.page))
+el('manage-endpoints').onclick = () => { navigatePage('endpoints'); el('endpoints-back').focus() }
+el('endpoints-back').onclick = () => { navigatePage('hosts'); el('manage-endpoints').focus() }
 el('rail-network').onclick = () => navigatePage('network')
 function indicator(id, value, empty) {
   const node = el(id)
@@ -339,7 +408,7 @@ async function refresh() {
   el('password').placeholder = info.passwordSet ? '密码已隐藏' : '启动服务后生成密码'
   document.querySelector('[data-copy=url]').disabled = !ready
   for (const id of ['console','restart','retry-host']) el(id).disabled = !ready
-  el('save').textContent = ready ? '保存并重启服务' : '启动服务端'
+  el('save').textContent = ready ? '保存并重启服务' : '保存并启动服务'
   el('url').value = info.url || ''
   el('url').title = el('url').value
   el('url-label').textContent = info.instanceKind === 'preview' ? '预览服务地址' : '服务地址'
@@ -462,7 +531,7 @@ async function refreshEndpoints() {
     const address = document.createElement('strong')
     address.textContent = origin
     name.append(address)
-    const labels = [current === origin && '当前端点', local === origin && '本机服务'].filter(Boolean)
+    const labels = [current === origin && '当前服务器', local === origin && '本机服务'].filter(Boolean)
     if (labels.length) {
       const info = document.createElement('p')
       info.textContent = labels.join(' · ')
@@ -530,13 +599,14 @@ action('quit', () => { if (confirm('退出后，已连接的设备将断开。�
 async function poll() {
   if (pollInFlight || document.hidden || el('server-switch').disabled || el('save').disabled) return
   pollInFlight = true
-  try { await Promise.all([refresh(), refreshClients()]) }
+  try { await Promise.all([refresh(), refreshClients(), refreshManagedHosts()]) }
   catch (error) { notice(error.message, 'error') }
   finally { pollInFlight = false }
 }
 </script>
 <script src="../node_modules/jsqr/dist/jsQR.js"></script>
 <script src="pairing.js"></script>
+<script src="host-management.js"></script>
 <script>
 document.querySelector('[data-page=pairing]').addEventListener('click', () => run(refresh))
 if (initialSection) selectPage(initialSection)
@@ -544,9 +614,16 @@ if (pendingSection) pendingSection.then(section => {
   if (!pageSelected && section) selectPage(section)
 })
 document.addEventListener('keydown', event => {
-  if (!settingsView?.embedded || event.key !== 'Escape' || event.isComposing || event.defaultPrevented) return
+  if (event.key !== 'Escape' || event.isComposing || event.defaultPrevented) return
+  if (document.querySelector('dialog[open]')) return
   if (document.activeElement === searchField && searchField.value) return
-  void run(bridge.returnHome)
+  if (!hostsPanel.hidden && hostDetailsRoute) {
+    event.preventDefault()
+    navigatePage('hosts')
+  } else if (!el('endpoints-back').hidden) {
+    event.preventDefault()
+    el('endpoints-back').click()
+  } else if (settingsView?.embedded) void run(bridge.returnHome)
 })
 poll()
 setInterval(poll, 5000)

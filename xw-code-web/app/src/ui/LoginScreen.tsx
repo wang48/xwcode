@@ -151,7 +151,7 @@ export function LoginScreen({
     <form className="auth-card" onSubmit={handleSubmit} onChange={() => setLocalError(undefined)} noValidate>
         <div className="auth-brand">
           <h1 id="login-title">{client ? '连接已有服务器' : previewInstance ? '登录预览实例' : '登录服务器'}</h1>
-          <p>{client ? '服务地址可在那台电脑的「Web 与 Server」中查看。' : '使用这台服务器的账号和密码登录。'}</p>
+          <p>{client ? '服务地址可在那台电脑的「设置 → 本机服务」中查看。' : '使用这台服务器的账号和密码登录。'}</p>
         </div>
 
         <div className="field">

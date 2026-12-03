@@ -24,7 +24,10 @@ services:
     restart: unless-stopped
 
   server:
-    image: ghcr.io/liguobao/ds-harness-remote/server@sha256:0ff0f2b6569c5919c1c6c21d9d2dbcc13f86e6caf3cf5962cc030838088c729f
+    build:
+      context: ..
+      dockerfile: deploy/Dockerfile.allinone
+      target: managed-relay
     environment:
       DSH_SERVER_ACCOUNT: ${DSH_SERVER_ACCOUNT:?set DSH_SERVER_ACCOUNT}
       DSH_SERVER_PASSWORD: ${DSH_SERVER_PASSWORD:?set DSH_SERVER_PASSWORD (>=12 chars)}

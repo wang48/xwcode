@@ -9,6 +9,11 @@ interface Window {
     openMenu?(menu: 'file' | 'edit' | 'view' | 'help', x: number, y: number): Promise<void>
   }
   desktopSettings?: {
+    onReadHostDirectory?(callback: () => Promise<{
+      endpoint: string; account: string; activeHostId?: string
+      hosts: import('./lib/types.js').HostDirectoryEntry[]
+    } | null>): () => void
+    onManagedHostRemoved?(callback: (target: {endpoint: string; account: string; deviceId: string}) => void): () => void
     reportPendingDrafts?(pending: boolean): void
     localServerState?(): Promise<'online' | 'stopped' | 'starting' | 'error'>
     open(section?: string): Promise<void>

@@ -16,7 +16,7 @@
 // window is shown. State, credentials and logs live under app.getPath('userData').
 //
 // The embedded Host is a third child process with its own health check and log.
-const { app, BrowserWindow, WebContentsView, Tray, Menu, nativeImage, nativeTheme, clipboard, dialog, ipcMain, net, screen, shell } = require('electron')
+const { app, BrowserWindow, WebContentsView, MessageChannelMain, Tray, Menu, nativeImage, nativeTheme, clipboard, dialog, ipcMain, net, screen, shell } = require('electron')
 const { spawn } = require('node:child_process')
 const crypto = require('node:crypto')
 const fs = require('node:fs')
@@ -39,6 +39,7 @@ if (process.platform === 'darwin') {
 const { desktopInstance } = require('./src/profile.cjs')
 const { codexThreadUrl, startSharedCodex, resolveSharedCodexBinary } = require('./src/shared-codex.cjs')
 const { ClientConnections, accountDevicesReader, relayAuditLevel } = require('./src/client-connections.cjs')
+const { publicHost, removeOfflineHost } = require('./src/managed-hosts.cjs')
 const APP_TITLE = require('./package.json').productName
 // Keep the installer identity stable across upgrades from DeepSeek Remote.
 // A branded development executable has a custom filename, which on Windows
@@ -1011,12 +1012,12 @@ function showWindow() {
 function settingsItems() {
   return [
       { label: '返回 XW Code 主页', click: () => settingsView ? closeSettings() : mainWindow.loadURL(workspaceUrl()) },
-      { label: '开启服务端', type: 'checkbox', checked: state.phase === 'ready', enabled: !networkSaving && !servicesStarting,
-        click: item => toggleServer(item.checked).catch(error => dialog.showErrorBox('服务端', error.message)).finally(buildTrayMenu) },
-      { label: '服务器端点…', click: () => openServerManager('endpoints') },
+      { label: '开启本机服务', type: 'checkbox', checked: state.phase === 'ready', enabled: !networkSaving && !servicesStarting,
+        click: item => toggleServer(item.checked).catch(error => dialog.showErrorBox('本机服务', error.message)).finally(buildTrayMenu) },
+      { label: '切换服务器…', click: () => openServerManager('endpoints') },
       { label: '打开控制台', enabled: state.phase === 'ready', click: openConsole },
       { label: '复制访问地址', click: () => clipboard.writeText(state.url || '') },
-      { label: '服务端口、网络与密码…', click: () => openServerManager('network') },
+      { label: '本机服务设置…', click: () => openServerManager('network') },
       { label: '复制登录账号', click: () => clipboard.writeText(credentials?.account ?? '') },
       { label: '复制登录密码', click: () => clipboard.writeText(credentials?.password ?? '') },
       { type: 'separator' },
@@ -1046,7 +1047,7 @@ function workspaceMenu(name, win) {
       return [
         { label: '设置…', click: () => openServerManager() },
         { label: '设备配对…', click: () => openServerManager('pairing') },
-        { label: '服务器端点…', click: () => openServerManager('endpoints') },
+        { label: '切换服务器…', click: () => openServerManager('endpoints') },
         { type: 'separator' },
         { label: '退出', click: () => app.quit() },
       ]
@@ -1294,7 +1295,8 @@ function isManagerFrame(event) {
     (isWorkspaceFrame(event) || event.sender === settingsView?.webContents))
 }
 function normalizedSection(section) {
-  return ['network', 'endpoints', 'clients', 'pairing', 'tools', 'about'].includes(section) ? section : 'overview'
+  if (typeof section === 'string' && /^hosts\/[a-f0-9]{64}$/.test(section)) return section
+  return ['network', 'endpoints', 'hosts', 'clients', 'pairing', 'tools', 'about'].includes(section) ? section : 'overview'
 }
 function sendSettingsVisibility() {
   if (mainWindow && !mainWindow.isDestroyed() && !mainWindow.webContents.isDestroyed()) {
@@ -1447,6 +1449,74 @@ ipcMain.handle('desktop:list-endpoints', event => {
 ipcMain.handle('desktop:forget-endpoint', (event, origin) => {
   requireManager(event)
   if (resumeState.endpoints.includes(origin)) saveResume({ endpoints: resumeState.endpoints.filter(item => item !== origin) })
+})
+
+function workspaceHostDirectory() {
+  const { port1, port2 } = new MessageChannelMain()
+  return new Promise((resolve, reject) => {
+    const timer = setTimeout(() => finish(new Error('工作区没有返回主机列表，请重新打开工作区后重试。')), 15000)
+    function finish(error, value) {
+      clearTimeout(timer)
+      port1.close()
+      if (error) reject(error)
+      else resolve(value)
+    }
+    port1.once('message', ({ data }) => finish(data?.error ? new Error(data.error) : null, data?.directory))
+    port1.start()
+    mainWindow.webContents.postMessage('desktop:read-workspace-hosts', null, [port2])
+  })
+}
+
+async function managedHosts(event) {
+  requireManager(event)
+  const endpoint = managerConnection
+  if (!endpoint) return { endpoint: '', hosts: [], requiresPassword: false }
+  const local = managerOpenedFromLocal
+  if (local && (endpoint !== state.url || state.phase !== 'ready')) throw new Error('本机服务器未就绪，请启动服务后刷新。')
+  const attached = settingsView && mainWindow.webContents.getURL().split('#')[0]
+  let directory
+  if (attached && (attached === clientUrl || attached === state.url + '/')) {
+    directory = await workspaceHostDirectory()
+  } else if (local && readRelayClients) {
+    const devices = await readRelayClients()
+    directory = { endpoint, account: credentials.account, hosts: devices.filter(d => d.role === 'host') }
+  }
+  requireManager(event)
+  if (endpoint !== managerConnection) throw new Error('服务器已切换，请刷新主机列表。')
+  if (!directory?.account) return { endpoint, hosts: [], requiresPassword: !local }
+  if (directory.endpoint !== endpoint || !Array.isArray(directory.hosts)) throw new Error('工作区服务器已变化，请重新打开主机列表。')
+  return { endpoint, account: directory.account, activeHostId: directory.activeHostId,
+    hosts: directory.hosts.map(host => ({
+      ...publicHost(host),
+      // A history entry must resolve only in the server account that supplied it.
+      section: 'hosts/' + crypto.createHash('sha256').update(JSON.stringify([endpoint, directory.account, host.deviceId])).digest('hex'),
+    })), requiresPassword: !local }
+}
+ipcMain.handle('desktop:managed-hosts', managedHosts)
+ipcMain.handle('desktop:remove-managed-host', async (event, target) => {
+  requireManager(event)
+  if (!target || target.endpoint !== managerConnection || !managerConnection || typeof target.deviceId !== 'string') throw new Error('请重新选择要移除的主机。')
+  const current = await managedHosts(event)
+  if (!current.account || current.account !== target.account || current.endpoint !== target.endpoint) throw new Error('服务器账号已变化，请刷新主机列表。')
+  const host = current.hosts.find(item => item.deviceId === target.deviceId)
+  if (host?.online || current.activeHostId === target.deviceId) throw new Error('主机正在使用，请先停止其会话服务。')
+  const owner = serverProc
+  const assertCurrent = () => {
+    requireManager(event)
+    if (managerConnection !== current.endpoint || (!current.requiresPassword && (owner !== serverProc || !owner || credentials.account !== current.account))) {
+      throw new Error('服务器已变化，请刷新主机列表。')
+    }
+  }
+  assertCurrent()
+  if (host) {
+    const password = current.requiresPassword ? target.password : credentials.password
+    if (typeof password !== 'string' || !password) throw new Error('请输入当前服务器的账号密码。')
+    const base = current.requiresPassword ? current.endpoint : 'http://127.0.0.1:' + state.serverPort
+    await removeOfflineHost(base, current.account, password, target.deviceId, assertCurrent)
+  }
+  if (mainWindow && !mainWindow.isDestroyed() && settingsView && managerConnection === current.endpoint) {
+    mainWindow.webContents.send('desktop:managed-host-removed', { endpoint: current.endpoint, account: current.account, deviceId: target.deviceId })
+  }
 })
 async function reachable(address, route) {
   if (!address) return null

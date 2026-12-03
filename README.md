@@ -43,7 +43,7 @@ npm run dev
 
 **连接真实会话**，按使用方式选择一个入口。
 
-- **桌面客户端**。构建 Web 和 Host，再启动桌面程序。要用手机连接，在桌面「设置 → Web 与 Server」开启局域网访问，然后在手机上打开设置中显示的网址并登录。[桌面构建步骤](xw-code-desktop/README.md) · [服务与跨设备登录](docs/SERVER-MANAGEMENT.md)
+- **桌面客户端**。构建 Web 和 Host，再启动桌面程序。要用手机连接，在桌面「设置 → 本机服务」开启局域网访问，然后在手机上打开设置中显示的网址并登录。[桌面构建步骤](xw-code-desktop/README.md) · [服务与跨设备登录](docs/SERVER-MANAGEMENT.md)
 - **自托管 Web**。使用 Docker Compose 运行 Web 和 Relay，在持有会话的电脑上启动 XW Code Host，并授权到同一台 Relay。使用自己的服务账号即可完成配对和续聊。原版 DSH Remote 插件可按已验证的版本和能力接入同一服务。[容器部署](xw-code-web/DEPLOYMENT.md) · [独立 Host](xw-code-host/README.md) · [兼容范围](docs/COMPATIBILITY.md)
 
 ## 与 DSH Remote 的关系

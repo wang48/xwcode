@@ -14,7 +14,7 @@
  *   DELETE /api/v1/devices/self        revoke this browser device
  */
 import { deviceTokenPairSchema, type DeviceTokenPair } from '@dsh-remote/protocol'
-import type { RemoteHostInfo } from './types.js'
+import type { HostDirectoryEntry, RemoteHostInfo } from './types.js'
 
 /** Reported as `clientVersion` on device registration; the Server only records it. */
 export const CLIENT_VERSION = '0.5.21-web'
@@ -156,6 +156,27 @@ export class ServerApi {
     await this.request('/api/v1/devices/self', { method: 'DELETE' })
   }
 
+  private async directoryRows() {
+    const value = record(await this.request('/api/v1/devices'), 'device list')
+    if (!Array.isArray(value.items)) throw new Error('The Server returned an invalid device list.')
+    return value.items.filter((item): item is Record<string, unknown> & {deviceId: string} =>
+      isRecord(item) && item.role === 'host' && typeof item.deviceId === 'string')
+  }
+
+  // Settings polls one directory snapshot, without fetching pairing keys or
+  // issuing a separate request per host. The Relay checks presence on removal.
+  async hostSummaries(): Promise<HostDirectoryEntry[]> {
+    return Promise.all((await this.directoryRows()).map(async row => ({
+      deviceId: row.deviceId,
+      name: typeof row.name === 'string' ? row.name : row.deviceId,
+      platform: typeof row.platform === 'string' ? row.platform : 'unknown',
+      online: typeof row.online === 'boolean' ? row.online : (await this.presence(row.deviceId)).online,
+      lastSeenAt: typeof row.lastSeenAt === 'number' ? row.lastSeenAt : undefined,
+      clientVersion: typeof row.clientVersion === 'string' ? row.clientVersion : undefined,
+      harnessVersion: typeof row.harnessVersion === 'string' ? row.harnessVersion : undefined,
+    })))
+  }
+
   /**
    * Online Hosts with their pinned identity key. The device list endpoint
    * strips `identityKey`, so each host descriptor is fetched separately, then
@@ -163,14 +184,18 @@ export class ServerApi {
    * is a directory error and must not label an otherwise reachable host offline.
    */
   async hosts(): Promise<RemoteHostInfo[]> {
-    const value = record(await this.request('/api/v1/devices'), 'device list')
-    if (!Array.isArray(value.items)) throw new Error('The Server returned an invalid device list.')
     const hosts: RemoteHostInfo[] = []
-    for (const item of value.items) {
-      if (!isRecord(item) || item.role !== 'host' || typeof item.deviceId !== 'string') continue
-      const descriptor = record(await this.request(`/api/v1/devices/${encodeURIComponent(item.deviceId)}`), 'host descriptor')
-      if (typeof descriptor.identityKey !== 'string' || typeof descriptor.membershipId !== 'string') continue
-      const presence = await this.presence(item.deviceId)
+    for (const item of await this.directoryRows()) {
+      let descriptor, presence
+      try {
+        descriptor = record(await this.request(`/api/v1/devices/${encodeURIComponent(item.deviceId)}`), 'host descriptor')
+        if (typeof descriptor.identityKey !== 'string' || typeof descriptor.membershipId !== 'string') continue
+        presence = await this.presence(item.deviceId)
+      } catch (error) {
+        // Another client may remove this host between the list and detail reads.
+        if (error instanceof ServerApiError && error.status === 404 && error.code === 'DEVICE_NOT_FOUND') continue
+        throw error
+      }
       hosts.push({
         deviceId: item.deviceId,
         name: typeof descriptor.name === 'string' ? descriptor.name : typeof item.name === 'string' ? item.name : item.deviceId,

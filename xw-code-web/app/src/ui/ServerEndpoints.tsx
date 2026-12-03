@@ -81,7 +81,7 @@ export function ServerEndpoints({ current }: { current?: string }) {
   const [failed, setFailed] = useState(false)
   const editor = useId()
   const settings = window.desktopSettings
-  return <section className="endpoint-picker" aria-label="服务器端点">
+  return <section className="endpoint-picker" aria-label="服务器连接">
     <div className="endpoint-current">
       {current && <><IconServer size={16} /><span>
         <small>当前服务器</small><strong title={current}>{current}</strong>

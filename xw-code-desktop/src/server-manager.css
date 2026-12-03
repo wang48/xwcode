@@ -132,7 +132,7 @@ html[data-embedded][data-workspace-columns] main {
 }
 .detail { width: min(100%, 850px); margin-inline: auto; padding: clamp(28px, 5vh, 58px) clamp(28px, 4vw, 60px) 64px; }
 header { margin-bottom: 32px; }
-header h2 { font-size: 20px; line-height: 1.4; font-weight: 630; letter-spacing: -.015em; }
+header h2, #managed-host-name { font-size: 20px; line-height: 1.4; font-weight: 630; letter-spacing: -.015em; }
 header p { margin-top: 6px; font-size: 14px; line-height: 1.6; }
 header p:empty { display: none; }
 section + section { margin-top: 31px; }
@@ -158,13 +158,39 @@ h3 { font-size: 16px; font-weight: 600; color: var(--ink); margin-bottom: 7px; }
 .endpoint-row .actions { flex-shrink: 0; }
 #endpoint-form .controls { flex: 1; justify-content: flex-end; }
 #endpoint-url { width: min(320px, 100%); }
-#switch-draft-confirmation {
+.settings-dialog {
   margin: auto; padding: 20px; max-width: min(400px, 90vw); color: var(--ink);
   background: var(--page); border: 1px solid var(--line); border-radius: 12px;
 }
-#switch-draft-confirmation::backdrop { background: rgb(0 0 0 / 36%); }
-#switch-draft-confirmation p { margin: 9px 0 18px; }
-#switch-draft-confirmation .actions { justify-content: flex-end; }
+.settings-dialog::backdrop { background: rgb(0 0 0 / 36%); }
+.settings-dialog p:not(:empty) { margin: 9px 0 18px; overflow-wrap: anywhere; }
+.settings-dialog .actions { justify-content: flex-end; }
+#add-host-dialog { width: min(520px, 90vw); max-width: none; }
+.host-command-preview { margin-bottom: 16px; }
+.host-command-preview summary { cursor: pointer; width: fit-content; }
+.terminal-settings summary { cursor: pointer; width: fit-content; padding-block: 6px; font-weight: 550; }
+#host-command { padding: 12px; border-radius: 8px; background: var(--field); white-space: pre-wrap; overflow-wrap: anywhere; font-size: 12px; }
+#remove-host-auth { display: grid; gap: 6px; margin-bottom: 16px; }
+#remove-host-error, button.danger { color: var(--danger); }
+button.danger:enabled:hover { background: var(--danger-bg); }
+#managed-host-list li { grid-template-columns: minmax(0, 1fr) auto auto; }
+#managed-host-list small { overflow-wrap: anywhere; }
+#managed-host-overview .primary { background: var(--ink); color: var(--page); }
+#managed-host-scope, #managed-host-message { font-size: 13px; overflow-wrap: anywhere; }
+.server-scope { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 12px; padding-bottom: 20px; margin-bottom: 20px; border-bottom: 1px solid var(--line); }
+.server-scope > div { flex: 1 1 160px; min-width: 0; }
+.server-scope h3 { margin-bottom: 2px; font-size: 13px; font-weight: 500; color: var(--muted); }
+#managed-host-scope { color: var(--ink); font-size: 14px; }
+#managed-host-account { font-size: 13px; overflow-wrap: anywhere; }
+#managed-host-message:not(:empty) { margin-block: 6px 12px; }
+#managed-host-detail { margin: 0; }
+#managed-host-name { min-width: 0; overflow-wrap: anywhere; }
+.settings-back { display: inline-flex; align-items: center; gap: 4px; min-height: 34px; padding-inline: 8px 12px; margin-bottom: 16px; }
+.settings-back svg { width: 16px; height: 16px; }
+.host-properties { margin: 14px 0; }
+.host-properties .setting-row { min-height: 40px; }
+.host-properties dd { margin: 0; min-width: 0; text-align: end; overflow-wrap: anywhere; }
+.host-properties dt { flex-shrink: 0; color: var(--muted); }
 .status { display: inline-flex; align-items: center; gap: 7px; font-size: 13px; }
 .status::before { content: ''; flex: none; width: 6px; height: 6px; border-radius: 50%; background: var(--muted); }
 .status[data-state=online]::before { background: var(--positive); }

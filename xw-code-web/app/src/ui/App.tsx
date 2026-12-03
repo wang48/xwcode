@@ -458,6 +458,37 @@ export function App({ client, isMock }: AppProps) {
     showLogin()
   }, [account, cancelHostIntent, client, historyCache, showLogin])
 
+  useEffect(() => settings?.onReadHostDirectory?.(async () => {
+    const owner = client.getAccount()
+    if (!owner) return null
+    const list = await (client.listHostSummaries?.() ?? readHostDirectory())
+    const latest = client.getAccount()
+    if (latest?.account !== owner.account || latest?.serverUrl !== owner.serverUrl) throw new Error('服务器账号已变化，请刷新主机列表。')
+    return {
+      endpoint: owner.serverUrl, account: owner.account,
+      activeHostId: client.getState() === 'connected' ? currentHost?.deviceId : undefined,
+      hosts: list.map(({ deviceId, name, platform, online, lastSeenAt, harnessVersion, clientVersion }) =>
+        ({ deviceId, name, platform, online, lastSeenAt, harnessVersion, clientVersion })),
+    }
+  }), [settings, client, readHostDirectory, currentHost?.deviceId])
+
+  useEffect(() => settings?.onManagedHostRemoved?.(({ endpoint, account: owner, deviceId }) => {
+    if (!account || account.serverUrl !== endpoint || account.account !== owner) return
+    // Ignore any directory request started before the removal was confirmed.
+    ++directoryRequest.current
+    fetchingHosts.current = undefined
+    setHostsLoading(false)
+    setHosts(previous => previous.filter(host => host.deviceId !== deviceId))
+    setCatalogs(previous => {
+      const next = { ...previous }
+      delete next[deviceId]
+      return next
+    })
+    if (readChoice(hostKey(account)) === deviceId) rememberChoice(hostKey(account), '')
+    setHostFilter(filter => filter === deviceId ? 'all' : filter)
+    if (currentHost?.deviceId === deviceId) void backToHosts()
+  }), [settings, account, currentHost?.deviceId, backToHosts])
+
   if (phase === 'boot') {
     return (
       <div className="boot-screen" data-testid="boot-screen" role="status">
