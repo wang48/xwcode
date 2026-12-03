@@ -203,9 +203,9 @@ export function App({ client, isMock }: AppProps) {
 
   const loadHosts = useCallback(async (resume?: AccountInfo, background = false): Promise<void> => {
     const request = ++directoryRequest.current
-    if (!resume) setPhase('hosts')
-    else setConnection('connecting')
-    setHostsLoading(true)
+    if (resume) setConnection('connecting')
+    else if (!background) setPhase('hosts')
+    if (resume || !background) setHostsLoading(true)
     if (!background) setHostsError(undefined)
     try {
       const list = await readHostDirectory()
@@ -260,6 +260,21 @@ export function App({ client, isMock }: AppProps) {
       if (request === directoryRequest.current) setHostsLoading(false)
     }
   }, [client, readHostDirectory, recovery])
+
+  const waitingForFirstHost = phase === 'hosts' && Boolean(account) && !currentHost && settingsSection === null
+    && !hostsLoading && !hostsError && !retryDirectory && !hosts.some(host => host.online)
+  useEffect(() => {
+    if (!waitingForFirstHost) return
+    function discover() {
+      if (document.visibilityState === 'visible' && !fetchingHosts.current) void loadHosts(undefined, true)
+    }
+    const timer = window.setInterval(discover, 5000)
+    document.addEventListener('visibilitychange', discover)
+    return () => {
+      window.clearInterval(timer)
+      document.removeEventListener('visibilitychange', discover)
+    }
+  }, [waitingForFirstHost, loadHosts])
 
   useEffect(() => {
     if (!retryDirectory || !account) return

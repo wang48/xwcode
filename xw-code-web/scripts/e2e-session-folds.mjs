@@ -6,6 +6,7 @@ import { createServer } from 'node:http'
 import { createRequire } from 'node:module'
 import path from 'node:path'
 import { once } from 'node:events'
+import { verifyFirstConnection } from './e2e-first-connection.mjs'
 
 const puppeteer = createRequire(import.meta.url)('puppeteer-core')
 const dist = path.resolve(process.env.APP_DIST ?? path.join(import.meta.dirname, '../app/dist'))
@@ -977,6 +978,7 @@ try {
     await check('Mobile / ' + width + 'px ' + theme + ' touch controls across login, list, sheets and chat',
       () => checkMobileControls(browser, width, theme))
   }
+  await check('Web / first login opens the destination and discovers a new host', () => verifyFirstConnection(browser, url))
   await check('Desktop / source order persists across a reload and keeps the selected chat and folds', () => checkSourceOrder(browser, false))
   await check('Desktop / running rings, unread completions and taskbar count stay in sync', () => checkCompletionBadges(browser, false))
   await check('Mobile / opening a finished chat clears only its unread dot', () => checkCompletionBadges(browser, true))

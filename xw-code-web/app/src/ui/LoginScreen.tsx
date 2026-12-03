@@ -6,6 +6,7 @@ import { useMediaQuery } from './useMediaQuery'
 import { isDialogBackdrop } from './dialog-backdrop'
 import { useEffect, useLayoutEffect, useRef, useState, type FormEvent } from 'react'
 import type { AccountInfo, LoginInput } from '../lib/types.js'
+import { requiresServerPage } from '../lib/server-api'
 import type { Theme } from './theme'
 import {
   IconAlertCircle,
@@ -105,18 +106,24 @@ export function LoginScreen({
     }
   }, [client, modal, mobile, connecting, onDismiss])
 
-  const message = localError ?? error
+  let serverUrl: URL | undefined
+  try { serverUrl = new URL(server.trim() || (client ? '' : location.origin)) } catch { /* Validate incomplete input on submit. */ }
+  const destination = !client && !isMock && serverUrl && !serverUrl.username && !serverUrl.password && requiresServerPage(serverUrl)
+    ? serverUrl.origin : undefined
+  const message = destination ? undefined : localError ?? error
 
   const handleSubmit = (event: FormEvent<HTMLFormElement>): void => {
     event.preventDefault()
     if (loading || connecting) return
     const address = server.trim() || (client ? '' : window.location.origin)
-    let url: URL | undefined
-    try { url = new URL(address) } catch { /* Show the same field error for a missing or incomplete address. */ }
-    if (!url || !['https:', 'http:'].includes(url.protocol) || url.username || url.password
-        || (client && (url.pathname !== '/' || url.search || url.hash))) {
+    if (!serverUrl || !['https:', 'http:'].includes(serverUrl.protocol) || serverUrl.username || serverUrl.password
+        || (client && (serverUrl.pathname !== '/' || serverUrl.search || serverUrl.hash))) {
       serverInput.current?.focus()
       setLocalError('请输入完整的服务器地址，例如 http://192.168.1.10:8080')
+      return
+    }
+    if (destination) {
+      window.location.assign(destination)
       return
     }
     if (client) {
@@ -157,7 +164,8 @@ export function LoginScreen({
           <h1 id="login-title" tabIndex={mobile ? -1 : undefined}>{client ? '连接已有服务器' : previewInstance ? '登录预览实例' : '登录服务器'}</h1>
           {mobile && onDismiss && <button type="button" className="icon-btn" aria-label="关闭登录" disabled={connecting || loading}
             onClick={onDismiss}><IconX size={20}/></button>}
-          <p>{client ? '服务地址可在那台电脑的「设置 → 本机服务」中查看。' : '使用这台服务器的账号和密码登录。'}</p>
+          <p>{client ? '服务地址可在那台电脑的「设置 → 本机服务」中查看。' : destination
+            ? '此地址需要在服务器自己的网页上登录。' : '使用服务器账号登录。桌面版的账号和密码可在「设置 → 本机服务」查看。'}</p>
         </div>
 
         <div className="field">
@@ -180,8 +188,8 @@ export function LoginScreen({
           </div>
         </div>
 
-        {!client && !isMock && <ConnectionCheck server={server} />}
-        {!client && <>
+        {!client && !isMock && !destination && <ConnectionCheck server={server} />}
+        {!client && !destination && <>
         <div className="field">
           <label className="field-label" htmlFor="login-email">
             邮箱
@@ -248,7 +256,7 @@ export function LoginScreen({
               {connecting ? '正在连接…' : '登录中…'}
             </>
           ) : (
-            client ? '连接服务器' : '登录'
+            client ? '连接服务器' : destination ? '打开服务器登录页' : '登录'
           )}
         </button>
 

@@ -58,6 +58,12 @@ export class ServerApiError extends Error {
   }
 }
 
+export function requiresServerPage(url: URL): boolean {
+  const loopback = ['localhost', '127.0.0.1', '[::1]', '::1'].includes(url.hostname)
+  const current = typeof location === 'object' && location !== null ? location.origin : undefined
+  return url.protocol === 'http:' && !loopback && url.origin !== current
+}
+
 /**
  * Parse and validate a Server origin. HTTPS is always accepted. Plain HTTP is
  * accepted only for loopback (`localhost` / `127.0.0.1` / `::1`) or when the
@@ -74,9 +80,7 @@ export function normalizeServerUrl(value: string): string {
   }
   if (url.protocol === 'https:') return url.origin
   if (url.protocol === 'http:') {
-    const loopback = ['localhost', '127.0.0.1', '[::1]', '::1'].includes(url.hostname)
-    const pageOrigin = typeof location === 'object' && location !== null ? location.origin : undefined
-    if (loopback || pageOrigin === url.origin) return url.origin
+    if (!requiresServerPage(url)) return url.origin
     throw new Error('请直接打开这台服务器的网页，或使用它的 HTTPS 地址。')
   }
   throw new Error('请使用 HTTP 或 HTTPS 服务器地址。')

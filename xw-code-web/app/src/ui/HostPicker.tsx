@@ -199,7 +199,7 @@ export function HostPicker({
             <div className="empty-state" data-testid="host-empty">
               <h3>还没有可用主机</h3>
               <p>
-                在要连接的电脑上启动主机服务，使用同一账号登录服务器，然后刷新主机列表。
+                在电脑上启动主机服务，并用同一账号连接上方的服务器。主机上线后会自动出现在这里。
               </p>
             </div>
           ) : (
