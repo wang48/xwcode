@@ -4,6 +4,8 @@ import { backendLabel } from './backend'
 import { errorMessage } from './errors'
 import { IconX } from './icons'
 import { isDialogBackdrop } from './dialog-backdrop'
+import { formatRelativeTime } from './format'
+import { SessionSearch } from './SessionSearch'
 
 interface Props {
   client: RemoteClient
@@ -22,6 +24,18 @@ export function ArchivedSessionsDialog({ client, hostName, sources, initialSourc
   const [error, setError] = useState('')
   const [restoring, setRestoring] = useState('')
   const [revision, setRevision] = useState(0)
+  const [query, setQuery] = useState('')
+  const term = query.trim().toLowerCase()
+  const results = sessions?.filter(session => !term ||
+    [session.title, session.cwd, session.sessionId].some(value => value?.toLowerCase().includes(term)))
+  const contextKeys = new Set<string>()
+  const ambiguous = new Set<string>()
+  const contextKey = (session: SessionInfo) => JSON.stringify([session.title, session.cwd])
+  for (const session of sessions ?? []) {
+    const key = contextKey(session)
+    if (contextKeys.has(key)) ambiguous.add(key)
+    contextKeys.add(key)
+  }
   useLayoutEffect(() => { dialog.current?.showModal() }, [])
   useEffect(() => {
     let active = true
@@ -46,6 +60,7 @@ export function ArchivedSessionsDialog({ client, hostName, sources, initialSourc
   }
 
   return <dialog ref={dialog} className="about-dialog host-action-dialog archived-sessions" aria-label="已归档会话"
+    data-long-list={!!sessions && sessions.length > 5}
     onClose={onClose} onClick={event => { if (isDialogBackdrop(event)) dialog.current?.close() }}>
     <article>
       <header><div><h2>已归档会话</h2><p>{hostName}</p></div>
@@ -57,9 +72,19 @@ export function ArchivedSessionsDialog({ client, hostName, sources, initialSourc
       </select></label>}
       {error && <div role="alert">{error} <button type="button" className="btn-ghost" onClick={() => setRevision(n => n + 1)}>重试</button></div>}
       {!error && !sessions?.length && <p role="status">{source && !sessions ? '正在读取…' : '暂无已归档会话'}</p>}
-      {!!sessions?.length && <ul>{sessions.map(session => <li key={session.sessionId}>
-        <span>{session.title}</span>
-        <button type="button" className="btn-ghost" disabled={!!restoring} onClick={() => void restore(session)}>
+      {!!sessions?.length && <SessionSearch archived query={query} onQueryChange={setQuery} />}
+      {!!sessions?.length && !results?.length && <p role="status">没有与「{query.trim()}」匹配的归档会话</p>}
+      {!!results?.length && <ul>{results.map(session => <li key={session.sessionId}>
+        <div className="archive-row-label">
+          <span>{session.title}</span>
+          {session.cwd && <small dir="auto">{session.cwd}</small>}
+          {ambiguous.has(contextKey(session)) && session.title !== session.sessionId
+            ? <small>{session.sessionId}</small>
+            : session.updatedAt !== undefined && <small>{formatRelativeTime(session.updatedAt)}</small>}
+        </div>
+        <button type="button" className="btn-ghost" aria-label={['恢复', session.title, session.cwd,
+          ambiguous.has(contextKey(session)) && session.sessionId].filter(Boolean).join(' ')}
+          disabled={!!restoring} onClick={() => void restore(session)}>
           {restoring === session.sessionId ? '正在恢复…' : '恢复'}
         </button>
       </li>)}</ul>}

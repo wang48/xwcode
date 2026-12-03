@@ -1780,6 +1780,26 @@ button.chat-title:disabled { opacity: 1; cursor: default; }
 .archived-sessions li { display: flex; align-items: center; justify-content: space-between; gap: 14px; padding-block: 3px; }
 .archived-sessions li span { min-width: 0; overflow-wrap: anywhere; }
 .archived-sessions li button { flex: none; }
+.archived-sessions[data-long-list=true] { height: min(38rem, 100%); }
+dialog.archived-sessions > article {
+  display: flex;
+  flex-direction: column;
+  max-height: inherit;
+  height: 100%;
+}
+dialog.archived-sessions > article > :not(ul) { flex-shrink: 0; }
+.about-dialog.archived-sessions > article > ul {
+  min-height: 3rem;
+  max-height: none;
+  overflow: auto;
+  overscroll-behavior: contain;
+  margin: 0;
+}
+.archived-sessions .archive-row-label { display: grid; gap: 2px; min-width: 0; overflow-wrap: anywhere; }
+.archive-row-label small { color: var(--text-secondary); font-size: var(--type-caption); }
+.archived-sessions .topbar-search { width: 100%; height: 44px; padding-block: 0; }
+.archived-sessions .topbar-search input { padding: 0; border: 0; background: transparent; }
+.archived-sessions .input-action { min-width: 44px; }
 .pinned-sessions { margin-bottom: 12px; }
 .pinned-sessions h3 { margin: 4px 0 6px; }
 .session-show-more {
