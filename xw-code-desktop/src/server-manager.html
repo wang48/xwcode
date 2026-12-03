@@ -289,7 +289,7 @@ function filterCategories() {
 }
 searchField.oninput = filterCategories
 searchField.onkeydown = event => {
-  if (event.key === 'Enter') categoryButtons.find(button => !button.hidden)?.click()
+  if (event.key === 'Enter' && !event.isComposing && event.keyCode !== 229) categoryButtons.find(button => !button.hidden)?.click()
 }
 let pageSelected = false
 function selectPage(requested) {

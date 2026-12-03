@@ -44,7 +44,8 @@ function hostListItem(host) {
   const suffix = host.deviceId.slice(-6)
   const identifier = hostDirectory.hosts.some(other => other.deviceId !== host.deviceId && other.deviceId.endsWith(suffix))
     ? host.deviceId : suffix
-  summary.textContent = hostPlatform(host) + ' · ' + identifier
+  const seen = !host.online && lastSeen(host)
+  summary.textContent = [hostPlatform(host), identifier, seen && '上次在线 ' + seen].filter(Boolean).join(' · ')
   summary.title = host.deviceId
   identity.append(name, summary)
   const status = document.createElement('span')
@@ -238,6 +239,7 @@ el('remove-host').onclick = () => {
   el('remove-host-auth').hidden = !password.required
   el('remove-host-error').textContent = ''
   removeHostDialog.showModal()
+  if (password.required) password.focus()
 }
 el('cancel-remove-host').onclick = () => removeHostDialog.close()
 removeHostDialog.addEventListener('cancel', event => { if (removingHost) event.preventDefault() })
@@ -269,6 +271,7 @@ el('remove-host-form').onsubmit = async event => {
     }
   } catch (error) {
     el('remove-host-error').textContent = error.message?.replace(/^Error invoking remote method '[^']+': (Error: )?/, '') || '移除失败，请重试。'
+    if (password.required && removeHostDialog.open) password.focus()
   } finally {
     password.value = ''
     el('cancel-remove-host').disabled = el('confirm-remove-host').disabled = false

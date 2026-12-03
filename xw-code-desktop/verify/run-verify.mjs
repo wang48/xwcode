@@ -18,6 +18,7 @@
 // Result:      verify/verify-result.json
 import { spawn, spawnSync } from 'node:child_process'
 import { randomBytes, randomUUID } from 'node:crypto'
+import { once } from 'node:events'
 import fs from 'node:fs'
 import net from 'node:net'
 import os from 'node:os'
@@ -276,7 +277,21 @@ async function verifyManagedHosts(manager, workspace, endpoint, credentials, rem
   const ids = [randomUUID(), randomUUID()]
   const register = deviceId => post('/api/v1/devices/register', { v: 1, device: { role: 'host', platform: 'windows', name: sameName,
     deviceId, identityKey: randomBytes(32).toString('base64url'), clientVersion: '0.6.4', harnessVersion: '0.2.2' } }, token)
-  for (const deviceId of ids) await register(deviceId)
+  const first = await register(ids[0])
+  await register(ids[1])
+  const socket = new WebSocket(endpoint.replace('http:', 'ws:') + '/ws/v1/connect')
+  const timeout = { signal: AbortSignal.timeout(8000) }
+  try {
+    await once(socket, 'open', timeout)
+    const hello = once(socket, 'message', timeout)
+    socket.send(JSON.stringify({ v: 1, id: randomUUID(), type: 'hello', timestamp: Date.now(),
+      payload: { deviceId: ids[0], role: 'host', accessToken: first.accessToken, protocols: [1], capabilities: [] } }))
+    if (JSON.parse((await hello)[0].data).type !== 'hello.ack') throw new Error('Fixture host did not connect')
+  } finally {
+    const closed = once(socket, 'close', timeout)
+    socket.close()
+    await closed
+  }
   const query = selector => 'document.querySelector(' + JSON.stringify(selector) + ')'
   const click = selector => clickSetting(manager, selector)
   const visible = selector => manager.waitFor(query(selector) + '?.checkVisibility()', 10000, selector)
@@ -285,6 +300,8 @@ async function verifyManagedHosts(manager, workspace, endpoint, credentials, rem
   await click('[data-page=hosts]')
   await visible(target)
   await visible(sibling)
+  record(scope + ': same-name offline hosts can be distinguished by their last connection in the list',
+    await manager.evaluate(query(target) + '.innerText.includes("上次在线") && !' + query(sibling) + '.innerText.includes("上次在线")'))
   if (remote) {
     const { data } = await manager.send('Page.captureScreenshot', { format: 'png' })
     fs.writeFileSync(path.join(VERIFY_DIR, 'desktop-host-list.png'), Buffer.from(data, 'base64'))
@@ -366,12 +383,14 @@ async function verifyManagedHosts(manager, workspace, endpoint, credentials, rem
   if (remote) {
     const passwordField = query('#remove-host-password')
     await visible('#remove-host-password')
-    await manager.evaluate(passwordField + '.value = "intentionally-wrong"')
+    await manager.send('Input.insertText', { text: 'intentionally-wrong' })
     await click('#confirm-remove-host')
     await manager.waitFor(query('#remove-host-error') + '.textContent && !' + query('#confirm-remove-host') + '.disabled', 10000, 'password rejection')
     record('remote server: failed authentication keeps the confirmation open and clears the password',
       await manager.evaluate(query('#remove-host-dialog') + '.open && ' + passwordField + '.value === ""'))
-    await manager.evaluate(passwordField + '.value = ' + JSON.stringify(credentials.password))
+    record('remote server: after an incorrect password another attempt can be typed immediately',
+      await manager.evaluate('document.activeElement === ' + passwordField))
+    await manager.send('Input.insertText', { text: credentials.password })
   }
   await click('#confirm-remove-host')
   const removed = '!' + query(target) + ' && ' + query(sibling) + '?.checkVisibility()'
@@ -781,10 +800,20 @@ async function main() {
       input.value = ${JSON.stringify(query)}
       input.dispatchEvent(new Event('input', { bubbles: true }))
     })()`)
-    await searchSettings('设备配对')
+    await clickSetting(manager, '#settings-search')
+    await manager.send('Input.imeSetComposition', { text: '设备配对', selectionStart: 4, selectionEnd: 4 })
+    await manager.send('Input.dispatchKeyEvent', { type: 'rawKeyDown', key: 'Enter', code: 'Enter', windowsVirtualKeyCode: 13 })
+    await manager.send('Input.dispatchKeyEvent', { type: 'keyUp', key: 'Enter', code: 'Enter', windowsVirtualKeyCode: 13 })
+    record('confirming an IME candidate keeps the settings search and original page',
+      await manager.evaluate("document.getElementById('settings-search').value === '设备配对' && !!document.querySelector('[data-page=overview][aria-current]')"))
+    await manager.send('Input.insertText', { text: '设备配对' })
     record('settings search filters categories', await manager.evaluate(
       "document.querySelector('[data-page=pairing]').checkVisibility() && !document.querySelector('[data-page=tools]').checkVisibility()"
     ))
+    await manager.send('Input.dispatchKeyEvent', { type: 'rawKeyDown', key: 'Enter', code: 'Enter', windowsVirtualKeyCode: 13 })
+    await manager.send('Input.dispatchKeyEvent', { type: 'keyUp', key: 'Enter', code: 'Enter', windowsVirtualKeyCode: 13 })
+    record('Enter after composition opens the selected settings result', await manager.evaluate(
+      "!!document.querySelector('[data-page=pairing][aria-current]')"))
     await searchSettings('无匹配分类123')
     record('empty settings search reports no matches', await manager.evaluate("document.getElementById('no-results').checkVisibility()"))
     for (const [legacy, category, control] of [
