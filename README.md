@@ -17,15 +17,15 @@
 
 DSH 和 Codex 支持新建及续聊。安装 Claude ACP 适配器并启用 Claude 输入的主机也支持从网页新建和续聊。其他 ACP 后端可以浏览列表和历史。每台主机需自行安装并授权要使用的 Agent。[后端兼容性](docs/COMPATIBILITY.md)
 
-桌面候选版 `v0.1.0-rc.4` 提供 Windows x64 安装版、便携版，以及适用于两种 Mac 芯片的磁盘映像。下载时请选择与你的设备匹配的文件。[GitHub 发布页](https://github.com/wang48/xwcode/releases/tag/v0.1.0-rc.4)
+桌面候选版 `v0.1.0-rc.5` 提供 Windows x64 安装版、便携版，以及适用于两种 Mac 芯片的磁盘映像。下载时请选择与你的设备匹配的文件。[GitHub 发布页](https://github.com/wang48/xwcode/releases/tag/v0.1.0-rc.5)
 
 ## Windows 安装
 
-Windows x64 安装包名为 `XW-Code-Setup-0.1.0-rc.4-x64.exe`。需要免安装使用时，选择 `XW-Code-0.1.0-rc.4-win-x64-portable.exe`。下载后可用 PowerShell 的 `Get-FileHash` 与同一版本的 `SHA256SUMS.txt` 核对。首次启动可选择连接已有服务器，也可以启动本机服务，再用手机扫码打开网页版。
+Windows x64 安装包名为 `XW-Code-Setup-0.1.0-rc.5-x64.exe`。需要免安装使用时，选择 `XW-Code-0.1.0-rc.5-win-x64-portable.exe`。下载后可用 PowerShell 的 `Get-FileHash` 与同一版本的 `SHA256SUMS.txt` 核对。首次启动可选择连接已有服务器，也可以启动本机服务，再用手机扫码打开网页版。
 
 ## macOS 安装
 
-在苹果菜单的「关于本机」里查看芯片。Apple 芯片选择 `XW-Code-0.1.0-rc.4-mac-arm64.dmg`，Intel 处理器选择 `XW-Code-0.1.0-rc.4-mac-x64.dmg`。打开 DMG，将 `XW Code.app` 拖入「应用程序」，再从那里启动。
+在苹果菜单的「关于本机」里查看芯片。Apple 芯片选择 `XW-Code-0.1.0-rc.5-mac-arm64.dmg`，Intel 处理器选择 `XW-Code-0.1.0-rc.5-mac-x64.dmg`。打开 DMG，将 `XW Code.app` 拖入「应用程序」，再从那里启动。
 
 此候选版使用本地 ad hoc 签名校验应用完整性，尚无 Apple Developer ID 签名或 Apple 公证。Gatekeeper 可能阻止打开。如果提示文件损坏，请用 `shasum -a 256 文件名.dmg` 与同一发布页的 `SHA256SUMS.txt` 核对。校验值不同，请重新下载匹配架构的 DMG。
 
