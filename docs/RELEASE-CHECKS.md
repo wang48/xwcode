@@ -1,5 +1,10 @@
 # XW Code 发布检查
 
+## v0.1.0-rc.4
+
+- 本版验收覆盖服务器下的同名主机与离线移除、额度缓存刷新、重新打开会话时的后台同步，以及手机端导航和输入。Windows 桌面端到端检查通过 111 项，Web 库测试通过 128 项。
+- 发布时核对 Windows x64 安装版与便携版、两种 Mac 架构的 DMG 与 ZIP、FFmpeg 源码包及 `SHA256SUMS.txt`。macOS 工作流检查磁盘映像、应用签名和启动。[候选版发布页](https://github.com/wang48/xwcode/releases/tag/v0.1.0-rc.4)
+
 ## v0.1.0-rc.3
 
 - 此版更新桌面、Web 与 Host。主机详情可查询 Codex 额度和 DSH 钱包余额，新建会话时可选择主机支持的后端和工作目录。跨端输入的适用范围及手机尺寸浏览器的实测结果见[兼容范围](COMPATIBILITY.md)和[手机网页实测](MOBILE-WEB-AUDIT.md)。
