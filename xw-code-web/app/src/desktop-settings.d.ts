@@ -15,6 +15,7 @@ interface Window {
     } | null>): () => void
     onManagedHostRemoved?(callback: (target: {endpoint: string; account: string; deviceId: string}) => void): () => void
     reportPendingDrafts?(pending: boolean): void
+    reportUnreadCount?(count: number): void
     localServerState?(): Promise<'online' | 'stopped' | 'starting' | 'error'>
     open(section?: string): Promise<void>
     close(): Promise<void>

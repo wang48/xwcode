@@ -129,6 +129,66 @@ async function check(name, run) {
   }
 }
 
+async function checkCompletionBadges(browser, mobile) {
+  const { ctx, page, root } = await prepare(browser, mobile)
+  try {
+    await page.bringToFront()
+    await page.evaluate(() => {
+      const client = window.__dshClient
+      const running = new Map()
+      const list = client.listSessions.bind(client)
+      client.listSessions = async () => (await list()).map(session => ({
+        ...session, running: running.get(session.sessionId) ?? false,
+      }))
+      window.changeTestSession = (sessionId, active, catalogOnly) => {
+        running.set(sessionId, active)
+        if (!catalogOnly) client.emit({ type: 'session/updated', sessionId, running: active })
+      }
+      window.desktopSettings = { reportUnreadCount: count => { window.testBadgeCount = count } }
+    })
+    const first = row(root, 'Codex', 'codex:other')
+    const second = row(root, 'DSH', 's-3')
+    const state = (selector, value) => selector + '[data-state="' + value + '"]'
+    const waitCount = count => page.waitForFunction(n => window.testBadgeCount === n, {}, count)
+    const change = (id, active, catalogOnly = false) =>
+      page.evaluate((...args) => window.changeTestSession(...args), id, active, catalogOnly)
+    await page.waitForSelector(state(first, 'idle'), { visible: true })
+    await change('codex:other', true)
+    await change('s-3', true)
+    for (const item of [first, second]) {
+      await page.waitForSelector(state(item, 'running') + ' [role="img"][aria-label="运行中"]', { visible: true })
+    }
+    await change('codex:other', false)
+    await page.waitForSelector(state(first, 'unread') + ' [role="img"][aria-label="已完成，未读"]', { visible: true })
+    await waitCount(1)
+    // A background host can report completion on the next catalog poll without sending a live frame.
+    await change('s-3', false, true)
+    await page.waitForSelector(state(second, 'unread'), { visible: true })
+    await waitCount(2)
+    await page.click(first)
+    await waitCount(1)
+    if (mobile) await page.click('[aria-label="返回会话列表"]')
+    await page.waitForSelector(state(first, 'idle'), { visible: true })
+    await page.waitForSelector(state(second, 'unread'), { visible: true })
+    await page.click(second)
+    await waitCount(0)
+    if (!mobile) {
+      // A selected chat can finish while the user is working in another window.
+      await change('s-3', true)
+      await page.waitForSelector(state(second, 'running'))
+      const otherTab = await ctx.newPage()
+      try {
+        await otherTab.bringToFront()
+        await page.waitForFunction(() => !document.hasFocus())
+        await change('s-3', false)
+        await waitCount(1)
+        await page.bringToFront()
+        await waitCount(0)
+      } finally { await otherTab.close() }
+    }
+  } finally { await ctx.close() }
+}
+
 async function checkSourceOrder(browser, mobile) {
   const { ctx, page, root } = await prepare(browser, mobile, 'ready', true)
   const order = (surface = root) => page.$$eval(surface + ' .backend-section',
@@ -733,6 +793,8 @@ try {
     headless: true,
   })
   await check('Desktop / source order persists across a reload and keeps the selected chat and folds', () => checkSourceOrder(browser, false))
+  await check('Desktop / running rings, unread completions and taskbar count stay in sync', () => checkCompletionBadges(browser, false))
+  await check('Mobile / opening a finished chat clears only its unread dot', () => checkCompletionBadges(browser, true))
   await check('Mobile / moving conversation sources updates the drawer and persists across a reload', () => checkSourceOrder(browser, true))
   await check('Mac title strip follows the workspace theme, clears the traffic lights and folds the sidebar', async () => {
     const { ctx, page } = await prepare(browser, false)
@@ -1268,6 +1330,86 @@ try {
     } finally { await ctx.close() }
   })
   await check('Desktop / a failed Codex turn shows one quota notice and leaves stop mode', () => checkCodexLimitNotice(page))
+  await check('Desktop / cached histories stay readable while switching and refreshing in the background', async () => {
+    const { ctx, page, root } = await prepare(browser, false)
+    try {
+      const full = 'codex:review-1'
+      const empty = 'codex:other'
+      const pending = id => page.waitForFunction(key => window.pendingReads.has(key), {}, id)
+      const finish = (id, messages) => page.evaluate((key, rows) => {
+        const resolve = window.pendingReads.get(key)
+        window.pendingReads.delete(key)
+        resolve(rows)
+      }, id, messages)
+      const open = id => page.click(row(root, 'Codex', id))
+      const message = i => ({ id: 'line-' + i, role: 'user', text: 'History line ' + i })
+      const history = Array.from({ length: 60 }, (_, i) => message(i))
+      const loading = '[aria-label="正在加载会话"]'
+      const syncStatus = '[data-testid="history-preview-status"]'
+      await page.evaluate(() => {
+        window.pendingReads = new Map()
+        window.__dshClient.openSession = async () => {}
+        window.__dshClient.history = id => new Promise(resolve => window.pendingReads.set(id, resolve))
+      })
+      await open(full)
+      await pending(full)
+      await page.waitForSelector(loading, { visible: true })
+      await finish(full, history)
+      await page.waitForSelector('[data-message-id="line-59"]')
+      await open(empty)
+      await pending(empty)
+      await finish(empty, [])
+      await page.waitForSelector('.chat-empty .welcome', { visible: true })
+      await page.evaluate(() => {
+        window.subscriptionCalls = 0
+        window.__dshClient.openSession = () => new Promise(resolve => {
+          window.subscriptionCalls++
+          window.finishSubscription = resolve
+        })
+      })
+      await open(full)
+      // The disk preview keeps only recent rows. A warm visit retains the whole conversation.
+      await page.waitForSelector('[data-message-id="line-0"]')
+      assert.equal(await page.$(syncStatus + ',' + loading), null)
+      await page.waitForFunction(() => Boolean(window.finishSubscription))
+      await open(full)
+      await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))))
+      assert.equal(await page.evaluate(() => window.subscriptionCalls), 1, 'Repeated selection should share the pending subscription')
+      await page.evaluate(() => {
+        window.__dshClient.openSession = async () => {}
+        window.finishSubscription()
+      })
+      await pending(full)
+      const anchor = '[data-message-id="line-20"]'
+      const top = await page.$eval(anchor, el => {
+        el.scrollIntoView({ block: 'start' })
+        return el.getBoundingClientRect().top
+      })
+      await page.waitForSelector('[aria-label="回到最新消息"]', { visible: true })
+      await finish(full, [message(-2), message(-1), ...history])
+      await page.waitForSelector('[data-message-id="line--2"]')
+      const after = await page.$eval(anchor, el => el.getBoundingClientRect().top)
+      assert.ok(Math.abs(after - top) < 2, 'Older history should preserve the visible message position')
+      await open(empty)
+      await pending(empty)
+      await page.waitForSelector('.chat-empty .welcome', { visible: true })
+      assert.equal(await page.$(syncStatus + ',' + loading), null)
+      await open(full)
+      await pending(full)
+      await finish(empty, [{ id: 'late', role: 'user', text: 'Late response for the other session' }])
+      await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))))
+      assert.equal(await page.$('[data-message-id="late"]'), null)
+      assert.ok(await page.$('[data-message-id="line--2"]'))
+      await finish(full, [...history, message(60), message(61), message(62)])
+      await page.waitForSelector('[data-message-id="line-62"]')
+      await page.waitForFunction(() => {
+        const scroller = document.querySelector('[data-testid="chat-scroll"]')
+        return scroller.scrollHeight - scroller.scrollTop - scroller.clientHeight < 2
+      })
+      assert.equal(await page.$('[data-message-id="late"]'), null)
+      assert.equal(await page.$('[data-message-id="line--2"]'), null)
+    } finally { await ctx.close() }
+  })
   await check('Mobile / reopening shows previous text before delayed history and reconciles live messages', async () => {
     const id = 'codex:review-1'
     await page.evaluate(sessionId => {
@@ -1297,9 +1439,9 @@ try {
       const conversation = row('[data-testid="sessions-screen"]', 'Codex', id)
       await reopened.waitForSelector(conversation, {visible: true})
       await reopened.click(conversation)
-      await reopened.waitForSelector('[data-testid="history-preview-status"]', {visible: true})
-      assert.match(await reopened.$eval('[data-testid="message-list"]', el => el.innerText), /Previous conversation preview/)
       await reopened.waitForFunction(() => typeof window.finishHistory === 'function')
+      await reopened.waitForFunction(() => document.querySelector('[data-testid="message-list"]')?.textContent.includes('Previous conversation preview'))
+      assert.equal(await reopened.$('[data-testid="history-preview-status"],[aria-label="正在加载会话"]'), null)
       await reopened.type('[data-testid="composer-input"]', 'continue during sync')
       const send = '[data-testid="composer-send"]'
       const subscription = sessionId => window.__dshClient.emit({ type: 'session/inputSubscription', sessionId, connected: true })
@@ -1339,6 +1481,22 @@ try {
       assert.match(refreshed, /Authoritative history/)
       assert.match(refreshed, /Live update/)
       assert.doesNotMatch(refreshed, /Previous conversation preview|Snapshot during subscription/)
+      await reopened.evaluate(() => {
+        const client = window.__dshClient
+        window.repeatReads = []
+        for (const method of ['openSession', 'history']) {
+          const original = client[method].bind(client)
+          client[method] = (...args) => {
+            window.repeatReads.push(method)
+            return original(...args)
+          }
+        }
+      })
+      await reopened.click('[aria-label="返回会话列表"]')
+      await reopened.click(conversation)
+      await reopened.waitForSelector('[data-message-id="authoritative"]', { visible: true })
+      await reopened.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))))
+      assert.deepEqual(await reopened.evaluate(() => window.repeatReads), [], 'Returning to an active subscription should not read history again')
       await reopened.click('[aria-label="返回会话列表"]')
       await reopened.evaluate(() => {
         const client = window.__dshClient

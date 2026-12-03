@@ -5,6 +5,8 @@ import { formatRelativeTime } from './format'
 import { isBackgroundBrowserTab } from '../lib/page-visibility.js'
 import { IconChevronRight, IconFolder } from './icons'
 import { WideProjectRow, WideSessionRow } from './WideSessionRow'
+import { sessionActivityKey } from './session-activity.js'
+import { SessionIndicator, type SessionIndicatorState } from './SessionIndicator'
 import type { SessionGroup } from './session-groups.js'
 
 export interface SessionListFolds {
@@ -36,6 +38,7 @@ export interface SessionListProps {
   loading: boolean
   selectedSessionId: string | undefined
   liveSession: LiveSessionStatus | undefined
+  unreadSessions: ReadonlySet<string>
   /** Show the host name next to each workspace (when '全部' spans hosts). */
   showHost: boolean
   emptyText: string
@@ -52,6 +55,7 @@ export function SessionList({
   loading,
   selectedSessionId,
   liveSession,
+  unreadSessions,
   showHost,
   emptyText,
   skeletonCount = 7,
@@ -101,8 +105,10 @@ export function SessionList({
   }
 
   function renderSession(group: SessionGroup, session: SessionInfo) {
-    const state = liveSession?.hostId === group.hostId && liveSession.sessionId === session.sessionId
+    const active = liveSession?.hostId === group.hostId && liveSession.sessionId === session.sessionId
       ? liveSession.state : session.running ? 'running' : 'idle'
+    const state: SessionIndicatorState = active === 'idle' && unreadSessions.has(sessionActivityKey(group.hostId, session.sessionId))
+      ? 'unread' : active
     const selected = session.sessionId === selectedSessionId && (!wide || group.hostId === wide.selectedHostId)
     if (wide) {
       const editable = wide.connected && group.hostId === wide.selectedHostId
@@ -110,10 +116,8 @@ export function SessionList({
         selected={selected} state={state} now={now} pinned={!!session.pinned} disabled={wide.pending}
         onSelect={() => onSelect(group, session)}
         {...(editable ? { onTogglePin: () => wide.togglePin(session) } : {})}
-        {...(editable && state === 'idle' ? { onToggleArchive: () => wide.archive(session) } : {})} />
+        {...(editable && active === 'idle' ? { onToggleArchive: () => wide.archive(session) } : {})} />
     }
-    const status = state === 'waitingApproval' ? '等待批准' : state === 'waitingInput' ? '等待输入'
-      : state === 'running' ? '运行中' : formatRelativeTime(session.updatedAt, now)
     return (
       <button
         type="button"
@@ -123,15 +127,15 @@ export function SessionList({
         data-session-id={session.sessionId}
         data-host-id={group.hostId}
         data-backend={group.backend}
-        data-running={state !== 'idle'}
+        data-running={active !== 'idle'}
+        data-state={state}
         aria-current={selected ? 'true' : undefined}
         title={session.title}
         onClick={() => onSelect(group, session)}
       >
         <span className="session-row-title">{session.title}</span>
-        <span className="session-row-time">
-          {state === 'running' ? <span className="working-text">{status}</span> : status}
-        </span>
+        {state === 'idle' ? <span className="session-row-time">{formatRelativeTime(session.updatedAt, now)}</span>
+          : <SessionIndicator state={state} />}
       </button>
     )
   }

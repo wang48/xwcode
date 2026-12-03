@@ -4,6 +4,21 @@ const prefix = 'remote.history.v1:'
 const maxEntries = 12
 const maxAge = 7 * 24 * 60 * 60 * 1000
 const maxEntryChars = 48 * 1024
+const maxFullEntries = 6
+const maxFullEntryBytes = 4 * 1024 * 1024
+
+// Wire messages are shallow plain data. Count strings by length so checking an
+// inline image or long tool result never creates another copy of its payload.
+function estimatedBytes(value: unknown): number {
+  if (typeof value === 'string') return 24 + value.length * 2
+  if (!value || typeof value !== 'object') return 8
+  let bytes = 64
+  for (const child of Object.values(value)) {
+    bytes += 16 + estimatedBytes(child)
+    if (bytes > maxFullEntryBytes) break
+  }
+  return bytes
+}
 
 function browserStorage(): Storage | undefined {
   try { return window.localStorage } catch { return undefined }
@@ -38,6 +53,7 @@ export class SessionHistoryCache {
   private readonly epochKey: string
   readonly generation: string
   private closed = false
+  private readonly full = new Map<string, { messages: ChatMessage[]; observedAt: number }>()
 
   constructor(account: Pick<AccountInfo, 'account' | 'serverUrl'>, mock: boolean, private readonly store = browserStorage()) {
     this.scopeKey = JSON.stringify([mock ? 'mock' : 'live', account.serverUrl, account.account])
@@ -51,6 +67,24 @@ export class SessionHistoryCache {
 
   private key(host: string, session: string): string {
     return prefix + JSON.stringify([this.scopeKey, this.generation, host, session])
+  }
+
+  readFull(host: string, session: string): ChatMessage[] | undefined {
+    if (!this.isCurrent()) return undefined
+    const key = this.key(host, session)
+    const entry = this.full.get(key)
+    if (!entry) return undefined
+    this.full.delete(key)
+    if (entry.observedAt < Date.now() - maxAge) return undefined
+    this.full.set(key, entry)
+    return entry.messages
+  }
+
+  forget(host: string, session: string): void {
+    if (!this.isCurrent()) return
+    const key = this.key(host, session)
+    this.full.delete(key)
+    try { this.store?.removeItem(key) } catch { /* Optional storage. */ }
   }
 
   read(host: string, session: string): ChatMessage[] {
@@ -73,11 +107,22 @@ export class SessionHistoryCache {
 
   write(host: string, session: string, messages: ChatMessage[], observedAt: number): void {
     const store = this.store
-    if (!store || !this.isCurrent()) return
+    if (!this.isCurrent()) return
     const key = this.key(host, session)
+    const entry = this.full.get(key)
+    if (entry && entry.observedAt > observedAt) return
     try {
-      const previous = store.getItem(key)
+      const previous = store?.getItem(key)
       if (previous && Number(previous.split('\n', 1)[0]) > observedAt) return
+      this.full.delete(key)
+      if (estimatedBytes(messages) <= maxFullEntryBytes) {
+        // Permissions belong to the live subscription that issued their handles.
+        const snapshot = messages.map(row => row.claudePermission ? { ...row, claudePermission: undefined } : row)
+        this.full.set(key, { messages: snapshot, observedAt })
+        const oldest = this.full.keys().next()
+        if (this.full.size > maxFullEntries && !oldest.done) this.full.delete(oldest.value)
+      }
+      if (!store) return
       const rows = preview(messages)
       if (!rows.length) { store.removeItem(key); return }
       const data = JSON.stringify(rows)
@@ -102,6 +147,7 @@ export class SessionHistoryCache {
   }
 
   clear(): void {
+    this.full.clear()
     if (!this.isCurrent()) return
     this.closed = true
     if (!this.store) return

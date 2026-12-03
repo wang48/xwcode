@@ -24,6 +24,7 @@ export interface SidebarProps {
   loading: boolean
   selectedSessionId: string | undefined
   liveSession: LiveSessionStatus | undefined
+  unreadSessions: ReadonlySet<string>
   showHost: boolean
   creatingSession: boolean
   onSelectSession: (group: SessionGroup, session: SessionInfo) => void
@@ -49,6 +50,7 @@ export function Sidebar({
   loading,
   selectedSessionId,
   liveSession,
+  unreadSessions,
   showHost,
   creatingSession,
   onSelectSession,
@@ -108,6 +110,7 @@ export function Sidebar({
             loading={loading}
             selectedSessionId={selectedSessionId}
             liveSession={liveSession}
+            unreadSessions={unreadSessions}
             showHost={showHost}
             skeletonCount={6}
             emptyText={searchEmptyText ?? '暂无会话'}

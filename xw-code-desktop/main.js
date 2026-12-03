@@ -20,6 +20,7 @@ const { app, BrowserWindow, WebContentsView, MessageChannelMain, Tray, Menu, nat
 const { spawn } = require('node:child_process')
 const crypto = require('node:crypto')
 const fs = require('node:fs')
+const { attachUnreadBadge } = require('./src/unread-badge.cjs')
 const { probePort, checkWebPort, networkConfigReader } = require('./src/web-port.cjs')
 const { serverOrigin, restoreWorkspace } = require('./src/server-endpoints.cjs')
 const { trackHostFiles } = require('./src/host-update.cjs')
@@ -76,7 +77,7 @@ const PRELOAD = path.join(ROOT, 'preload.js')
 const WINDOW_ICON = process.platform === 'win32'
   ? path.join(IS_PACKAGED ? path.join(process.resourcesPath, 'app.asar.unpacked') : ROOT, 'assets', 'icon.ico')
   : path.join(ROOT, 'assets', 'icon.png')
-const TRAY_ICON = path.join(ROOT, 'assets', 'tray.png')
+const TRAY_ICON = path.join(ROOT, 'assets', process.platform === 'darwin' ? 'trayTemplate.png' : 'tray.png')
 const HOST_DIR = path.join(RESOURCES_DIR, 'host')
 const HOST_REAL_ENTRY = path.join(HOST_DIR, 'standalone.mjs')
 const HOST_STUB_ENTRY = path.join(HOST_DIR, 'stub-host.mjs')
@@ -956,6 +957,7 @@ function createWindow(url) {
     win.setMenuBarVisibility(true)
   }
   const restrictNavigation = event => event.preventDefault()
+  attachUnreadBadge(win, isClientWorkspace)
   win.webContents.on('will-navigate', restrictNavigation)
   win.webContents.on('will-redirect', restrictNavigation)
   win.webContents.on('did-start-navigation', navigation => {
@@ -1108,7 +1110,7 @@ function createTray() {
   } catch (error) {
     appLog(`tray icon failed: ${error.message}`)
   }
-  if (icon.isEmpty()) {
+  if (icon.isEmpty() && process.platform !== 'darwin') {
     // 16x16 rounded blue PNG fallback (no external asset needed).
     icon = nativeImage.createFromBuffer(
       Buffer.from(
@@ -1117,7 +1119,9 @@ function createTray() {
       ),
     )
   }
-  tray = new Tray(process.platform === 'darwin' ? icon.resize({ width: 18, height: 18 }) : icon)
+  // Keep the macOS template's native 1x and 2x representations.
+  tray = new Tray(icon)
+  if (process.platform === 'darwin' && icon.isEmpty()) tray.setTitle('XW')
   tray.setToolTip(displayTitle)
   tray.on('click', showWindow)
   tray.on('double-click', showWindow)

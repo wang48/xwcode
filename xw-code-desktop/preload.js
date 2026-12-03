@@ -121,6 +121,38 @@ function openSettings(section) {
   reportWorkspaceLayout?.()
   return ipcRenderer.invoke('desktop:open-server-manager', section)
 }
+
+function reportUnreadCount(count) {
+  if (!Number.isSafeInteger(count) || count < 0) return
+  if (process.platform !== 'win32' || count === 0) {
+    ipcRenderer.send('desktop:unread-count', count)
+    return
+  }
+  // Windows takes a small overlay image, while the Dock draws its own number.
+  const canvas = document.createElement('canvas')
+  canvas.width = canvas.height = 32
+  const ctx = canvas.getContext('2d')
+  if (!ctx) return
+  ctx.fillStyle = '#25252b'
+  ctx.beginPath()
+  ctx.arc(16, 16, 16, 0, Math.PI * 2)
+  ctx.fill()
+  ctx.fillStyle = '#fff'
+  ctx.font = `600 ${count < 10 ? 24 : 20}px "Segoe UI", sans-serif`
+  ctx.textAlign = 'center'
+  ctx.textBaseline = 'middle'
+  ctx.fillText(count > 99 ? '99+' : String(count), 16, 16, 27)
+  const { data } = ctx.getImageData(0, 0, 32, 32)
+  // nativeImage.createFromBitmap expects premultiplied BGRA on Windows.
+  for (let i = 0; i < data.length; i += 4) {
+    const alpha = data[i + 3] / 255
+    const red = data[i]
+    data[i] = data[i + 2] * alpha
+    data[i + 1] *= alpha
+    data[i + 2] = red * alpha
+  }
+  ipcRenderer.send('desktop:unread-count', count, new Uint8Array(data.buffer))
+}
 if (process.isMainFrame && !settingsDocument && supportsWorkspaceSettings) {
   if (process.platform === 'win32') contextBridge.exposeInMainWorld('desktopChrome', {
     platform: 'win32',
@@ -154,6 +186,7 @@ if (process.isMainFrame) contextBridge.exposeInMainWorld('desktopSettings', {
     },
   }),
   reportPendingDrafts: pending => ipcRenderer.send('desktop:workspace-drafts', pending === true),
+  ...(!settingsDocument && (process.platform === 'win32' || process.platform === 'darwin') && { reportUnreadCount }),
   close: () => ipcRenderer.invoke('desktop:close-settings'),
   localServerState: () => ipcRenderer.invoke('desktop:local-server-state'),
   onVisibilityChange: callback => {

@@ -13,6 +13,7 @@ export interface SessionsScreenProps {
   loading: boolean
   selectedSessionId: string | undefined
   liveSession: LiveSessionStatus | undefined
+  unreadSessions: ReadonlySet<string>
   showHost: boolean
   searchEmptyText?: string | undefined
   creatingSession: boolean
@@ -29,6 +30,7 @@ export function SessionsScreen({
   loading,
   selectedSessionId,
   liveSession,
+  unreadSessions,
   showHost,
   searchEmptyText,
   creatingSession,
@@ -71,6 +73,7 @@ export function SessionsScreen({
           loading={loading}
           selectedSessionId={selectedSessionId}
           liveSession={liveSession}
+          unreadSessions={unreadSessions}
           showHost={showHost}
           skeletonCount={8}
           emptyText={searchEmptyText ?? '还没有会话，点击「新建」开始一段新对话。'}

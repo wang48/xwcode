@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { Component, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode, type RefObject } from 'react'
 import type {
   AgentBackend,
   ChatMessage,
@@ -66,6 +66,55 @@ function groupMessages(messages: ChatMessage[]): DisplayGroup[] {
   return groups
 }
 
+interface HistoryListProps {
+  children: ReactNode
+  viewport: RefObject<HTMLDivElement | null>
+  following: RefObject<boolean>
+  sessionId?: string
+  messages: ChatMessage[]
+  refreshing: boolean
+}
+
+type ReadingAnchor = { id: string; offset: number }
+
+class HistoryList extends Component<HistoryListProps> {
+  // An older tool or assistant message can change a turn's React key. Capture
+  // visible message IDs before React replaces that turn's DOM.
+  getSnapshotBeforeUpdate(previous: HistoryListProps): ReadingAnchor[] | null {
+    const { viewport, following, sessionId, messages } = this.props
+    const element = viewport.current
+    if (!element || following.current || previous.sessionId !== sessionId || previous.messages === messages) return null
+    if (!previous.refreshing && previous.messages[0]?.id === messages[0]?.id) return null
+    const bounds = element.getBoundingClientRect()
+    const visible: ReadingAnchor[] = []
+    for (const row of element.querySelectorAll<HTMLElement>('[data-message-id]')) {
+      const rect = row.getBoundingClientRect()
+      if (rect.top >= bounds.bottom) break
+      if (rect.height && rect.bottom > bounds.top) {
+        visible.push({ id: row.dataset.messageId!, offset: rect.top - bounds.top })
+      }
+    }
+    return visible
+  }
+
+  componentDidUpdate(_previous: HistoryListProps, _state: unknown, visible?: ReadingAnchor[] | null) {
+    const element = this.props.viewport.current
+    if (!element || !visible?.length) return
+    const top = element.getBoundingClientRect().top
+    for (const anchor of visible) {
+      const row = element.querySelector<HTMLElement>(`[data-message-id="${CSS.escape(anchor.id)}"]`)
+      if (!row || !row.getClientRects().length) continue
+      const delta = row.getBoundingClientRect().top - top - anchor.offset
+      if (Math.abs(delta) >= 1) element.scrollTop += delta
+      break
+    }
+  }
+
+  render() {
+    return <div className="chat-inner" data-testid="message-list">{this.props.children}</div>
+  }
+}
+
 export function ChatView({
   client,
   session,
@@ -89,7 +138,6 @@ export function ChatView({
   const scrollRef = useRef<HTMLDivElement>(null)
   const atBottomRef = useRef(true)
   const [atBottom, setAtBottom] = useState(true)
-  const signatureRef = useRef('')
   // Scroll events also follow image layout and history updates. Only a recent
   // reader gesture should allow them to fold the navigation.
   const userScrollUntil = useRef(0)
@@ -151,21 +199,16 @@ export function ChatView({
   }, [])
 
   // Follow new content while the reader is parked at the bottom.
-  useEffect(() => {
-    const last = messages.length > 0 ? messages[messages.length - 1] : undefined
-    const signature = `${messages.length}:${last?.id ?? ''}:${last?.text.length ?? 0}:${pendingLabel ?? ''}`
-    if (signature === signatureRef.current) return
-    signatureRef.current = signature
+  useLayoutEffect(() => {
     if (atBottomRef.current) scrollToBottom()
-  }, [messages, pendingLabel, scrollToBottom])
+  }, [messages, pendingLabel, historyError, scrollToBottom])
   const outgoingId = outgoing?.user.id
   useEffect(() => {
     if (outgoingId) scrollToBottom()
   }, [outgoingId, scrollToBottom])
 
   // Jump to the newest message when switching sessions / loading history.
-  useEffect(() => {
-    signatureRef.current = ''
+  useLayoutEffect(() => {
     atBottomRef.current = true
     setAtBottom(true)
     resetChrome()
@@ -184,7 +227,8 @@ export function ChatView({
     handleChromeScroll(element, performance.now() < userScrollUntil.current)
   }
 
-  const empty = messages.length === 0 && !pendingLabel && !historyLoading
+  const empty = messages.length === 0 && !pendingLabel
+  const waitingForFirstHistory = empty && historyLoading && !cachedPreview
   const agent = backendLabel(backend)
   const readOnly = composer.readOnly === true
   let emptyTitle = `与 ${agent} 对话`
@@ -203,9 +247,10 @@ export function ChatView({
     emptyTitle = `等待 ${agent} 回复`
   }
 
-  const historyStatus = (cachedPreview || (historyError && connection === 'connected')) && (
+  const showCachedStatus = cachedPreview && (connection !== 'connected' || Boolean(historyError))
+  const historyStatus = (showCachedStatus || (historyError && connection === 'connected')) && (
     <div className="turn-status history-sync-status" role="status" data-testid="history-preview-status">
-      <span>{historyLoading ? '已显示最近消息，正在同步…' : [cachedPreview && '正在显示本机缓存', historyError].filter(Boolean).join(' · ')}</span>
+      <span>{[showCachedStatus && '正在显示本机缓存', historyError].filter(Boolean).join(' · ')}</span>
       {!historyLoading && connection === 'connected' && onRetryHistory &&
         <button className="text-btn" type="button" onClick={onRetryHistory}>重新同步</button>}
     </div>
@@ -237,7 +282,7 @@ export function ChatView({
           if (event.pointerType === 'mouse' && event.clientX >= element.getBoundingClientRect().left + element.clientWidth) armUserScroll()
         }}
       >
-        {historyLoading && messages.length === 0 ? (
+        {waitingForFirstHistory ? (
           <div className="chat-empty">
             <span className="spinner lg" aria-label="正在加载会话" />
           </div>
@@ -251,7 +296,8 @@ export function ChatView({
             </div>
           </div>
         ) : (
-          <div className="chat-inner" data-testid="message-list">
+          <HistoryList viewport={scrollRef} following={atBottomRef} sessionId={session?.sessionId}
+            messages={messages} refreshing={historyLoading || Boolean(cachedPreview)}>
             {displayGroups.map((group, index) =>
               group.kind === 'single' ? (
                 <Message key={group.id} message={group.message} />
@@ -278,7 +324,7 @@ export function ChatView({
                 <span className="turn-status-label"><span className={waitingForUser ? undefined : 'working-text'}>{pendingLabel}</span></span>
               </div>
             ) : null}
-          </div>
+          </HistoryList>
         )}
       </div>
 

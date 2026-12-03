@@ -28,6 +28,7 @@ import { ChatView } from './ChatView'
 import { instanceTitle } from './instance'
 import { readCatalogPreview, saveCatalogPreview } from './catalog-preview'
 import type { LiveSessionStatus } from './SessionList'
+import type { SessionActivity } from './session-activity.js'
 import { echoesPrompt, outgoingTurn, reconcileOutgoingSnapshot, withOutgoingUser, type OutgoingTurn } from './outgoing-turn'
 import { DesktopMenuBar } from './DesktopMenuBar'
 import { HostMenuButton } from './HostMenuButton'
@@ -54,6 +55,8 @@ import type { SessionHistoryCache } from './session-history-cache.js'
 
 export interface ShellProps {
   settingsSection: string | null
+  activity: SessionActivity
+  unreadSessions: ReadonlySet<string>
   drafts: PromptDrafts
   historyCache: SessionHistoryCache | undefined
   pickerOpen: boolean
@@ -135,6 +138,8 @@ function applyAssistantDelta(
 }
 
 export function Shell({
+  activity,
+  unreadSessions,
   settingsSection,
   drafts,
   historyCache,
@@ -306,6 +311,7 @@ export function Shell({
   }, [host?.deviceId, connection])
 
   const selectedRef = useRef<string | undefined>(undefined)
+  const readingSession = useRef<string | undefined>(undefined)
   const outgoingBySession = useRef(new Map<string, OutgoingTurn>())
   const publishOutgoing = useCallback((id: string, turn: OutgoingTurn | undefined) => {
     if (turn) outgoingBySession.current.set(id, turn)
@@ -469,11 +475,14 @@ export function Shell({
   }, [client, connection, host?.deviceId])
 
   const selectSession = useCallback(
-    async (sessionId: string, resume = false): Promise<void> => {
+    async (sessionId: string, reason: 'select' | 'retry' | 'reconnect' = 'select'): Promise<void> => {
       const same = selectedRef.current === sessionId
-      const initial = same ? latestMessages.current : deviceId ? historyCache?.read(deviceId, sessionId) ?? [] : []
+      if (same && reason === 'select') return
+      const full = !same && deviceId ? historyCache?.readFull(deviceId, sessionId) : undefined
+      const initial = same ? latestMessages.current : full ?? (deviceId ? historyCache?.read(deviceId, sessionId) : undefined) ?? []
+      const hasSnapshot = full !== undefined || initial.length > 0 || (same && loadedHistory.current === sessionId)
       openingBaseline.current = new Set(initial)
-      if (selectedRef.current !== sessionId) setModels(undefined)
+      if (!same) setModels(undefined)
       selectedRef.current = sessionId
       setSubscribedInputSession(undefined)
       setWriteControl(undefined)
@@ -481,11 +490,9 @@ export function Shell({
       setOutgoing(outgoingBySession.current.get(sessionId))
       setObservedState('unknown')
       setSelectedId(sessionId)
-      if (!same) {
-        loadedHistory.current = undefined
-        setMessages(initial)
-        setCachedPreview(initial.length > 0)
-      }
+      if (!same) setMessages(initial)
+      setCachedPreview(previous => hasSnapshot || (same && previous))
+      loadedHistory.current = undefined
       setAwaitingSync(false)
       setHistoryLoading(true)
       setHistoryError(undefined)
@@ -501,7 +508,7 @@ export function Shell({
       }
 
       try {
-        if (!resume) await client.closeSession()
+        if (reason !== 'reconnect') await client.closeSession()
         if (requestRef.current !== token || client.getState() !== 'connected') return
         await client.openSession(sessionId)
         if (requestRef.current !== token || client.getState() !== 'connected') return
@@ -523,7 +530,7 @@ export function Shell({
             loadedHistory.current = undefined
             setCachedPreview(false)
             setMessages([])
-            if (deviceId) historyCache?.write(deviceId, sessionId, [], Date.now())
+            if (deviceId) historyCache?.forget(deviceId, sessionId)
           } else if (transcriptVersion.current !== openingVersion) {
             // The subscription already supplied a fresh transcript during this read.
             return
@@ -566,7 +573,7 @@ export function Shell({
     const wasConnected = previousConnection.current === 'connected'
     previousConnection.current = connection
     if (!wasConnected && connection === 'connected' && selectedRef.current) {
-      void selectSession(selectedRef.current, true)
+      void selectSession(selectedRef.current, 'reconnect')
     } else if (connection !== 'connected') {
       ++requestRef.current
       setHistoryLoading(false)
@@ -788,6 +795,10 @@ export function Shell({
           break
         }
         case 'session/updated': {
+          if (deviceId && event.running !== undefined) {
+            activity.observe(deviceId, event.sessionId, event.running,
+              document.hasFocus() && !document.hidden && readingSession.current === event.sessionId)
+          }
           const source = sessionBackendFromId(event.sessionId)
           catalogLiveUpdates.current.get(source)?.add(event.sessionId)
           setSessions(previous =>
@@ -838,7 +849,7 @@ export function Shell({
       }
     })
     return unsubscribe
-  }, [client, loadUsage, finishOutgoing, publishOutgoing, observeMessages])
+  }, [activity, deviceId, client, loadUsage, finishOutgoing, publishOutgoing, observeMessages])
 
   // Release the open session when the shell unmounts.
   useEffect(() => {
@@ -912,6 +923,36 @@ export function Shell({
   }
   const screen: MobileScreen =
     isMobile && mobileScreen === 'chat' && selectedSession !== undefined ? 'chat' : 'sessions'
+
+  const displayedSession = (!isMobile || screen === 'chat') && !drawerOpen && !pickerOpen &&
+    settingsSection === null && !historyLoading && !historyError && connection === 'connected' &&
+    loadedHistory.current === selectedId ? selectedId : undefined
+  readingSession.current = displayedSession
+  useEffect(() => {
+    if (!deviceId || !displayedSession) return
+    const markRead = () => {
+      if (!document.hidden && document.hasFocus()) activity.read(deviceId, displayedSession)
+    }
+    markRead()
+    window.addEventListener('focus', markRead)
+    document.addEventListener('visibilitychange', markRead)
+    return () => {
+      window.removeEventListener('focus', markRead)
+      document.removeEventListener('visibilitychange', markRead)
+    }
+  }, [activity, deviceId, displayedSession])
+
+  // Background sessions can finish between subscriptions. Reconcile their latest
+  // known running state with the Host catalog, ignoring cached startup previews.
+  useEffect(() => {
+    if (!deviceId || connection !== 'connected' || !receivedCatalog.current || catalogLoading) return
+    const reading = document.hasFocus() && !document.hidden ? readingSession.current : undefined
+    for (const session of allSessions) {
+      const active = session.sessionId === selectedId && observedState !== 'unknown'
+        ? observedState !== 'idle' : session.running
+      if (active !== undefined) activity.observe(deviceId, session.sessionId, active, session.sessionId === reading)
+    }
+  }, [activity, deviceId, connection, catalogLoading, allSessions, selectedId, observedState])
 
   const handleSelectGroupSession = useCallback(
     (group: { hostId: string }, session: SessionInfo): void => {
@@ -1286,7 +1327,10 @@ export function Shell({
       if (hostGeneration.current !== generation) return
       // Discard catalog requests issued before this mutation.
       ++catalogTokenRef.current
-      if (action === 'archive' && selectedRef.current === id) clearSession()
+      if (action === 'archive') {
+        activity.read(host.deviceId, id)
+        if (selectedRef.current === id) clearSession()
+      }
       setSessions(rows => {
         if (action === 'archive') return rows.filter(row => row.sessionId !== id)
         if (action === 'restore') return rows.some(row => row.sessionId === id) ? rows : [...rows, session]
@@ -1327,6 +1371,7 @@ export function Shell({
       loading={busyCatalog}
       selectedSessionId={selectedId}
       liveSession={liveSession}
+      unreadSessions={unreadSessions}
       showHost={showHostLabel}
       creatingSession={creatingSession}
       onSelectSession={handleSelectGroupSession}
@@ -1476,6 +1521,7 @@ export function Shell({
             loading={busyCatalog}
             selectedSessionId={selectedId}
             liveSession={liveSession}
+            unreadSessions={unreadSessions}
             showHost={showHostLabel}
             searchEmptyText={searchEmptyText}
             creatingSession={creatingSession}
@@ -1497,7 +1543,7 @@ export function Shell({
               historyLoading={historyLoading}
               historyError={historyError}
               cachedPreview={cachedPreview}
-              onRetryHistory={() => { if (selectedId) void selectSession(selectedId) }}
+              onRetryHistory={() => { if (selectedId) void selectSession(selectedId, 'retry') }}
               running={running}
               connection={connection}
               sendError={sendError}

@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react'
 import type {
   AccountInfo,
   ConnectionState,
@@ -16,6 +16,7 @@ import { LoginScreen } from './LoginScreen'
 import { PromptDrafts } from './prompt-draft'
 import { Shell } from './Shell'
 import { SessionHistoryCache } from './session-history-cache.js'
+import { SessionActivity } from './session-activity.js'
 import { clearCatalogPreviews } from './catalog-preview'
 import type { CatalogSnapshot, HostFilter } from './session-groups.js'
 import { useTheme } from './theme'
@@ -69,6 +70,9 @@ export function App({ client, isMock }: AppProps) {
   }, [desktopHome])
   const [phase, setPhase] = useState<Phase>('boot')
   const [account, setAccount] = useState<AccountInfo | undefined>(undefined)
+  const activity = useMemo(() => new SessionActivity(account, isMock), [account?.serverUrl, account?.account, isMock])
+  const unreadSessions = useSyncExternalStore(activity.subscribe, activity.snapshot)
+  useEffect(() => { settings?.reportUnreadCount?.(unreadSessions.size) }, [settings, unreadSessions.size])
   const [loginHint, setLoginHint] = useState<AccountInfo>()
   const draftOwner = account ?? loginHint
   const drafts = useMemo(() => new PromptDrafts(), [draftOwner?.serverUrl, draftOwner?.account])
@@ -442,6 +446,7 @@ export function App({ client, isMock }: AppProps) {
   }, [account, cancelHostIntent, client, loadHosts])
 
   const handleLogout = useCallback(async (): Promise<void> => {
+    activity.clear()
     historyCache?.clear()
     cancelHostIntent()
     if (historyCache) clearCatalogPreviews(historyCache)
@@ -456,7 +461,7 @@ export function App({ client, isMock }: AppProps) {
       // logging out locally is still the right outcome
     }
     showLogin()
-  }, [account, cancelHostIntent, client, historyCache, showLogin])
+  }, [account, activity, cancelHostIntent, client, historyCache, showLogin])
 
   useEffect(() => settings?.onReadHostDirectory?.(async () => {
     const owner = client.getAccount()
@@ -484,10 +489,11 @@ export function App({ client, isMock }: AppProps) {
       delete next[deviceId]
       return next
     })
+    activity.forgetHost(deviceId)
     if (readChoice(hostKey(account)) === deviceId) rememberChoice(hostKey(account), '')
     setHostFilter(filter => filter === deviceId ? 'all' : filter)
     if (currentHost?.deviceId === deviceId) void backToHosts()
-  }), [settings, account, currentHost?.deviceId, backToHosts])
+  }), [settings, account, currentHost?.deviceId, activity, backToHosts])
 
   if (phase === 'boot') {
     return (
@@ -519,6 +525,8 @@ export function App({ client, isMock }: AppProps) {
   return (
     <>
     <Shell
+      activity={activity}
+      unreadSessions={unreadSessions}
       settingsSection={settingsSection}
       drafts={drafts}
       historyCache={historyCache}

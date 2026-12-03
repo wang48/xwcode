@@ -4,14 +4,7 @@ import type { SessionInfo } from '../lib/types.js'
 import { formatRelativeTime } from './format'
 import { IconArchive, IconFolder, IconFolderOpen, IconMonitor, IconPin, IconRestore } from './icons'
 import type { SessionGroup } from './session-groups.js'
-import type { LiveSessionStatus } from './SessionList'
-
-const statusText = {
-  idle: '空闲',
-  running: '运行中',
-  waitingApproval: '等待批准',
-  waitingInput: '等待输入',
-}
+import { SessionIndicator, sessionStatusText, type SessionIndicatorState } from './SessionIndicator'
 const updatedFormat = new Intl.DateTimeFormat('zh-CN', { dateStyle: 'medium', timeStyle: 'short' })
 
 export function WideProjectRow({ group, open, showHost, onToggle }: {
@@ -35,7 +28,7 @@ interface WideSessionRowProps {
   group: SessionGroup
   session: SessionInfo
   selected: boolean
-  state: LiveSessionStatus['state']
+  state: SessionIndicatorState
   pinned: boolean
   archived?: boolean
   disabled?: boolean
@@ -117,7 +110,7 @@ export function WideSessionRow({
   return <div ref={row} className="wide-session" data-selected={selected} data-state={state}>
     <button type="button" className={selected ? 'session-row selected' : 'session-row'}
       data-testid="session-item" data-session-id={session.sessionId} data-host-id={group.hostId}
-      data-backend={group.backend} data-running={state !== 'idle'} aria-current={selected || undefined}
+      data-backend={group.backend} data-running={state !== 'idle' && state !== 'unread'} data-state={state} aria-current={selected || undefined}
       aria-describedby={open ? previewId : undefined}
       onPointerEnter={event => { if (event.pointerType === 'mouse' || event.pointerType === 'pen') openSoon() }}
       onPointerLeave={event => { if (event.pointerType !== 'touch') closeSoon() }}
@@ -136,7 +129,7 @@ export function WideSessionRow({
         onSelect()
       }}>
       <span className="session-row-title">{title}</span>
-      {state !== 'idle' && <span className="wide-session-state"><span className="sr-only">{statusText[state]}</span></span>}
+      {state !== 'idle' && <SessionIndicator state={state} />}
     </button>
     {(onTogglePin || onToggleArchive) && <div className="wide-session-actions" onPointerEnter={dismiss}>
       {onTogglePin && <button type="button" className="wide-session-action wide-session-pin"
@@ -161,7 +154,7 @@ export function WideSessionRow({
         <IconFolder size={14} /><span title={group.workspacePath || group.workspaceTitle}>
           <span className="sr-only">项目 </span>{group.workspaceTitle}
         </span>
-        {state !== 'idle' && <small>{statusText[state]}</small>}
+        {state !== 'idle' && <small>{sessionStatusText[state]}</small>}
       </div>
     </div>, document.body)}
   </div>

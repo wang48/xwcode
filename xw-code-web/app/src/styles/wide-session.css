@@ -1,3 +1,27 @@
+.session-indicator {
+  display: inline-block;
+  width: 8px;
+  height: 8px;
+  flex: none;
+  margin-inline: 2px;
+  border-radius: 50%;
+  background: var(--text);
+}
+.session-indicator[data-state="running"] {
+  width: 11px;
+  height: 11px;
+  margin-inline: .5px;
+  background: transparent;
+  border: 1.5px solid var(--text-secondary);
+  border-top-color: transparent;
+  animation: session-indicator-spin 1s linear infinite;
+}
+.session-indicator:is([data-state="waitingApproval"], [data-state="waitingInput"]) { background: var(--warning); }
+@keyframes session-indicator-spin { to { transform: rotate(360deg); } }
+@media (prefers-reduced-motion: reduce) {
+  .session-indicator[data-state="running"] { animation: none; }
+}
+
 /* Wide desktop and browser session navigation share the same row geometry. */
 @media (min-width: 720px) {
   .sidebar .session-group:has(.wide-project) { margin-inline-start: 3px; }
@@ -61,16 +85,6 @@
   .wide-session-action:focus-visible, .wide-project:focus-visible, .wide-session > button:focus-visible {
     outline: 2px solid var(--text-secondary);
     outline-offset: -2px;
-  }
-  .wide-session-state {
-    flex: none;
-    width: 6px;
-    height: 6px;
-    border-radius: 50%;
-    background: var(--accent);
-  }
-  .wide-session:is([data-state="waitingApproval"], [data-state="waitingInput"]) .wide-session-state {
-    background: var(--warning);
   }
   .wide-session-preview {
     position: fixed;
