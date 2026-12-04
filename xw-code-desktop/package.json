@@ -1,7 +1,7 @@
 {
   "name": "xw-code-desktop",
   "productName": "XW Code",
-  "version": "0.1.0-rc.5",
+  "version": "0.1.0-rc.6",
   "description": "Desktop workspace for managing local and remote coding agent sessions.",
   "private": true,
   "license": "MIT",

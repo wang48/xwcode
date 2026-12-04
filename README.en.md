@@ -17,15 +17,15 @@ Pick up a DSH or Codex session on another computer from your phone or desktop br
 
 You can start and continue conversations with DSH and Codex. Hosts with the Claude ACP adapter and Claude input support also accept new chats and follow-up messages from the Web client. Other ACP agents support browsing sessions and reading their history. Install and authorize the agents you want to use on each host. [Backend compatibility](docs/COMPATIBILITY.md)
 
-Desktop release candidate `v0.1.0-rc.5` offers a Windows x64 installer, a portable Windows app and separate disk images for Apple silicon and Intel Macs. Choose the file for your device. [GitHub release](https://github.com/wang48/xwcode/releases/tag/v0.1.0-rc.5)
+Desktop release candidate `v0.1.0-rc.6` offers a Windows x64 installer, a portable Windows app and separate disk images for Apple silicon and Intel Macs. Choose the file for your device. [GitHub release](https://github.com/wang48/xwcode/releases/tag/v0.1.0-rc.6)
 
 ## Install on Windows
 
-For Windows x64, use `XW-Code-Setup-0.1.0-rc.5-x64.exe` to install the app or `XW-Code-0.1.0-rc.5-win-x64-portable.exe` to run it as a portable app. To verify a package, compare the output of PowerShell’s `Get-FileHash` with the entry in `SHA256SUMS.txt` for that build. On first launch, connect to an existing server or start local services and scan the QR code with your phone to open the Web client.
+For Windows x64, use `XW-Code-Setup-0.1.0-rc.6-x64.exe` to install the app or `XW-Code-0.1.0-rc.6-win-x64-portable.exe` to run it as a portable app. To verify a package, compare the output of PowerShell’s `Get-FileHash` with the entry in `SHA256SUMS.txt` for that build. On first launch, connect to an existing server or start local services and scan the QR code with your phone to open the Web client.
 
 ## Install on macOS
 
-Check **About This Mac** in the Apple menu to identify your processor. Choose `XW-Code-0.1.0-rc.5-mac-arm64.dmg` for Apple silicon or `XW-Code-0.1.0-rc.5-mac-x64.dmg` for Intel. Open the DMG, drag `XW Code.app` into Applications and launch it from there.
+Check **About This Mac** in the Apple menu to identify your processor. Choose `XW-Code-0.1.0-rc.6-mac-arm64.dmg` for Apple silicon or `XW-Code-0.1.0-rc.6-mac-x64.dmg` for Intel. Open the DMG, drag `XW Code.app` into Applications and launch it from there.
 
 The app has an ad hoc signature for integrity checks. This candidate has no Apple Developer ID signature or notarization, so Gatekeeper may block it. If macOS reports the file is damaged, compare the output of `shasum -a 256 filename.dmg` with the entry in the release’s `SHA256SUMS.txt`. If the values differ, download the DMG for your processor again.
 
