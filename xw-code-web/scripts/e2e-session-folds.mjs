@@ -9,6 +9,7 @@ import { once } from 'node:events'
 import { verifyFirstConnection } from './e2e-first-connection.mjs'
 import { verifyArchiveSearch } from './archive-search.mjs'
 import { verifyOfflineDraft } from './offline-draft.mjs'
+import { verifyProjectActions } from './project-actions.mjs'
 
 const puppeteer = createRequire(import.meta.url)('puppeteer-core')
 const dist = path.resolve(process.env.APP_DIST ?? path.join(import.meta.dirname, '../app/dist'))
@@ -982,6 +983,8 @@ try {
   }
   await check('Web / first login opens the destination and discovers a new host', () => verifyFirstConnection(browser, url))
   await check('Archives / search, distinguish and restore with touch or keyboard', () => verifyArchiveSearch(browser, prepare))
+  await check('Desktop / project actions create in the targeted Codex workspace', () => verifyProjectActions(browser, prepare, false))
+  await check('Mobile / project actions create in the targeted DSH workspace', () => verifyProjectActions(browser, prepare, true))
   await check('Conversation drafts / keep editing offline and send manually after reconnect', () => verifyOfflineDraft(browser, prepare))
   await check('Desktop / source order persists across a reload and keeps the selected chat and folds', () => checkSourceOrder(browser, false))
   await check('Desktop / running rings, unread completions and taskbar count stay in sync', () => checkCompletionBadges(browser, false))
@@ -1184,7 +1187,7 @@ try {
       for (const id of ['ws-web', 'other']) {
         const selector = group(root, agent, id)
         assert.equal(await page.$eval(selector, el => el.title), '/' + backend + '/' + id)
-        const ids = await page.$eval(selector, el => Array.from(el.parentElement.querySelectorAll('[data-session-id]'), item => item.dataset.sessionId))
+        const ids = await page.$eval(selector, el => Array.from(el.closest('.session-group').querySelectorAll('[data-session-id]'), item => item.dataset.sessionId))
         assert.equal(ids.length, 1)
         assert.equal(ids[0].startsWith('codex:'), agent === 'Codex')
       }

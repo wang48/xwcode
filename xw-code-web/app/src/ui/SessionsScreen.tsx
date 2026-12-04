@@ -1,6 +1,6 @@
 import { useEffect, useRef } from 'react'
 import { IconPlus } from './icons'
-import { SessionList, type LiveSessionStatus, type SessionListFolds } from './SessionList'
+import { SessionList, type LiveSessionStatus, type ProjectActions, type SessionListFolds } from './SessionList'
 import { SourceOrderEditor, SourceOrderToggle, useSessionSourceOrder } from './SourceOrderControls'
 import type { SessionGroup } from './session-groups.js'
 import type { SessionInfo } from '../lib/types.js'
@@ -9,6 +9,7 @@ import { useChromeAutoHide } from './useChromeAutoHide'
 export interface SessionsScreenProps {
   harnessNotice?: string | undefined
   folds: SessionListFolds
+  projectActions: ProjectActions
   groups: SessionGroup[]
   loading: boolean
   selectedSessionId: string | undefined
@@ -28,6 +29,7 @@ export interface SessionsScreenProps {
 export function SessionsScreen({
   harnessNotice,
   folds,
+  projectActions,
   groups,
   loading,
   selectedSessionId,
@@ -70,6 +72,7 @@ export function SessionsScreen({
           mobileHome={{ hostId: selectedHostId, searching }}
           harnessNotice={harnessNotice}
           folds={folds}
+          projectActions={projectActions}
           groups={groups}
           loading={loading}
           selectedSessionId={selectedSessionId}

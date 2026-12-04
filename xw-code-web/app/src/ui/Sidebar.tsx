@@ -2,7 +2,7 @@ import type { ReactNode } from 'react'
 import type { ConnectionState, RemoteHostInfo, SessionInfo } from '../lib/types.js'
 import { CONNECTION_LABEL } from './host-connection'
 import { IconArchive, IconPlus, IconX } from './icons'
-import { SessionList, type LiveSessionStatus, type SessionListFolds, type WideListActions } from './SessionList'
+import { SessionList, type LiveSessionStatus, type ProjectActions, type SessionListFolds, type WideListActions } from './SessionList'
 import { SourceOrderEditor, SourceOrderToggle, useSessionSourceOrder } from './SourceOrderControls'
 import type { SessionGroup } from './session-groups.js'
 
@@ -15,6 +15,7 @@ export interface SidebarProps {
   harnessNotice?: string | undefined
   searchEmptyText?: string | undefined
   folds: SessionListFolds
+  projectActions: ProjectActions
   host: RemoteHostInfo | undefined
   connection: ConnectionState
   showConnectionFooter: boolean
@@ -41,6 +42,7 @@ export function Sidebar({
   harnessNotice,
   searchEmptyText,
   folds,
+  projectActions,
   host,
   connection,
   showConnectionFooter,
@@ -106,6 +108,7 @@ export function Sidebar({
             sources={order.sources}
             harnessNotice={harnessNotice}
             folds={folds}
+            projectActions={projectActions}
             groups={groups}
             loading={loading}
             selectedSessionId={selectedSessionId}

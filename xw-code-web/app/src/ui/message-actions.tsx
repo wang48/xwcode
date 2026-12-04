@@ -2,6 +2,7 @@ import { useEffect, useMemo, useRef, useState } from 'react'
 import type { ChatMessage, RemoteClient } from '../lib/types.js'
 import { IconClipboard, IconShare, IconThumbDown, IconThumbUp } from './icons'
 import { formatTokens } from './usage.js'
+import { copyText } from './clipboard'
 
 type FeedbackRating = 'positive' | 'negative'
 
@@ -19,28 +20,6 @@ function usageTokens(message: ChatMessage): number {
   if (usage === undefined) return 0
   if (usage.totalTokens !== undefined) return usage.totalTokens
   return (usage.inputTokens ?? 0) + (usage.cacheReadTokens ?? 0) + (usage.outputTokens ?? 0)
-}
-
-async function copyText(text: string): Promise<boolean> {
-  try {
-    await navigator.clipboard.writeText(text)
-    return true
-  } catch {
-    try {
-      const textarea = document.createElement('textarea')
-      textarea.value = text
-      textarea.setAttribute('readonly', 'true')
-      textarea.style.position = 'fixed'
-      textarea.style.opacity = '0'
-      document.body.appendChild(textarea)
-      textarea.select()
-      const copied = document.execCommand('copy')
-      document.body.removeChild(textarea)
-      return copied
-    } catch {
-      return false
-    }
-  }
 }
 
 export function CompletionTime({ at }: { at?: number }) {

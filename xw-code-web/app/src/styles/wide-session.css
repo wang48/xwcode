@@ -35,7 +35,6 @@
     font-weight: 450;
   }
   .sidebar .wide-project > svg { flex: none; }
-  .sidebar .wide-project:is(:hover, :focus-visible) { background: var(--bg-hover); }
   .sidebar :is(.wide-project, .backend-section-toggle) .ws-count { visibility: hidden; }
   .sidebar :is(.wide-project, .backend-section-toggle):is(:hover, :focus-visible) .ws-count {
     visibility: visible;
@@ -135,4 +134,65 @@
   .wide-session .wide-session-actions { display: flex; }
   .wide-session .wide-session-action { width: 44px; height: 44px; }
   .sidebar .wide-project.session-group-head, .sidebar .wide-session > .session-row { min-height: 44px; }
+}
+
+.project-row {
+  position: relative;
+  display: flex;
+  align-items: center;
+  min-width: 0;
+  border-radius: 8px;
+}
+.project-row > .session-group-head { flex: 1; min-width: 0; width: auto; }
+.project-row:is(:hover, :focus-within, [data-menu-open="true"]) { background: var(--bg-hover); }
+.project-row > .session-group-head:is(:hover, :focus-visible) { background: transparent; }
+.project-row-actions, .project-pin-indicator { display: flex; flex: none; align-items: center; }
+.project-row-actions { gap: 1px; padding-inline-end: 3px; }
+.project-pin-indicator { color: var(--text-secondary); }
+.project-action {
+  display: grid;
+  place-items: center;
+  width: 26px;
+  height: 26px;
+  padding: 0;
+  color: var(--text-secondary);
+  border-radius: 6px;
+}
+.project-action:is(:hover, :focus-visible):enabled, .project-action[aria-expanded="true"] {
+  background: var(--selection-fill);
+  color: var(--text);
+}
+.project-action:focus-visible, .project-menu .menu-item:focus-visible {
+  outline: 2px solid var(--text-secondary);
+  outline-offset: -2px;
+}
+.project-action:disabled { opacity: .45; cursor: not-allowed; }
+.menu-panel.project-menu {
+  position: fixed;
+  z-index: 110;
+  right: auto;
+  bottom: auto;
+  width: 172px;
+  min-width: 0;
+  max-width: calc(100vw - 16px);
+  overflow-y: auto;
+}
+.project-feedback {
+  position: absolute;
+  inset-inline-start: 6px;
+  max-width: calc(100% - 12px);
+  padding: 3px 8px;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  background: var(--material-popover);
+  color: var(--text);
+  pointer-events: none;
+  font-size: .75rem;
+}
+@media (min-width: 720px) and (hover: hover) and (pointer: fine) {
+  .project-row:not(:hover, :focus-within, [data-menu-open="true"]) .project-row-actions { display: none; }
+}
+@media (max-width: 719px), (pointer: coarse) {
+  .project-action { width: 44px; height: 44px; }
+  .project-menu .menu-item { min-height: 44px; }
 }

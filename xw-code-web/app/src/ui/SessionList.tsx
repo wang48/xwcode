@@ -3,8 +3,9 @@ import type { AgentBackend, SessionInfo } from '../lib/types.js'
 import { BACKEND_META } from './backend.js'
 import { formatRelativeTime } from './format'
 import { isBackgroundBrowserTab } from '../lib/page-visibility.js'
-import { IconChevronRight, IconFolder } from './icons'
-import { WideProjectRow, WideSessionRow } from './WideSessionRow'
+import { IconChevronRight } from './icons'
+import { WideSessionRow } from './WideSessionRow'
+import { ProjectRow } from './ProjectRow'
 import { sessionActivityKey } from './session-activity.js'
 import { SessionIndicator, type SessionIndicatorState } from './SessionIndicator'
 import type { SessionGroup } from './session-groups.js'
@@ -29,7 +30,15 @@ export interface WideListActions {
   archive: (session: SessionInfo) => void
 }
 
+export interface ProjectActions {
+  createDisabledReason: (group: SessionGroup) => string | undefined
+  create: (group: SessionGroup) => void
+  isPinned: (group: SessionGroup) => boolean
+  togglePin: (group: SessionGroup) => void
+}
+
 export interface SessionListProps {
+  projectActions: ProjectActions
   wide?: WideListActions | undefined
   mobileHome?: { hostId: string | undefined; searching: boolean }
   sources: readonly AgentBackend[]
@@ -48,6 +57,7 @@ export interface SessionListProps {
 }
 
 export function SessionList({
+  projectActions,
   wide,
   mobileHome,
   sources,
@@ -147,9 +157,6 @@ export function SessionList({
   }
 
   const pinned = wide || mobileHome ? groups.flatMap(group => group.sessions.filter(s => s.pinned).map(session => ({group, session}))) : []
-  const projects = mobileHome && pinned.length ? groups.map(group => ({
-    ...group, sessions: group.sessions.filter(session => !session.pinned),
-  })).filter(group => group.sessions.length) : groups
   return (
     <div className="session-list" data-testid="session-list">
       {pinned.length > 0 && <section className="pinned-sessions" aria-label="置顶">
@@ -157,7 +164,7 @@ export function SessionList({
         <div className="session-rows">{pinned.map(({group, session}) => renderSession(group, session, !!mobileHome))}</div>
       </section>}
       {sources.map(backend => {
-        const sections = projects.filter(group => group.backend === backend)
+        const sections = groups.filter(group => group.backend === backend)
         const notice = backend === 'harness' ? harnessNotice : undefined
         if (!sections.length) return notice && (
           <section className="backend-section" key={backend} aria-label={BACKEND_META[backend].label}>
@@ -171,7 +178,7 @@ export function SessionList({
           </button></h3>
           {notice && !collapsed[backend] && <p className="source-status-note">{notice}</p>}
           {!collapsed[backend] && sections.map(group => {
-            const rows = wide ? group.sessions.filter(session => !session.pinned) : group.sessions
+            const rows = wide || mobileHome ? group.sessions.filter(session => !session.pinned) : group.sessions
             const limitRows = wide ? !wide.searching : mobileHome && !mobileHome.searching
             const currentHost = wide?.selectedHostId ?? mobileHome?.hostId
             const collapsedRows = limitRows && rows.length > 5
@@ -182,22 +189,8 @@ export function SessionList({
             const open = collapsed[group.key] !== true
             return (
               <section className="session-group" key={group.key}>
-                {wide ? <WideProjectRow group={group} open={open} showHost={showHost} onToggle={() => toggle(group.key)} /> : <button
-                  type="button"
-                  className="session-group-head"
-                  data-testid="workspace-item"
-                  data-workspace-id={group.workspaceId}
-                  data-host-id={group.hostId}
-                  aria-expanded={open}
-                  title={group.workspacePath}
-                  onClick={() => toggle(group.key)}
-                >
-                  <IconChevronRight className="chev" size={13} />
-                  <IconFolder size={14} />
-                  <span className="session-group-title">{group.workspaceTitle}</span>
-                  {showHost ? <span className="session-group-host" title={group.hostName}>{group.hostName}</span> : null}
-                  <span className="ws-count">{group.sessions.length}</span>
-                </button>}
+                <ProjectRow group={group} open={open} wide={!!wide} showHost={showHost}
+                  onToggle={() => toggle(group.key)} actions={projectActions} />
 
                 {open ? (
                   <div className="session-rows">

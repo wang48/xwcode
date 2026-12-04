@@ -27,7 +27,7 @@ import { isSessionUnavailable, sessionWriteConflict } from '../lib/errors.js'
 import { ChatView } from './ChatView'
 import { instanceTitle } from './instance'
 import { readCatalogPreview, saveCatalogPreview } from './catalog-preview'
-import type { LiveSessionStatus } from './SessionList'
+import type { LiveSessionStatus, ProjectActions } from './SessionList'
 import type { SessionActivity } from './session-activity.js'
 import { echoesPrompt, outgoingTurn, reconcileOutgoingSnapshot, withOutgoingUser, type OutgoingTurn } from './outgoing-turn'
 import { DesktopMenuBar } from './DesktopMenuBar'
@@ -38,7 +38,8 @@ import { errorMessage } from './errors'
 import { buildSessionMarkdown, downloadMarkdown } from './export-logs.js'
 import { IconAlertCircle, IconX } from './icons'
 import { SessionsScreen } from './SessionsScreen'
-import { buildSessionGroups, sessionWorkspace, type CatalogSnapshot, type HostFilter } from './session-groups.js'
+import { buildSessionGroups, sessionWorkspace, type CatalogSnapshot, type HostFilter, type SessionGroup } from './session-groups.js'
+import { useProjectPins } from './project-pins'
 import { Sidebar } from './Sidebar'
 import { ArchivedSessionsDialog } from './ArchivedSessionsDialog'
 import { SessionSearch } from './SessionSearch'
@@ -261,7 +262,9 @@ export function Shell({
   const [organizing, setOrganizing] = useState(false)
   const organizingRef = useRef(false)
   const hostGeneration = useRef(0)
+  const creatingOnGeneration = useRef<number | undefined>(undefined)
   useEffect(() => {
+    setCreatingSession(false)
     setCreateDialogOpen(false)
     setArchiveOpen(false)
     return () => { hostGeneration.current++ }
@@ -861,10 +864,11 @@ export function Shell({
   const visibleMessages = useMemo(() => withOutgoingUser(messages, outgoing), [messages, outgoing])
   const busyCatalog = (catalogLoading && !allSessions.length) || switchingHostId !== undefined
 
-  const groups = useMemo(
-    () => buildSessionGroups(catalogs, hostFilter, query, host?.deviceId),
-    [catalogs, host?.deviceId, hostFilter, query],
-  )
+  const { pinned: pinnedProjects, toggle: toggleProjectPin } = useProjectPins(account)
+  const groups = useMemo(() => {
+    const result = buildSessionGroups(catalogs, hostFilter, query, host?.deviceId)
+    return result.sort((a, b) => Number(pinnedProjects.has(b.key)) - Number(pinnedProjects.has(a.key)))
+  }, [catalogs, host?.deviceId, hostFilter, query, pinnedProjects])
   const cachedHosts = useMemo(
     () => Object.values(catalogs).filter(snapshot => snapshot.sessions.length > 0).length,
     [catalogs],
@@ -934,23 +938,62 @@ export function Shell({
     setCreateDialogOpen(true)
   }, [client, host, onOpenHostPicker, onReconnectHost])
 
-  const createChosenSession = async (options: CreateSessionOptions): Promise<void> => {
+  const createChosenSession = async (options: CreateSessionOptions, project?: SessionGroup): Promise<void> => {
+    const generation = hostGeneration.current
+    if (creatingOnGeneration.current === generation) return
+    creatingOnGeneration.current = generation
     setCreatingSession(true)
     setShellError(undefined)
     try {
-      const generation = hostGeneration.current
       const created = await client.createSession(options)
       if (generation !== hostGeneration.current || client.getState() !== 'connected') return
       // Some Hosts omit a new thread from the catalog until its first turn.
       setSessions(previous => previous.some(item => item.sessionId === created.sessionId) ? previous : [created, ...previous])
+      if (project) {
+        changeQuery('')
+        setSearchOpen(false)
+        setCollapsedGroups(previous => ({ ...previous, [project.backend]: false, [project.key]: false }))
+      }
       setCreateDialogOpen(false)
       setDrawerOpen(false)
       setMobileScreen('chat')
       void selectSession(created.sessionId)
       void refreshCatalog()
+    } catch (error) {
+      if (generation === hostGeneration.current) throw error
     } finally {
-      setCreatingSession(false)
+      if (creatingOnGeneration.current === generation) {
+        creatingOnGeneration.current = undefined
+        if (generation === hostGeneration.current) setCreatingSession(false)
+      }
     }
+  }
+
+  function projectCreateDisabledReason(project: SessionGroup) {
+    if (project.workspaceId === '__orphan') return '此组没有对应的项目目录。'
+    if (switchingHostId || connection !== 'connected' || client.getState() !== 'connected' || project.hostId !== deviceId) {
+      return '请先连接此项目所在的主机。'
+    }
+    if (!backendStatuses.length) return '正在检查主机支持的服务。'
+    const { backend } = project
+    if (backend !== 'codex' && backend !== 'harness' && backend !== 'claude') return '此来源暂不支持新建对话。'
+    if (!backendStatuses.some(status => status.backend === backend && status.available)) return '此主机尚未启用该服务。'
+    if (backend === 'claude' && !claudeWritable) return '此主机的 Claude 目前为只读。'
+    if (backend !== 'harness' && !/^(?:[A-Za-z]:[\\/]|\/|\\\\)/.test(project.workspacePath)) return '此项目缺少可用的工作目录。'
+    if (creatingSession) return '正在新建对话。'
+    return undefined
+  }
+
+  const projectActions: ProjectActions = {
+    createDisabledReason: projectCreateDisabledReason,
+    isPinned: project => pinnedProjects.has(project.key),
+    togglePin: project => toggleProjectPin(project.key),
+    create(project) {
+      const { backend, workspaceId, workspacePath } = project
+      if (projectCreateDisabledReason(project) || (backend !== 'codex' && backend !== 'harness' && backend !== 'claude')) return
+      void createChosenSession({ backend, workspaceId, cwd: workspacePath || undefined }, project)
+        .catch(reason => setShellError(errorMessage(reason, '新建会话失败')))
+    },
   }
 
   const interrupt = useCallback(async (sessionId: string, turn: OutgoingTurn | undefined, expectedTurnId?: string) => {
@@ -1324,6 +1367,7 @@ export function Shell({
         ? <SessionSearch query={query} onQueryChange={changeQuery} /> : undefined}
       inert={isMobile ? settingsVisible || !drawerOpen : !settingsVisible && sidebarCollapsed}
       folds={listFolds}
+      projectActions={projectActions}
       harnessNotice={harnessNotice}
       searchEmptyText={searchEmptyText}
       host={host}
@@ -1482,6 +1526,7 @@ export function Shell({
             selectedHostId={deviceId}
             searching={!!searchTerm}
             folds={listFolds}
+            projectActions={projectActions}
             harnessNotice={harnessNotice}
             groups={groups}
             loading={busyCatalog}

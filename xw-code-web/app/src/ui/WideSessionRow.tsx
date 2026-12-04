@@ -2,27 +2,10 @@ import { useEffect, useId, useLayoutEffect, useRef, useState } from 'react'
 import { createPortal } from 'react-dom'
 import type { SessionInfo } from '../lib/types.js'
 import { formatRelativeTime } from './format'
-import { IconArchive, IconFolder, IconFolderOpen, IconMonitor, IconPin, IconRestore } from './icons'
+import { IconArchive, IconFolder, IconMonitor, IconPin, IconRestore } from './icons'
 import type { SessionGroup } from './session-groups.js'
 import { SessionIndicator, sessionStatusText, type SessionIndicatorState } from './SessionIndicator'
 const updatedFormat = new Intl.DateTimeFormat('zh-CN', { dateStyle: 'medium', timeStyle: 'short' })
-
-export function WideProjectRow({ group, open, showHost, onToggle }: {
-  group: SessionGroup
-  open: boolean
-  showHost: boolean
-  onToggle: () => void
-}) {
-  const Folder = open ? IconFolderOpen : IconFolder
-  return <button type="button" className="session-group-head wide-project" data-testid="workspace-item"
-    data-workspace-id={group.workspaceId} data-host-id={group.hostId} aria-expanded={open}
-    title={group.workspacePath || group.workspaceTitle} onClick={onToggle}>
-    <Folder size={16} />
-    <span className="session-group-title">{group.workspaceTitle}</span>
-    {showHost && <span className="session-group-host">{group.hostName}</span>}
-    <span className="ws-count" aria-label={`${group.sessions.length} 个会话`}>{group.sessions.length}</span>
-  </button>
-}
 
 interface WideSessionRowProps {
   group: SessionGroup

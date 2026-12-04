@@ -59,6 +59,13 @@ export function IconPencil(props: IconProps) {
   )
 }
 
+export function IconCompose(props: IconProps) {
+  return <Icon {...props}>
+    <path d="M12 4H6a3 3 0 0 0-3 3v11a3 3 0 0 0 3 3h11a3 3 0 0 0 3-3v-6" />
+    <path d="m17.2 3.8-8.7 8.7-.9 4 4-.9 8.7-8.7a2.2 2.2 0 0 0-3.1-3.1Z" />
+  </Icon>
+}
+
 export function IconClipboard(props: IconProps) {
   return (
     <Icon {...props}>
