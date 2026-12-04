@@ -25,6 +25,7 @@ import type {
   AgentBackend,
   AgentBackendStatus,
   ChatMessage,
+  CreateSessionOptions,
   SessionInfo,
   WorkspaceInfo,
 } from './types.js'
@@ -129,6 +130,13 @@ export function agentBackendsFromFeatures(features: HostBackendFeatures): AgentB
 export function sessionBackendFromId(sessionId: string): AgentBackend {
   const backend = splitAgentSessionId(sessionId).backend
   return backend ?? 'harness'
+}
+
+export function resolveCreateBackend({ backend, workspaceId }: CreateSessionOptions): NonNullable<CreateSessionOptions['backend']> {
+  if (backend) return backend
+  if (workspaceId?.startsWith('claude:')) return 'claude'
+  if (workspaceId?.startsWith('codex:')) return 'codex'
+  return 'harness'
 }
 
 /** Split `<backend>:<nativeId>`; native ids without a known prefix stay Harness. */
@@ -253,6 +261,7 @@ export function acpSessionInfo(
     cwd,
     title,
     ...(updatedAt === undefined ? {} : { updatedAt }),
+    ...(typeof row.blank === 'boolean' ? { blank: row.blank } : {}),
     backend,
   }
 }

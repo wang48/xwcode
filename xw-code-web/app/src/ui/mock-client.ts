@@ -27,7 +27,7 @@ import type {
   WorkspaceInfo,
 } from '../lib/types.js'
 import { SessionPreferences } from '../lib/session-preferences.js'
-import { sessionBackendFromId } from '../lib/agent-backends.js'
+import { resolveCreateBackend, sessionBackendFromId } from '../lib/agent-backends.js'
 
 /**
  * In-browser demo transport used by `?mock=1`.
@@ -986,17 +986,31 @@ export class MockRemoteClient implements RemoteClient {
     return limited.map(message => ({ ...message }))
   }
 
-  async createSession(options?: CreateSessionOptions): Promise<SessionInfo> {
+  async createSession(options: CreateSessionOptions = {}): Promise<SessionInfo> {
     const catalog = this.requireCatalog()
     await sleep(420)
-    const workspace =
-      catalog.workspaces.find(workspace => workspace.workspaceId === options?.workspaceId) ??
-      catalog.workspaces[0]
-    if (workspace === undefined) throw new Error('当前主机还没有可用工作区')
+    const backend = resolveCreateBackend(options)
+    const { workspaceId, cwd } = options
+    const candidates = catalog.workspaces.filter(item =>
+      workspaceId !== undefined ? item.workspaceId === workspaceId : cwd === undefined || item.path === cwd)
+    let workspace = candidates.find(item => (item.backend ?? 'harness') === backend)
+    // Older demo catalogs share native workspaces across explicitly linked sessions.
+    workspace ??= candidates.find(item => item.backend === undefined && item.sessionIds.some(id =>
+      catalog.sessions.some(session => session.sessionId === id && session.backend === backend)))
+    if (!workspace && cwd && workspaceId === undefined) {
+      workspace = {
+        workspaceId: `${backend}:cwd:${encodeURIComponent(cwd)}`, backend,
+        title: cwd.split(/[\\/]/u).filter(Boolean).pop() ?? cwd, path: cwd, sessionIds: [],
+      }
+      catalog.workspaces.push(workspace)
+    }
+    if (!workspace) throw new Error('当前主机没有匹配的工作区')
 
     const session: SessionInfo = {
-      sessionId: uid('s-new'),
+      sessionId: uid(backend === 'harness' ? 's-new' : backend + ':s-new'),
       workspaceId: workspace.workspaceId,
+      backend,
+      cwd: cwd ?? workspace.path,
       title: '新建会话',
       updatedAt: Date.now(),
       running: false,

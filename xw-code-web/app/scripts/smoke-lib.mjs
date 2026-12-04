@@ -812,7 +812,10 @@ await checkAsync('DSH reopens cwd-only sessions in their directory and never sen
   await connection.createSession({ workspaceId:directory.workspaceId })
   await connection.createSession({ workspaceId:'official' })
   await connection.createSession()
-  assert.deepEqual(calls, [[undefined,directory.path],[undefined,directory.path],['official',undefined],[undefined,undefined]])
+  await connection.createSession({ backend:'harness', workspaceId:'claude:shared' })
+  await connection.createSession({ backend:'harness', workspaceId:'codex:shared' })
+  assert.deepEqual(calls, [[undefined,directory.path],[undefined,directory.path],['official',undefined],[undefined,undefined],
+    ['claude:shared',undefined],['codex:shared',undefined]])
 })
 
 await checkAsync('A newly created Codex session keeps its confirmed model and loads every picker option before its first turn', async () => {
@@ -835,13 +838,50 @@ await checkAsync('A newly created Codex session keeps its confirmed model and lo
       ? { data: [{ model: 'configured' }], nextCursor: null }
       : { data: [{ model: 'a' }, { model: 'b' }, { model: 'c' }], nextCursor: 'more' }
   } }
-  const created = await connection.createSession({ backend: 'codex', cwd: '/project' })
+  const created = await connection.createSession({ backend: 'codex', workspaceId: 'claude:shared', cwd: '/project' })
+  assert.equal(created.workspaceId, 'claude:shared')
+  assert.equal(created.cwd, '/project')
   const picker = await connection.sessionModels(created.sessionId)
   assert.equal(readMetadata, true)
   assert.equal(pageCount, 2)
   assert.equal(picker.permissionPreset, 'workspace-write')
   assert.deepEqual(picker.current, { provider: 'codex', model: 'configured', reasoningEffort: 'high' })
   assert.deepEqual(picker.groups[0].models.map(m => m.id), ['a', 'b', 'c', 'configured'])
+})
+
+await checkAsync('mock project creation uses the selected backend for colliding workspace IDs and shared legacy directories', async () => {
+  const { MockRemoteClient } = await import(new URL('../ui/mock-client.ts', lib))
+  const client = new MockRemoteClient()
+  client.connectedHost = { deviceId: 'host-studio' }
+  const catalog = client.requireCatalog()
+  const workspaceId = 'claude:shared'
+  const projects = ['claude', 'harness', 'codex'].map(backend => ({
+    workspaceId, backend, path: '/' + backend, title: 'same name', sessionIds: [],
+  }))
+  catalog.workspaces.push(...projects)
+  const [claude, harness, codex, shared, custom] = await Promise.all([
+    client.createSession({ workspaceId }),
+    client.createSession({ backend: 'harness', workspaceId }),
+    client.createSession({ backend: 'codex', workspaceId }),
+    client.createSession({ backend: 'codex', workspaceId: 'ws-web' }),
+    client.createSession({ backend: 'codex', cwd: '/new/project' }),
+    assert.rejects(client.createSession({ backend: 'claude', workspaceId: 'missing' }), /工作区/),
+  ])
+  for (const [index, session] of [claude, harness, codex].entries()) {
+    const project = projects[index]
+    assert.equal(session.backend, project.backend)
+    assert.equal(sessionBackendFromId(session.sessionId), project.backend)
+    assert.equal(session.cwd, project.path)
+    assert.deepEqual(project.sessionIds, [session.sessionId])
+  }
+  assert.equal(shared.backend, 'codex')
+  const legacy = catalog.workspaces.find(item => item.workspaceId === 'ws-web')
+  assert.equal(shared.cwd, legacy.path)
+  assert.ok(legacy.sessionIds.includes(shared.sessionId))
+  const customProject = catalog.workspaces.find(item => item.workspaceId === custom.workspaceId)
+  assert.equal(customProject.backend, 'codex')
+  assert.equal(customProject.path, '/new/project')
+  assert.deepEqual(customProject.sessionIds, [custom.sessionId])
 })
 
 await checkAsync('joining a shared turn preserves its partial text and receives live controller changes', async () => {

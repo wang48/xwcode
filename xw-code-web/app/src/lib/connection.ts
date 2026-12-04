@@ -48,6 +48,7 @@ import {
   codexUserContent,
   foldAgentHistory,
   mergeAgentCatalogs,
+  resolveCreateBackend,
   sessionBackendFromId,
   splitAgentSessionId,
 } from './agent-backends.js'
@@ -1513,7 +1514,8 @@ export class RemoteConnection {
   async createSession(options: CreateSessionOptions = {}): Promise<SessionInfo> {
     const workspaceId = options.workspaceId
     const cwd = options.cwd
-    if (options.backend === 'claude' || workspaceId?.startsWith('claude:')) {
+    const backend = resolveCreateBackend(options)
+    if (backend === 'claude') {
       if (!this.canSendClaude()) throw new Error('请在主机上启用 Claude ACP 并更新 XW Code Host。')
       if (!cwd?.trim()) throw new Error('请选择 Claude 工作目录。')
       const acp = this.acpClient()
@@ -1525,7 +1527,7 @@ export class RemoteConnection {
       return { sessionId: 'claude:' + created.sessionId, title: '新 Claude 对话', cwd,
         workspaceId: workspaceId ?? agentCwdWorkspaceId('claude', cwd), updatedAt: Date.now(), running: false, backend: 'claude' }
     }
-    if (options.backend === 'codex' || workspaceId?.startsWith('codex:')) {
+    if (backend === 'codex') {
       if (!cwd) throw new Error('请选择 Codex 工作目录。')
       const thread = await new CodexRemoteClient(this.requireCore()).start(cwd)
       this.newCodexThreads.add(thread.nativeId)
@@ -1533,7 +1535,7 @@ export class RemoteConnection {
         provider: 'codex', model: thread.model, reasoningEffort: thread.reasoningEffort,
       })
       this.codexCatalogCache = undefined
-      return { sessionId: thread.id, title: thread.title || '新 Codex 对话', updatedAt: Date.now(), running: false, backend: 'codex', ...(workspaceId ? { workspaceId } : {}) }
+      return { sessionId: thread.id, title: thread.title || '新 Codex 对话', cwd, updatedAt: Date.now(), running: false, backend: 'codex', ...(workspaceId ? { workspaceId } : {}) }
     }
     if (workspaceId !== undefined && workspaceId.length === 0) throw new Error('A workspace id is required to create a session in that workspace.')
     if (cwd !== undefined && cwd.length === 0) throw new Error('A working directory is required to create a session there.')
