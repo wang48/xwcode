@@ -45,7 +45,7 @@ export interface HarnessRemoteSession {
   sessionId: string
   updatedAt: number
   running: boolean
-  blank: boolean
+  blank?: boolean
   title?: string
   parentSessionId?: string
   origin?: 'subagent'
@@ -1098,7 +1098,7 @@ function normalizeSession(value: unknown): HarnessRemoteSession | undefined {
     || typeof value.sessionId !== 'string'
     || typeof value.updatedAt !== 'number'
     || typeof value.running !== 'boolean'
-    || typeof value.blank !== 'boolean') return undefined
+    || (value.blank !== undefined && typeof value.blank !== 'boolean')) return undefined
   const session = value as unknown as HarnessRemoteSession
   return {
     ...session,

@@ -39,6 +39,21 @@ export function sessionWorkspace(session: SessionInfo, candidates: readonly Work
     ?? candidates.find(item => item.workspaceId === session.workspaceId && item.backend === undefined && item.sessionIds.includes(session.sessionId))
 }
 
+/** Older catalogs omit blank. Preserve known activity across full and per-source reads. */
+export function reconcileSessionActivity(previous: SessionInfo[], incoming: SessionInfo[]): SessionInfo[] {
+  const known = new Map(previous.map(row => [row.sessionId, row]))
+  return incoming.map(row => {
+    const prior = known.get(row.sessionId)
+    // Once a real turn has been observed, an older snapshot cannot make it blank again.
+    const blank = row.running || prior?.blank === false ? false : row.blank ?? prior?.blank
+    if (blank === row.blank) return row
+    if (prior?.blank === false && row.blank === true && (prior.updatedAt ?? 0) > (row.updatedAt ?? 0)) {
+      return { ...row, blank, updatedAt: prior.updatedAt }
+    }
+    return { ...row, blank }
+  })
+}
+
 /**
  * Merge the per-host catalog cache into renderable workspace groups.
  * `filter` is `'all'` (every cached host) or a single deviceId.
@@ -97,7 +112,9 @@ export function buildSessionGroups(
         groups.set(key, group)
       }
       group.sessions.push(session)
-      group.latest = Math.max(group.latest, session.updatedAt ?? 0)
+      // A fresh thread belongs at the top of its folder, but creating the empty
+      // thread is not activity that should move the folder itself.
+      if (!session.blank || session.running) group.latest = Math.max(group.latest, session.updatedAt ?? 0)
     }
   }
 
@@ -107,7 +124,7 @@ export function buildSessionGroups(
   return [...groups.values()].sort((left, right) => {
     if (left.hostId === currentHostId && right.hostId !== currentHostId) return -1
     if (right.hostId === currentHostId && left.hostId !== currentHostId) return 1
-    return right.latest - left.latest
+    return right.latest - left.latest || left.key.localeCompare(right.key)
   })
 }
 

@@ -2178,7 +2178,7 @@ function toSessionInfo(session: HarnessRemoteSession, workspaceId: string | unde
     title,
     ...(typeof session.updatedAt === 'number' ? { updatedAt: session.updatedAt } : {}),
     running: session.running === true,
-    blank: session.blank === true,
+    ...(session.blank === undefined ? {} : { blank: session.blank }),
   }
 }
 

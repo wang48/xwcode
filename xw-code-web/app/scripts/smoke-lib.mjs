@@ -90,7 +90,7 @@ const {
   validateReadFileInput,
 } = await import(new URL('host-files.ts', lib))
 const { RemoteConnection } = await import(new URL('connection.ts', lib))
-const { buildSessionGroups } = await import(new URL('../ui/session-groups.ts', lib))
+const { buildSessionGroups, reconcileSessionActivity } = await import(new URL('../ui/session-groups.ts', lib))
 const { buildComposerStats } = await import(new URL('../ui/usage.ts', lib))
 const { SessionHistoryCache } = await import(new URL('../ui/session-history-cache.ts', lib))
 const { RemoteGatewayError } = await import('@dsh-remote/client-core')
@@ -2786,6 +2786,19 @@ check('DSH and Codex projects with the same ids keep their metadata, order and f
     assert.equal(group.workspacePath, '/' + session.sessionId)
     assert.equal(group.key, before.find(g => g.sessions[0].sessionId === session.sessionId).key)
   }
+})
+
+check('project recency follows the first real turn across incomplete and delayed catalogs', () => {
+  const host = { deviceId: 'pc', name: 'Computer', online: true }
+  const workspaces = ['a', 'b'].map(id => ({ workspaceId: id, title: id, path: '/' + id, sessionIds: [] }))
+  const old = [{ sessionId: 'one', workspaceId: 'a', updatedAt: 10 }, { sessionId: 'two', workspaceId: 'b', updatedAt: 20 }]
+  const fresh = { sessionId: 'new', workspaceId: 'a', updatedAt: 30 }
+  const order = changes => buildSessionGroups({ pc: { host, workspaces, sessions: [...old, ...changes] } }, 'all', '', 'pc').map(group => group.workspaceId)
+  const empty = reconcileSessionActivity([{ ...fresh, blank: true }], [fresh])
+  assert.deepEqual(order(empty), ['b', 'a'])
+  const active = reconcileSessionActivity(empty, [{ ...fresh, running: true }])
+  assert.deepEqual(order(active), ['a', 'b'])
+  assert.deepEqual(order(reconcileSessionActivity(active, [{ ...fresh, blank: true, updatedAt: 5 }])), ['a', 'b'])
 })
 
 check('legacy shared workspace metadata places each listed session under its own agent', () => {

@@ -23,7 +23,11 @@ export async function verifyProjectActions(browser, prepare, mobile) {
       Object.defineProperty(navigator, 'clipboard', { configurable: true, value: {
         writeText: async value => { window.projectTest.copied = value },
       } })
-      client.listSessions = async () => [...await list(), ...created]
+      client.listSessions = async () => {
+        const sessions = await list()
+        if (created.length) window.projectTest.refreshed = true
+        return [...sessions, ...created]
+      }
       client.createSession = async options => {
         calls.push(options)
         if (window.projectTest.failOnce) {
@@ -33,7 +37,7 @@ export async function verifyProjectActions(browser, prepare, mobile) {
         await new Promise(resolve => { window.projectTest.resume = resolve })
         const session = { ...options, sessionId: options.backend + ':project-new', title: '刚创建的项目会话', updatedAt: Date.now() }
         created.push(session)
-        return session
+        return { ...session, blank: true }
       }
     })
 
@@ -62,6 +66,19 @@ export async function verifyProjectActions(browser, prepare, mobile) {
     await page.waitForSelector('::-p-aria(取消置顶项目[role="menuitem"])', { visible: true })
     await page.keyboard.press('Escape')
     await page.waitForSelector(menu, { hidden: true })
+    if (!mobile) await page.hover(toggle)
+    await click(trigger)
+    await click('::-p-aria(取消置顶项目[role="menuitem"])')
+    await page.waitForFunction(selector => document.querySelector(selector)?.dataset.workspaceId === 'other', {}, firstProject)
+    // Record intermediate renders too: the refreshed catalog can hide a transient jump.
+    await page.evaluate(selector => {
+      window.projectTest.moved = false
+      const observer = new MutationObserver(() => {
+        const first = document.querySelector(selector)?.dataset.workspaceId
+        if (first && first !== 'other') window.projectTest.moved = true
+      })
+      observer.observe(document.body, { subtree: true, childList: true })
+    }, firstProject)
     assert.equal(await page.$eval(toggle, el => el.getAttribute('aria-expanded')), 'false')
     assert.equal(await page.evaluate(() => window.projectTest.calls.length), 0)
     await page.waitForSelector(project('Claude', 'other') + ' [data-testid="workspace-item"]')
@@ -91,6 +108,9 @@ export async function verifyProjectActions(browser, prepare, mobile) {
     const newRow = '[data-session-id="' + backend + ':project-new"]'
     await page.waitForSelector(target + ' ' + newRow, { visible: true })
     assert.equal(await page.$$eval(root + ' ' + newRow, rows => rows.length), 1)
+    await page.waitForFunction(() => window.projectTest.refreshed)
+    assert.equal(await page.$eval(firstProject, el => el.dataset.workspaceId), 'other')
+    assert.equal(await page.evaluate(() => window.projectTest.moved), false, 'new empty chat moved its project above a more recent project')
   } finally {
     await ctx.close()
   }

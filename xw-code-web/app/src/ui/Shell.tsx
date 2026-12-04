@@ -38,7 +38,7 @@ import { errorMessage } from './errors'
 import { buildSessionMarkdown, downloadMarkdown } from './export-logs.js'
 import { IconAlertCircle, IconX } from './icons'
 import { SessionsScreen } from './SessionsScreen'
-import { buildSessionGroups, sessionWorkspace, type CatalogSnapshot, type HostFilter, type SessionGroup } from './session-groups.js'
+import { buildSessionGroups, reconcileSessionActivity, sessionWorkspace, type CatalogSnapshot, type HostFilter, type SessionGroup } from './session-groups.js'
 import { useProjectPins } from './project-pins'
 import { Sidebar } from './Sidebar'
 import { ArchivedSessionsDialog } from './ArchivedSessionsDialog'
@@ -282,7 +282,20 @@ export function Shell({
     const turn = outgoingBySession.current.get(id)
     if (turn && !turn.finished) publishOutgoing(id, turn.echo ? undefined : { ...turn, finished: true })
   }, [publishOutgoing])
+  const confirmFirstTurn = useCallback((id: string, at?: number) => {
+    setSessions(previous => {
+      const index = previous.findIndex(row => row.sessionId === id && row.blank)
+      if (index < 0) return previous
+      const next = [...previous]
+      const session = previous[index]!
+      next[index] = { ...session, blank: false, updatedAt: Math.max(at ?? 0, session.updatedAt ?? 0) }
+      return next
+    })
+  }, [])
   const observeMessages = useCallback((id: string, items: ChatMessage[]) => {
+    // An older Host can omit blank even after another client sent the first prompt.
+    const user = items.find(message => message.role === 'user')
+    if (user) confirmFirstTurn(id, user.createdAt)
     const turn = outgoingBySession.current.get(id)
     if (!turn) return
     const index = items.findIndex(message => echoesPrompt(turn, message))
@@ -292,7 +305,7 @@ export function Shell({
       !turn.historyIds.has(message.id) && (message.role === 'assistant' || message.role === 'tool'))
     if ((turn.finished || complete) && echo) publishOutgoing(id, undefined)
     else if (echo !== turn.echo || started !== turn.started) publishOutgoing(id, { ...turn, echo, started })
-  }, [publishOutgoing])
+  }, [confirmFirstTurn, publishOutgoing])
   const streamIdRef = useRef<string | null>(null)
   const requestRef = useRef(0)
   const catalogTokenRef = useRef(0)
@@ -311,13 +324,14 @@ export function Shell({
         client.listWorkspaces(),
         client.listSessions(),
       ])
-      if (catalogTokenRef.current !== token || host === undefined) return undefined
+      if (catalogTokenRef.current !== token || host === undefined || creatingOnGeneration.current === hostGeneration.current) return undefined
       receivedCatalog.current = true
       // A backend can briefly disappear from the first directory read after
       // reconnecting. Keep the open conversation while its history is restored.
       setSessions(previous => {
         const open = previous.find(item => item.sessionId === selectedRef.current)
-        return open && !nextSessions.some(item => item.sessionId === open.sessionId) ? [open, ...nextSessions] : nextSessions
+        const incoming = reconcileSessionActivity(previous, nextSessions)
+        return open && !incoming.some(item => item.sessionId === open.sessionId) ? [open, ...incoming] : incoming
       })
       setWorkspaces(nextWorkspaces)
       setHarnessCatalogState('ready')
@@ -368,12 +382,12 @@ export function Shell({
       catalogLiveUpdates.current.set(source, liveUpdates)
       try {
         const catalog = await client.listBackendCatalog(source)
-        if (stopped || catalogTokenRef.current !== version) return
+        if (stopped || catalogTokenRef.current !== version || creatingOnGeneration.current === hostGeneration.current) return
         if (source === 'harness') setHarnessCatalogState('ready')
         setWorkspaces(previous => replaceCatalogSource(previous, source, catalog.workspaces))
         setSessions(previous => {
           const current = previous.find(item => item.sessionId === selectedRef.current && backendOf(item) === source)
-          let incoming = catalog.sessions
+          let incoming = reconcileSessionActivity(previous, catalog.sessions)
           if (liveUpdates.size) {
             // Keep rows updated by the live stream while this snapshot was in flight.
             const newer = new Map(previous.filter(item => liveUpdates.has(item.sessionId)).map(item => [item.sessionId, item]))
@@ -763,6 +777,7 @@ export function Shell({
               document.hasFocus() && !document.hidden && readingSession.current === event.sessionId)
           }
           const source = sessionBackendFromId(event.sessionId)
+          const observedAt = Date.now()
           catalogLiveUpdates.current.get(source)?.add(event.sessionId)
           setSessions(previous =>
             previous.map(session =>
@@ -771,7 +786,8 @@ export function Shell({
                     ...session,
                     title: event.title ?? session.title,
                     running: event.running ?? session.running,
-                    updatedAt: event.updatedAt ?? session.updatedAt,
+                    blank: event.running ? false : session.blank,
+                    updatedAt: event.updatedAt ?? (event.running && session.blank ? observedAt : session.updatedAt),
                   }
                 : session,
             ),
@@ -948,7 +964,12 @@ export function Shell({
       const created = await client.createSession(options)
       if (generation !== hostGeneration.current || client.getState() !== 'connected') return
       // Some Hosts omit a new thread from the catalog until its first turn.
-      setSessions(previous => previous.some(item => item.sessionId === created.sessionId) ? previous : [created, ...previous])
+      setSessions(previous => {
+        const indexed = previous.find(item => item.sessionId === created.sessionId)
+        if (!indexed) return [{ ...created, blank: true }, ...previous]
+        if (indexed.running || indexed.blank !== undefined) return previous
+        return previous.map(item => item === indexed ? { ...item, blank: true } : item)
+      })
       if (project) {
         changeQuery('')
         setSearchOpen(false)
@@ -1041,6 +1062,7 @@ export function Shell({
               options?.onWriterWait?.()
             },
           } : undefined)
+        if (result !== 'queued') confirmFirstTurn(sessionId, Date.now())
         const current = outgoingBySession.current.get(sessionId)
         if (pending && current?.user.id === pending.user.id) {
           if (result === 'queued' || result === 'steered') publishOutgoing(sessionId, undefined)
@@ -1064,7 +1086,7 @@ export function Shell({
         return false
       }
     },
-    [client, selectedId, inputReady, messages, running, writeControl, publishOutgoing, interrupt],
+    [client, selectedId, inputReady, messages, running, writeControl, publishOutgoing, confirmFirstTurn, interrupt],
   )
 
   const handleCancel = useCallback(async (): Promise<void> => {
