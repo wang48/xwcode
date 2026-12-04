@@ -10,6 +10,11 @@ export function checkWindowsExecutableIcon(executable, iconFile) {
   const { entries } = NtExecutableResource.from(exe)
   const [group] = Resource.IconGroupEntry.fromEntries(entries)
   assert.ok(group, 'executable has no Windows icon group')
+  // Explorer draws a 24-DIP taskbar icon at 100%, 125%, 150%, 175% and 200%.
+  const sizes = group.icons.map(item => item.width || 256)
+  for (const size of [24, 30, 36, 42, 48]) {
+    assert.ok(sizes.includes(size), 'missing native taskbar icon at ' + size + 'px')
+  }
   assert.equal(group.icons.length, expected.length, 'number of icon sizes')
   for (const icon of expected) {
     const actual = group.icons.find(item => (item.width || 256) === (icon.width || 256))
