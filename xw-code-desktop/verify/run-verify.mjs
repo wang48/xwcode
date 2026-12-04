@@ -629,6 +629,19 @@ async function main() {
     )
     result.hostManifest = { mode: hostManifest.mode, entry: hostManifest.entry }
     record('precondition: Electron + prepared resources', true)
+    if (process.platform === 'win32') {
+      const profile = fs.mkdtempSync(path.join(os.tmpdir(), 'xw-verify-taskbar-'))
+      try {
+        const probe = spawnSync(PACKAGED_EXE ? await devRuntime() : ELECTRON, [path.join(VERIFY_DIR, 'windows-taskbar-badge.cjs')], {
+          env: { ...electronEnv(profile), DSH_VERIFY_BADGE_ROOT: PACKAGED_EXE ? path.join(path.dirname(ELECTRON), 'resources/app.asar') : ROOT },
+          timeout: 20000, encoding: 'utf8',
+        })
+        const detail = probe.error?.message || probe.stderr || '1, 99+, clear at 200% DPI'
+        record('Windows taskbar accepts physical-size unread badges through the native API', probe.status === 0, detail)
+      } finally {
+        fs.rmSync(profile, { recursive: true, force: true, maxRetries: 3, retryDelay: 150 })
+      }
+    }
     if (process.platform === 'win32' && (PACKAGED_EXE || !process.env.DSH_DESKTOP_VERIFY_ELECTRON)) {
       const icon = path.join(ROOT, 'assets', 'icon.ico')
       const sizes = checkWindowsExecutableIcon(ELECTRON, icon)

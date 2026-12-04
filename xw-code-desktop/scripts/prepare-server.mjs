@@ -28,6 +28,7 @@ import fs from 'node:fs'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { prepareHostDirectory } from '../../xw-code-web/app/deploy/prepare-relay.mjs'
+import { prepareDesktopLicenses } from './desktop-licenses.mjs'
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..')
 const RESOURCES = path.join(ROOT, 'resources')
@@ -312,23 +313,6 @@ function prepareWeb() {
   log(`Web console copied: ${mb(dirSize(WEB_DIR))} (${assets} asset files) + web-server.mjs`)
 }
 
-// Electron Builder may omit npm license files from app.asar. Ship the original
-// notices for each installed production dependency alongside the runtime.
-function prepareDesktopLicenses() {
-  const lock = JSON.parse(fs.readFileSync(path.join(ROOT, 'package-lock.json'), 'utf8'))
-  const texts = []
-  for (const [relative, dependency] of Object.entries(lock.packages)) {
-    if (!relative || dependency.dev) continue
-    const directory = path.join(ROOT, relative)
-    if (dependency.optional && !fs.existsSync(directory)) continue
-    const pkg = JSON.parse(fs.readFileSync(path.join(directory, 'package.json'), 'utf8'))
-    const notices = fs.readdirSync(directory).filter(name => /^(?:licen[cs]e|copying|notice)(?:$|[._-])/i.test(name)).sort()
-    if (!notices.length) fail(`Missing npm license text for ${pkg.name}@${pkg.version}`)
-    texts.push([pkg.name + '@' + pkg.version, ...notices.map(name => fs.readFileSync(path.join(directory, name), 'utf8'))].join('\n\n'))
-  }
-  fs.writeFileSync(path.join(RESOURCES, 'desktop-dependencies-LICENSES.txt'), texts.join('\n\n') + '\n')
-}
-
 // ---------------------------------------------------------------------------
 // Host resources (M5 Phase 2b): real standalone host only.
 //
@@ -453,7 +437,7 @@ function main() {
   rmrf(path.join(SERVER_DIR, 'dist', 'public'))
   prepareWeb()
   prepareHost()
-  prepareDesktopLicenses()
+  prepareDesktopLicenses(ROOT)
   log('done. Start with: npm run dev (or npm start)')
 }
 

@@ -122,36 +122,55 @@ function openSettings(section) {
   return ipcRenderer.invoke('desktop:open-server-manager', section)
 }
 
-function reportUnreadCount(count) {
-  if (!Number.isSafeInteger(count) || count < 0) return
-  if (process.platform !== 'win32' || count === 0) {
-    ipcRenderer.send('desktop:unread-count', count)
-    return
-  }
-  // Windows takes a small overlay image, while the Dock draws its own number.
+let lastUnreadCount = 0
+let lastBadgeSize = 0
+function paintUnreadBadge(count, size) {
   const canvas = document.createElement('canvas')
-  canvas.width = canvas.height = 32
+  canvas.width = canvas.height = size
   const ctx = canvas.getContext('2d')
   if (!ctx) return
   ctx.fillStyle = '#25252b'
   ctx.beginPath()
-  ctx.arc(16, 16, 16, 0, Math.PI * 2)
+  ctx.arc(size / 2, size / 2, size / 2, 0, Math.PI * 2)
   ctx.fill()
   ctx.fillStyle = '#fff'
-  ctx.font = `600 ${count < 10 ? 24 : 20}px "Segoe UI", sans-serif`
-  ctx.textAlign = 'center'
-  ctx.textBaseline = 'middle'
-  ctx.fillText(count > 99 ? '99+' : String(count), 16, 16, 27)
-  const { data } = ctx.getImageData(0, 0, 32, 32)
-  // nativeImage.createFromBitmap expects premultiplied BGRA on Windows.
-  for (let i = 0; i < data.length; i += 4) {
-    const alpha = data[i + 3] / 255
-    const red = data[i]
-    data[i] = data[i + 2] * alpha
-    data[i + 1] *= alpha
-    data[i + 2] = red * alpha
+  const label = count > 99 ? '99+' : String(count)
+  const em = label.length === 1 ? 13 : label.length === 2 ? 11 : 8
+  ctx.font = `500 ${Math.round(em * size / 16)}px "Segoe UI", sans-serif`
+  const ink = ctx.measureText(label)
+  const x = Math.round((size + ink.actualBoundingBoxLeft - ink.actualBoundingBoxRight) / 2)
+  const y = Math.round((size + ink.actualBoundingBoxAscent - ink.actualBoundingBoxDescent) / 2)
+  ctx.fillText(label, x, y)
+  return Buffer.from(canvas.toDataURL('image/png').split(',')[1], 'base64')
+}
+
+function reportUnreadCount(count) {
+  if (!Number.isSafeInteger(count) || count < 0) return
+  if (process.platform !== 'win32' || count === 0) {
+    lastUnreadCount = count
+    lastBadgeSize = 0
+    ipcRenderer.send('desktop:unread-count', count)
+    return
   }
-  ipcRenderer.send('desktop:unread-count', count, new Uint8Array(data.buffer))
+  // Browser zoom also contributes to devicePixelRatio; the taskbar only follows monitor DPI.
+  const size = Math.max(16, Math.min(128, Math.round(16 * window.devicePixelRatio / webFrame.getZoomFactor())))
+  if (count === lastUnreadCount && size === lastBadgeSize) return
+  const png = paintUnreadBadge(count, size)
+  if (!png) return
+  lastUnreadCount = count
+  lastBadgeSize = size
+  ipcRenderer.send('desktop:unread-count', count, png, size)
+}
+
+if (process.isMainFrame && !settingsDocument && process.platform === 'win32') {
+  function watchDisplayScale() {
+    const query = window.matchMedia(`(resolution: ${window.devicePixelRatio}dppx)`)
+    query.addEventListener('change', () => {
+      watchDisplayScale()
+      if (lastUnreadCount) reportUnreadCount(lastUnreadCount)
+    }, { once: true })
+  }
+  watchDisplayScale()
 }
 if (process.isMainFrame && !settingsDocument && supportsWorkspaceSettings) {
   if (process.platform === 'win32') contextBridge.exposeInMainWorld('desktopChrome', {

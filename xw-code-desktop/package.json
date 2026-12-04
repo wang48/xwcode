@@ -46,7 +46,8 @@
       "preload.js",
       "src/**/*",
       "assets/**/*",
-      "package.json"
+      "package.json",
+      "!node_modules/@koromix/koffi-*/**/*.lib"
     ],
     "extraResources": [
       {
@@ -75,7 +76,8 @@
     ],
     "asar": true,
     "asarUnpack": [
-      "assets/icon.ico"
+      "assets/icon.ico",
+      "node_modules/@koromix/koffi-win32-*/**/*.node"
     ],
     "npmRebuild": false,
     "win": {
@@ -100,7 +102,11 @@
       "deleteAppDataOnUninstall": false
     },
     "mac": {
-      "target": ["dmg", "zip"],
+      "files": ["!node_modules/koffi{,/**/*}", "!node_modules/@koromix/koffi-*{,/**/*}"],
+      "target": [
+        "dmg",
+        "zip"
+      ],
       "artifactName": "XW-Code-${version}-mac-${arch}.${ext}",
       "identity": "-",
       "notarize": false,
@@ -108,6 +114,7 @@
       "icon": "assets/icon.icns"
     },
     "linux": {
+      "files": ["!node_modules/koffi{,/**/*}", "!node_modules/@koromix/koffi-*{,/**/*}"],
       "target": [
         "dir"
       ],
@@ -118,6 +125,7 @@
   "dependencies": {
     "@xmldom/xmldom": "0.8.15",
     "jsqr": "1.4.0",
+    "koffi": "3.1.5",
     "qrcode": "1.5.4",
     "semver": "7.8.6"
   },

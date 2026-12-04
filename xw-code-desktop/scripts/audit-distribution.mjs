@@ -1,6 +1,7 @@
 // Check notices and externally installed agents in prepared and shipped runtimes.
 import fs from 'node:fs'
 import path from 'node:path'
+import { prepareDesktopLicenses } from './desktop-licenses.mjs'
 
 const ROOT = path.resolve(import.meta.dirname, '..')
 const FORBIDDEN = [
@@ -63,6 +64,7 @@ function scanDirectories(root, checkPortableLinks = false) {
 }
 
 export function beforePack() {
+  prepareDesktopLicenses(ROOT)
   inspect(path.join(ROOT, 'resources'), true)
 }
 
@@ -78,7 +80,16 @@ async function inspectUnpacked(appDir) {
   const loose = path.join(resources, 'app.asar.unpacked')
   if (fs.existsSync(loose)) scanDirectories(loose)
   const { listPackage } = await import('@electron/asar')
-  for (const file of listPackage(path.join(resources, 'app.asar'))) {
+  const files = listPackage(path.join(resources, 'app.asar')).map(file => file.replaceAll('\\', '/'))
+  const isWindows = fs.existsSync(path.join(appDir, 'XW Code.exe'))
+  if (isWindows) {
+    const binary = files.find(file => /^\/node_modules\/@koromix\/koffi-win32-[^/]+\/[^/]+\/koffi\.node$/.test(file))
+    if (!binary || !fs.existsSync(path.join(loose, binary))) throw new Error('Missing unpacked Windows taskbar badge binary')
+    requireNotice(path.join(resources, 'resources'), 'desktop-dependencies-LICENSES.txt', notice(ROOT, 'node_modules/koffi/LICENSE.txt'))
+  } else if (files.some(file => /^\/node_modules\/(?:koffi\/|@koromix\/koffi-)/.test(file))) {
+    throw new Error('Windows taskbar badge dependency included on a different platform')
+  }
+  for (const file of files) {
     const normalized = path.normalize(file)
     if (FORBIDDEN.some(suffix => normalized.endsWith(path.sep + suffix))) {
       throw new Error(`Forbidden proprietary package in app.asar: ${file}`)
