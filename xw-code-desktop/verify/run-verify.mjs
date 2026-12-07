@@ -922,8 +922,10 @@ async function main() {
       const busy = net.createServer()
       await new Promise(resolve => busy.listen(0, '127.0.0.1', resolve))
       try {
-        const conflict = await manager.evaluate(`window.desktopShell.configureServer({enabled:false,address:'',port:${busy.address().port},password:'local-verification-only'}).then(()=>'',error=>error.message)`)
+        const conflict = await manager.evaluate(`window.desktopShell.configureServer({enabled:false,address:'',port:${busy.address().port},account:'discarded@example.invalid',password:'local-verification-only'}).then(()=>'',error=>error.message)`)
         record('occupied port gives actionable error', conflict.includes('已被占用') && conflict.includes('空闲端口'))
+        const unchanged = await manager.evaluate('window.desktopShell.getServerInfo()')
+        record('failed setup retains previous account', unchanged.account === initial.account)
       } finally { await new Promise(resolve => busy.close(resolve)) }
       await manager.evaluate("document.querySelector('[data-page=network]').click()")
       await manager.waitFor("document.getElementById('server-switch')?.checkVisibility()", 5000, 'visible server switch')
@@ -962,17 +964,21 @@ async function main() {
       const replacement = 'changed-' + (await import('node:crypto')).randomUUID()
       await manager.evaluate("document.querySelector('[data-page=network]').click(); document.getElementById('change-password').click()")
       record('change password focuses editable field', await manager.evaluate("document.activeElement.id === 'new-password'"))
-      await manager.evaluate(`document.getElementById('new-password').value=${JSON.stringify(replacement)};document.getElementById('save').click()`)
-      await manager.waitFor("document.getElementById('message').textContent.includes('密码已保存')",60000,'password rotation completes')
+      const loginEmail = 'operator@example.invalid'
+      await manager.evaluate("document.getElementById('change-account').click()")
+      record('change account focuses editable field', await manager.evaluate("document.activeElement.id === 'new-account'"))
+      await manager.evaluate(`document.getElementById('new-account').value=${JSON.stringify(loginEmail)};document.getElementById('new-password').value=${JSON.stringify(replacement)};document.getElementById('save').click()`)
+      await manager.waitFor("document.getElementById('message').textContent.includes('登录信息已保存')",60000,'login credentials updated')
       if (sharedControl) {
         const info = await manager.evaluate('window.desktopShell.getServerInfo()')
         testEndpoint = info.sharedTerminal?.match(/ws:\/\/127\.0\.0\.1:\d+/)?.[0]
         if (!info.network.sharedCodex || !testEndpoint) throw new Error('Shared Codex setting or terminal connection command missing')
       }
-      const authenticate = async password => (await fetch(restarted.url + '/api/v1/auth/login', {
-        method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({email:initial.account,password}),
+      const authenticate = async (email, password) => (await fetch(restarted.url + '/api/v1/auth/login', {
+        method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({email,password}),
       })).status
-      record('new password works and previous password is rejected', await authenticate(replacement) === 200 && await authenticate(generated) === 401)
+      record('new login works and previous account and password are rejected',
+        await authenticate(loginEmail, replacement) === 200 && await authenticate(initial.account, replacement) === 401 && await authenticate(loginEmail, generated) === 401)
       await clickRail(setup, '会话')
       await setup.waitFor("location.protocol === 'http:' && !!document.querySelector('[data-testid=app-shell]')", 30000, 'connected workspace after setup')
       record('return after setup opens local workspace without login', await setup.evaluate("!document.getElementById('login-email')"))

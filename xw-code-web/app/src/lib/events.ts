@@ -31,7 +31,7 @@
  *   stream/closed      -> error
  *
  * Deliberately ignored in this version (documented limitation): approval and
- * question frames, all other projections (model/permissions/todos), and
+ * question frames, other projections (model/todos), and
  * `surfaceOp: replace` history rewrites — the latter would require re-folding a
  * paginated history snapshot, which this app does not do while a session is
  * open.
@@ -320,6 +320,10 @@ export class MuxFrameMapper {
     const sessionId = typeof payload.sessionId === 'string' ? payload.sessionId : ''
     const key = typeof payload.key === 'string' ? payload.key : ''
     if (sessionId.length === 0) return []
+    if (key === 'permissions' && isRecord(payload.value) && 'currentValue' in payload.value) {
+      const preset = payload.value.currentValue
+      return [{ type: 'session/permission', sessionId, preset: typeof preset === 'string' ? preset : undefined }]
+    }
     if (key === 'title' || key === 'sessionTitle') {
       const value = payload.value
       const title = typeof value === 'string' ? value : isRecord(value) && typeof value.title === 'string' ? value.title : undefined
@@ -343,7 +347,7 @@ export class MuxFrameMapper {
       this.usageParts.set(sessionId, parts)
       return [{ type: 'usage/updated', sessionId, usage: usageFromParts({ ...parts, contextTokens: this.usageContext.get(sessionId) }) }]
     }
-    // Other projections (model / permission / todo / goal) are outside this
+    // Other projections (model / todo / goal) are outside this
     // app's UI scope (model selection is read on demand by `sessionUsage`).
     return []
   }

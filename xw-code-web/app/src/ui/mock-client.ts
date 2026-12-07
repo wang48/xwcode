@@ -1065,6 +1065,7 @@ export class MockRemoteClient implements RemoteClient {
       throw new Error(`不支持的权限模式：${preset}`)
     }
     catalog.sessionPermissions.set(sessionId, preset)
+    this.emit({ type: 'session/permission', sessionId, preset })
   }
 
   async openSession(sessionId: string): Promise<void> {

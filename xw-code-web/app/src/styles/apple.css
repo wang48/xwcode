@@ -1680,9 +1680,6 @@ select:focus-visible {
 @media (max-width: 399px) {
   .composer-bar:has(.composer-pill) .composer-model-effort { display: none; }
 }
-@media (max-width: 359px) {
-  .composer-pill .composer-pill-label { display: none; }
-}
 
 .host-settings-row { display:grid; grid-template-columns:minmax(0,1fr) auto; align-items:center; gap:4px; }
 .host-preferences { min-width: 0; display: grid; gap: 14px; }

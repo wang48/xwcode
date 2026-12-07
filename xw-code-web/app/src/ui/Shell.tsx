@@ -204,6 +204,7 @@ export function Shell({
   const [modelsLoading, setModelsLoading] = useState(false)
   const [modelsError, setModelsError] = useState<string | undefined>(undefined)
   const [permission, setPermission] = useState('')
+  const receivedPermission = useRef(false)
   const [modelReload, setModelReload] = useState(0)
   const [usage, setUsage] = useState<RemoteUsage | undefined>(undefined)
   const [query, setQuery] = useState('')
@@ -460,6 +461,8 @@ export function Shell({
       const hasSnapshot = full !== undefined || initial.length > 0 || (same && loadedHistory.current === sessionId)
       openingBaseline.current = new Set(initial)
       if (!same) setModels(undefined)
+      receivedPermission.current = false
+      setPermission('')
       selectedRef.current = sessionId
       setSubscribedInputSession(undefined)
       setWriteControl(undefined)
@@ -553,6 +556,8 @@ export function Shell({
       void selectSession(selectedRef.current, 'reconnect')
     } else if (connection !== 'connected') {
       ++requestRef.current
+      receivedPermission.current = false
+      setPermission('')
       setHistoryLoading(false)
     }
   }, [connection, selectSession])
@@ -609,7 +614,6 @@ export function Shell({
       setModelsLoading(false)
       return
     }
-    setPermission('')
     setModels(undefined)
     if (selectedSession === undefined || !supportsComposer) {
       setModelsError(undefined)
@@ -624,7 +628,10 @@ export function Shell({
     void client
       .sessionModels(sessionId)
       .then(result => {
-        if (!cancelled) { setModels(result); setPermission(result.permissionPreset ?? '') }
+        if (!cancelled && selectedRef.current === sessionId) {
+          setModels(result)
+          if (!receivedPermission.current) setPermission(result.permissionPreset ?? '')
+        }
       })
       .catch(error => {
         if (!cancelled) {
@@ -719,6 +726,13 @@ export function Shell({
           const turn = outgoingBySession.current.get(event.sessionId)
           if ((event.failed || turn?.started || turn?.acknowledged || turn?.echo) &&
               (event.sessionId.startsWith('codex:') || event.turnCompletedAt !== undefined)) finishOutgoing(event.sessionId)
+          break
+        }
+        case 'session/permission': {
+          if (event.sessionId === selectedRef.current) {
+            receivedPermission.current = true
+            setPermission(event.preset ?? '')
+          }
           break
         }
         case 'session/inputSubscription': {
@@ -1117,7 +1131,6 @@ export function Shell({
       const sessionId = selectedRef.current
       if (sessionId === undefined) throw new Error('尚未选择会话')
       await client.selectPermission(sessionId, preset)
-      if (selectedRef.current === sessionId) setPermission(preset)
     },
     [client],
   )

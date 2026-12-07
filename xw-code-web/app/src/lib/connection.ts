@@ -12,6 +12,7 @@ import {
   AgentAcpClient,
   CodexRemoteClient,
   codexObservedState,
+  codexPermissionMode,
   codexUsageLimit,
   type CodexObservedState,
   createCodexTimelineState,
@@ -182,7 +183,9 @@ export class RemoteConnection {
   private readonly newCodexThreads = new Set<string>()
   private selectionGeneration = 0
   private historyController?: AbortController
-  private historyModel?: { sessionId: string; model?: string; reasoningEffort?: string; permissionPreset?: string }
+  private historyModel?: { sessionId: string; model?: string; reasoningEffort?: string }
+  private codexPermission?: { sessionId: string; preset: string | undefined }
+  private permissionNotification = 0
   private currentSessionId?: string
   private readonly historyCache = new Map<string, HistorySnapshot>()
   private readonly accountQuotas = new Map<AccountQuotaBackend, {
@@ -674,12 +677,22 @@ export class RemoteConnection {
     }
   }
 
+  private publishCodexPermission(sessionId: string, preset: string | undefined) {
+    if (this.currentSessionId !== sessionId) return
+    const previous = this.codexPermission
+    // A pending history read can only publish if no newer observation arrived.
+    this.codexPermission = { sessionId, preset }
+    if (!previous || previous.preset !== preset) this.options.onEvent({ type: 'session/permission', sessionId, preset })
+  }
+
   private async readCodexHistory(codex: CodexRemoteClient, nativeId: string, sessionId: string, limit: number, liveItems: DisplayHistoryItem[] = [], signal?: AbortSignal) {
+    const permissionAtStart = this.codexPermission
     try {
       const view = await codex.history(nativeId, signal)
       if (!signal?.aborted && view.session && sessionId === this.currentSessionId) {
         const { model, reasoningEffort } = view.session
-        this.historyModel = { sessionId, model, reasoningEffort, permissionPreset: view.permissionPreset }
+        this.historyModel = { sessionId, model, reasoningEffort }
+        if ('permissionPreset' in view && this.codexPermission === permissionAtStart) this.publishCodexPermission(sessionId, view.permissionPreset)
       }
       // Older app-servers can omit a turn's separate error notification from
       // thread/read. Keep its notice attached to that turn when polling.
@@ -717,7 +730,8 @@ export class RemoteConnection {
       }
       const running = isRecord(page) && typeof page.activeTurnId === 'string'
       if (!signal?.aborted && isRecord(page) && sessionId === this.currentSessionId) {
-        this.historyModel = { sessionId, permissionPreset: typeof page.permissionPreset === 'string' ? page.permissionPreset : undefined }
+        this.historyModel = { sessionId }
+        if ('permissionPreset' in page && this.codexPermission === permissionAtStart) this.publishCodexPermission(sessionId, codexPermissionMode(page))
       }
       const transcript = this.withRejectedPrompt(sessionId, messages)
       if (quota && transcript.at(-1)?.noticeKind !== 'codex-usage-limit') {
@@ -771,6 +785,7 @@ export class RemoteConnection {
     this.historyController?.abort()
     this.historyController = undefined
     this.historyModel = undefined
+    this.codexPermission = undefined
     this.mapper.reset(sessionId)
     this.currentSessionId = sessionId
     this.codexSubscriptionNotice = undefined
@@ -808,6 +823,11 @@ export class RemoteConnection {
       const subscribe = () => codex.subscribe(nativeId, frame => {
         if (this.currentSessionId !== sessionId || generation !== this.selectionGeneration) return
         if (isRecord(frame.params) && typeof frame.params.threadId === 'string' && frame.params.threadId !== nativeId) return
+        if (frame.method === 'thread/settings/updated') {
+          ++this.permissionNotification
+          this.publishCodexPermission(sessionId, codexPermissionMode(frame.params))
+          return
+        }
         if (frame.method === 'dsh/threadQueue/changed' && isRecord(frame.params) && frame.params.threadId === nativeId) {
           this.options.onEvent({ type: 'session/queueChanged', sessionId })
           return
@@ -930,12 +950,16 @@ export class RemoteConnection {
           // arrive on this subscription, but are visible through thread/read.
           let metadata = ''
           const controlVersion = this.writeControlVersion
+          const permissionAtStart = this.codexPermission
           const result = await codex.request('thread/read', { threadId: nativeId, includeTurns: false }, signal).catch(error => {
             if (signal.aborted || isRecord(error) && ['RATE_LIMITED', 'TRANSPORT_CLOSED', 'RPC_TIMEOUT'].includes(String(error.code))) throw error
             return undefined // Some old Hosts only implement the full read.
           })
           if (!selected() || controlVersion !== this.writeControlVersion) return
           if (isRecord(result)) {
+            if ('permissionPreset' in result && this.codexPermission === permissionAtStart) {
+              this.publishCodexPermission(sessionId, codexPermissionMode(result))
+            }
             const control = readWriteControl(result.writeControl)
             if (control) this.publishWriteControl(sessionId, control)
           }
@@ -1566,7 +1590,7 @@ export class RemoteConnection {
       const acp = this.acpClient()
       try {
         const result = await acp.sessionModels(nativeId, 'claude')
-        return { ...toSessionModels(result), permissionOptions: [], permissionPreset: 'workspace-write' }
+        return { ...toSessionModels(result), permissionOptions: [] }
       } finally {
         await acp.call('xw/releaseClaudeInput', { sessionId: nativeId }).catch(() => {})
       }
@@ -1576,7 +1600,7 @@ export class RemoteConnection {
       const codex = new CodexRemoteClient(this.requireCore())
       const cached = this.currentSessionId === sessionId && this.historyModel?.sessionId === sessionId ? this.historyModel : undefined
       const [thread, catalog] = await Promise.all([
-        cached ?? codex.history(nativeId, undefined, this.currentSessionId !== sessionId && !this.newCodexThreads.has(nativeId))
+        cached ? { ...cached, permissionPreset: this.codexPermission?.preset } : codex.history(nativeId, undefined, this.currentSessionId !== sessionId && !this.newCodexThreads.has(nativeId))
           .then(view => ({ ...view.session, permissionPreset: view.permissionPreset })).catch(() => undefined),
         codex.models(),
       ])
@@ -1586,7 +1610,8 @@ export class RemoteConnection {
         this.codexModels.set(nativeId,current)
       }
       const models = toCodexModelOptions(catalog)
-      return {permissionPreset:thread?.permissionPreset,current:current ?? {provider:'codex',model:''},routable:models.length > 0,groups:[{id:'codex',name:'Codex',models}]}
+      const permissionPreset = this.codexPermission?.sessionId === sessionId ? this.codexPermission.preset : thread?.permissionPreset
+      return {permissionPreset,current:current ?? {provider:'codex',model:''},routable:models.length > 0,groups:[{id:'codex',name:'Codex',models}]}
     }
     if (backend !== 'harness') throw new Error('当前后端未提供会话模型。')
     let raw
@@ -1650,15 +1675,25 @@ export class RemoteConnection {
   async selectPermission(sessionId: string, preset: PermissionPreset): Promise<void> {
     if (typeof preset !== 'string' || preset.trim().length === 0) throw new Error('Invalid permission preset.')
     const backend = sessionBackendFromId(sessionId)
+    const notification = this.permissionNotification
+    const generation = this.selectionGeneration
+    const stillCurrent = () => this.currentSessionId === sessionId
+      && this.selectionGeneration === generation && this.permissionNotification === notification
     if (backend === 'codex') {
       if (preset !== 'workspace-write' && preset !== 'danger-full-access') throw new Error('Codex 不支持此权限模式。')
-      await new CodexRemoteClient(this.requireCore()).request('thread/resume', {threadId:splitAgentSessionId(sessionId).nativeId, permissionPreset:preset})
-      if (this.historyModel?.sessionId === sessionId) this.historyModel.permissionPreset = preset
+      const result = await new CodexRemoteClient(this.requireCore()).request('thread/resume', {threadId:splitAgentSessionId(sessionId).nativeId, permissionPreset:preset})
+      if (stillCurrent()) this.publishCodexPermission(sessionId, codexPermissionMode(result))
       return
     }
     if (backend !== 'harness') throw new Error('此会话仅支持查看历史。')
     try {
       await this.requireAlpha().sessionSelectPermission(sessionId, preset)
+      if (!stillCurrent()) return
+      const values = await this.sessionProjections(sessionId).then(result => result.permissions).catch(() => undefined)
+      if (stillCurrent()) {
+        this.options.onEvent({ type: 'session/permission', sessionId,
+          preset: isRecord(values) && typeof values.currentValue === 'string' ? values.currentValue : undefined })
+      }
     } catch (error) {
       throw toReadableError(error)
     }
@@ -2092,6 +2127,7 @@ export class RemoteConnection {
       return
     }
     for (const event of events) {
+      if (event.type === 'session/permission' && event.sessionId === this.currentSessionId) ++this.permissionNotification
       if (event.type === 'quota-invalidated') this.accountQuotas.delete(event.backend)
       // Cache the live context size (usage chunk / projection) so later
       // `sessionUsage()` calls need no history read of their own.

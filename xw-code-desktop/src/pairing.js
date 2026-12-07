@@ -1,4 +1,6 @@
-let shareAddress = ''
+let shareKey = ''
+let pairingInfo
+el('share-url').onchange = () => run(() => renderShare(pairingInfo))
 let scanGeneration = 0
 let cameraStream
 let frameTimer
@@ -6,23 +8,30 @@ const canvas = document.createElement('canvas')
 const context = canvas.getContext('2d', { willReadFrequently: true })
 
 async function renderShare(info) {
+  pairingInfo = info
   el('check-server').textContent = info.phase === 'ready' ? '已启动' : '未就绪'
   el('check-server').dataset.state = info.phase === 'ready' ? 'online' : 'idle'
   el('check-lan').textContent = info.network.enabled ? '已允许' : '未允许'
   el('check-lan').dataset.state = info.network.enabled ? 'online' : 'idle'
   el('check-host').textContent = info.hostOnline ? '已连接' : '未连接，可在「应用与维护」中重试'
   el('check-host').dataset.state = info.hostOnline ? 'online' : 'idle'
-  const address = info.phase === 'ready' && info.network.enabled && info.url && info.addresses.includes(new URL(info.url).hostname) ? info.url : ''
+  const urls = info.phase === 'ready' && info.network.enabled ? info.urls.filter(url => info.addresses.includes(new URL(url).hostname)) : []
+  updateUrlOptions(el('share-url'), urls, '')
+  el('share-url-row').hidden = urls.length < 2
+  const address = el('share-url').value
   el('share-help').textContent = address ? '用手机系统相机扫码，首次登录只需输入密码。'
-    : info.phase === 'ready' ? '当前仅限本机访问。请在「本机服务」中允许局域网设备连接，然后保存。' : '开启本机服务并允许局域网连接后，这里会显示二维码。'
+    : info.phase !== 'ready' ? '开启本机服务并允许局域网连接后，这里会显示二维码。'
+    : info.network.enabled ? '当前没有可分享的网卡地址。请检查网络连接和监听地址。'
+    : '当前仅限本机访问。请在「本机服务」中允许局域网设备连接，然后保存。'
   el('share-address').textContent = address && info.instanceKind === 'preview' ? '预览服务地址 · ' + address : address
   el('share-account').textContent = address ? '登录账号 · ' + info.account : ''
-  if (address === shareAddress && !el('qr').hidden) return
-  shareAddress = address
+  const key = JSON.stringify([address, info.account])
+  if (key === shareKey && !el('qr').hidden) return
+  shareKey = key
   el('qr').hidden = true
   if (!address) return
-  const qr = await bridge.pairingQr()
-  if (qr && qr.address === shareAddress) {
+  const qr = await bridge.pairingQr(address)
+  if (qr?.address === address && key === shareKey) {
     el('qr').src = qr.image
     el('qr').hidden = false
   }

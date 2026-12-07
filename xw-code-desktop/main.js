@@ -21,7 +21,7 @@ const { spawn } = require('node:child_process')
 const crypto = require('node:crypto')
 const fs = require('node:fs')
 const { attachUnreadBadge } = require('./src/unread-badge.cjs')
-const { probePort, checkWebPort, networkConfigReader } = require('./src/web-port.cjs')
+const { probePort, checkWebPort, networkConfigReader, webOrigin, networkServiceUrls } = require('./src/web-port.cjs')
 const { serverOrigin, restoreWorkspace } = require('./src/server-endpoints.cjs')
 const { trackHostFiles } = require('./src/host-update.cjs')
 const { checkForUpdates, requestRelease, RELEASES_PAGE } = require('./src/release-updates.cjs')
@@ -194,8 +194,9 @@ function statusFile() {
 }
 
 function connectionHistory() {
-  if (clientConnections?.account !== credentials.account) {
-    clientConnections = new ClientConnections(state.userData, credentials.account, error => appLog('Client connection history: ' + error.message))
+  const owner = credentials.storeAccount ?? credentials.account
+  if (clientConnections?.account !== owner) {
+    clientConnections = new ClientConnections(state.userData, owner, error => appLog('Client connection history: ' + error.message))
   }
   return clientConnections
 }
@@ -812,17 +813,18 @@ async function startServices() {
     await checkWebPort(webPort, bindAddress)
     let serverPort = await getFreePort()
     while (serverPort === webPort) serverPort = await getFreePort()
-    const publicUrl = `http://${network.enabled ? network.address : '127.0.0.1'}:${webPort}`
+    const publicUrl = webOrigin(bindAddress, webPort)
 
     appLog(`starting embedded Relay Server on 127.0.0.1:${serverPort} (public url ${publicUrl})`)
-    writeStatus({ phase: 'starting-server', serverPort, webPort, url: publicUrl })
+    writeStatus({ phase: 'starting-server', serverPort, webPort, bindAddress, url: publicUrl })
     const relayLogLevel = process.env.DSH_SERVER_LOG_LEVEL?.trim().toLowerCase() ?? 'info'
     serverProc = spawnEmbedded('server', SERVER_ENTRY, {
       DSH_SERVER_HOST: '127.0.0.1',
       DSH_SERVER_PORT: String(serverPort),
       DSH_SERVER_DATA_FILE: path.join(state.userData, 'state.json'),
       DSH_SERVER_PUBLIC_URL: publicUrl,
-      DSH_SERVER_ACCOUNT: credentials.account,
+      DSH_SERVER_ACCOUNT: credentials.storeAccount ?? credentials.account,
+      XW_CODE_DESKTOP_LOGIN_ACCOUNT: credentials.account,
       DSH_SERVER_PASSWORD: credentials.password,
       // Keep authenticated lifecycle events available while honoring the
       // operator's chosen diagnostic log level at the desktop log sink.
@@ -840,6 +842,7 @@ async function startServices() {
     writeStatus({ phase: 'starting-web' })
     webProc = spawnEmbedded('web', WEB_ENTRY, {
       XW_CODE_INSTANCE_KIND: instanceKind,
+      XW_CODE_RELAY_ORIGIN: bindAddress === '0.0.0.0' ? publicUrl : '',
       HOST: bindAddress,
       PORT: String(webPort),
       STATIC_ROOT: WEB_DIST,
@@ -1018,7 +1021,7 @@ function settingsItems() {
         click: item => toggleServer(item.checked).catch(error => dialog.showErrorBox('本机服务', error.message)).finally(buildTrayMenu) },
       { label: '切换服务器…', click: () => openServerManager('endpoints') },
       { label: '打开控制台', enabled: state.phase === 'ready', click: openConsole },
-      { label: '复制访问地址', click: () => clipboard.writeText(state.url || '') },
+      { label: '复制访问地址', click: () => clipboard.writeText(serviceUrls()[0] || '') },
       { label: '本机服务设置…', click: () => openServerManager('network') },
       { label: '复制登录账号', click: () => clipboard.writeText(credentials?.account ?? '') },
       { label: '复制登录密码', click: () => clipboard.writeText(credentials?.password ?? '') },
@@ -1249,6 +1252,9 @@ ipcMain.handle('desktop:connect-remote', async (event, address, discardDrafts) =
 let networkSaving = false
 function localAddresses() {
   return [...new Set(Object.values(os.networkInterfaces()).flat().filter(item => item && item.family === 'IPv4' && !item.internal).map(item => item.address))]
+}
+function serviceUrls(addresses = localAddresses()) {
+  return networkServiceUrls(state, addresses)
 }
 // The first window and later settings views share this desktop appearance.
 let resumeState = restoreWorkspace()
@@ -1570,7 +1576,7 @@ ipcMain.handle('desktop:home-status', event => {
   requireHome(event)
   const network = readNetworkConfig()
   const address = network.enabled && network.address ? network.address : '127.0.0.1'
-  return { phase: state.phase, url: state.url, hostOnline: state.hostOnline, defaultAddress: state.url || `http://${address}:${network.port}` }
+  return { phase: state.phase, url: state.url, hostOnline: state.hostOnline, defaultAddress: state.url || webOrigin(address, network.port) }
 })
 ipcMain.handle('desktop:home-console', event => {
   requireHome(event)
@@ -1607,7 +1613,8 @@ ipcMain.handle('desktop:settings-menu', event => {
 })
 ipcMain.handle('desktop:server-info', event => {
   requireManager(event)
-  return { url: state.url, instanceKind, phase: state.phase, error: state.lastError, account: credentials.account, passwordSet: Boolean(credentials.password), hostOnline: state.hostOnline, network: readNetworkConfig(), addresses: localAddresses(),
+  const addresses = localAddresses()
+  return { url: state.url, urls: serviceUrls(addresses), instanceKind, phase: state.phase, error: state.lastError, account: credentials.account, passwordSet: Boolean(credentials.password), hostOnline: state.hostOnline, network: readNetworkConfig(), addresses,
     updatePending: hostUpdatePending(), sharedTerminal: sharedCodex?.running ? sharedCodex.command : undefined, externalCodex: Boolean(process.env.XW_CODE_CODEX_ENDPOINT) }
 })
 ipcMain.handle('desktop:client-connections', async event => {
@@ -1694,8 +1701,14 @@ async function configureServer(config) {
   if (networkSaving || servicesStarting) throw new Error('服务正在重启，请稍后再试')
   const port = Number(config.port)
   if (!Number.isInteger(port) || port < 1024 || port > 65535) throw new Error('端口须为 1024–65535')
-  if (config.enabled && !localAddresses().includes(config.address)) throw new Error('请选择本机当前的局域网地址')
+  if (config.enabled && config.address !== '0.0.0.0' && !localAddresses().includes(config.address)) throw new Error('请选择本机当前的局域网地址')
   const previous = fs.existsSync(networkFile) ? fs.readFileSync(networkFile, 'utf8') : null
+  let account = credentials.account
+  if (config.account !== undefined && config.account !== account) {
+    account = typeof config.account === 'string' ? config.account.trim() : ''
+    const emailAddress = /^[a-z\d.!#$%&'*+/=?^_`{|}~-]+@[a-z\d](?:[a-z\d-]{0,61}[a-z\d])?(?:\.[a-z\d](?:[a-z\d-]{0,61}[a-z\d])?)*$/i
+    if (!emailAddress.test(account) || account.length > 254) throw new Error('请填写有效的登录邮箱（最多 254 个字符）')
+  }
   const password = config.password || credentials.password || crypto.randomBytes(24).toString('base64url')
   if (typeof password !== 'string' || password.length < 12 || password.length > 1024) throw new Error('请设置 12–1024 位登录密码')
   const priorCredentials = credentials
@@ -1704,7 +1717,7 @@ async function configureServer(config) {
   try {
     fs.writeFileSync(networkFile, JSON.stringify({ enabled: Boolean(config.enabled), address: config.address, port,
       sharedCodex: config.sharedCodex === undefined ? Boolean(previous && JSON.parse(previous).sharedCodex) : config.sharedCodex === true }))
-    credentials = { account: credentials.account, password, configured: true }
+    credentials = { account, storeAccount: priorCredentials.storeAccount ?? priorCredentials.account, password, configured: true }
     try {
       await restartServices()
       const temp = state.credentialsFile + '.tmp'
@@ -1735,8 +1748,9 @@ async function configureServer(config) {
 
 ipcMain.handle('desktop:get-status', () => ({ ...state, credentialsFile: state.credentialsFile }))
 ipcMain.handle('desktop:copy-address', () => {
-  clipboard.writeText(state.url || '')
-  return { url: state.url }
+  const url = serviceUrls()[0] || ''
+  clipboard.writeText(url)
+  return { url }
 })
 ipcMain.handle('desktop:get-credentials', () => ({ account: credentials?.account, note: 'local only' }))
 ipcMain.handle('desktop:restart-services', async () => ({ url: await restartServices() }))
@@ -1759,12 +1773,15 @@ ipcMain.handle('desktop:host-retry', async () => ({ result: await retryHost() })
 ipcMain.handle('desktop:host-open-log', () => shell.openPath(path.join(state.userData, 'logs', 'host.log')))
 ipcMain.handle('desktop:show-window', event => { requireManager(event); showWindow() })
 ipcMain.handle('desktop:open-pairing', () => { openServerManager('pairing'); return true })
-ipcMain.handle('desktop:pairing-qr', async event => {
+ipcMain.handle('desktop:pairing-qr', async (event, selected) => {
   requireManager(event)
-  if (state.phase !== 'ready' || !state.url || !localAddresses().includes(new URL(state.url).hostname)) return null
-  const link = new URL(state.url)
+  const addresses = localAddresses()
+  const urls = serviceUrls(addresses).filter(url => addresses.includes(new URL(url).hostname))
+  const address = selected ?? urls[0]
+  if (!urls.includes(address)) return null
+  const link = new URL(address)
   link.hash = new URLSearchParams({ account: credentials.account }).toString()
-  return { address: state.url, image: await require('qrcode').toDataURL(link.href, { width: 232, margin: 4 }) }
+  return { address, image: await require('qrcode').toDataURL(link.href, { width: 232, margin: 4 }) }
 })
 ipcMain.handle('desktop:copy-text', (_event, text) => {
   if (typeof text === 'string') clipboard.writeText(text)

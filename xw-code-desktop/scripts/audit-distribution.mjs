@@ -27,7 +27,7 @@ const projectMIT = notice(ROOT, 'LICENSE')
 function inspect(root, requireRuntime) {
   if (requireRuntime) {
     const required = ['server/dist/main.js', 'server/dist/xw-host-directory.mjs', 'server/package.json', 'server/node_modules', 'web/index.html',
-      'web/assets', 'web-server.mjs', 'host/host.json', 'host/dsh-host.mjs', 'host/standalone.cjs', 'host/standalone.mjs',
+      'web/assets', 'web-server.mjs', 'web-port.cjs', 'host/host.json', 'host/dsh-host.mjs', 'host/standalone.cjs', 'host/standalone.mjs',
       'web/bundled-licenses.md', 'web/THIRD-PARTY-LICENSES.txt', 'host/THIRD-PARTY-LICENSES.txt', 'desktop-dependencies-LICENSES.txt']
     const missing = required.filter(file => !fs.existsSync(path.join(root, file)))
     if (missing.length) throw new Error(`Incomplete runtime in ${root}: ${missing.join(', ')}. Build the Host and Web, then run npm run prepare.`)

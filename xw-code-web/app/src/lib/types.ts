@@ -360,6 +360,7 @@ export type ChatEvent =
   | { type: 'session/queueChanged'; sessionId: string }
   | { type: 'session/writeControl'; sessionId: string; control: CodexWriteControl }
   | { type: 'session/inputSubscription'; sessionId: string; connected: boolean }
+  | { type: 'session/permission'; sessionId: string; preset: string | undefined }
   | { type: 'session/observed'; sessionId: string; state: import('@dsh-remote/client-core').CodexObservedState }
   | { type: 'assistant/delta'; sessionId: string; text: string; kind?: AssistantDeltaKind }
   | { type: 'assistant/done'; sessionId: string; failed?: true; turnStartedAt?: number; turnCompletedAt?: number }

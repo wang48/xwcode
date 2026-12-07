@@ -590,7 +590,7 @@ export function Composer({
     : backend === 'codex' ? PERMISSION_OPTIONS.filter(option => option.id !== 'read-only') : []
   const canSetPermission = canConfigure && permissionOptions.length > 0
   const permissionLabel = permissionOptions.find(option => option.id === permission)?.label
-    ?? PERMISSION_OPTIONS.find(option => option.id === permission)?.label ?? (permission || '选择权限')
+    ?? PERMISSION_OPTIONS.find(option => option.id === permission)?.label ?? (permission === 'custom' ? '自定义' : permission || '权限未知')
   const modelLabel = modelLabelOf(models)
   const modelHint = models?.current.model
     ? ['选择模型', modelLabel.name, modelLabel.description].filter(Boolean).join(' · ')
@@ -1037,8 +1037,8 @@ export function Composer({
             type="button"
             className="composer-pill"
             data-testid="composer-permission"
-            title={permission ? `切换权限模式 · ${permissionLabel}` : '选择权限模式'}
-            aria-label={permission ? `选择权限模式：${permissionLabel}` : '选择权限模式'}
+            title={`切换权限模式 · ${permissionLabel}`}
+            aria-label={`选择权限模式：${permissionLabel}`}
             aria-haspopup="menu"
             aria-expanded={menu === 'permissions'}
             onClick={event => toggleMenu('permissions', event.currentTarget)}
@@ -1542,6 +1542,9 @@ export function Composer({
               {pickerHeading('权限模式')}
 
               <div className="pop-scroll">
+                {!permissionOptions.some(option => option.id === permission) && (
+                  <div className="pop-note">{permission ? `当前权限：${permissionLabel}` : permissionLabel}</div>
+                )}
                 {permissionOptions.map(option => {
                   const active = option.id === permission
                   return (

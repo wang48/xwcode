@@ -29,6 +29,7 @@ import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { prepareHostDirectory } from '../../xw-code-web/app/deploy/prepare-relay.mjs'
 import { prepareDesktopLicenses } from './desktop-licenses.mjs'
+import { prepareLoginAccount } from './prepare-login-account.mjs'
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..')
 const RESOURCES = path.join(ROOT, 'resources')
@@ -309,6 +310,7 @@ function prepareWeb() {
   fs.mkdirSync(WEB_DIR, { recursive: true })
   fs.cpSync(WEB_DIST, WEB_DIR, { recursive: true })
   fs.copyFileSync(WEB_SERVER_SRC, WEB_SERVER_OUT)
+  fs.copyFileSync(path.join(ROOT, 'src', 'web-port.cjs'), path.join(RESOURCES, 'web-port.cjs'))
   const assets = fs.existsSync(path.join(WEB_DIR, 'assets')) ? fs.readdirSync(path.join(WEB_DIR, 'assets')).length : 0
   log(`Web console copied: ${mb(dirSize(WEB_DIR))} (${assets} asset files) + web-server.mjs`)
 }
@@ -432,6 +434,7 @@ function main() {
   fs.mkdirSync(RESOURCES, { recursive: true })
   prepareServer()
   prepareHostDirectory(path.join(SERVER_DIR, 'dist'))
+  prepareLoginAccount(path.join(SERVER_DIR, 'dist'))
   // The Relay API works without its optional administration SPA. XW Code
   // serves its own Web client, including login and device registration.
   rmrf(path.join(SERVER_DIR, 'dist', 'public'))

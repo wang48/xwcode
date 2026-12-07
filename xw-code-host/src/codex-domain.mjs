@@ -4,6 +4,7 @@ import { spawn } from 'node:child_process'
 import { basename, dirname, join } from 'node:path'
 import { tmpdir, homedir } from 'node:os'
 import { z } from 'zod'
+import { codexPermissionMode } from '@dsh-remote/client-core'
 import { CodexRemoteDomain as UpstreamDomain, codexBinaryCandidates } from '../vendor/ds-harness-remote/dist/codex/domain.js'
 import { codexAppServerCandidates } from './util/proc.ts'
 import { CodexAppServerClient } from '../vendor/ds-harness-remote/dist/codex/app-server.js'
@@ -193,6 +194,28 @@ export class CodexRemoteDomain extends UpstreamDomain {
     super(config, logger, createAppServer ?? factory, restartDelays)
     this.sharedAppServer = shared
     this.#queueReceiptDirectory = config.dataDir
+  }
+
+  rememberPermission(threadId, value) {
+    const mode = codexPermissionMode(value)
+    if (mode) this.permissionPresets.set(threadId, mode)
+    else this.permissionPresets.delete(threadId)
+  }
+
+  async reportedPermission(threadId, thread) {
+    const live = this.permissionPresets.get(threadId)
+    // An unloaded thread may have been changed by a separate Codex process.
+    // For a loaded thread, its current settings can be newer than the index.
+    const loadedHere = thread?.status?.type ? thread.status.type !== 'notLoaded' : this.#resumedBy.has(threadId)
+    if (live && loadedHere) return live
+    const persisted = await readCodexIndex(db => {
+      const row = db.prepare('SELECT sandbox_policy, approval_mode FROM threads WHERE id = ?').get(threadId)
+      if (!row?.sandbox_policy) return
+      return codexPermissionMode({ sandbox: JSON.parse(row.sandbox_policy), approvalPolicy: row.approval_mode })
+    }, 'state_5.sqlite')
+    const latest = this.permissionPresets.get(threadId)
+    if (latest && latest !== live) return latest
+    return persisted ?? latest ?? null
   }
 
   async startOnce() {
@@ -1224,6 +1247,7 @@ export class CodexRemoteDomain extends UpstreamDomain {
       const rollout = thread.path ?? await readCodexIndex(db =>
         db.prepare('SELECT rollout_path FROM threads WHERE id = ?').get(threadId)?.rollout_path, 'state_5.sqlite')
       const snapshot = await readCodexRolloutSnapshot(threadId, rollout, process.env.CODEX_HOME || join(homedir(), '.codex'), this.#usageCache)
+      const permissionPreset = await this.reportedPermission(threadId, thread)
       assertCurrent()
       let control = this.#control(connectionId, threadId, thread)
       if (this.sharedAppServer && thread.status?.type === 'active' && !control.turnId && this.hasSubscriber(threadId)) {
@@ -1238,7 +1262,7 @@ export class CodexRemoteDomain extends UpstreamDomain {
         assertCurrent()
       }
       return { thread: { ...thread, turns: [] }, observedState: observedState(thread, recorded), observedTurnId: recorded?.id,
-        writeControl: control, ...(snapshot && { historyRevision: snapshot.revision }),
+        permissionPreset, writeControl: control, ...(snapshot && { historyRevision: snapshot.revision }),
         ...(snapshot?.usage && { tokenUsage: snapshot.usage }) }
     }
     if (call.method !== 'dsh/sessionAttachment' || !attachmentId.startsWith('clipboard:')) {
@@ -1282,6 +1306,7 @@ export class CodexRemoteDomain extends UpstreamDomain {
         assertCurrent()
       }
       if (call.method === 'dsh/sessionHistory') {
+        result.permissionPreset = await this.reportedPermission(threadId)
         const recorded = this.#checkedRecord(threadId, await readCodexIndex(db => latestTurnStatement(db).get(threadId)))
         assertCurrent()
         if (result.activeTurnId && this.#verifiedIdleTurns.get(threadId) === result.activeTurnId && !this.#runningTurns.has(threadId)) delete result.activeTurnId
@@ -1301,10 +1326,17 @@ export class CodexRemoteDomain extends UpstreamDomain {
             last.durationMs ??= recorded.durationMs
           }
         }
-        result.permissionPreset = this.permissionPresets.get(threadId) ?? null
+        result.permissionPreset = codexPermissionMode(result) ?? await this.reportedPermission(threadId, result.thread)
+        assertCurrent()
         this.#threads.delete(threadId)
         this.#threads.set(threadId, clipboardPaths(result.thread))
         if (this.#threads.size > 8) this.#threads.delete(this.#threads.keys().next().value)
+      }
+      if (call.method === 'thread/resume' && call.params.permissionPreset) {
+        // A compatibility response for an unpersisted draft can echo the request
+        // without applying it. Successful updates publish the effective settings.
+        result.permissionPreset = this.permissionPresets.get(threadId) ?? await this.reportedPermission(threadId, result.thread)
+        assertCurrent()
       }
       return result
     }

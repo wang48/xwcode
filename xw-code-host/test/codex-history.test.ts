@@ -11,13 +11,17 @@ test('a listed Codex thread with unreadable native history uses its authorized l
   const directory = await mkdtemp(join(tmpdir(), 'codex-indexed-history-'))
   const before = process.env.CODEX_HOME
   const db = new DatabaseSync(join(directory, 'thread_history_1.sqlite'))
+  const state = new DatabaseSync(join(directory, 'state_5.sqlite'))
   t.after(async () => {
     if (before === undefined) delete process.env.CODEX_HOME
     else process.env.CODEX_HOME = before
     db.close()
+    state.close()
     await rm(directory, { recursive: true, force: true })
   })
   process.env.CODEX_HOME = directory
+  state.exec(`CREATE TABLE threads (id TEXT PRIMARY KEY, sandbox_policy TEXT, approval_mode TEXT, rollout_path TEXT, updated_at INTEGER);
+    INSERT INTO threads VALUES ('stored', '{"type":"workspace-write"}', 'on-request', NULL, 1)`)
   db.exec(`
     CREATE TABLE thread_turns (thread_id,turn_id,rollout_ordinal,status,started_at,completed_at,duration_ms,error_json);
     CREATE TABLE thread_items (thread_id,turn_id,item_id,rollout_ordinal,item_json);
@@ -48,6 +52,7 @@ test('a listed Codex thread with unreadable native history uses its authorized l
     isReady: () => true,
     async call(method: string, params: {threadId: string, includeTurns?: boolean}) {
       if (method === 'project/list') return { data: [{ id: 'p', name: 'Project', roots: [{path: directory}] }] }
+      if (method === 'thread/settings/update') return {}
       if (method === 'thread/read' && !params.includeTurns) {
         return { thread: { ...metadata(params.threadId), cwd: revoked || params.threadId === 'foreign' ? tmpdir() : directory } }
       }
@@ -63,6 +68,17 @@ test('a listed Codex thread with unreadable native history uses its authorized l
   assert.deepEqual(thread.turns[0].items.map((item: {id: string}) => item.id), ['prompt', 'reply'])
   assert.equal(thread.turns[0].error.codexErrorInfo, 'usageLimitExceeded')
   const page = await history('stored')
+  assert.equal(page.permissionPreset, 'workspace-write')
+  domain.rememberPermission('stored', { sandbox: 'workspace-write', approvalPolicy: 'on-request' })
+  state.exec(`UPDATE threads SET sandbox_policy = '{"type":"read-only"}', updated_at = 2 WHERE id = 'stored'`)
+  const settings = await peer.call({method: 'thread/read', params: {threadId: 'stored', includeTurns: false}})
+  assert.equal(settings.permissionPreset, 'read-only')
+  const selectPermission = (permissionPreset: string) => peer.call({ method: 'thread/resume', params: {threadId: 'stored', permissionPreset} })
+  assert.equal((await selectPermission('workspace-write')).permissionPreset, 'workspace-write')
+  // An unpersisted draft's compatibility response echoes the desired settings
+  // without issuing the successful settings notification.
+  domain.changeThreadPermission = async () => ({ thread: metadata('stored'), sandbox: 'danger-full-access', approvalPolicy: 'never' })
+  assert.equal((await selectPermission('danger-full-access')).permissionPreset, 'workspace-write')
   assert.match(JSON.stringify(page.records), /question/)
   assert.match(JSON.stringify(page.records), /hello/)
   assert.deepEqual(page.records.at(-1).event.data.reason, {

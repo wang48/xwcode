@@ -121,6 +121,23 @@ export interface CodexHistoryView {
 
 export type CodexObservedState = 'active' | 'waitingApproval' | 'waitingInput' | 'idle' | 'unknown'
 
+export function codexPermissionMode(value: unknown): string | undefined {
+  if (!isRecord(value)) return undefined
+  if ('permissionPreset' in value) {
+    const preset = value.permissionPreset
+    return typeof preset === 'string' && ['read-only', 'workspace-write', 'danger-full-access', 'custom'].includes(preset) ? preset : undefined
+  }
+  const settings = isRecord(value.threadSettings) ? value.threadSettings : value
+  const sandbox = settings.sandboxPolicy ?? settings.sandbox
+  const type = isRecord(sandbox) ? sandbox.type : sandbox
+  const approval = settings.approvalPolicy
+  if (typeof type !== 'string' || !type || !approval) return undefined
+  if (type === 'readOnly' || type === 'read-only') return 'read-only'
+  if ((type === 'workspaceWrite' || type === 'workspace-write') && approval === 'on-request') return 'workspace-write'
+  if ((type === 'dangerFullAccess' || type === 'danger-full-access') && approval === 'never') return 'danger-full-access'
+  return 'custom'
+}
+
 /** Works with legacy Hosts as well as a Host that compared the shared turn index. */
 export function codexObservedState(result: unknown): CodexObservedState {
   if (!isRecord(result)) return 'unknown'
@@ -249,7 +266,8 @@ export class CodexRemoteClient {
     // thread/read when this App Server has not loaded the thread.
     const awaitingSync = external && observedState === 'active' ? 'active' : external && observedState === 'unknown'
       && isRecord(latest) && latest.status === 'interrupted' && latest.completedAt == null ? 'pending' : false
-    return { session, running, awaitingSync, observedState, permissionPreset:typeof result.permissionPreset === 'string' ? result.permissionPreset : undefined, items: projectCodexHistory(result.thread) }
+    const permissionPreset = codexPermissionMode(result)
+    return { session, running, awaitingSync, observedState, ...('permissionPreset' in result || permissionPreset ? { permissionPreset } : {}), items: projectCodexHistory(result.thread) }
   }
 
   async start(cwd: string, model?: string, signal?: AbortSignal): Promise<DisplaySession> {

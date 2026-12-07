@@ -982,6 +982,46 @@ try {
       () => checkMobileControls(browser, width, theme))
   }
   await check('Web / first login opens the destination and discovers a new host', () => verifyFirstConnection(browser, url))
+  await check('Mobile / permission label and selected option follow the current Codex conversation', async () => {
+    const { ctx, page, root } = await prepare(browser, true)
+    const trigger = '[data-testid="composer-permission"]'
+    const active = '[data-testid="permission-option"].active'
+    try {
+      await page.evaluate(() => {
+        window.__dshClient.sessionModels = async id => ({
+          current: { provider: 'codex', model: 'fixture' }, groups: [], routable: false,
+          permissionPreset: id === 'codex:review-1' ? 'workspace-write' : 'danger-full-access',
+        })
+      })
+      for (const [id, preset, label] of [
+        ['codex:review-1', 'workspace-write', '工作区写入'],
+        ['codex:other', 'danger-full-access', '完全访问'],
+      ]) {
+        await page.tap(row(root, 'Codex', id))
+        await page.waitForFunction((selector, text) => document.querySelector(selector)?.textContent.includes(text), {}, trigger, label)
+        await page.tap(trigger)
+        await page.waitForSelector(active, { visible: true })
+        assert.equal(await page.$eval(active, item => item.dataset.preset), preset)
+        await page.tap('.composer-pop[data-kind="permissions"] [aria-label="关闭"]')
+        if (id === 'codex:review-1') {
+          await page.evaluate(sessionId => {
+            const client = window.__dshClient
+            client.emit({ type: 'session/permission', sessionId, preset: 'danger-full-access' })
+            client.emit({ type: 'session/permission', sessionId: 'codex:other', preset: 'workspace-write' })
+          }, id)
+          await page.waitForFunction(selector => document.querySelector(selector)?.textContent.includes('完全访问'), {}, trigger)
+          await page.evaluate(sessionId => window.__dshClient.emit({ type: 'session/permission', sessionId, preset: undefined }), id)
+          await page.waitForFunction(selector => document.querySelector(selector)?.textContent.includes('权限未知'), {}, trigger)
+          await page.tap(trigger)
+          await page.waitForSelector('[data-testid="permission-option"]', { visible: true })
+          assert.equal(await page.$(active), null)
+          await page.tap('.composer-pop[data-kind="permissions"] [aria-label="关闭"]')
+        }
+        await page.tap('[data-testid="back-button"]')
+        await page.waitForSelector(root, { visible: true })
+      }
+    } finally { await ctx.close() }
+  })
   await check('Archives / search, distinguish and restore with touch or keyboard', () => verifyArchiveSearch(browser, prepare))
   await check('Desktop / project actions create in the targeted Codex workspace', () => verifyProjectActions(browser, prepare, false))
   await check('Mobile / project actions create in the targeted DSH workspace', () => verifyProjectActions(browser, prepare, true))

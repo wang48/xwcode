@@ -112,14 +112,15 @@
       <label class="toggle"><input type="checkbox" id="server-switch" role="switch" aria-label="开启本机服务"><span aria-hidden="true"></span></label>
     </div></section>
     <section><div class="section-heading"><h3>登录信息</h3><button id="open-clients">查看连接记录</button></div>
-      <div class="setting-row"><label id="url-label" for="url">服务地址</label><div class="controls"><input id="url" readonly placeholder="启动后显示"><button data-copy="url" aria-label="复制服务地址">复制</button></div></div>
-      <div class="setting-row"><label for="account">登录账号</label><div class="controls"><input id="account" readonly><button data-copy="account" aria-label="复制登录账号">复制</button></div></div>
+      <div class="setting-row"><label id="url-label" for="url">服务地址</label><div class="controls"><select id="url"><option value="">启动后显示</option></select><button data-copy="url" aria-label="复制服务地址">复制</button></div></div>
+      <div class="setting-row"><label for="account">登录账号</label><div class="controls"><input id="account" readonly><button data-copy="account" aria-label="复制登录账号">复制</button><button id="change-account" aria-label="修改登录账号" aria-controls="account-editor" aria-expanded="false">修改</button></div></div>
+      <div class="setting-row" id="account-editor" hidden><div><label for="new-account">新登录邮箱</label><p id="account-help">保存并重启后，下次登录时使用新邮箱。</p></div><div class="editor-actions"><input id="new-account" type="email" maxlength="254" autocomplete="off" spellcheck="false" required aria-describedby="account-help"><button id="cancel-account">取消</button></div></div>
       <div class="setting-row"><label for="password">登录密码</label><div class="controls"><input id="password" type="password" readonly placeholder="密码已隐藏"><button id="reveal" aria-controls="password" aria-pressed="false">显示</button><button id="copy-password" aria-label="复制登录密码">复制</button><button id="change-password" aria-label="修改登录密码" aria-controls="password-editor" aria-expanded="false">修改</button></div></div>
       <div class="setting-row" id="password-editor" hidden><div><label for="new-password">新登录密码</label><p id="password-help">至少 12 个字符。保存并重启后，其他设备需用新密码登录。</p></div><div class="editor-actions"><input id="new-password" type="password" maxlength="1024" autocomplete="new-password" aria-describedby="password-help"><button id="cancel-password">取消</button></div></div>
     </section>
     <section><h3>局域网访问</h3>
       <div class="setting-row"><div><label for="enabled">允许局域网设备连接</label><p>请在可信网络中使用 HTTP，并允许该端口通过防火墙。</p></div><label class="toggle"><input id="enabled" type="checkbox" role="switch"><span aria-hidden="true"></span></label></div>
-      <div class="setting-row"><label for="address">本机地址</label><select id="address"></select></div>
+      <div class="setting-row"><label for="address">监听地址</label><select id="address"></select></div>
       <div class="setting-row"><label for="port">固定端口</label><input id="port" type="number" min="1024" max="65535" required></div>
     </section>
     <section><details class="terminal-settings"><summary>Codex 终端连接</summary>
@@ -140,6 +141,7 @@
       <div class="setting-row"><strong>本机服务</strong><span class="status" id="check-server"></span></div>
       <div class="setting-row"><strong>局域网访问</strong><span class="status" id="check-lan"></span></div>
       <div class="setting-row"><strong>本机会话服务</strong><span class="status" id="check-host"></span></div>
+      <div class="setting-row" id="share-url-row" hidden><label for="share-url">手机可访问的地址</label><select id="share-url"></select></div>
       <div class="pair-share"><img id="qr" width="160" height="160" alt="本机 Web 访问地址二维码" hidden>
         <div><p id="share-help"></p><p id="share-address"></p><p id="share-account"></p><button id="pair-network">打开本机服务设置</button></div>
       </div>
@@ -213,6 +215,20 @@
 
 const bridge=window.desktopShell
 const el=id=>document.getElementById(id)
+function showAccountEditor(open) {
+  el('account-editor').hidden = !open
+  el('change-account').setAttribute('aria-expanded', String(open))
+  el('new-account').value = open ? el('account').value : ''
+  if (open) {
+    el('new-account').focus()
+    el('new-account').select()
+  }
+}
+el('change-account').onclick = () => showAccountEditor(true)
+el('cancel-account').onclick = () => { showAccountEditor(false); el('change-account').focus() }
+el('new-account').onkeydown = event => {
+  if (event.key === 'Enter' && !event.isComposing) { event.preventDefault(); el('save').click() }
+}
 function showPasswordEditor(open) {
   el('password-editor').hidden = !open
   el('change-password').setAttribute('aria-expanded', String(open))
@@ -233,11 +249,13 @@ el('new-password').onkeydown = event => {
 el('setup-guide').onclick=()=>run(()=>bridge.openSetupGuide())
 el('new-password').placeholder='留空自动生成或沿用已有密码'
 function networkValues() {
+  const editingAccount = !el('account-editor').hidden
+  if (editingAccount && !el('new-account').reportValidity()) return
   const password = el('new-password')
   password.setCustomValidity(password.value && password.value.length < 12 ? '请至少输入 12 个字符' : '')
   if (!password.reportValidity() || !el('port').reportValidity()) return
   const shared = el('shared-codex')
-  return { password: password.value, enabled: el('enabled').checked, sharedCodex: shared.disabled ? undefined : shared.checked, address: el('address').value, port: Number(el('port').value) }
+  return { ...(editingAccount && {account: el('new-account').value}), password: password.value, enabled: el('enabled').checked, sharedCodex: shared.disabled ? undefined : shared.checked, address: el('address').value, port: Number(el('port').value) }
 }
 el('server-switch').onchange=()=>run(async()=>{
   const control=el('server-switch')
@@ -249,6 +267,7 @@ el('server-switch').onchange=()=>run(async()=>{
       await bridge.configureServer(values)
     }
     else await bridge.toggleServer(false)
+    showAccountEditor(false)
     showPasswordEditor(false)
   }
   finally { control.disabled=false; await refresh() }
@@ -263,6 +282,7 @@ function notice(text = '', kind = 'info') {
 }
 async function run(action){try{notice();await action()}catch(error){notice(error.message, 'error')}}
 let initialized = false
+let listedAddresses
 let pollInFlight = false
 const categoryButtons = [...document.querySelectorAll('[data-page]')]
 const panels = [...document.querySelectorAll('[data-panel]')]
@@ -406,11 +426,10 @@ async function refresh() {
   el('reveal').disabled = !info.passwordSet
   el('change-password').textContent = info.passwordSet ? '修改' : '设置'
   el('password').placeholder = info.passwordSet ? '密码已隐藏' : '启动服务后生成密码'
-  document.querySelector('[data-copy=url]').disabled = !ready
   for (const id of ['console','restart','retry-host']) el(id).disabled = !ready
   el('save').textContent = ready ? '保存并重启服务' : '保存并启动服务'
-  el('url').value = info.url || ''
-  el('url').title = el('url').value
+  updateUrlOptions(el('url'), info.urls, ready ? '当前监听地址不可用' : '启动后显示')
+  document.querySelector('[data-copy=url]').disabled = !el('url').value
   el('url-label').textContent = info.instanceKind === 'preview' ? '预览服务地址' : '服务地址'
   el('terminal-row').hidden = !info.sharedTerminal
   el('copy-terminal').onclick = () => run(() => copy(info.sharedTerminal))
@@ -436,18 +455,37 @@ async function refresh() {
   indicator('connection-health', health.connection, '尚未选择服务器')
   el('connection-target').textContent = health.target || ''
   el('connection-target').hidden = !health.target
+  const addressList = JSON.stringify(info.addresses)
+  if (listedAddresses !== addressList) {
+    const selected = listedAddresses === undefined ? info.network.address : el('address').value
+    const options = [new Option('所有本机 IPv4 地址', '0.0.0.0'), ...info.addresses.map(address => new Option(address, address))]
+    if (selected && !options.some(option => option.value === selected)) {
+      const missing = new Option(selected + '（当前不可用）', selected)
+      missing.disabled = true
+      options.push(missing)
+    }
+    el('address').replaceChildren(...options)
+    el('address').value = selected || info.addresses[0] || '0.0.0.0'
+    listedAddresses = addressList
+  }
   if (!initialized) {
     if (!pageSelected) selectPage(health.section)
     el('port').value = info.network.port
     el('enabled').checked = info.network.enabled
     el('shared-codex').checked = Boolean(info.network.sharedCodex || info.externalCodex)
-    el('address').replaceChildren(...info.addresses.map(address => new Option(address,address)))
-    el('address').value = info.network.address || info.addresses[0] || ''
     initialized = true
   }
   if (!document.querySelector('[data-panel=pairing]').hidden) await renderShare(info)
   if (info.error) notice(info.error, 'service-error')
   else if (el('message').dataset.kind === 'service-error') notice()
+}
+function updateUrlOptions(select, urls, placeholder) {
+  const values = urls.length ? urls : ['']
+  if (select.length === values.length && values.every((value, index) =>
+    select.options[index].value === value && select.options[index].text === (value || placeholder))) return
+  const previous = select.value
+  select.replaceChildren(...values.map(value => new Option(value || placeholder, value)))
+  if (values.includes(previous)) select.value = previous
 }
 async function copy(value) {
   await bridge.copyText(value)
@@ -476,10 +514,11 @@ el('save').onclick = () => run(async () => {
   el('save').disabled = true
   try {
     await bridge.configureServer(values)
+    showAccountEditor(false)
     showPasswordEditor(false)
     hidePassword()
     await refresh()
-    notice(values.password ? '密码已保存。请在其他设备上使用新密码登录。' : '设置已保存，本机服务已启动。')
+    notice(values.account ? '登录信息已保存。下次登录请使用新邮箱。' : values.password ? '密码已保存。请在其他设备上使用新密码登录。' : '设置已保存，本机服务已启动。')
   } finally {
     el('save').disabled = false
   }

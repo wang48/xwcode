@@ -490,6 +490,19 @@ check('Codex quota produces one safe, durable notice across native and virtual h
     /^Codex 订阅额度已用完。请在额度重置后重试。$/)
 })
 
+await checkAsync('permission changes display the mode confirmed by the Host', async () => {
+  const connection = makeConnection()
+  const events = []
+  connection.options.onEvent = event => events.push(event)
+  connection.currentSessionId = 'codex:session'
+  let response = { threadSettings: { sandbox: 'workspace-write', approvalPolicy: 'on-request' } }
+  connection.core = { rpc: async method => method === 'codex.app.transfer.commit' ? { kind: 'inline', response } : {} }
+  await connection.selectPermission('codex:session', 'danger-full-access')
+  response = {}
+  await connection.selectPermission('codex:session', 'danger-full-access')
+  assert.deepEqual(events.map(event => event.preset), ['workspace-write', undefined])
+})
+
 await checkAsync('Codex paged-history fallback retains a live quota notice', async () => {
   const connection = makeConnection()
   const item = { id: 'codex:thread:turn:usage-limit', sessionId: 'codex:thread', backend: 'codex', kind: 'error',
@@ -601,9 +614,13 @@ await checkAsync('Codex reuses an unchanged journal, backs off on transfer limit
   let limited = false
   let pendingRead
   let closedTransfers = 0
+  let streamId, onFrame, metadataPermission
+  const permissions = []
+  connection.options.onEvent = event => { if (event.type === 'session/permission') permissions.push(event.preset) }
   connection.core = {
-    onEvent() { return () => {} },
+    onEvent(listener) { onFrame = listener; return () => {} },
     async rpc(method, payload, signal) {
+      if (method === 'codex.app.stream.open') streamId = payload.streamId
       if (method === 'codex.app.transfer.commit') {
         transfers++
         if (limited) throw Object.assign(new Error('Rate limited'), { code: 'RATE_LIMITED' })
@@ -612,6 +629,7 @@ await checkAsync('Codex reuses an unchanged journal, backs off on transfer limit
       }
       if (payload.method === 'thread/read') return {
         thread: { ...thread, turns: [] }, observedState: 'idle', historyRevision: revision,
+        ...(metadataPermission && { permissionPreset: metadataPermission }),
       }
       if (payload.method === 'model/list') return { data: [{ model: 'from-turn' }] }
       if (method === 'codex.app.transfer.close') closedTransfers++
@@ -640,6 +658,17 @@ await checkAsync('Codex reuses an unchanged journal, backs off on transfer limit
     assert.equal(models.current.model, 'from-turn')
     assert.equal(models.current.reasoningEffort, 'high')
     assert.equal(models.permissionPreset, 'workspace-write')
+    assert.equal(transfers, 1)
+    const settings = threadId => ({ event: 'codex.app.frame', data: { streamId, frame: {
+      method: 'thread/settings/updated', params: { threadId, threadSettings: { approvalPolicy: 'never', sandboxPolicy: { type: 'dangerFullAccess' } } },
+    } } })
+    onFrame(settings('other'))
+    assert.deepEqual(permissions, ['workspace-write'])
+    onFrame(settings('large'))
+    assert.equal((await connection.sessionModels(sessionId)).permissionPreset, 'danger-full-access')
+    metadataPermission = 'read-only'
+    await poll(2500)
+    assert.deepEqual(permissions, ['workspace-write', 'danger-full-access', 'read-only'])
     assert.equal(transfers, 1)
     revision = 'v2'
     thread.turns[0].items[0].text = 'updated'
@@ -1906,6 +1935,9 @@ check('MuxFrameMapper merges usage projections into usage/updated', () => {
   // Title projection and unknown keys keep their old behaviour.
   assert.deepEqual(mapper.map(projection('title', 'T')), [{ type: 'session/updated', sessionId: 's1', title: 'T' }])
   assert.deepEqual(mapper.map(projection('permissions', { mode: 'ask' })), [])
+  assert.deepEqual(mapper.map(projection('permissions', { currentValue: 'custom' })), [
+    { type: 'session/permission', sessionId: 's1', preset: 'custom' },
+  ])
   // Reset drops per-session usage state.
   mapper.reset('s1')
   assert.equal(mapper.map(projection('sessionStats', { turns: 1 }))[0].usage.totalTokens, undefined)

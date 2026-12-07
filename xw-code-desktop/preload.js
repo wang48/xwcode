@@ -282,7 +282,7 @@ if (location.protocol === 'file:' || (!location.pathname.startsWith('/__dsh_cons
   /** Open the embedded Host log file. */
   openHostLog: () => ipcRenderer.invoke('desktop:host-open-log'),
   openPairingWindow: () => ipcRenderer.invoke('desktop:open-pairing'),
-  pairingQr: () => ipcRenderer.invoke('desktop:pairing-qr'),
+  pairingQr: address => ipcRenderer.invoke('desktop:pairing-qr', address),
   connectAddress: (address, discardDrafts) => ipcRenderer.invoke('desktop:connect-remote', address, discardDrafts === true),
   showMainWindow: () => ipcRenderer.invoke('desktop:show-window'),
   onSettingsSection: callback => ipcRenderer.on('desktop:settings-section', (_event, section) => callback(section)),

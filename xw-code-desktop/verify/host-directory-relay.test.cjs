@@ -9,6 +9,60 @@ const { setTimeout: delay } = require('node:timers/promises')
 const { pathToFileURL } = require('node:url')
 
 const entry = path.join(__dirname, '../resources/server/dist/server.js')
+test('renaming the desktop login preserves device identity, tokens and revocations', {
+  skip: existsSync(entry) ? false : 'requires the prepared desktop Relay',
+}, async t => {
+  const { createRemoteServer } = await import(pathToFileURL(entry))
+  const directory = mkdtempSync(path.join(os.tmpdir(), 'xw-login-'))
+  const config = { dataFile: path.join(directory, 'state.json'), publicUrl: 'http://localhost:8080',
+    account: 'original@local.dsh', password: randomUUID(), logLevel: 'silent' }
+  const previousLogin = process.env.XW_CODE_DESKTOP_LOGIN_ACCOUNT
+  delete process.env.XW_CODE_DESKTOP_LOGIN_ACCOUNT
+  let relay
+  let origin
+  async function start() {
+    relay = createRemoteServer(config)
+    relay.server.listen(0, '127.0.0.1')
+    await once(relay.server, 'listening')
+    origin = 'http://127.0.0.1:' + relay.server.address().port
+  }
+  t.after(async () => {
+    if (previousLogin === undefined) delete process.env.XW_CODE_DESKTOP_LOGIN_ACCOUNT
+    else process.env.XW_CODE_DESKTOP_LOGIN_ACCOUNT = previousLogin
+    if (relay) await relay.close()
+    rmSync(directory, { recursive: true, force: true })
+  })
+  const login = email => fetch(origin + '/api/v1/auth/login', { method: 'POST',
+    headers: { 'content-type': 'application/json' }, body: JSON.stringify({email, password: config.password}) })
+  const who = accessToken => fetch(origin + '/api/v1/me', { headers: { authorization: 'Bearer ' + accessToken } })
+  const device = name => ({ role: 'client', deviceId: randomUUID(), name, platform: 'web',
+    identityKey: randomBytes(32).toString('base64url'), clientVersion: '1.0.0' })
+  await start()
+  const paired = device('phone')
+  const pair = relay.store.register(paired)
+  const revoked = device('revoked')
+  relay.store.register(revoked)
+  relay.store.revoke(revoked.deviceId)
+  const membership = (await (await who(pair.accessToken)).json()).membershipId
+  assert.ok(membership)
+  assert.equal((await login(config.account)).status, 200)
+  await relay.close()
+  process.env.XW_CODE_DESKTOP_LOGIN_ACCOUNT = 'custom@example.com'
+  await start()
+  assert.equal((await login(config.account)).status, 401)
+  const signedIn = await login('custom@example.com')
+  assert.equal(signedIn.status, 200)
+  assert.equal((await signedIn.json()).account, 'custom@example.com')
+  assert.equal((await (await who(pair.accessToken)).json()).membershipId, membership)
+  assert.throws(() => relay.store.get(revoked.deviceId), /DEVICE_REVOKED/)
+  await relay.close()
+  delete process.env.XW_CODE_DESKTOP_LOGIN_ACCOUNT
+  await start()
+  assert.equal((await login(config.account)).status, 200)
+  assert.equal((await login('custom@example.com')).status, 401)
+  assert.equal((await (await who(pair.accessToken)).json()).membershipId, membership)
+})
+
 test('only the account can forget an offline host; all its tokens expire together and it can pair again', {
   skip: existsSync(entry) ? false : 'requires the prepared desktop Relay',
 }, async t => {

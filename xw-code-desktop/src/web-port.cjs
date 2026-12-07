@@ -30,4 +30,29 @@ function networkConfigReader(file, instanceKind) {
   }
 }
 
-module.exports = { probePort, checkWebPort, networkConfigReader }
+function webOrigin(address, port) {
+  return `http://${address === '0.0.0.0' ? '127.0.0.1' : address}:${port}`
+}
+
+function networkServiceUrls(state, addresses) {
+  if (state.phase !== 'ready' || !state.url) return []
+  if (state.bindAddress === '0.0.0.0') return [...addresses.map(address => webOrigin(address, state.webPort)), state.url]
+  return state.bindAddress === '127.0.0.1' || addresses.includes(state.bindAddress) ? [state.url] : []
+}
+
+function requestOrigin(req, relayOrigin, allowPageNavigation = false) {
+  if (!relayOrigin) return ''
+  const host = req.headers.host
+  const { localAddress, localPort } = req.socket
+  if (host !== `${localAddress}:${localPort}` && !(localAddress === '127.0.0.1' && host === `localhost:${localPort}`)) return null
+  const origin = 'http://' + host
+  if (req.headersDistinct.host?.length !== 1 || (req.headersDistinct.origin && (req.headersDistinct.origin.length !== 1 || req.headers.origin !== origin))) return null
+  if (req.headers['sec-fetch-site'] === 'cross-site') {
+    const pageNavigation = allowPageNavigation && req.method === 'GET'
+      && req.headers['sec-fetch-mode'] === 'navigate' && req.headers['sec-fetch-dest'] === 'document'
+    if (!pageNavigation) return null
+  }
+  return origin
+}
+
+module.exports = { probePort, checkWebPort, networkConfigReader, webOrigin, networkServiceUrls, requestOrigin }
