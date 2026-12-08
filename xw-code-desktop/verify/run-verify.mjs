@@ -753,7 +753,7 @@ async function main() {
     })()`)
     await submitAddress()
     await setup.waitFor("Boolean(document.querySelector('dialog[open] [role=alert]'))", 10000, 'failed connection stays in dialog')
-    await setup.evaluate("document.querySelector('dialog button.link-btn').click()")
+    await setup.evaluate("document.querySelector('dialog button[aria-label=关闭登录]').click()")
     await setup.waitFor("!document.querySelector('dialog') && !!document.querySelector('[data-testid=app-shell]')", 5000, 'cancel returns to workspace')
     record('server dialog preserves workspace on failure and cancellation', true)
     await setup.evaluate("document.querySelector('[data-testid=host-menu]').click()")
