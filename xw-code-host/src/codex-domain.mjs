@@ -275,6 +275,14 @@ export class CodexRemoteDomain extends UpstreamDomain {
 
   async handleInbound(message) {
     const { threadId, turn, status } = message.params ?? {}
+    if (message.kind === 'notification' && message.method === 'turn/completed' && threadId &&
+        turn?.status === 'completed' && typeof turn.id === 'string') {
+      // A shared server may publish threads outside this Host's workspaces.
+      this.reportTask?.('codex', threadId, 'completed', turn.id, async () => {
+        const { thread } = await this.readKnownThread(threadId)
+        return !thread.source?.subAgent && thread.source !== 'subAgent'
+      })
+    }
     if (this.#watchedQueueSteers.size && message.kind === 'notification' && message.method === 'item/started' &&
         message.params?.item?.type === 'userMessage' &&
         this.#watchedQueueSteers.has(submissionHash([threadId,message.params.turnId,message.params.item.clientId]))) {
@@ -405,7 +413,18 @@ export class CodexRemoteDomain extends UpstreamDomain {
     // Other native subscribers can receive the same approval. An observing
     // Host must leave decisions on their turns to the originating client.
     if (this.sharedAppServer && !this.#runningTurns.get(message.params?.threadId)?.peerDeviceId) return
-    return super.handleServerRequest(message)
+    await super.handleServerRequest(message)
+    if (!this.reportTask || !message.method.endsWith('/requestApproval')) return
+    for (const [handle, pending] of this.approvals) {
+      if (pending.upstreamId === message.id && pending.threadId === message.params?.threadId) {
+        // Transferring input replaces the UI handle; the native approval remains pending.
+        const server = this.appServer
+        this.reportTask('codex', pending.threadId, 'approval', handle, () =>
+          this.appServer === server && [...this.approvals.values()].some(item =>
+            item.upstreamId === pending.upstreamId && item.threadId === pending.threadId && item.expiresAt > Date.now()))
+        break
+      }
+    }
   }
 
   async releaseNativeWriter(threadId) {

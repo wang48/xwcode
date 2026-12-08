@@ -18,6 +18,23 @@ test('Claude release is scoped to the authenticated idle owner and waits for cal
     alias: { '@dsh-remote/protocol': resolve(import.meta.dirname, '../../xw-code-web/app/src/vendor/protocol/index.ts') },
   })
   const { AcpRemoteGateway } = (await import(pathToFileURL(entry).href)).default
+  await t.test('a Claude prompt finishing after peer disconnect emits a content-free completion', async () => {
+    const gateway = new AcpRemoteGateway({ enabled: true, backends: [] }, { info() {}, warn() {} })
+    const ids: string[] = []
+    gateway.reportTask = (backend: string, id: string, kind: string, key: string) => {
+      assert.deepEqual([backend, id, kind], ['claude', 'one', 'completed'])
+      ids.push(key)
+    }
+    for (const stopReason of ['end_turn', 'cancelled', 'end_turn']) {
+      const client = { call: async () => ({ stopReason }) }
+      const task = { backend: 'claude', client }
+      gateway.promptsInProgress.set('one', task)
+      gateway.backendInstances.set('claude', { client })
+      await gateway.runPromptInBackground('one', { prompt: 'private' }, task)
+    }
+    assert.equal(new Set(ids).size, 2)
+    assert.equal(ids.length, 2)
+  })
   const gateway = new AcpRemoteGateway({ enabled: true, backends: [] })
   const id = 'one-conversation'
   let openStream = false

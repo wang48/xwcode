@@ -33,6 +33,7 @@ services:
       DSH_SERVER_PASSWORD: ${DSH_SERVER_PASSWORD:?set DSH_SERVER_PASSWORD (>=12 chars)}
       DSH_SERVER_PUBLIC_URL: ${DSH_SERVER_PUBLIC_URL:-http://localhost:8080}
       DSH_SERVER_LOG_LEVEL: ${DSH_SERVER_LOG_LEVEL:-info}
+      XW_PUSH_SUBJECT: ${XW_PUSH_SUBJECT:-}
       # Longer heartbeat tolerance for the self-hosted Server's long-lived links.
       DSH_SERVER_HEARTBEAT_INTERVAL_MS: "60000"
       DSH_SERVER_HEARTBEAT_DISCONNECT_MS: "300000"

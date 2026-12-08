@@ -52,7 +52,7 @@ jobs:
         run: |
           npm ci --ignore-scripts
           node scripts/prepare-server.mjs
-          node --test verify/host-directory-relay.test.cjs
+          node --test verify/host-directory-relay.test.cjs verify/pwa-push-relay.test.cjs
           node scripts/audit-distribution.mjs --require-resources
       - name: Check out the pull request base as the deployed version
         if: github.event_name == 'pull_request'

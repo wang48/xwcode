@@ -1,7 +1,24 @@
 import { HostPluginRuntime as UpstreamRuntime } from '../vendor/ds-harness-remote/dist/service.js'
 import { hostExtension } from '../../xw-code-web/app/src/lib/host-runtime-capabilities.ts'
+import { createTaskPushReporter, harnessTaskListener } from './task-push.mjs'
 
 export class HostPluginRuntime extends UpstreamRuntime {
+  async start() {
+    await super.start()
+    if (!this.serverApi || this.stopTaskObserver) return
+    const report = createTaskPushReporter(this.serverApi, () =>
+      !this.closed && this.serverApi.currentAuthorization() ? this.identity?.deviceId : undefined)
+    this.codex.reportTask = report
+    this.acp.reportTask = report
+    this.stopTaskObserver = this.localGateway?.onSessionEvent?.(harnessTaskListener(report))
+  }
+
+  async close() {
+    this.stopTaskObserver?.()
+    this.stopTaskObserver = undefined
+    await super.close()
+  }
+
   hostCapabilities() {
     const capabilities = [...super.hostCapabilities(), hostExtension.declaration]
     // Describe the installed bridges. Login, the native queue and a particular

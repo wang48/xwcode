@@ -9,14 +9,22 @@
 #
 # Copy only the backend and its production dependency closure from the pinned
 # Relay. Its optional administration UI has a separate upstream provenance.
+FROM node:22-alpine AS push-packages
+WORKDIR /build
+COPY package-lock.json package.json ./
+RUN npm ci --omit=dev --ignore-scripts --no-audit --no-fund
+
 FROM ghcr.io/liguobao/ds-harness-remote/server@sha256:0ff0f2b6569c5919c1c6c21d9d2dbcc13f86e6caf3cf5962cc030838088c729f AS managed-relay
-COPY deploy/host-directory.mjs deploy/prepare-relay.mjs /tmp/xw-setup/
-RUN node /tmp/xw-setup/prepare-relay.mjs /app/dist
+COPY --from=push-packages /build/node_modules/@block65 /tmp/xw-setup/node_modules/@block65
+COPY --from=push-packages /build/node_modules/uint8array-extras /tmp/xw-setup/node_modules/uint8array-extras
+COPY deploy/host-directory.mjs deploy/web-push.mjs deploy/prepare-relay.mjs /tmp/xw-setup/
+RUN node /tmp/xw-setup/prepare-relay.mjs /app/dist /tmp/xw-setup/node_modules
 
 FROM managed-relay AS relay
 RUN mkdir -p /tmp/xw-relay/dist /tmp/xw-relay/node_modules/@dsh-remote \
     && cp /app/dist/*.js /tmp/xw-relay/dist/ \
-    && cp /app/dist/xw-host-directory.mjs /tmp/xw-relay/dist/ \
+    && cp /app/dist/xw-*.mjs /tmp/xw-relay/dist/ \
+    && cp -R /app/node_modules/@block65 /app/node_modules/uint8array-extras /tmp/xw-relay/node_modules/ \
     && cp /app/package.json /tmp/xw-relay/ \
     && cp -RL /app/node_modules/@dsh-remote/protocol /tmp/xw-relay/node_modules/@dsh-remote/ \
     && cp -RL /app/node_modules/ws /app/node_modules/zod /tmp/xw-relay/node_modules/ \

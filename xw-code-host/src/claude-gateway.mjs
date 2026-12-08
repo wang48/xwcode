@@ -1,11 +1,35 @@
 import { AcpRemoteGateway as UpstreamGateway } from '../vendor/ds-harness-remote/dist/acp/gateway.js'
 import { RpcError } from '../vendor/ds-harness-remote/dist/safe-error.js'
+import { randomUUID } from 'node:crypto'
 
 // Only the authenticated holder can volunteer its own idle Claude conversation.
 // Subsequent writers still use the normal ACP claim and workspace checks.
 export class AcpRemoteGateway extends UpstreamGateway {
   pendingRelease = new Map()
   activeCalls = new Map()
+  promptIds = new WeakMap()
+
+  async handleInbound(backend, message) {
+    await super.handleInbound(backend, message)
+    if (!this.reportTask || backend !== 'claude' || message.kind !== 'request' || message.method !== 'session/request_permission') return
+    for (const [handle, pending] of this.approvals) {
+      if (pending.backend === backend && pending.upstreamId === message.id && pending.sessionId === message.params?.sessionId) {
+        this.reportTask(backend, pending.sessionId, 'approval', handle, () => this.approvals.has(handle))
+        break
+      }
+    }
+  }
+
+  async publishToSession(id, frame) {
+    const update = frame.params?.update
+    const task = this.promptsInProgress.get(id)
+    if (this.reportTask && task?.backend === 'claude' && frame.method === 'session/update' &&
+        update?.sessionUpdate === 'prompt_completed' && update.stopReason === 'end_turn') {
+      if (!this.promptIds.has(task)) this.promptIds.set(task, randomUUID())
+      this.reportTask('claude', id, 'completed', this.promptIds.get(task))
+    }
+    return super.publishToSession(id, frame)
+  }
 
   async call(connectionId, input) {
     const id = input?.params?.sessionId

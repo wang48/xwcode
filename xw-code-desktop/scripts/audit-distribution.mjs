@@ -26,7 +26,9 @@ const projectMIT = notice(ROOT, 'LICENSE')
 
 function inspect(root, requireRuntime) {
   if (requireRuntime) {
-    const required = ['server/dist/main.js', 'server/dist/xw-host-directory.mjs', 'server/package.json', 'server/node_modules', 'web/index.html',
+    const required = ['server/dist/main.js', 'server/dist/xw-host-directory.mjs', 'server/dist/xw-web-push.mjs',
+      'server/node_modules/@block65/webcrypto-web-push/LICENSE.md', 'server/node_modules/uint8array-extras/license',
+      'server/package.json', 'server/node_modules', 'web/index.html',
       'web/assets', 'web-server.mjs', 'web-port.cjs', 'host/host.json', 'host/dsh-host.mjs', 'host/standalone.cjs', 'host/standalone.mjs',
       'web/bundled-licenses.md', 'web/THIRD-PARTY-LICENSES.txt', 'host/THIRD-PARTY-LICENSES.txt', 'desktop-dependencies-LICENSES.txt']
     const missing = required.filter(file => !fs.existsSync(path.join(root, file)))

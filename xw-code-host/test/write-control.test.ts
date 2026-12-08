@@ -33,6 +33,23 @@ test('Codex writer recovery respects the precise turn, authenticated device and 
   })
   db.exec('CREATE TABLE thread_turns (thread_id,turn_id,status,rollout_ordinal,started_at,completed_at,duration_ms)')
   const {CodexRemoteDomain} = await import(pathToFileURL(entry).href)
+  await t.test('a successful Codex turn can notify without a phone stream, subject to Host workspace access', async () => {
+    const instance = new CodexRemoteDomain({ enabled: true }, { warn() {} })
+    const results: unknown[][] = []
+    const pending: Promise<void>[] = []
+    instance.readKnownThread = async (id: string) => {
+      if (id === 'private') throw new Error('not in workspace')
+      return { thread: { id, source: id === 'child' ? { subAgent: {} } : 'cli' } }
+    }
+    instance.reportTask = (backend: string, id: string, kind: string, occurrence: string, eligible: () => Promise<boolean>) => {
+      pending.push(eligible().then(allowed => { if (allowed) results.push([backend, id, kind, occurrence]) }).catch(() => {}))
+    }
+    for (const [threadId, status] of [['ok', 'completed'], ['failed', 'failed'], ['cancel', 'interrupted'], ['private', 'completed'], ['child', 'completed']]) {
+      await instance.handleInbound({ kind: 'notification', method: 'turn/completed', params: { threadId, turn: { id: 't', status } } })
+    }
+    await Promise.all(pending)
+    assert.deepEqual(results, [['codex', 'ok', 'completed', 't']])
+  })
   await t.test('archive waits for concurrent starts and declines live native turns without interrupting them', async () => {
     const instance = new CodexRemoteDomain({enabled:true}, {warn() {}})
     const writes: string[] = []
@@ -551,15 +568,25 @@ test('Codex writer recovery respects the precise turn, authenticated device and 
   assert.deepEqual((await metadata(desktop)).writeControl, {canRelease:false, canTakeOver:true, turnId:'turn-1'})
   await control(reconnected, 'takeover', 'turn-1')
   domain.appServer.respond = async () => {}
+  let approvalStillPending = () => false
+  domain.reportTask = (backend: string, id: string, kind: string, _key: string, eligible: () => boolean) => {
+    if (kind === 'approval') {
+      assert.deepEqual([backend, id], ['codex', threadId])
+      approvalStillPending = eligible
+    }
+  }
   await domain.handleInbound({kind:'request', id:91, method:'item/commandExecution/requestApproval', params:{threadId, turnId:'turn-1', command:'review'}})
+  assert.equal(approvalStillPending(), true)
   const oldHandle = [...frames].reverse().find(frame => frame.device === 'phone' && frame.method.endsWith('requestApproval'))?.params.requestHandle
   assert.ok(oldHandle)
   assert.deepEqual(await control(desktop, 'takeover', 'turn-1'), {status:'busy', canRelease:true, canSteer:true, turnId:'turn-1'})
   const nextHandle = [...frames].reverse().find(frame => frame.device === 'desktop' && frame.method.endsWith('requestApproval'))?.params.requestHandle
   assert.ok(nextHandle && nextHandle !== oldHandle)
+  assert.equal(approvalStillPending(), true)
   await assert.rejects(reconnected.respond({requestHandle:oldHandle, decision:'accept'}), {code:'CODEX_APPROVAL_NOT_FOUND'})
   await assert.rejects(reconnected.respond({requestHandle:nextHandle, decision:'accept'}), {code:'CODEX_APPROVAL_NOT_FOUND'})
   await desktop.respond({requestHandle:nextHandle, decision:'decline'})
+  assert.equal(approvalStillPending(), false)
   const steer = {method:'turn/steer', params:{threadId, expectedTurnId:'turn-1', input:[{type:'text',text:'new direction'}]}}
   await assert.rejects(reconnected.call(steer), {code:'CODEX_TURN_OWNED'})
   await desktop.call(steer)
