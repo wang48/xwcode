@@ -1,6 +1,7 @@
 import {
   useCallback,
   useEffect,
+  useId,
   useLayoutEffect,
   useMemo,
   useRef,
@@ -30,10 +31,9 @@ import type {
 import { errorMessage } from './errors'
 import { SessionWriteNotice } from './SessionWriteNotice'
 import { CodexQueue } from './CodexQueue'
-import { AccountQuotaSection } from './AccountQuotaSection'
 import { AttachmentPreview } from './file-preview'
 import { buildComposerStats, formatTokens } from './usage.js'
-import type { ContextStatsDetail, UsageDetailRow } from './usage.js'
+import type { ComposerStats, ContextStatsDetail, UsageDetailRow } from './usage.js'
 import {
   IconChevronDown,
   IconChevronRight,
@@ -98,6 +98,8 @@ export interface ComposerProps {
   stepCount: number
   /** Host-reported footer usage (tokens/cache/context/speed). */
   usage: RemoteUsage | undefined
+  /** Narrow layouts place the usage control in the scrollable conversation. */
+  mobileUsageAnchor?: HTMLSpanElement | null
   /** Transport used for lazy context-breakdown requests. */
   client: RemoteClient
   sessionId: string | undefined
@@ -242,6 +244,7 @@ export function Composer({
   turnCount,
   stepCount,
   usage,
+  mobileUsageAnchor,
   client,
   sessionId,
   messages,
@@ -251,6 +254,7 @@ export function Composer({
   const imageInput = useRef<HTMLInputElement>(null)
   const canAttach = hasSession && !readOnly && (backend === 'codex' || backend === 'harness')
   const [menu, setMenu] = useState<Menu>(null)
+  const [statsAtMenuOpen, setStatsAtMenuOpen] = useState<ComposerStats>()
   const menuTrigger = useRef<HTMLButtonElement | null>(null)
   const [directMobileMenu, setDirectMobileMenu] = useState(false)
   const [busy, setBusy] = useState(false)
@@ -277,7 +281,9 @@ export function Composer({
   const menuRef = useRef<HTMLDivElement>(null)
   const statsRowRef = useRef<HTMLDivElement>(null)
   const statsPopoverRef = useRef<HTMLDivElement>(null)
+  const statsPopoverId = useId()
   const statsTriggerRef = useRef<HTMLElement | null>(null)
+  const mobileUsageButton = useRef<HTMLButtonElement>(null)
   const toastTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
   const [detailKind, setDetailKind] = useState<StatsPanelKind | null>(null)
   const [detailPosition, setDetailPosition] = useState<{
@@ -462,6 +468,8 @@ export function Composer({
 
   const toggleMenu = (next: Menu, trigger: HTMLButtonElement): void => {
     if (window.matchMedia('(pointer: coarse)').matches) textareaRef.current?.blur()
+    // A late usage snapshot can move the footer and the menu anchored above it.
+    if (menu === null) setStatsAtMenuOpen(stats)
     menuTrigger.current = trigger
     setDirectMobileMenu(next !== 'plus' && window.matchMedia('(max-width: 719px)').matches)
     setActionError(undefined)
@@ -619,10 +627,9 @@ export function Composer({
   const hasControlOptions = Boolean(blockedInput || onForkLockedSession || writeControl?.canRelease || writeControl?.canTakeOver || writeControl?.canQueue || onQueueExternal || observingTurn)
   const inlineControl = backend !== 'codex' && hasControlOptions
   const controlMenuAvailable = backend === 'codex' && hasSession && Boolean(onControlSession || onForkLockedSession || onQueueExternal)
-  const stats = buildComposerStats(usage, turnCount, stepCount)
-  const quotaName = hasSession && sessionId ? backend === 'codex' ? 'Codex' : backend === 'harness' ? 'DSH' : undefined : undefined
-  const hasUsageDetail = Boolean(stats.detail || quotaName)
-  const hasStats = hasSession && Boolean(stats.sessionDetail || hasUsageDetail || stats.contextDetail)
+  const stats = menu && statsAtMenuOpen ? statsAtMenuOpen : buildComposerStats(usage, turnCount, stepCount)
+  const { detail: tokenDetail, sessionDetail, contextDetail } = stats
+  const hasStats = hasSession && Boolean(sessionDetail || tokenDetail || contextDetail)
   const usageItems: { testId: string; className: string; text: string; title?: string }[] = []
   if (stats.tokens !== undefined) {
     usageItems.push({
@@ -640,9 +647,6 @@ export function Composer({
       title: stats.tokenTitle ?? '缓存命中率',
     })
   }
-  const tokenDetail = stats.detail
-  const sessionDetail = stats.sessionDetail
-  const contextDetail = stats.contextDetail
   const sessionSummary = <>
     <IconGauge size={14} />
     <span className="composer-stat stat-turns" data-testid="stat-turns" title="对话轮数">{stats.turns} 轮</span>
@@ -657,7 +661,8 @@ export function Composer({
     closeTimerRef.current = setTimeout(() => {
       closeTimerRef.current = null
       setDetailKind(null)
-      statsTriggerRef.current?.focus({ preventScroll: true })
+      const trigger = mobileUsageButton.current ?? statsTriggerRef.current
+      trigger?.focus({ preventScroll: true })
     }, 120)
   }, [detailKind])
 
@@ -704,7 +709,7 @@ export function Composer({
         kind === 'session'
           ? sessionDetail !== undefined
           : kind === 'token'
-            ? hasUsageDetail
+            ? tokenDetail !== undefined
             : contextDetail !== undefined
       if (!available) return
       if (window.matchMedia('(pointer: coarse)').matches) textareaRef.current?.blur()
@@ -725,7 +730,7 @@ export function Composer({
         setContextBreakdownState('loading')
       }
     },
-    [closeDetail, contextDetail, detailKind, sessionDetail, hasUsageDetail, updateDetailPosition],
+    [closeDetail, contextDetail, detailKind, sessionDetail, tokenDetail, updateDetailPosition],
   )
 
   // Mount the portal, measure its height, then animate it in and settle placement.
@@ -749,6 +754,17 @@ export function Composer({
       if (event.key === 'Escape') {
         event.preventDefault()
         closeDetail()
+      } else if (event.key === 'Tab') {
+        const buttons = statsPopoverRef.current?.querySelectorAll<HTMLButtonElement>('button:not(:disabled)')
+        if (!buttons?.length) return
+        const first = buttons[0], last = buttons[buttons.length - 1]
+        if (event.shiftKey && (document.activeElement === first || document.activeElement === statsPopoverRef.current)) {
+          event.preventDefault()
+          last.focus()
+        } else if (!event.shiftKey && document.activeElement === last) {
+          event.preventDefault()
+          first.focus()
+        }
       }
     }
     window.visualViewport?.addEventListener('resize', handleResize)
@@ -783,18 +799,20 @@ export function Composer({
   }, [])
 
   useEffect(() => {
-    if (detailKind !== null) statsPopoverRef.current?.focus({ preventScroll: true })
+    if (detailKind !== null && !statsPopoverRef.current?.contains(document.activeElement)) {
+      statsPopoverRef.current?.focus({ preventScroll: true })
+    }
   }, [detailKind])
 
   useEffect(() => {
     if (
       (detailKind === 'session' && sessionDetail === undefined) ||
-      (detailKind === 'token' && !hasUsageDetail) ||
+      (detailKind === 'token' && tokenDetail === undefined) ||
       (detailKind === 'context' && contextDetail === undefined)
     ) {
       setDetailKind(null)
     }
-  }, [contextDetail, detailKind, sessionDetail, hasUsageDetail])
+  }, [contextDetail, detailKind, sessionDetail, tokenDetail])
 
   useEffect(() => {
     if (detailKind !== 'context' || sessionId === undefined) return
@@ -829,7 +847,7 @@ export function Composer({
         ? 'stats-context-popover'
         : 'stats-detail-popover'
   const detailPopoverLabel =
-    detailKind === 'session' ? '会话统计' : detailKind === 'context' ? '上下文明细' : quotaName ? '账户额度与用量' : 'Token 用量'
+    detailKind === 'session' ? '会话统计' : detailKind === 'context' ? '上下文明细' : '本会话 Token 用量'
 
   const estimatedMessagesTokens = useMemo(
     () =>
@@ -1116,6 +1134,7 @@ export function Composer({
               />
               <div
                 ref={statsPopoverRef}
+                id={statsPopoverId}
                 className={popoverOpen ? 'stats-detail-popover is-open' : 'stats-detail-popover'}
                 data-testid={detailPopoverTestId}
                 data-placement={detailPosition.placement}
@@ -1132,11 +1151,20 @@ export function Composer({
                   maxHeight: detailPosition.maxHeight,
                 }}
               >
-                {detailKind === 'token' && hasUsageDetail ? (
+                {mobileUsageAnchor && <div className="chat-usage-options" role="group" aria-label="会话用量明细">
+                  {(['session', 'token', 'context'] as const).map(kind => {
+                    const available = kind === 'session' ? sessionDetail : kind === 'token' ? tokenDetail : contextDetail
+                    return <button key={kind} type="button" disabled={!available} aria-pressed={detailKind === kind}
+                      data-testid={`chat-usage-${kind}`} onClick={() => {
+                        if (detailKind !== kind) openDetail(kind, mobileUsageButton.current)
+                      }}>{kind === 'session' ? '轮数与步骤' : kind === 'token' ? 'Token' : '上下文'}</button>
+                  })}
+                </div>}
+                {detailKind === 'token' && tokenDetail ? (
                   <>
-                    {(!quotaName || !connected) && <div className="stats-detail-head">
+                    <div className="stats-detail-head">
                       <span className="stats-detail-title">{detailPopoverLabel}</span>
-                      {!quotaName && tokenDetail?.total !== undefined ? (
+                      {tokenDetail.total !== undefined ? (
                         <span className="stats-detail-total">{tokenDetail.total}</span>
                       ) : null}
                       <button
@@ -1149,18 +1177,8 @@ export function Composer({
                       >
                         <IconX size={14} />
                       </button>
-                    </div>}
-                    {quotaName && sessionId && (connected ? (
-                      <AccountQuotaSection key={sessionId} name={quotaName} client={client} sessionId={sessionId} onClose={closeDetail} />
-                    ) : <p>主机已断开，重新连接后可查看账户额度。</p>)}
-                    {quotaName && tokenDetail && <>
-                      <div className="stats-detail-sep" />
-                      <div className="stats-detail-head">
-                        <span className="stats-detail-title">本会话 Token 用量</span>
-                        {tokenDetail.total && <span className="stats-detail-total">{tokenDetail.total}</span>}
-                      </div>
-                    </>}
-                    {tokenDetail && tokenDetail.rows.length > 0 ? (
+                    </div>
+                    {tokenDetail.rows.length > 0 ? (
                       <div className="stats-detail-rows">
                         {tokenDetail.rows.map(row => (
                           <div className="stats-detail-row" key={row.label}>
@@ -1170,11 +1188,11 @@ export function Composer({
                         ))}
                       </div>
                     ) : null}
-                    {tokenDetail && tokenDetail.rows.length > 0 &&
+                    {tokenDetail.rows.length > 0 &&
                     (tokenDetail.contextRows.length > 0 || tokenDetail.tps !== undefined) ? (
                       <div className="stats-detail-sep" />
                     ) : null}
-                    {tokenDetail && tokenDetail.contextRows.length > 0 ? (
+                    {tokenDetail.contextRows.length > 0 ? (
                       <div className="stats-detail-rows">
                         {tokenDetail.contextRows.map(row => (
                           <div className="stats-detail-row" key={row.label}>
@@ -1184,7 +1202,7 @@ export function Composer({
                         ))}
                       </div>
                     ) : null}
-                    {tokenDetail?.tps !== undefined ? (
+                    {tokenDetail.tps !== undefined ? (
                       <div className="stats-detail-rows">
                         <div className="stats-detail-row">
                           <span>解码速度</span>{' '}
@@ -1585,7 +1603,14 @@ export function Composer({
         <CodexQueue key={sessionId} client={client} sessionId={sessionId} receipt={queueReceipt} />
       )}
       {inputForm}
-      {hasStats && (
+      {hasStats && mobileUsageAnchor && createPortal(
+        <button ref={mobileUsageButton} type="button" className="message-action-btn chat-usage-button"
+          aria-label="查看本会话用量" title="查看本会话用量" data-testid="chat-usage-trigger"
+          aria-haspopup="dialog" aria-expanded={detailKind !== null} aria-controls={detailKind ? statsPopoverId : undefined}
+          onClick={event => openDetail(sessionDetail ? 'session' : tokenDetail ? 'token' : 'context', event.currentTarget)}>
+          <IconGauge size={16} />
+        </button>, mobileUsageAnchor)}
+      {hasStats && mobileUsageAnchor === undefined && (
         <div className="composer-stats" data-testid="composer-stats" ref={statsRowRef}>
           {sessionDetail && <button
             type="button"
@@ -1600,14 +1625,14 @@ export function Composer({
             {sessionSummary}
           </button>}
 
-          {hasUsageDetail && <button
+          {tokenDetail && <button
             type="button"
             className="stats-detail-trigger"
             data-testid="stats-detail-trigger"
             aria-haspopup="dialog"
             aria-expanded={detailKind === 'token'}
-            aria-label={quotaName ? '查看账户额度与用量' : '查看 Token 用量明细'}
-            title={quotaName ? '查看账户额度与用量' : '查看 Token 用量明细'}
+            aria-label="查看本会话 Token 用量明细"
+            title="查看本会话 Token 用量明细"
             onClick={event => openDetail('token', event.currentTarget)}
           >
             <IconDatabase size={14} />
@@ -1623,7 +1648,7 @@ export function Composer({
                 </span>
               ))
             ) : (
-              <span>{quotaName ? '账户额度' : 'Token 用量'}</span>
+              <span>Token 用量</span>
             )}
           </button>}
 

@@ -1,8 +1,8 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import type { AccountQuota, AccountQuotaBackend, RemoteClient } from '../lib/types'
 
-export function useAccountQuota(client: RemoteClient, backend: AccountQuotaBackend | undefined, sessionId?: string) {
-  const scope = useMemo(() => ({ client, backend, sessionId }), [client, backend, sessionId])
+export function useAccountQuota(client: RemoteClient, backend: AccountQuotaBackend | undefined) {
+  const scope = useMemo(() => ({ client, backend }), [client, backend])
   const sequence = useRef(0)
   const [response, setResponse] = useState<{
     scope: typeof scope; status: 'loading' | 'ready' | 'error'; value?: AccountQuota
@@ -12,14 +12,14 @@ export function useAccountQuota(client: RemoteClient, backend: AccountQuotaBacke
   const loading = current ? current.status === 'loading' : !!backend && !result
 
   const readQuota = useCallback(async (force = false) => {
-    const { client, backend, sessionId } = scope
+    const { client, backend } = scope
     if (!backend) return
     const id = ++sequence.current
     const cached = client.cachedAccountQuota?.(backend)
     setResponse({ scope, status: 'loading', value: cached })
     try {
       const options = force ? { force: true } : undefined
-      const query = sessionId ? client.accountQuota?.(sessionId, options) : client.backendAccountQuota?.(backend, options)
+      const query = client.backendAccountQuota?.(backend, options)
       const value = await query ?? { status: 'unavailable', reason: 'unsupported-host' } as const
       if (sequence.current === id) setResponse({ scope, status: 'ready', value })
     } catch {

@@ -17,6 +17,7 @@ import { FilePreviewProvider } from './file-preview'
 import { Message } from './Message'
 import { IconArrowDown } from './icons'
 import { useChromeAutoHide } from './useChromeAutoHide'
+import { useMediaQuery } from './useMediaQuery.js'
 import type { OutgoingTurn } from './outgoing-turn'
 
 export interface ChatViewProps {
@@ -150,6 +151,18 @@ export function ChatView({
 
   const displayGroups = useMemo(() => groupMessages(messages), [messages])
   const questions = useAsyncQuestions(messages, session?.sessionId, composer, client)
+  const compactUsage = useMediaQuery('(max-width: 719px), (pointer: coarse) and (max-height: 540px)')
+  const [usageAnchor, setUsageAnchor] = useState<HTMLSpanElement | null>(null)
+  const usageSlot = compactUsage && session && !composer.readOnly
+    ? <span className="chat-usage-slot" ref={setUsageAnchor} /> : undefined
+  let usageTurn: DisplayGroup | undefined
+  if (usageSlot) {
+    for (let i = displayGroups.length - 1; i >= 0; i--) {
+      const group = displayGroups[i]
+      if (group.kind === 'turn') { usageTurn = group; break }
+      if (group.message.role === 'user') break
+    }
+  }
 
   // Notices can trail a running turn; keep streaming state attached to the last
   // assistant turn rather than the last array item.
@@ -297,6 +310,7 @@ export function ChatView({
               <h1>{emptyTitle}</h1>
               {emptyHint && <p>{emptyHint}</p>}
               {historyStatus}
+              {usageSlot}
               {readOnly && connection === 'connected' && sendError && <p role="alert">{sendError}</p>}
             </div>
           </div>
@@ -312,6 +326,7 @@ export function ChatView({
                   key={group.id}
                   client={client}
                   sessionId={session?.sessionId}
+                  usageSlot={group === usageTurn ? usageSlot : undefined}
                   messages={group.messages}
                   startedAt={group.startedAt}
                   statusLabel={index === lastTurnIndex ? statusLabel : undefined}
@@ -330,6 +345,7 @@ export function ChatView({
                 <span className="turn-status-label"><WaitingLabel label={pendingLabel} waitingForUser={waitingForUser} /></span>
               </div>
             ) : null}
+            {!usageTurn && usageSlot}
           </HistoryList>
           </AsyncQuestionContext.Provider>
         )}
@@ -353,7 +369,7 @@ export function ChatView({
             只读会话。要继续对话，请在主机上打开 {agent}。
           </p>
         ) : (
-          <Composer key={composer.sessionId} {...composer} error={sendError} onSend={onSend} onCancel={onCancel} />
+          <Composer key={composer.sessionId} {...composer} mobileUsageAnchor={compactUsage ? usageAnchor : undefined} error={sendError} onSend={onSend} onCancel={onCancel} />
         )}
       </div>}
     </main>

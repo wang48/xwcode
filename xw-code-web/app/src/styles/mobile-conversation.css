@@ -163,3 +163,38 @@
     .sessions-footer { padding-block-start: 4px; }
   }
 }
+
+@media (max-width: 719px), (pointer: coarse) and (max-height: 540px) {
+  /* While typing, let the buttons' own hit targets separate the reply and composer. */
+  html[data-keyboard-open] .msg-group:nth-last-child(1 of .msg-group) .turn-content:has(> .message-actions) {
+    gap: 2px;
+  }
+  html[data-keyboard-open] .msg-group:nth-last-child(1 of .msg-group) .turn-content > .message-actions {
+    margin-top: 0;
+    padding-top: 0;
+  }
+  html[data-keyboard-open] .chat-inner { padding-bottom: 2px; }
+  html[data-keyboard-open] .composer-dock { padding-top: 2px; padding-bottom: 4px; }
+
+  .chat-usage-slot { display: inline-flex; vertical-align: middle; }
+  .chat-usage-slot:empty { display: none; }
+  .chat-usage-button { min-width: var(--mobile-target, 44px); min-height: var(--mobile-target, 44px); }
+  .message-actions:has(.chat-usage-button) { flex-wrap: wrap; row-gap: 0; }
+  .message-actions:has(.chat-usage-button) .message-action-meta { margin-inline-start: auto; }
+  .chat-usage-options {
+    display: flex;
+    gap: 3px;
+    margin-bottom: 8px;
+    padding: 3px;
+    border-radius: 10px;
+    background: var(--bg-hover);
+  }
+  .chat-usage-options button {
+    flex: 1;
+    min-height: var(--mobile-target, 44px);
+    border-radius: 8px;
+    color: var(--text-secondary);
+  }
+  .chat-usage-options button[aria-pressed="true"] { background: var(--bg-active); color: var(--text); }
+  .chat-usage-options button:disabled { color: var(--text-tertiary); }
+}

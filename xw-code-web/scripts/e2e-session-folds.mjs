@@ -750,12 +750,23 @@ async function checkUsageFooter(page, mobile) {
     window.__dshClient.emit({ type: 'usage/updated', sessionId, usage })
   }, sessionId, data)
   const openDetail = async (kind, text) => {
-    const trigger = '[data-testid="stats-' + kind + '-trigger"]'
+    const trigger = mobile ? '[data-testid="chat-usage-trigger"]' : '[data-testid="stats-' + kind + '-trigger"]'
     const dialog = '[data-testid="stats-' + kind + '-popover"]'
-    if (mobile) await page.tap(trigger)
+    if (mobile) {
+      await page.waitForSelector(trigger, { visible: true })
+      await page.tap(trigger)
+      const tab = '[data-testid="chat-usage-' + (kind === 'detail' ? 'token' : kind) + '"]'
+      await page.waitForSelector(tab, { visible: true })
+      await page.tap(tab)
+    }
     else await page.click(trigger)
     await page.waitForSelector(dialog + '[data-state="open"]', { visible: true })
     assert.match(await page.$eval(dialog, el => el.innerText), text)
+    if (kind === 'detail') {
+      assert.equal(await page.$eval(dialog, el => el.getAttribute('aria-label')), '本会话 Token 用量')
+      assert.equal(await page.$('[data-testid="account-quota"]'), null)
+      assert.equal(await page.$('[aria-label="刷新账户额度"]'), null)
+    }
     await page.keyboard.press('Escape')
     await page.waitForSelector(dialog, { hidden: true })
     assert.ok(await page.$eval(trigger, el => el === document.activeElement))
@@ -772,11 +783,41 @@ async function checkUsageFooter(page, mobile) {
     finishSnapshot({ totalTokens: 1000 })
     client.sessionUsage = async () => ({ sessionStats })
   }, sessionId, sessionStats)
-  await page.waitForFunction(() => document.querySelector('[data-testid="stat-steps"]')?.textContent === '2438 步')
+  if (!mobile) await page.waitForFunction(() => document.querySelector('[data-testid="stat-steps"]')?.textContent === '2438 步')
   await openDetail('session', /2438/)
-  assert.match(await page.$eval('[data-testid="stats-detail-trigger"]', el => el.textContent), /账户额度/)
+  assert.equal(await page.$('[data-testid="stats-detail-trigger"]'), null, 'counts alone do not offer Token details')
 
   await setUsage({ sessionStats, totalTokens: 9900000, cacheHitPercent: 98, decodeTokensPerSecond: 254, contextTokens: 15000, contextWindow: 100000 })
+  if (mobile) {
+    const action = '[data-testid="chat-usage-trigger"]'
+    const append = (role, id) => page.evaluate((sessionId, role, id) => {
+      const now = Date.now()
+      window.__dshClient.emit({ type: 'message/updated', sessionId,
+        message: { id, role, text: id, createdAt: now, completedAt: role === 'assistant' ? now : undefined } })
+    }, sessionId, role, id)
+    assert.equal(await page.$('.composer-dock .composer-stats'), null)
+    await append('user', 'usage-question')
+    await page.waitForSelector('.chat-inner > .chat-usage-slot ' + action)
+    await page.evaluate(sessionId => {
+      const client = window.__dshClient
+      client.emit({ type: 'session/observed', sessionId, state: 'active' })
+      client.emit({ type: 'session/updated', sessionId, running: true })
+      client.emit({ type: 'assistant/delta', sessionId, text: '正在处理', kind: 'reasoning' })
+    }, sessionId)
+    await page.waitForSelector('.msg-group-body > .chat-usage-slot ' + action)
+    await page.evaluate(sessionId => {
+      const client = window.__dshClient
+      client.emit({ type: 'session/observed', sessionId, state: 'idle' })
+      client.emit({ type: 'session/updated', sessionId, running: false })
+    }, sessionId)
+    await append('assistant', 'usage-answer')
+    await page.waitForSelector('[data-testid="message-share"] + .chat-usage-slot ' + action)
+    assert.equal((await page.$$(action)).length, 1)
+    await openDetail('session', /46/)
+    await openDetail('detail', /98%/)
+    await openDetail('context', /15%/)
+    return
+  }
   await page.waitForSelector('[data-testid="stats-context-trigger"]', { visible: true })
   const bounds = await page.$eval('.composer-stats', el => ({
     top: el.getBoundingClientRect().top,
@@ -786,14 +827,9 @@ async function checkUsageFooter(page, mobile) {
   }))
   assert.equal(bounds.groups.length, 3)
   assert.ok(bounds.groups.every(rect => Math.abs(rect.top - bounds.top) <= 1))
-  if (mobile) {
-    assert.ok(bounds.groups.every(rect => rect.width >= 48 && rect.height >= 32))
-    const footerHeight = bounds.composerGap + Math.max(...bounds.groups.map(rect => rect.height)) + bounds.bottomGap
-    assert.ok(footerHeight <= 34, 'Usage controls should fit in one compact strip below the composer')
-  }
   assert.ok(bounds.composerGap >= 0 && bounds.composerGap <= 3)
   assert.ok(bounds.bottomGap >= 0 && bounds.bottomGap <= 5)
-  assert.equal(await page.$eval('.stat-cache', el => el.clientWidth > 0), !mobile)
+  assert.ok(await page.$eval('.stat-cache', el => el.clientWidth > 0))
   await openDetail('session', /46/)
   await openDetail('detail', /98%/)
   await openDetail('context', /15%/)
@@ -1656,62 +1692,63 @@ try {
       await page.waitForFunction(() => window.claudeStopped && !document.querySelector('[data-testid=composer-stop]'))
     } finally { await ctx.close() }
   })
-  await check('Account quota / session details refresh on demand and only for the affected backend', async () => {
-    const { ctx, page, root } = await prepare(browser, false)
-    const trigger = '[data-testid="stats-detail-trigger"]'
-    const section = '[data-testid="account-quota"]'
+  await check('Account quota / the Token footer reads only session data and the rail refreshes account data', async () => {
+    const { ctx, page, root } = await prepare(browser, false, 'ready', false, () => {
+      const client = window.__dshClient
+      window.quotaReads = []
+      client.accountQuota = async id => { window.quotaReads.push(['session', id]) }
+      client.sessionUsage = async () => ({ totalTokens: 1000, cacheHitPercent: 98 })
+      client.backendAccountQuota = async (backend, options) => {
+        window.quotaReads.push([backend, options?.force === true])
+        if (backend === 'harness') return { status: 'available', windows: [], balances: [{ label: '钱包余额', value: '21.50', unit: 'CNY' }] }
+        return { status: 'available', windows: [
+          { label: '主额度', remainingPercent: 0, windowMinutes: 300, resetsAt: 1800000000000 },
+          { label: '周额度', remainingPercent: 100, windowMinutes: 10080 },
+        ], balances: [] }
+      }
+    })
+    const panel = '[data-testid="host-quota-popover"]'
+    const section = panel + ' [data-testid="account-quota"]'
     const hasText = text => page.waitForFunction((selector, value) =>
       document.querySelector(selector)?.textContent.includes(value), {}, section, text)
     try {
-      await page.evaluate(() => {
-        window.quotaReads = []
-        window.__dshClient.accountQuota = async (id, options) => {
-          window.quotaReads.push([id, options?.force === true])
-          if (id === 's-1') return { status: 'available', windows: [], balances: [{ label: '钱包余额', value: '21.50', unit: 'CNY' }] }
-          return { status: 'available', windows: [
-            { label: '主额度', remainingPercent: 0, windowMinutes: 300, resetsAt: 1800000000000 },
-            { label: '周额度', remainingPercent: 100, windowMinutes: 10080 },
-          ], balances: [] }
-        }
-      })
       await page.click(row(root, 'Codex', 'codex:review-1'))
-      await page.waitForSelector(trigger)
-      assert.deepEqual(await page.evaluate(() => window.quotaReads), [])
-      await page.click(trigger)
+      const cache = '[data-testid="stats-detail-trigger"] [data-testid="stat-cache"]'
+      await page.waitForSelector(cache, { visible: true })
+      await page.click(cache)
+      await page.waitForSelector('[data-testid="stats-detail-popover"][data-state="open"]')
+      assert.match(await page.$eval('[data-testid="stats-detail-popover"]', el => el.innerText), /缓存命中[\s\S]*98%/)
+      assert.equal(await page.$('[data-testid="account-quota"]'), null)
+      assert.deepEqual(await page.evaluate(() => window.quotaReads), [['codex', false]], 'opening session stats must not read quota again')
+      await page.keyboard.press('Escape')
+      await page.waitForSelector('[data-testid="stats-detail-popover"]', { hidden: true })
+      await page.click('[data-testid="host-quota-button"]')
       await hasText('剩余 0%')
       const text = await page.$eval(section, el => el.innerText)
-      for (const label of ['Codex 账户额度', '5 小时', '7 天', '重置于', '剩余 100%']) assert.ok(text.includes(label), text)
+      for (const label of ['5 小时', '7 天', '重置于', '剩余 100%']) assert.ok(text.includes(label), text)
       await page.evaluate(async () => {
         window.__dshClient.emit({ type: 'quota-invalidated', backend: 'harness' })
         await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)))
       })
-      assert.deepEqual(await page.evaluate(() => window.quotaReads), [['codex:review-1', false]])
+      assert.deepEqual(await page.evaluate(() => window.quotaReads), [['codex', false]])
       await page.evaluate(() => window.__dshClient.emit({ type: 'quota-invalidated', backend: 'codex' }))
       await page.waitForFunction(() => window.quotaReads.length === 2)
       await page.evaluate(() => {
-        const readQuota = window.__dshClient.accountQuota
-        window.__dshClient.accountQuota = (id, options) => {
-          if (id === 's-1') return readQuota(id, options)
-          window.quotaReads.push([id, options?.force === true])
+        const readQuota = window.__dshClient.backendAccountQuota
+        window.__dshClient.backendAccountQuota = (backend, options) => {
+          if (backend === 'harness') return readQuota(backend, options)
+          window.quotaReads.push([backend, options?.force === true])
           return new Promise(resolve => { window.finishOldQuota = resolve })
         }
       })
       await page.click('[aria-label="刷新账户额度"]')
       await page.waitForSelector(section + ' [aria-busy="true"]')
-      assert.deepEqual(await page.evaluate(() => window.quotaReads.at(-1)), ['codex:review-1', true])
-      await page.keyboard.press('Escape')
-      await page.waitForSelector(section, { hidden: true })
-      await page.evaluate(async () => {
-        window.__dshClient.emit({ type: 'quota-invalidated', backend: 'codex' })
-        await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)))
-      })
-      assert.equal(await page.evaluate(() => window.quotaReads.length), 3)
-      await page.click(row(root, 'DSH', 's-1'))
-      await page.waitForSelector(row(root, 'DSH', 's-1') + '.selected')
-      await page.click(trigger)
+      assert.deepEqual(await page.evaluate(() => window.quotaReads.at(-1)), ['codex', true])
+      await page.click(panel + ' [data-testid="choose-harness"]')
       await hasText('21.50 CNY')
       await page.evaluate(() => window.finishOldQuota({ status: 'unavailable', reason: 'authentication' }))
-      assert.match(await page.$eval(section, el => el.innerText), /DSH 账户额度[\s\S]*21.50 CNY/)
+      assert.equal(await page.$eval(section, el => el.getAttribute('aria-label')), 'DSH 账户额度')
+      assert.match(await page.$eval(section, el => el.innerText), /21\.50 CNY/)
       await page.evaluate(() => {
         const client = window.__dshClient
         const value = { status: 'available', windows: [], balances: [{ label: '钱包余额', value: '19.75', unit: 'CNY' }] }
@@ -1720,7 +1757,7 @@ try {
       })
       await hasText('19.75 CNY')
       assert.equal(await page.evaluate(() => window.quotaReads.length), 4, 'a published snapshot updates an open panel without another read')
-      await page.evaluate(() => { window.__dshClient.accountQuota = async () => { throw new Error('fixture connection error') } })
+      await page.evaluate(() => { window.__dshClient.backendAccountQuota = async () => { throw new Error('fixture connection error') } })
       await page.click('[aria-label="刷新账户额度"]')
       await hasText('刷新失败')
       assert.match(await page.$eval(section, el => el.innerText), /19\.75 CNY/)
@@ -1731,7 +1768,7 @@ try {
       })
       await hasText('登录 DeepSeek')
       assert.doesNotMatch(await page.$eval(section, el => el.innerText), /19\.75/)
-      await page.evaluate(() => { window.__dshClient.accountQuota = async () => ({ status: 'unavailable', reason: 'not-reported' }) })
+      await page.evaluate(() => { window.__dshClient.backendAccountQuota = async () => ({ status: 'unavailable', reason: 'not-reported' }) })
       await page.click('[aria-label="刷新账户额度"]')
       await hasText('服务商暂未返回账户额度')
       assert.doesNotMatch(await page.$eval(section, el => el.innerText), /0%|19\.75|21\.50/)
@@ -2186,8 +2223,13 @@ try {
     await page.evaluate(() => {
       const client = window.__dshClient
       const options = Array.from({ length: 18 }, (_, i) => ({ id: 'm' + i, name: 'Model ' + (i + 1) }))
+      client.history = async () => []
       let current = { provider: 'codex', model: options[0].id }
       const ready = new Promise(resolve => { window.releaseModelCatalog = resolve })
+      client.sessionUsage = async () => {
+        await ready
+        return { totalTokens: 1000, cacheHitPercent: 98 }
+      }
       client.sessionModels = async () => {
         await ready
         return { current, groups: [{ id: 'codex', name: 'Codex', models: options }], routable: true }
@@ -2221,6 +2263,7 @@ try {
     }, {}, menu)
     await page.tap(last)
     await page.waitForFunction(selector => document.querySelector(selector)?.textContent.includes('Model 18'), {}, trigger)
+    await page.waitForSelector('.chat-empty [data-testid="chat-usage-trigger"]', { visible: true })
   })
   await modelPhone.ctx.close()
 
@@ -2316,7 +2359,7 @@ try {
   })
   await check('Mobile / automatic Enter, image queue receipts and manual release on the original thread', () => checkInputHandoff(browser, true))
   await check('Mobile / a failed Codex turn shows one quota notice and leaves stop mode', () => checkCodexLimitNotice(phoneChat.page))
-  await check('Mobile / footer metrics open directly from one compact row', async () => {
+  await check('Mobile / one usage action follows the latest reply and opens session, Token and context details', async () => {
     await phoneChat.page.setViewport({ width: 320, height: 700, isMobile: true, hasTouch: true })
     await phoneChat.page.waitForFunction(() => Math.abs(document.querySelector('.shell').offsetHeight - innerHeight) <= 1)
     await checkUsageFooter(phoneChat.page, true)
@@ -2335,7 +2378,7 @@ try {
     await page.$eval(input, el => el.blur())
     await page.waitForFunction(() => Math.abs(document.querySelector('.shell').getBoundingClientRect().bottom - innerHeight) <= 1)
     for (const [trigger, panel] of [
-      ['[data-testid="stats-context-trigger"]', '[data-testid="stats-context-popover"]'],
+      ['[data-testid="chat-usage-trigger"]', '[data-testid="stats-session-popover"]'],
       ['[data-testid="composer-model"]', '.composer-pop[data-kind="models"]'],
     ]) {
       await page.tap(trigger)

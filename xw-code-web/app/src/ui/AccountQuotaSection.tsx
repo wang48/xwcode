@@ -1,6 +1,5 @@
-import type { ReactNode } from 'react'
 import type { RemoteClient } from '../lib/types'
-import { IconRefresh, IconX } from './icons'
+import { IconRefresh } from './icons'
 import { useAccountQuota } from './useAccountQuota'
 
 const resetTime = new Intl.DateTimeFormat('zh-CN', {
@@ -18,41 +17,17 @@ export type QuotaProvider = 'Codex' | 'DSH'
 
 type QuotaRead = ReturnType<typeof useAccountQuota>
 
-export function HostAccountQuota({ client, provider, onProviderChange, heading = '账户额度', codexQuota }: {
+export function HostAccountQuota({ client, provider: name, onProviderChange, heading = '账户额度', codexQuota }: {
   client: RemoteClient
   provider: QuotaProvider
   onProviderChange: (provider: QuotaProvider) => void
   heading?: string
   codexQuota?: QuotaRead
 }) {
-  const sharedQuota = provider === 'Codex' ? codexQuota : undefined
-  const backend = provider === 'Codex' ? 'codex' : 'harness'
+  const sharedQuota = name === 'Codex' ? codexQuota : undefined
+  const backend = name === 'Codex' ? 'codex' : 'harness'
   const ownQuota = useAccountQuota(client, sharedQuota ? undefined : backend)
-  const providerPicker = <div className="host-source-picker" role="group" aria-label="选择额度账户">
-    {(['Codex', 'DSH'] as const).map(name => <button type="button" key={name}
-      data-testid={name === 'Codex' ? 'choose-codex' : 'choose-harness'} aria-pressed={name === provider}
-      onClick={() => onProviderChange(name)}>{name}</button>)}
-  </div>
-  return <QuotaDetails name={provider} heading={heading} providerPicker={providerPicker} quota={sharedQuota ?? ownQuota} />
-}
-
-interface QuotaDetailsProps {
-  name: QuotaProvider
-  heading?: string
-  onClose?: () => void
-  providerPicker?: ReactNode
-}
-
-export function AccountQuotaSection({ client, sessionId, ...props }: QuotaDetailsProps & {
-  client: RemoteClient
-  sessionId?: string
-}) {
-  const quota = useAccountQuota(client, props.name === 'Codex' ? 'codex' : 'harness', sessionId)
-  return <QuotaDetails {...props} quota={quota} />
-}
-
-function QuotaDetails({ name, heading, onClose, providerPicker, quota }: QuotaDetailsProps & { quota: QuotaRead }) {
-  const { result, loading, failed, readQuota } = quota
+  const { result, loading, failed, readQuota } = sharedQuota ?? ownQuota
   const unavailable = {
     authentication: name === 'DSH' ? '请在主机的 DSH 登录 DeepSeek 账户或配置官方 API Key。' : '请在主机上检查 Codex 的登录状态。',
     'custom-provider': '此主机使用自定义 API 地址，请到对应服务商查看余额和套餐。',
@@ -62,17 +37,19 @@ function QuotaDetails({ name, heading, onClose, providerPicker, quota }: QuotaDe
     'not-reported': '服务商暂未返回账户额度。',
   }
   return (
-    <section aria-label={`${name} 账户额度`} className={providerPicker ? 'stats-account-quota host-quota-details' : 'stats-account-quota'} data-testid="account-quota">
-      <div className={providerPicker ? 'stats-detail-head host-quota-heading' : 'stats-detail-head'}>
-        {providerPicker ? <h3 title={heading}>{heading}</h3> : <span className="stats-detail-title">{name} 账户额度</span>}
+    <section aria-label={`${name} 账户额度`} className="stats-account-quota host-quota-details" data-testid="account-quota">
+      <div className="stats-detail-head host-quota-heading">
+        <h3 title={heading}>{heading}</h3>
         <button type="button" className="icon-btn quota-refresh" aria-label="刷新账户额度" title="刷新账户额度"
           disabled={loading} onClick={() => void readQuota(true)}>
           <IconRefresh size={14} />
         </button>
-        {!providerPicker && onClose && <button type="button" className="icon-btn stats-detail-close" data-testid="stats-detail-close"
-          aria-label="关闭用量明细" title="关闭" onClick={onClose}><IconX size={14} /></button>}
       </div>
-      {providerPicker}
+      <div className="host-source-picker" role="group" aria-label="选择额度账户">
+        {(['Codex', 'DSH'] as const).map(option => <button type="button" key={option}
+          data-testid={option === 'Codex' ? 'choose-codex' : 'choose-harness'} aria-pressed={option === name}
+          onClick={() => onProviderChange(option)}>{option}</button>)}
+      </div>
       <div key={name} className="stats-detail-rows" aria-live="polite" aria-busy={loading}>
         {failed && <p>{result ? '刷新失败，显示上次查询的额度。' : '未能读取额度，请重试。'}</p>}
         {!result ? loading && '正在读取额度…' : result.status === 'unavailable' ? unavailable[result.reason] : <>

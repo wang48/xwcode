@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from 'react'
+import { useEffect, useMemo, useRef, useState, type ReactNode } from 'react'
 import type { ChatMessage, RemoteClient } from '../lib/types.js'
 import { IconClipboard, IconShare, IconThumbDown, IconThumbUp } from './icons'
 import { formatTokens } from './usage.js'
@@ -7,6 +7,7 @@ import { copyText } from './clipboard'
 type FeedbackRating = 'positive' | 'negative'
 
 interface MessageActionsProps {
+  usageSlot?: ReactNode
   client: RemoteClient | undefined
   sessionId: string | undefined
   messages: ChatMessage[]
@@ -35,7 +36,7 @@ export function CompletionTime({ at }: { at?: number }) {
 }
 
 /** DSH-style copy / feedback / share bar under one completed assistant reply. */
-export function MessageActions({ client, sessionId, messages, text, completedAt, replyId }: MessageActionsProps) {
+export function MessageActions({ client, sessionId, messages, text, completedAt, replyId, usageSlot }: MessageActionsProps) {
   const [rating, setRating] = useState<FeedbackRating | undefined>(undefined)
   const [toast, setToast] = useState<string | undefined>(undefined)
   const toastTimer = useRef<ReturnType<typeof setTimeout> | null>(null)
@@ -135,6 +136,7 @@ export function MessageActions({ client, sessionId, messages, text, completedAt,
         >
           <IconShare size={14} />
         </button>
+        {usageSlot}
       </div>
       <div className="message-action-meta">
         {usage > 0 ? (

@@ -1,4 +1,4 @@
-import { Fragment, useEffect, useId, useMemo, useReducer, useState } from 'react'
+import { Fragment, useEffect, useId, useMemo, useReducer, useState, type ReactNode } from 'react'
 import { turnAnswers, turnTiming } from '../lib/turn-presentation.js'
 import { classifyTool, currentTurnActivity, type ActivityKind, type ProgressKind } from '../lib/turn-activity.js'
 import type { ChatMessage, RemoteClient } from '../lib/types.js'
@@ -314,6 +314,7 @@ function ActivityRow({
 }
 
 export interface AssistantTurnProps {
+  usageSlot?: ReactNode
   awaitingSync?: boolean
   statusLabel?: string
   waitingForUser?: boolean
@@ -336,7 +337,7 @@ function AnswerSegment({ message, streaming }: { message: ChatMessage; streaming
 }
 
 export function AssistantTurn({
-  awaitingSync, statusLabel, waitingForUser = false, startedAt, client, sessionId, messages, running, streamingId,
+  awaitingSync, statusLabel, waitingForUser = false, startedAt, client, sessionId, messages, running, streamingId, usageSlot,
 }: AssistantTurnProps) {
   const [expanded, setExpanded] = useState<Record<string, boolean>>({})
   const [showProcess, setShowProcess] = useState<boolean>()
@@ -390,7 +391,7 @@ export function AssistantTurn({
         <div className="turn-body" data-testid="turn-answer">
           {answers.map(message => <AnswerSegment key={message.id} message={message} streaming={active && message.id === streamingId} />)}
         </div>
-        {!active && <MessageActions client={client} sessionId={sessionId} messages={messages} completedAt={timing.end}
+        {!active && <MessageActions client={client} sessionId={sessionId} messages={messages} completedAt={timing.end} usageSlot={usageSlot}
           replyId={answers.at(-1)?.id} text={answers.map(message => message.text).join('\n\n')} />}
       </div>}
       {!active && answers.length === 0 && timing.end !== undefined &&
@@ -400,6 +401,7 @@ export function AssistantTurn({
   return <div className="msg-group" role="group" aria-label="助手回复" data-testid="assistant-turn" data-collapsed={collapsed}>
     <div className="msg-group-body">
       {active ? [content, status] : [status, content]}
+      {(active || answers.length === 0) && usageSlot}
     </div>
   </div>
 }
