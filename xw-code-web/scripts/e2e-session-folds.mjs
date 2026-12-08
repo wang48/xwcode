@@ -10,6 +10,7 @@ import { verifyFirstConnection } from './e2e-first-connection.mjs'
 import { verifyArchiveSearch } from './archive-search.mjs'
 import { verifyOfflineDraft } from './offline-draft.mjs'
 import { verifyProjectActions } from './project-actions.mjs'
+import { verifyMobileKeyboard } from './mobile-keyboard.mjs'
 
 const puppeteer = createRequire(import.meta.url)('puppeteer-core')
 const dist = path.resolve(process.env.APP_DIST ?? path.join(import.meta.dirname, '../app/dist'))
@@ -260,16 +261,30 @@ async function checkMobileControls(browser, width, theme) {
     await buttons(tid('back-button'), tid('host-menu'), tid('composer-plus'), tid('composer-model'),
       tid('composer-permission'), tid('composer-send'))
     await fits(tid('chat-screen'))
+    // Chrome may acknowledge the emulation command before the visual viewport
+    // and dock have settled. Verify both transitions, then tap just once.
+    const waitForDock = height => page.waitForFunction(async height => {
+      const target = document.querySelector('[data-testid="composer-permission"]')
+      function position() {
+        const view = window.visualViewport
+        const dock = document.querySelector('.shell').getBoundingClientRect()
+        if (Math.abs(view.height - height) > 1 || Math.abs(dock.bottom - height) > 1) return
+        const box = target.getBoundingClientRect()
+        const x = box.left + box.width / 2, y = box.top + box.height / 2
+        if (target.contains(document.elementFromPoint(x, y))) return [x, y]
+      }
+      const first = position()
+      if (!first) return false
+      await new Promise(requestAnimationFrame)
+      const next = position()
+      return next && next[0] === first[0] && next[1] === first[1]
+    }, {}, height)
     await page.setViewport({ ...viewport, height: 440 })
+    await waitForDock(440)
     await onScreen(tid('composer-input'))
     await onScreen(tid('composer-send'))
     await page.setViewport(viewport)
-    // setViewport can resolve a frame before visualViewport.resize has laid
-    // out the dock at its expanded height. Tap the button at its final position.
-    await page.waitForFunction(height => {
-      const button = document.querySelector('[data-testid="composer-plus"]').getBoundingClientRect()
-      return button.bottom > height - 96 && button.bottom <= height
-    }, {}, viewport.height)
+    await waitForDock(viewport.height)
     for (const [trigger, panel] of [['composer-permission', 'permissions'], ['composer-model', 'models']]) {
       await page.tap(tid(trigger))
       const close = '.composer-pop[data-kind="' + panel + '"] [aria-label="关闭"]'
@@ -2375,6 +2390,8 @@ try {
       visualViewport.dispatchEvent(new Event('resize'))
     })
     await page.waitForFunction(() => document.querySelector('.shell').offsetHeight === 315)
+    assert.ok(await page.evaluate(() => Math.abs(document.querySelector('.shell').getBoundingClientRect().bottom -
+      document.querySelector('.composer').getBoundingClientRect().bottom) <= 5))
     await page.$eval(input, el => el.blur())
     await page.waitForFunction(() => Math.abs(document.querySelector('.shell').getBoundingClientRect().bottom - innerHeight) <= 1)
     for (const [trigger, panel] of [
@@ -2395,12 +2412,15 @@ try {
       visualViewport.dispatchEvent(new Event('resize'))
     })
     await page.waitForFunction(() => document.querySelector('.shell').offsetHeight === 315)
+    assert.equal(await page.evaluate(() => document.documentElement.hasAttribute('data-keyboard-open')), false)
     await page.evaluate(() => {
       for (const key of ['scale', 'height', 'offsetTop']) delete visualViewport[key]
       visualViewport.dispatchEvent(new Event('resize'))
     })
     await page.waitForFunction(() => Math.abs(document.querySelector('.shell').getBoundingClientRect().bottom - innerHeight) <= 1)
   })
+  await check('Mobile / the iPhone keyboard keeps the latest reply and a compact composer above its inset',
+    () => verifyMobileKeyboard(phoneChat.page))
   await phoneChat.ctx.close()
 
   const empty = await prepare(browser, false, 'empty')

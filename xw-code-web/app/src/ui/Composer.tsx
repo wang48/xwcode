@@ -1033,6 +1033,7 @@ export function Composer({
           void draft.addFiles(files)
         }}
         autoComplete="off"
+        enterKeyHint="send"
         spellCheck={false}
       />
 

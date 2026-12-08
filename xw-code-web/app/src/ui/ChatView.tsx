@@ -142,6 +142,7 @@ export function ChatView({
 }: ChatViewProps) {
   const scrollRef = useRef<HTMLDivElement>(null)
   const atBottomRef = useRef(true)
+  const followKeyboard = useRef(false)
   const [atBottom, setAtBottom] = useState(true)
   // Scroll events also follow image layout and history updates. Only a recent
   // reader gesture should allow them to fold the navigation.
@@ -216,6 +217,22 @@ export function ChatView({
     setAtBottom(true)
   }, [])
 
+  // Opening a phone keyboard shrinks the history pane without adding a
+  // message. Keep the last reply in view only for readers following the end.
+  useLayoutEffect(() => {
+    const element = scrollRef.current
+    if (!compactUsage || !element) return
+    let height = element.clientHeight
+    const observer = new ResizeObserver(() => {
+      const previousHeight = height
+      height = element.clientHeight
+      if (height === previousHeight || !followKeyboard.current || window.visualViewport?.scale !== 1) return
+      if (document.activeElement?.closest('.composer-dock')) scrollToBottom()
+    })
+    observer.observe(element)
+    return () => observer.disconnect()
+  }, [compactUsage, scrollToBottom])
+
   // Follow new content while the reader is parked at the bottom.
   useLayoutEffect(() => {
     if (atBottomRef.current) scrollToBottom()
@@ -240,9 +257,11 @@ export function ChatView({
     if (element === null) return
     const distance = element.scrollHeight - element.scrollTop - element.clientHeight
     const next = distance < 96
+    const userScroll = performance.now() < userScrollUntil.current
+    if (userScroll) followKeyboard.current = next
     atBottomRef.current = next
     setAtBottom(next)
-    handleChromeScroll(element, performance.now() < userScrollUntil.current)
+    handleChromeScroll(element, userScroll)
   }
 
   const empty = messages.length === 0 && !pendingLabel
@@ -351,7 +370,10 @@ export function ChatView({
         )}
       </div>
 
-      {(session || connection === 'connected') && <div className="composer-dock">
+      {(session || connection === 'connected') && <div className="composer-dock" onFocusCapture={() => {
+        const history = scrollRef.current
+        followKeyboard.current = !!history && history.scrollHeight - history.scrollTop - history.clientHeight < 96
+      }}>
         {!atBottom && messages.length > 0 ? (
           <button
             type="button"
