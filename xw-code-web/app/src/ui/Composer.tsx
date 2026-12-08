@@ -1524,9 +1524,6 @@ export function Composer({
                           >
                             <span className="pop-item-body">
                               <span className="pop-item-title">{option.name}</span>
-                              {option.description !== undefined ? (
-                                <span className="pop-item-sub">{option.description}</span>
-                              ) : null}
                             </span>
                             {active ? <span className="pop-check" aria-hidden="true">✓</span> : null}
                           </button>
