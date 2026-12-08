@@ -44,7 +44,10 @@ test('a listed Codex thread with unreadable native history uses its authorized l
   })
   const { CodexRemoteDomain } = await import(pathToFileURL(entry).href)
   const domain = new CodexRemoteDomain({ enabled: true }, { warn() {}, debug() {} })
-  const metadata = (id: string) => ({ id, cwd: directory, status: { type: 'notLoaded' } })
+  let externalStatus: {type:string; activeFlags?:string[]} = {type:'notLoaded'}
+  const firstTurn = {id:'open', status:'inProgress', startedAt:10, items:[{id:'comment', type:'agentMessage', text:'partial progress'}]}
+  const externalTurns = [firstTurn]
+  const metadata = (id: string) => ({ id, cwd: directory, status: id === 'external' ? externalStatus : { type: 'notLoaded' } })
   let available = false
   let revokeOnRead = false
   let revoked = false
@@ -53,6 +56,9 @@ test('a listed Codex thread with unreadable native history uses its authorized l
     async call(method: string, params: {threadId: string, includeTurns?: boolean}) {
       if (method === 'project/list') return { data: [{ id: 'p', name: 'Project', roots: [{path: directory}] }] }
       if (method === 'thread/settings/update') return {}
+      if (method === 'thread/list') return { data: [metadata('external')] }
+      if (method === 'thread/read' && params.threadId === 'external' && params.includeTurns)
+        return {thread:{...metadata('external'), turns:externalTurns.map(turn => ({...turn}))}}
       if (method === 'thread/read' && !params.includeTurns) {
         return { thread: { ...metadata(params.threadId), cwd: revoked || params.threadId === 'foreign' ? tmpdir() : directory } }
       }
@@ -64,6 +70,43 @@ test('a listed Codex thread with unreadable native history uses its authorized l
   domain.available = true
   const peer = domain.createPeer({ connectionId: 'phone', peerDeviceId: 'device' }, async () => {})
   const history = (threadId: string) => peer.call({method: 'dsh/sessionHistory', params: {threadId}})
+  await t.test('unloaded unfinished history is not permanent live activity', async () => {
+    const id = 'external'
+    db.prepare('INSERT INTO thread_turns VALUES (?, ?, 1, ?, 10, NULL, NULL, NULL)').run(id, 'open', 'inProgress')
+    const read = () => peer.call({method:'thread/read', params:{threadId:id}})
+    const fullRead = () => peer.call({method:'thread/read', params:{threadId:id, includeTurns:true}})
+    const catalog = () => peer.call({method:'thread/list', params:{}})
+    const list = await catalog()
+    assert.deepEqual(list.data[0].status, {type:'notLoaded'})
+    assert.equal(list.data[0].observedState, 'unknown')
+    assert.equal((await fullRead()).observedState, 'unknown')
+    const metadata = await read()
+    assert.equal(metadata.observedState, 'unknown')
+    assert.equal(metadata.writeControl.turnId, undefined)
+    const stale = await history(id)
+    assert.equal(stale.observedState, 'unknown')
+    assert.equal(stale.activeTurnId, undefined)
+    assert.match(JSON.stringify(stale.records), /partial progress/)
+    assert.ok(stale.records.every((item: any) => item.event.type !== 'turn/end'))
+
+    externalStatus = {type:'active', activeFlags:['waitingOnApproval']}
+    assert.equal((await history(id)).observedState, 'waitingApproval')
+    externalStatus = {type:'notLoaded'}
+    firstTurn.status = 'completed'
+    assert.equal((await history(id)).observedState, 'idle')
+    firstTurn.status = 'inProgress'
+    db.prepare('UPDATE thread_turns SET started_at=? WHERE thread_id=?').run(Date.now(), id)
+    const recent = await history(id)
+    assert.equal(recent.observedState, 'active')
+    assert.equal(recent.activeTurnId, 'open')
+    db.prepare("INSERT INTO thread_turns VALUES (?, 'finished', 2, 'completed', 20, 22, 2000, NULL)").run(id)
+    externalTurns.push({id:'finished', status:'inProgress', startedAt:20, items:[]})
+    const finished = await history(id)
+    assert.equal(finished.observedState, 'idle')
+    assert.equal(finished.activeTurnId, undefined)
+    assert.equal((await read()).observedState, 'idle')
+    assert.equal((await fullRead()).thread.turns.at(-1).status, 'completed')
+  })
   const thread = await domain.readThreadForHistory('phone', 'stored')
   assert.deepEqual(thread.turns[0].items.map((item: {id: string}) => item.id), ['prompt', 'reply'])
   assert.equal(thread.turns[0].error.codexErrorInfo, 'usageLimitExceeded')

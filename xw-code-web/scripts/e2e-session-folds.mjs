@@ -1025,6 +1025,57 @@ try {
   })
   await check('Archives / search, distinguish and restore with touch or keyboard', () => verifyArchiveSearch(browser, prepare))
   await check('Desktop / project actions create in the targeted Codex workspace', () => verifyProjectActions(browser, prepare, false))
+  await check('Codex / an unconfirmed historical turn releases the timer and sidebar spinner', async () => {
+    const { ctx, page, root } = await prepare(browser, false)
+    const id = 'codex:review-1'
+    const sessionRow = row(root, 'Codex', id)
+    const spinner = sessionRow + ' .session-indicator[data-state="running"]'
+    const elapsed = '.turn-status .turn-elapsed'
+    try {
+      await page.evaluate(() => {
+        const client = window.__dshClient
+        const startedAt = Date.now() - 120 * 86400000
+        const messages = [
+          { id: 'old-prompt', role: 'user', text: '检查项目', createdAt: startedAt },
+          { id: 'old-comment', role: 'assistant', assistantPhase: 'commentary',
+            text: '正在检查文件。', createdAt: startedAt + 1000, turnStartedAt: startedAt },
+        ]
+        client.history = async () => messages
+        client.openSession = async sessionId => {
+          client.emit({ type: 'session/updated', sessionId, running: true })
+          client.emit({ type: 'session/observed', sessionId, state: 'active' })
+        }
+      })
+      await page.click(sessionRow)
+      await page.waitForSelector(elapsed, { visible: true })
+      await page.waitForSelector(spinner, { visible: true })
+      // A subsequent observation no longer confirms the turn. The catalog can
+      // still contain the last running flag when the historical snapshot arrives.
+      await page.evaluate(async sessionId => {
+        const client = window.__dshClient
+        client.emit({ type: 'session/observed', sessionId, state: 'unknown' })
+        client.emit({ type: 'session/transcript', sessionId, awaitingSync: 'pending', messages: await client.history(sessionId) })
+      }, id)
+      await page.waitForFunction(() => document.querySelector('[data-testid="message-list"]')?.textContent.includes('暂时无法确认本轮状态'))
+      for (const marker of [elapsed, spinner, '[data-testid="composer-stop"]']) {
+        assert.equal(await page.$(marker), null, marker)
+      }
+      assert.ok(await page.$('[data-message-id="old-prompt"]'))
+      // The next read can carry the actual reply even if assistant/done was missed.
+      await page.evaluate(async sessionId => {
+        const client = window.__dshClient
+        const messages = await client.history(sessionId)
+        const turnCompletedAt = messages[0].createdAt + 10000
+        client.emit({ type: 'session/observed', sessionId, state: 'idle' })
+        client.emit({ type: 'session/transcript', sessionId, awaitingSync: false,
+          messages: [...messages, { id: 'old-final', role: 'assistant', text: '检查完成。',
+            assistantPhase: 'final_answer', completedAt: turnCompletedAt, turnCompletedAt }] })
+      }, id)
+      await page.waitForSelector('[data-message-id="old-final"]', { visible: true })
+      assert.match(await page.$eval('[data-testid="turn-status"]', el => el.textContent), /用时 10 秒/)
+      assert.equal(await page.$(spinner), null)
+    } finally { await ctx.close() }
+  })
   await check('Mobile / project actions create in the targeted DSH workspace', () => verifyProjectActions(browser, prepare, true))
   await check('Conversation drafts / keep editing offline and send manually after reconnect', () => verifyOfflineDraft(browser, prepare))
   await check('Desktop / source order persists across a reload and keeps the selected chat and folds', () => checkSourceOrder(browser, false))

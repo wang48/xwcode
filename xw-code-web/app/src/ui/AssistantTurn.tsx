@@ -1,15 +1,20 @@
 import { Fragment, useEffect, useId, useMemo, useReducer, useState } from 'react'
 import { turnAnswers, turnTiming } from '../lib/turn-presentation.js'
+import { classifyTool, currentTurnActivity, type ActivityKind, type ProgressKind } from '../lib/turn-activity.js'
 import type { ChatMessage, RemoteClient } from '../lib/types.js'
 import { CompletionTime, MessageActions } from './message-actions'
 import {
   IconChevronRight,
+  IconArchive,
   IconClipboard,
   IconFileText,
   IconHourglass,
+  IconImage,
+  IconMessageSquare,
   IconPaperPlane,
   IconPencil,
   IconSparkle,
+  IconSearch,
   IconTerminal,
   IconUsers,
   IconWrench,
@@ -18,17 +23,6 @@ import { Markdown } from './markdown'
 import { MessageImageGallery } from './local-files'
 import { ReasoningDetails, ToolDetails } from './Message'
 
-type ActivityKind =
-  | 'reasoning'
-  | 'read'
-  | 'command'
-  | 'edit'
-  | 'team'
-  | 'message'
-  | 'wait'
-  | 'agent'
-  | 'agent-activity'
-  | 'tool'
 
 interface Activity {
   id: string
@@ -41,6 +35,10 @@ interface Activity {
 /** DSH-style past-tense phrasing used by the activity overview line. */
 const SUMMARY_PHRASE: Record<ActivityKind, string> = {
   reasoning: '思考了',
+  compaction: '压缩了上下文',
+  plan: '更新了计划',
+  search: '搜索了网页',
+  image: '处理了图像',
   command: '执行了命令',
   read: '读取了文件',
   edit: '修改了文件',
@@ -78,40 +76,6 @@ function extractPath(input: string | undefined): string | undefined {
   return line === '' ? undefined : line
 }
 
-interface ToolMapping {
-  match: RegExp
-  kind: ActivityKind
-  verb: string
-}
-
-const TOOL_MAPPINGS: ToolMapping[] = [
-  { match: /team_task_create/, kind: 'team', verb: '创建团队任务' },
-  { match: /send_message/, kind: 'message', verb: '发送消息' },
-  { match: /wait_agent/, kind: 'wait', verb: '等待子智能体' },
-  { match: /spawn_teammate/, kind: 'agent', verb: '创建子智能体' },
-  { match: /list_agents/, kind: 'agent', verb: '列出智能体' },
-  { match: /team_task_list/, kind: 'team', verb: '查看任务列表' },
-  { match: /read|cat|view|open/, kind: 'read', verb: '读取文件' },
-  { match: /edit|write|patch|apply|modify/, kind: 'edit', verb: '编辑文件' },
-  { match: /bash|shell|command|exec|run|terminal/, kind: 'command', verb: '运行命令' },
-]
-
-function classifyTool(message: ChatMessage): { kind: ActivityKind; verb: string } {
-  // Prefer the tool kind: fall back to the tool text only when the host did not
-  // provide one (file names like ChatView.tsx would otherwise match "view").
-  const kind = (message.toolKind ?? '').toLowerCase()
-  if (kind === 'subagentactivity') return { kind: 'agent-activity', verb: '子智能体活动' }
-  if (kind !== '') {
-    for (const mapping of TOOL_MAPPINGS) {
-      if (mapping.match.test(kind)) return { kind: mapping.kind, verb: mapping.verb }
-    }
-  }
-  const text = message.text.toLowerCase()
-  for (const mapping of TOOL_MAPPINGS) {
-    if (mapping.match.test(text)) return { kind: mapping.kind, verb: mapping.verb }
-  }
-  return { kind: 'tool', verb: '调用工具' }
-}
 
 function toolDetailText(message: ChatMessage): string {
   const path = extractPath(message.toolInput)
@@ -134,11 +98,12 @@ function buildActivities(messages: ChatMessage[]): Activity[] {
     if (message.role === 'assistant') {
       const reasoning = message.reasoning ?? ''
       if (reasoning.trim() === '') continue
+      const kind = message.activityKind ?? 'reasoning'
       activities.push({
-        id: `${message.id}:reasoning`,
-        kind: 'reasoning',
+        id: `${message.id}:${kind}`,
+        kind,
         message,
-        verb: '思考',
+        verb: kind === 'plan' ? '更新计划' : '思考',
         detail: firstLine(reasoning),
       })
       continue
@@ -158,10 +123,18 @@ function buildActivities(messages: ChatMessage[]): Activity[] {
 }
 
 /** "思考了 2 次，执行了命令，读取了文件，修改了文件等" — DSH wording. */
-function activitySummary(activities: Activity[]): string {
+function activitySummary(activities: Activity[], active: boolean, streamingId?: string): string {
   const phrases: string[] = []
   let thinking = 0
   for (const activity of activities) {
+    const message = activity.message
+    const live = message.role === 'tool' ? message.toolState === 'running' :
+      message.activityState === 'running' || message.id === streamingId
+    if (active && live) {
+      const phrase = '正在' + activity.verb
+      if (!phrases.includes(phrase)) phrases.push(phrase)
+      continue
+    }
     if (activity.kind === 'reasoning') {
       thinking += 1
       continue
@@ -182,8 +155,19 @@ function formatDuration(ms: number): string {
   return `${seconds} 秒`
 }
 
-function ActivityIcon({ kind }: { kind: ActivityKind }) {
+function ActivityIcon({ kind }: { kind: ProgressKind }) {
   switch (kind) {
+    case 'plan':
+      return <IconClipboard size={15} />
+    case 'compaction':
+      return <IconArchive size={15} />
+    case 'search':
+      return <IconSearch size={15} />
+    case 'image':
+      return <IconImage size={15} />
+    case 'answering':
+    case 'commentary':
+      return <IconMessageSquare size={15} />
     case 'reasoning':
       return <IconSparkle size={15} />
     case 'read':
@@ -206,14 +190,23 @@ function ActivityIcon({ kind }: { kind: ActivityKind }) {
   }
 }
 
+export function WaitingLabel({ label, kind = 'wait', waitingForUser }: {
+  label: string; kind?: ProgressKind; waitingForUser: boolean
+}) {
+  return <>
+    <span className="turn-progress-icon" data-animated={!waitingForUser} aria-hidden="true"><ActivityIcon kind={kind} /></span>
+    <span className={waitingForUser ? undefined : 'working-text'}>{label}</span>
+  </>
+}
+
 function TurnStatus({
-  awaitingSync, running, statusLabel, waitingForUser, answering, collapsed, hasProcess, timing, onToggle, controls,
+  awaitingSync, running, statusLabel, waitingForUser, phase, collapsed, hasProcess, timing, onToggle, controls,
 }: {
   awaitingSync?: boolean
   running: boolean
   statusLabel?: string
   waitingForUser: boolean
-  answering: boolean
+  phase?: ProgressKind
   collapsed: boolean
   hasProcess: boolean
   timing: ReturnType<typeof turnTiming>
@@ -229,19 +222,16 @@ function TurnStatus({
   const elapsed = running && timing.start !== undefined ? Date.now() - timing.start : timing.duration
   const duration = elapsed !== undefined && elapsed >= 0 ? `用时 ${formatDuration(elapsed)}` : ''
   const active = Boolean(running || awaitingSync || statusLabel)
-  const progress = statusLabel || (awaitingSync
-    ? 'Codex 正在处理'
-    : answering ? '正在生成回复' : '正在处理')
   if (!active && !duration && !hasProcess) return null
   const props = {
     className: 'turn-status', 'data-testid': 'turn-status',
     'data-state': waitingForUser ? 'waiting' : awaitingSync ? 'syncing' : active ? 'running' : 'done',
-    'data-phase': active ? answering ? 'answering' : 'reasoning' : 'done',
+    'data-phase': active ? phase ?? 'waiting' : 'done',
   }
   const content = <>
     <span className="turn-status-label">
       {active ? <>
-        <span className={waitingForUser ? undefined : 'working-text'}>{progress}</span>
+        <WaitingLabel label={statusLabel ?? '正在处理'} kind={phase} waitingForUser={waitingForUser} />
         {duration && <span className="turn-elapsed"> · {duration}</span>}
       </> : duration || '查看处理过程'}
     </span>
@@ -267,8 +257,9 @@ function ActivityRow({
   working: boolean
   onToggle: () => void
 }) {
-  const isTool = activity.kind !== 'reasoning'
-  const state = isTool ? (activity.message.toolState ?? 'completed') : reasoningStreaming ? 'running' : 'completed'
+  const isTool = activity.message.role === 'tool'
+  const state = isTool ? (activity.message.toolState ?? 'completed') :
+    activity.message.activityState ?? (reasoningStreaming ? 'running' : 'completed')
 
   return (
     <div
@@ -307,7 +298,7 @@ function ActivityRow({
 
       {expanded ? (
         <div className="activity-detail">
-          {activity.kind === 'reasoning' ? (
+          {activity.kind === 'plan' ? <Markdown text={activity.message.reasoning ?? ''} /> : activity.kind === 'reasoning' ? (
             <ReasoningDetails
               text={activity.message.reasoning ?? ''}
               streaming={reasoningStreaming}
@@ -365,13 +356,9 @@ export function AssistantTurn({
     }
     return result
   }, [messages, answers])
-  const answering = streamingId !== undefined && answers.some(message => message.id === streamingId)
-  const tail = messages.at(-1)
-  const reasoning = tail?.id === streamingId && tail?.reasoning && !tail.text.trim()
-  const activityLabel = statusLabel ?? (reasoning ? '正在思考' :
-    tail?.role === 'tool' && tail.toolState === 'running' ? '正在' + classifyTool(tail).verb : undefined)
-  const status = <TurnStatus key="status" awaitingSync={awaitingSync} statusLabel={active ? activityLabel : undefined} waitingForUser={waitingForUser}
-    running={running} answering={answering} hasProcess={blocks.length > 0}
+  const activity = active && !statusLabel ? currentTurnActivity(messages, streamingId) : undefined
+  const status = <TurnStatus key="status" awaitingSync={awaitingSync} statusLabel={active ? statusLabel ?? activity?.label : undefined} waitingForUser={waitingForUser}
+    running={running} phase={activity?.kind} hasProcess={blocks.length > 0}
     collapsed={collapsed} timing={timing} controls={processId} onToggle={() => setShowProcess(collapsed)} />
   const content = (
     <Fragment key="content">
@@ -380,10 +367,10 @@ export function AssistantTurn({
           <details key={block.activities[0].id} className="turn-activity" data-testid="turn-activity" open={!active || showProcess === true}>
             <summary className="turn-activity-summary" data-testid="turn-activity-summary">
               <IconChevronRight className="chev" size={13} />
-              <span className="turn-activity-summary-text">{activitySummary(block.activities)}</span>
+              <span className="turn-activity-summary-text">{activitySummary(block.activities, active, streamingId)}</span>
             </summary>
             <div className="turn-activity-list">
-              {block.activities.map(activity => (
+              {!collapsed && block.activities.map(activity => (
                 <ActivityRow key={activity.id} activity={activity} expanded={expanded[activity.id] === true}
                   working={active && !waitingForUser}
                   reasoningStreaming={active && !waitingForUser && activity.kind === 'reasoning' && activity.message.id === streamingId}
@@ -391,7 +378,7 @@ export function AssistantTurn({
               ))}
             </div>
           </details>
-        ) : <div className="turn-body" key={block.segment.id}>
+        ) : !collapsed && <div className="turn-body" key={block.segment.id}>
           <AnswerSegment message={block.segment} streaming={active && block.segment.id === streamingId} />
         </div>)}
       </div>}

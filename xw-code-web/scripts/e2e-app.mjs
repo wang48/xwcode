@@ -81,6 +81,9 @@ async function verifyTurnDisclosure() {
       status.getAttribute('aria-expanded') === String(expanded) &&
       process.checkVisibility() === expanded && answer.checkVisibility(),
     { timeout: 5000 }, status, process, answer, expanded)
+    if (Boolean(await process.$('[data-testid="turn-activity-item"]')) !== expanded) {
+      throw new Error('Work log rows should mount only when the log is expanded')
+    }
     const visibleText = await readAnswer()
     if (!visibleText.length || visibleText.some((text, i) => !text.trim() || text !== original[i]) || original.length !== visibleText.length) {
       throw new Error('The final answer changed or disappeared when toggling its work log')

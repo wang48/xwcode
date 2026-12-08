@@ -27,6 +27,7 @@ const { codexAccountQuota, codexPlanWindow } = await import(new URL('account-quo
 const { foldHistory } = await import(new URL('fold-history.ts', lib))
 const { waitForRelayCapacity } = await import(new URL('../vendor/webrtc/websocket-backpressure.ts', lib))
 const { turnAnswers, turnTiming } = await import(new URL('turn-presentation.ts', lib))
+const { currentTurnActivity } = await import(new URL('turn-activity.ts', lib))
 const { codexQuestionReplies } = await import(new URL('codex-question-reply.ts', lib))
 const { codexMessageText } = await import(new URL('../ui/codex-message-text.ts', lib))
 const { HostReconnect, connectionIssue } = await import(new URL('../ui/host-reconnect.ts', lib))
@@ -402,6 +403,59 @@ check('Codex live completion and history keep answer phase, elapsed time and fin
     const answers = turnAnswers(messages)
     assert.deepEqual(answers.map(message => message.text), ['answer'])
     assert.deepEqual(turnTiming(messages, answers), {start:1780000000000, end:1780000287000, duration:287015})
+  }
+})
+
+check('Codex reports real activity boundaries for statusless items and clears them on completion', () => {
+  let state = createCodexTimelineState({ id: 'thread', turns: [] })
+  const sessionId = 'codex:thread'
+  const message = id => codexItemsToMessages(state.items.filter(row => row.nativeRef.itemId === id), sessionId)[0]
+  const frame = (method, params) => { state = reduceCodexTimelineFrame(state, { method, params }) }
+  const items = [
+    { id: 'compact', type: 'contextCompaction' },
+    { id: 'web', type: 'webSearch' },
+    { id: 'thought', type: 'reasoning', summary: [] },
+    { id: 'reply', type: 'agentMessage', text: '' },
+  ]
+  frame('turn/started', { turn: { id: 't', items: [] } })
+  for (const item of items) frame('item/started', { turnId: 't', item })
+  assert.deepEqual([message('compact').toolKind, message('compact').toolState], ['contextCompaction', 'running'])
+  assert.equal(message('web').toolState, 'running')
+  assert.deepEqual([message('thought').activityKind, message('thought').activityState], ['reasoning', 'running'])
+  assert.equal(message('reply').activityState, 'running')
+  frame('item/completed', { turnId: 't', item: items[0] })
+  assert.equal(message('compact').toolState, 'completed')
+  frame('item/reasoning/summaryTextDelta', { turnId: 't', itemId: 'thought', delta: 'step' })
+  assert.equal(message('thought').reasoning, 'step')
+  frame('item/completed', { turnId: 't', item: { ...items[1], status: 'failed' } })
+  assert.equal(message('web').toolState, 'failed')
+  frame('turn/completed', { turn: { id: 't', status: 'completed', items: [] } })
+  assert.equal(message('thought').activityState, 'completed')
+  assert.equal(message('reply').activityState, 'completed')
+  const historic = status => codexItemsToMessages(projectCodexHistory({ id: 'thread', turns: [
+    { id: 't', status, items: [items[0], { ...items[1], status: 'inProgress' }] },
+  ] }), sessionId).map(row => row.toolState)
+  assert.deepEqual(historic('inProgress'), ['completed', 'running'])
+  assert.deepEqual(historic('completed'), ['completed', 'completed'])
+})
+
+check('turn progress follows live work, including parallel tools and legacy DSH streams', () => {
+  const tool = (toolKind, toolState) => ({ id: toolKind, role: 'tool', toolKind, toolState, text: toolKind })
+  const compact = tool('contextCompaction', 'running')
+  const command = tool('commandExecution', 'running')
+  assert.equal(currentTurnActivity([compact]).label, '正在压缩上下文')
+  assert.equal(currentTurnActivity([command, tool('webSearch', 'running')]).kind, 'search')
+  assert.equal(currentTurnActivity([command, tool('webSearch', 'completed')]).kind, 'command')
+  assert.equal(currentTurnActivity([tool('contextCompaction', 'completed')]), undefined)
+  assert.equal(currentTurnActivity([command, { id: 'next', role: 'user', text: 'next turn' }]), undefined)
+
+  const think = { id: 'a', role: 'assistant', text: '', reasoning: 'working' }
+  assert.equal(currentTurnActivity([think], 'a').kind, 'reasoning')
+  assert.equal(currentTurnActivity([{ ...think, text: 'hello' }], 'a').kind, 'answering')
+  assert.equal(currentTurnActivity([{ ...think, completedAt: 100 }], 'a'), undefined)
+  assert.equal(currentTurnActivity([{ ...think, activityState: 'completed' }], 'a'), undefined)
+  for (const activityKind of ['plan', 'reasoning']) {
+    assert.equal(currentTurnActivity([{ ...think, reasoning: '', activityKind, activityState: 'running' }]).kind, activityKind)
   }
 })
 
@@ -912,6 +966,140 @@ await checkAsync('mock project creation uses the selected backend for colliding 
   assert.equal(customProject.backend, 'codex')
   assert.equal(customProject.path, '/new/project')
   assert.deepEqual(customProject.sessionIds, [custom.sessionId])
+})
+
+await checkAsync('reopening Codex validates the journal before reusing a settled transcript', async () => {
+  const connection = makeConnection()
+  const snapshots = []
+  connection.options.onEvent = event => { if (event.type === 'session/transcript') snapshots.push(event) }
+  let revision = 'v1', state = 'idle', deny = false
+  let fullReads = 0, metadataReads = 0, subscriptions = 0
+  const thread = {id:'peer', status:{type:'notLoaded'}, turns:[]}
+  connection.core = {
+    onEvent() { return () => {} },
+    async rpc(method, payload) {
+      if (method === 'codex.app.stream.open') subscriptions++
+      if (method === 'codex.app.transfer.commit') {
+        fullReads++
+        if (deny) throw Object.assign(new Error('denied'), {code:'FORBIDDEN'})
+        return {kind:'inline', response:{thread, observedState:state}}
+      }
+      if (payload.method === 'thread/read') {
+        metadataReads++
+        if (deny) throw Object.assign(new Error('denied'), {code:'FORBIDDEN'})
+        return {thread:{...thread, turns:[]}, observedState:state, historyRevision:revision}
+      }
+      return {}
+    },
+  }
+  const reopen = async () => {
+    await connection.closeSession()
+    await connection.openSession('codex:peer')
+  }
+  try {
+    await reopen()
+    await reopen()
+    assert.deepEqual([subscriptions, metadataReads, fullReads], [2,2,1])
+    assert.deepEqual(snapshots.map(event => event.openingHistory), [true,true])
+    revision = 'v2'
+    await reopen()
+    assert.equal(fullReads, 2)
+    state = 'active'
+    await reopen()
+    state = 'idle'
+    await reopen()
+    assert.equal(fullReads, 4)
+    revision = undefined
+    await reopen()
+    await reopen()
+    assert.equal(fullReads, 6)
+    revision = 'v3'
+    await reopen()
+    deny = true
+    await assert.rejects(reopen(), /denied/)
+    assert.equal(connection.historyCache.has('codex:peer'), false)
+  } finally {
+    await connection.closeSession()
+  }
+})
+
+await checkAsync('Harness opens one correctly sized follow and discards late history across A-B-A switches', async () => {
+  const connection = makeConnection()
+  const reads = []
+  const page = {events:[], hasMore:false}
+  let finish
+  connection.alpha = {
+    async sessionHistory(id, before, limit) {
+      reads.push([id, limit])
+      if (reads.length === 1) await new Promise(resolve => { finish = resolve })
+      return page
+    },
+  }
+  const delayed = connection.openSession('a', {limit:200})
+  await connection.closeSession()
+  await connection.openSession('b', {limit:200})
+  await connection.closeSession()
+  await connection.openSession('a', {limit:200})
+  await connection.history('a', {limit:200})
+  const fresh = connection.historyCache.get('a')
+  finish()
+  await assert.rejects(delayed, {name:'AbortError'})
+  assert.equal(connection.historyCache.get('a'), fresh)
+  assert.deepEqual(reads, [['a',200], ['b',200], ['a',200]])
+  await connection.closeSession()
+  connection.alpha.sessionHistory = async () => { throw Object.assign(new Error('denied'), {code:'FORBIDDEN'}) }
+  await assert.rejects(connection.openSession('a', {limit:200}), /denied/)
+  await assert.rejects(connection.history('a', {limit:200}), /denied/)
+})
+
+await checkAsync('Codex reconciles a missed terminal event without reviving an orphaned turn', async () => {
+  const connection = makeConnection()
+  const events = []
+  connection.options.onEvent = event => events.push(event)
+  const turn = { id:'turn', status:'inProgress', items:[] }
+  const thread = { id:'peer', status:{type:'notLoaded'}, turns:[turn] }
+  let observedState = 'unknown'
+  let notify, streamId, poll
+  connection.core = {
+    onEvent(callback) { notify = callback; return () => {} },
+    async rpc(method, payload) {
+      if (method === 'codex.app.stream.open') streamId = payload.streamId
+      if (method === 'codex.app.transfer.commit') return {kind:'inline', response:{thread, observedState, externalTurnStatus:turn.status}}
+      if (payload.method === 'thread/read') return {thread:{...thread, turns:[]}, observedState}
+      return {}
+    },
+  }
+  const timeout = globalThis.setTimeout
+  const oldDocument = globalThis.document
+  globalThis.document = { hidden:false }
+  globalThis.setTimeout = callback => { poll = callback }
+  const runPoll = async () => { poll(); await new Promise(resolve => setImmediate(resolve)) }
+  const event = type => events.filter(item => item.type === type).at(-1)
+  try {
+    await connection.openSession('codex:peer')
+    assert.equal(event('session/transcript').awaitingSync, 'pending')
+    assert.equal(event('session/updated').observedState, 'unknown')
+    const send = (method, params) => notify({ event:'codex.app.frame', data:{streamId, frame:{method, params:{threadId:'peer', ...params}}} })
+    send('turn/started', {turn})
+    assert.equal(event('session/updated').running, true)
+    // No turn/completed frame. The persisted row cannot confirm this is still live.
+    await runPoll()
+    assert.equal(event('session/updated').observedState, 'unknown')
+    assert.equal(event('session/updated').running, false)
+    assert.equal(connection.codexTurnByThread.has('peer'), false)
+    assert.equal(event('assistant/done'), undefined)
+    observedState = 'idle'
+    turn.status = 'completed'
+    turn.items = [{id:'answer', type:'agentMessage', phase:'final_answer', text:'Finished'}]
+    await runPoll()
+    assert.equal(event('session/updated').observedState, 'idle')
+    assert.equal(event('session/transcript').messages.at(-1).text, 'Finished')
+  } finally {
+    globalThis.setTimeout = timeout
+    if (oldDocument === undefined) delete globalThis.document
+    else globalThis.document = oldDocument
+    await connection.closeSession()
+  }
 })
 
 await checkAsync('joining a shared turn preserves its partial text and receives live controller changes', async () => {
@@ -2762,6 +2950,10 @@ check('Codex observation distinguishes native waiting flags, persisted turns and
   assert.equal(codexObservedState(legacyRead({type:'active',activeFlags:['waitingOnUserInput']})), 'waitingInput')
   const external = legacyRead({type:'notLoaded'}, [{status:'interrupted',completedAt:null}])
   assert.equal(codexObservedState(external), 'unknown')
+  const orphan = legacyRead({type:'notLoaded'}, [{status:'inProgress',completedAt:null}])
+  assert.equal(codexObservedState(orphan), 'unknown')
+  assert.equal(codexObservedState({...orphan,externalTurnStatus:'inProgress',observedState:'unknown'}, 'active'), 'unknown')
+  assert.equal(codexObservedState({...orphan,externalTurnStatus:'completed'}), 'idle')
   assert.equal(codexObservedState({...external,externalTurnStatus:'inProgress'}), 'active')
   for (const finished of ['completed','failed','interrupted']) {
     assert.equal(codexObservedState({...external,externalTurnStatus:finished}), 'idle')
@@ -2774,7 +2966,7 @@ check('codexCatalog maps projects/threads onto unified workspace/session shapes'
   const catalog = codexCatalog(
     [
       { id: 't1', name: 'Chat one', cwd: 'C:\\work\\proj\\sub', updatedAt: 1_700_000_000, status: { type: 'idle' } },
-      { id: 't2', cwd: 'D:\\other', updatedAt: 1_700_000_100 },
+      { id: 't2', cwd: 'D:\\other', updatedAt: 1_700_000_100, status: { type: 'notLoaded' }, observedState: 'unknown' },
     ],
     [{ id: 'p1', name: 'Proj', roots: [{ path: 'C:\\work\\proj' }], position: 0 }],
   )
@@ -2785,6 +2977,8 @@ check('codexCatalog maps projects/threads onto unified workspace/session shapes'
   const sessions = new Map(catalog.sessions.map(session => [session.sessionId, session]))
   assert.equal(sessions.get('codex:t1')?.workspaceId, 'codex:project:p1')
   assert.equal(sessions.get('codex:t1')?.backend, 'codex')
+  assert.equal(sessions.get('codex:t1')?.running, false)
+  assert.equal(sessions.get('codex:t2')?.running, undefined)
   assert.equal(sessions.get('codex:t1')?.cwd, 'C:\\work\\proj\\sub')
   assert.equal(sessions.get('codex:t2')?.workspaceId, `codex:cwd:${encodeURIComponent('D:\\other')}`)
 })

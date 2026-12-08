@@ -495,8 +495,9 @@ export class HarnessAlphaClient {
       }
     }
 
-    const generation = ++this.followGeneration
-    await this.closeSessionFollow()
+    const closing = this.closeSessionFollow()
+    const generation = this.followGeneration
+    await closing
     if (generation !== this.followGeneration) throw new RemoteGatewayError('CANCELLED', 'The session follow was superseded.')
     const handle: SessionFollowHandle = { sessionId, controller: new AbortController() }
     this.sessionFollow = handle
@@ -1046,7 +1047,8 @@ export class HarnessAlphaClient {
     this.onFrame?.(frame)
   }
 
-  private async closeSessionFollow(): Promise<void> {
+  async closeSessionFollow(): Promise<void> {
+    ++this.followGeneration
     const follow = this.sessionFollow
     this.sessionFollow = undefined
     await this.closeHandle(follow, true)

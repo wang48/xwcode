@@ -308,6 +308,9 @@ export interface ChatMessage {
   /** Completion timestamp of this message (ms since epoch). */
   completedAt?: number
   assistantPhase?: 'commentary' | 'final_answer'
+  /** Lifecycle of this assistant item, when reported by the host. */
+  activityState?: ToolState
+  activityKind?: 'reasoning' | 'plan'
   /** Authoritative turn timing, in milliseconds. Independent of individual message times. */
   turnStartedAt?: number
   turnCompletedAt?: number
@@ -364,10 +367,10 @@ export type ChatEvent =
   | { type: 'session/observed'; sessionId: string; state: import('@dsh-remote/client-core').CodexObservedState }
   | { type: 'assistant/delta'; sessionId: string; text: string; kind?: AssistantDeltaKind }
   | { type: 'assistant/done'; sessionId: string; failed?: true; turnStartedAt?: number; turnCompletedAt?: number }
-  | { type: 'session/transcript'; sessionId: string; messages: ChatMessage[]; awaitingSync: false | 'pending' | 'active' }
+  | { type: 'session/transcript'; sessionId: string; messages: ChatMessage[]; awaitingSync: false | 'pending' | 'active'; openingHistory?: true }
   | { type: 'message/added'; sessionId: string; message: ChatMessage }
   | { type: 'message/updated'; sessionId: string; message: ChatMessage }
-  | { type: 'session/updated'; sessionId: string; title?: string; running?: boolean; updatedAt?: number }
+  | { type: 'session/updated'; sessionId: string; title?: string; running?: boolean; updatedAt?: number; observedState?: import('@dsh-remote/client-core').CodexObservedState }
   | { type: 'usage/updated'; sessionId: string; usage: RemoteUsage }
   | { type: 'state'; state: ConnectionState; detail?: string }
   | { type: 'error'; message: string }
@@ -470,7 +473,7 @@ export interface RemoteClient {
   setMessageFeedback(sessionId: string, messageId: string, rating: 'positive' | 'negative'): Promise<void>
 
   /** Subscribe to live updates for one session (history streaming + mux frames). */
-  openSession(sessionId: string): Promise<void>
+  openSession(sessionId: string, options?: { limit?: number }): Promise<void>
   closeSession(): Promise<void>
 
   prompt(sessionId: string, text: string, images?: PromptImage[], options?: PromptOptions): Promise<void>

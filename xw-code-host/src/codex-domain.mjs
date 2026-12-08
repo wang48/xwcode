@@ -10,6 +10,8 @@ import { codexAppServerCandidates } from './util/proc.ts'
 import { CodexAppServerClient } from '../vendor/ds-harness-remote/dist/codex/app-server.js'
 import { CodexPeerBridge } from '../vendor/ds-harness-remote/dist/codex/peer-bridge.js'
 import { parseCodexCall } from '../vendor/ds-harness-remote/dist/codex/method-policy.js'
+import { paginateCodexNativeHistory, projectCodexNativeHistory } from '../vendor/ds-harness-remote/dist/codex/virtual-history.js'
+import { normalizeTime } from '../vendor/ds-harness-remote/dist/codex/virtual-values.js'
 import { SharedCodexAppServerClient } from './codex-shared-client.mjs'
 import { RpcError } from '../vendor/ds-harness-remote/dist/safe-error.js'
 import { readCodexRolloutSnapshot } from './codex-usage.mjs'
@@ -25,6 +27,9 @@ const clipboardName = /^codex-clipboard-[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{
 const pngHeader = Buffer.from([137, 80, 78, 71, 13, 10, 26, 10])
 const id = z.string().min(1).max(256)
 const idleClaimMs = 90_000
+// Another App Server's unfinished journal row can survive a crash indefinitely.
+// Recent activity is only a display hint. Native active/waiting states have no age limit.
+const externalActivityWindowMs = 10 * 60_000
 const writeControl = z.object({
   method: z.literal('dsh/threadWriteControl'),
   params: z.object({ threadId: id, action: z.enum(['acquire', 'release', 'takeover']), expectedTurnId: id.optional() }).strict(),
@@ -113,6 +118,26 @@ function indexedHistory(db, threadId) {
   if (history.some(turn => turn.items.length || turn.error)) return history
 }
 
+function isOpenTurn(status) {
+  return status === 'inProgress' || status === 'running'
+}
+
+function hasTerminalTurn(turn) {
+  return turn?.status === 'completed' || turn?.status === 'failed' ||
+    (turn?.status === 'interrupted' && turn.completedAt != null)
+}
+
+function reconcileStoredTurn(thread, recorded) {
+  const last = thread.turns?.at(-1)
+  if (!last || last.id !== recorded?.id || thread.status?.type !== 'notLoaded' || hasTerminalTurn(last)) return
+  if ((last.status === 'interrupted' && last.completedAt == null) || (isOpenTurn(last.status) && !isOpenTurn(recorded.status))) {
+    last.status = recorded.status
+    last.startedAt ??= recorded.startedAt
+    last.completedAt ??= recorded.completedAt
+    last.durationMs ??= recorded.durationMs
+  }
+}
+
 function observedState(thread, recorded) {
   if (thread.status?.type === 'active') {
     const flags = thread.status.activeFlags ?? []
@@ -125,8 +150,13 @@ function observedState(thread, recorded) {
   // An unloaded thread can report its peer's live turn as interrupted.
   // Compare identical turn IDs when history and its index are observed mid-write.
   const stored = last && recorded?.id !== last.id ? undefined : recorded
+  if (hasTerminalTurn(last)) return 'idle'
   const status = stored?.status ?? last?.status
-  if (status === 'inProgress' || status === 'running') return 'active'
+  if (isOpenTurn(status)) {
+    const lastActivity = Math.max(normalizeTime(thread.updatedAt), normalizeTime(stored?.startedAt), normalizeTime(last?.startedAt))
+    const age = Date.now() - lastActivity
+    return lastActivity && age >= -externalActivityWindowMs && age <= externalActivityWindowMs ? 'active' : 'unknown'
+  }
   if (status === 'completed' || status === 'failed' || (status === 'interrupted' && (stored || last?.completedAt != null))) return 'idle'
   return 'unknown'
 }
@@ -1169,7 +1199,7 @@ export class CodexRemoteDomain extends UpstreamDomain {
         const ownerTurn = this.#runningTurns.get(threadId)?.id ?? this.turnOwners.get(threadId)?.turnId
         const finishedOwner = recorded?.id === ownerTurn && recorded?.completedAt != null &&
           ['completed', 'failed', 'interrupted'].includes(recorded.status)
-        if (['active', 'waitingApproval', 'waitingInput'].includes(state) || (ownerTurn && !finishedOwner) ||
+        if (['active', 'waitingApproval', 'waitingInput'].includes(state) || (state === 'unknown' && isOpenTurn(recorded?.status)) || (ownerTurn && !finishedOwner) ||
             [...this.approvals.values()].some(approval => approval.threadId === threadId)) {
           throw new RpcError('CODEX_ARCHIVE_ACTIVE_TURN', '这条会话正在运行，请在本轮结束后归档。')
         }
@@ -1231,7 +1261,11 @@ export class CodexRemoteDomain extends UpstreamDomain {
       if (unloaded.length) await readCodexIndex(db => {
         const latest = latestTurnStatement(db)
         for (const thread of unloaded) {
-          if (observedState(thread, this.#checkedRecord(thread.id, latest.get(thread.id))) === 'active') thread.status = { type: 'active', activeFlags: [] }
+          const recorded = this.#checkedRecord(thread.id, latest.get(thread.id))
+          if (isOpenTurn(recorded?.status)) {
+            thread.observedState = observedState(thread, recorded)
+            if (thread.observedState === 'active') thread.status = { type: 'active', activeFlags: [] }
+          }
         }
       })
       assertCurrent()
@@ -1264,6 +1298,25 @@ export class CodexRemoteDomain extends UpstreamDomain {
       return { thread: { ...thread, turns: [] }, observedState: observedState(thread, recorded), observedTurnId: recorded?.id,
         permissionPreset, writeControl: control, ...(snapshot && { historyRevision: snapshot.revision }),
         ...(snapshot?.usage && { tokenUsage: snapshot.usage }) }
+    }
+    if (call.method === 'dsh/sessionHistory') {
+      const thread = await this.readThreadForHistory(connectionId, threadId)
+      const recorded = thread.status?.type === 'notLoaded' ? this.#checkedRecord(threadId, await readCodexIndex(db => latestTurnStatement(db).get(threadId))) : undefined
+      const permissionPreset = await this.reportedPermission(threadId, thread)
+      assertCurrent()
+      reconcileStoredTurn(thread, recorded)
+      const state = observedState(thread, recorded)
+      const page = paginateCodexNativeHistory(projectCodexNativeHistory(thread, `codex:${threadId}`), call.params)
+      // The native projection scans *all* turns for an unfinished row. Only the
+      // current turn can still be running, and the thread may already be idle.
+      delete page.activeTurnId
+      if (['active', 'waitingApproval', 'waitingInput'].includes(state)) {
+        const last = thread.turns?.at(-1)
+        const activeId = this.#runningTurns.get(threadId)?.id ?? this.turnOwners.get(threadId)?.turnId ??
+          (isOpenTurn(last?.status) ? last.id : undefined)
+        if (activeId) page.activeTurnId = activeId
+      }
+      return { ...page, observedState:state, permissionPreset }
     }
     if (call.method !== 'dsh/sessionAttachment' || !attachmentId.startsWith('clipboard:')) {
       let result
@@ -1305,26 +1358,14 @@ export class CodexRemoteDomain extends UpstreamDomain {
         await this.releaseNativeWriter(result.thread.id)
         assertCurrent()
       }
-      if (call.method === 'dsh/sessionHistory') {
-        result.permissionPreset = await this.reportedPermission(threadId)
-        const recorded = this.#checkedRecord(threadId, await readCodexIndex(db => latestTurnStatement(db).get(threadId)))
-        assertCurrent()
-        if (result.activeTurnId && this.#verifiedIdleTurns.get(threadId) === result.activeTurnId && !this.#runningTurns.has(threadId)) delete result.activeTurnId
-        result.observedState = result.activeTurnId ? 'active' : observedState({}, recorded)
-      }
       if (call.method === 'thread/read' && call.params.includeTurns && result.thread?.id === threadId) {
         const last = result.thread.turns?.at(-1)
         const recorded = result.thread.status?.type === 'notLoaded' ? this.#checkedRecord(threadId, await readCodexIndex(db => latestTurnStatement(db).get(threadId))) : undefined
         assertCurrent()
+        reconcileStoredTurn(result.thread, recorded)
         result.observedState = observedState(result.thread, recorded)
         if (last && recorded?.id === last.id) {
-          result.externalTurnStatus = recorded.status
-          if (last.status === 'interrupted' && last.completedAt == null) {
-            last.status = recorded.status
-            last.startedAt ??= recorded.startedAt
-            last.completedAt ??= recorded.completedAt
-            last.durationMs ??= recorded.durationMs
-          }
+          result.externalTurnStatus = hasTerminalTurn(last) ? last.status : recorded.status
         }
         result.permissionPreset = codexPermissionMode(result) ?? await this.reportedPermission(threadId, result.thread)
         assertCurrent()

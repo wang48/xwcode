@@ -8,7 +8,7 @@ import type {
   WorkspaceInfo,
 } from '../lib/types.js'
 import { backendLabel } from './backend.js'
-import { AssistantTurn } from './AssistantTurn'
+import { AssistantTurn, WaitingLabel } from './AssistantTurn'
 import { Composer, type ComposerProps } from './Composer'
 import { FileContextProvider } from './file-context'
 import { FilePreviewProvider } from './file-preview'
@@ -23,6 +23,7 @@ export interface ChatViewProps {
   workspace: WorkspaceInfo | undefined
   backend?: AgentBackend
   messages: ChatMessage[]
+  liveAssistantId?: string
   outgoing?: OutgoingTurn
   awaitingSync?: false | 'pending' | 'active'
   historyLoading: boolean
@@ -121,6 +122,7 @@ export function ChatView({
   workspace,
   backend = 'harness',
   messages,
+  liveAssistantId,
   outgoing,
   awaitingSync,
   historyLoading,
@@ -165,7 +167,8 @@ export function ChatView({
   // a cursor on an older answer while a tool call is running.
   const activeGroup = displayGroups[lastTurnIndex]
   const tail = activeGroup?.kind === 'turn' ? activeGroup.messages.at(-1) : undefined
-  const streamingId = running && tail?.role === 'assistant' ? tail.id : undefined
+  const streamingId = running && tail?.role === 'assistant' && tail.completedAt === undefined &&
+    (tail.activityState === 'running' || (tail.activityState === undefined && tail.id === liveAssistantId)) ? tail.id : undefined
   const awaitingClaudeReply = backend === 'claude' && running && outgoing?.acknowledged && lastTurnIndex < 0
     ? outgoing.user.id : undefined
   const [slowClaudeTurn, setSlowClaudeTurn] = useState<string>()
@@ -180,7 +183,6 @@ export function ChatView({
   else if (composer.observedState === 'waitingInput') statusLabel = '等待输入'
   else if (awaitingClaudeReply) statusLabel = slowClaudeTurn === awaitingClaudeReply
     ? '主机已收到消息，Claude 仍未回复。可继续等待或点停止。' : '消息已送达主机，等待 Claude 回复…'
-  else if (!outgoing && (composer.observingTurn || awaitingSync === 'active')) statusLabel = 'Codex 正在处理'
   const waitingForUser = !outgoing?.stopping &&
     (composer.observedState === 'waitingApproval' || composer.observedState === 'waitingInput')
   let pendingLabel: string | undefined
@@ -321,7 +323,7 @@ export function ChatView({
               <div className="turn-status" role="status">历史已载入，暂时无法确认本轮状态。</div>}
             {pendingLabel ? (
               <div className="turn-status" data-testid="turn-status" role="status" data-state={waitingForUser ? 'waiting' : awaitingSync ? 'syncing' : 'running'}>
-                <span className="turn-status-label"><span className={waitingForUser ? undefined : 'working-text'}>{pendingLabel}</span></span>
+                <span className="turn-status-label"><WaitingLabel label={pendingLabel} waitingForUser={waitingForUser} /></span>
               </div>
             ) : null}
           </HistoryList>

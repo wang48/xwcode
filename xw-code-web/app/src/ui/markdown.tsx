@@ -1,4 +1,4 @@
-import { useMemo } from 'react'
+import { memo, useMemo } from 'react'
 import ReactMarkdown, { defaultUrlTransform, type Components } from 'react-markdown'
 import remarkCjkFriendly from 'remark-cjk-friendly/parseOnly'
 import remarkGfm from 'remark-gfm'
@@ -111,7 +111,7 @@ export interface MarkdownProps {
   streaming?: boolean
 }
 
-export function Markdown({ text, streaming = false }: MarkdownProps) {
+export const Markdown = memo(function Markdown({ text, streaming = false }: MarkdownProps) {
   const normalized = useMemo(() => normalizeAutolinkSpacing(text), [text])
   return (
     <div className="md">
@@ -121,4 +121,4 @@ export function Markdown({ text, streaming = false }: MarkdownProps) {
       {streaming ? <span className="typing-cursor" aria-hidden="true" /> : null}
     </div>
   )
-}
+})

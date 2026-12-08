@@ -582,7 +582,7 @@ test('Codex writer recovery respects the precise turn, authenticated device and 
   assert.equal((await control(desktop, 'release')).status, 'released')
   // A stale journal row loses to native idle proof for this specific turn.
   db.exec("INSERT INTO thread_turns VALUES ('t','stale','inProgress',1,1,null,null)")
-  assert.equal((await metadata(desktop)).observedState, 'active')
+  assert.equal((await metadata(desktop)).observedState, 'unknown')
   const releases = () => calls.filter(method => method === 'thread/unsubscribe').length
   const previousReleases = releases()
   assert.deepEqual(await control(desktop, 'acquire'), {status: 'ready', canRelease: true})
@@ -605,7 +605,7 @@ test('Codex writer recovery respects the precise turn, authenticated device and 
   assert.equal(releases(), previousReleases + 2)
   assert.deepEqual((await metadata(reconnected)).writeControl, {canRelease: false})
   t.mock.timers.reset()
-  db.exec("INSERT INTO thread_turns VALUES ('t','new','inProgress',2,2,null,null)")
+  db.prepare("INSERT INTO thread_turns VALUES ('t','new','inProgress',2,?,null,null)").run(Math.floor(Date.now() / 1000))
   assert.equal((await metadata(reconnected)).observedState, 'active')
   domain.readKnownThread = async () => { throw Object.assign(new Error(), {code: 'CODEX_THREAD_NOT_ALLOWED'}) }
   const lastCalls = calls.length

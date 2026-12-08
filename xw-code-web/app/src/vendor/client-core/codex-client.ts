@@ -113,6 +113,7 @@ export interface CodexThreadListPage {
 export interface CodexHistoryView {
   permissionPreset?: string
   observedState: CodexObservedState
+  hasExplicitObservation: boolean
   awaitingSync: false | 'pending' | 'active'
   running: boolean
   session: DisplaySession
@@ -139,10 +140,12 @@ export function codexPermissionMode(value: unknown): string | undefined {
 }
 
 /** Works with legacy Hosts as well as a Host that compared the shared turn index. */
-export function codexObservedState(result: unknown): CodexObservedState {
+export function codexObservedState(result: unknown, fallback: CodexObservedState = 'unknown'): CodexObservedState {
   if (!isRecord(result)) return 'unknown'
   const reported = result.observedState
-  if (reported === 'active' || reported === 'waitingApproval' || reported === 'waitingInput' || reported === 'idle') return reported
+  // A Host can explicitly report unknown after checking an orphaned turn.
+  // Its unfinished history is still readable, but cannot attest to a live run.
+  if (reported === 'unknown' || reported === 'active' || reported === 'waitingApproval' || reported === 'waitingInput' || reported === 'idle') return reported
   const thread = isRecord(result.thread) ? result.thread : {}
   const status = isRecord(thread.status) ? thread.status : {}
   if (status.type === 'active') {
@@ -151,10 +154,12 @@ export function codexObservedState(result: unknown): CodexObservedState {
   }
   if (status.type === 'idle' || status.type === 'systemError') return 'idle'
   const last = Array.isArray(thread.turns) ? thread.turns.at(-1) : undefined
-  if (result.externalTurnStatus === 'inProgress' || last?.status === 'inProgress' || last?.status === 'running') return 'active'
-  if (['completed', 'failed', 'interrupted'].includes(String(result.externalTurnStatus)) || last?.status === 'completed'
+  if (['completed', 'failed', 'interrupted'].includes(String(result.externalTurnStatus))) return 'idle'
+  if (result.externalTurnStatus === 'inProgress') return 'active'
+  if (status.type !== 'notLoaded' && (last?.status === 'inProgress' || last?.status === 'running')) return 'active'
+  if (last?.status === 'completed'
     || last?.status === 'failed' || (last?.status === 'interrupted' && last.completedAt != null)) return 'idle'
-  return 'unknown'
+  return fallback
 }
 
 export interface CodexPendingApproval {
@@ -247,7 +252,7 @@ export class CodexRemoteClient {
     const result = await this.call('thread/list', params, false, signal)
     if (!isRecord(result) || !Array.isArray(result.data)) throw invalidResponse('thread list')
     return {
-      sessions: result.data.map(projectCodexThread).filter((value): value is DisplaySession => value !== undefined),
+      sessions: result.data.map(thread => projectCodexThread(thread)).filter((value): value is DisplaySession => value !== undefined),
       ...(typeof result.nextCursor === 'string' ? { nextCursor: result.nextCursor } : {}),
     }
   }
@@ -255,7 +260,8 @@ export class CodexRemoteClient {
   async history(threadId: string, signal?: AbortSignal, includeTurns = true): Promise<CodexHistoryView> {
     const result = await this.call('thread/read', { threadId, includeTurns }, includeTurns, signal)
     if (!isRecord(result) || !isRecord(result.thread)) throw invalidResponse('thread history')
-    const session = projectCodexThread(result.thread)
+    const items = projectCodexHistory(result.thread)
+    const session = projectCodexThread(result.thread, items)
     if (session === undefined) throw invalidResponse('thread history')
     const turns = result.thread.turns
     const latest = Array.isArray(turns) ? turns.at(-1) : undefined
@@ -264,10 +270,11 @@ export class CodexRemoteClient {
     const running = !external && (observedState === 'active' || observedState === 'waitingApproval' || observedState === 'waitingInput')
     // A different writer's unfinished turn is projected as interrupted by
     // thread/read when this App Server has not loaded the thread.
-    const awaitingSync = external && observedState === 'active' ? 'active' : external && observedState === 'unknown'
-      && isRecord(latest) && latest.status === 'interrupted' && latest.completedAt == null ? 'pending' : false
+    const unfinished = isRecord(latest) && latest.completedAt == null && ['inProgress', 'running', 'interrupted'].includes(String(latest.status))
+    const awaitingSync = external && observedState === 'active' ? 'active' : external && observedState === 'unknown' && unfinished ? 'pending' : false
     const permissionPreset = codexPermissionMode(result)
-    return { session, running, awaitingSync, observedState, ...('permissionPreset' in result || permissionPreset ? { permissionPreset } : {}), items: projectCodexHistory(result.thread) }
+    return { session, running, awaitingSync, observedState, hasExplicitObservation: result.observedState === observedState,
+      ...('permissionPreset' in result || permissionPreset ? { permissionPreset } : {}), items }
   }
 
   async start(cwd: string, model?: string, signal?: AbortSignal): Promise<DisplaySession> {
@@ -424,13 +431,13 @@ function hasImageInput(params: unknown): boolean {
     && params.input.some(value => isRecord(value) && value.type === 'image')
 }
 
-export function projectCodexThread(value: unknown): DisplaySession | undefined {
+export function projectCodexThread(value: unknown, items?: DisplayHistoryItem[]): DisplaySession | undefined {
   if (!isRecord(value) || typeof value.id !== 'string') return undefined
   const createdAt = normalizeTimestamp(value.createdAt)
   const updatedAt = normalizeTimestamp(value.updatedAt) || createdAt
   const model = projectCodexModel(value)
   const preview = typeof value.preview === 'string' && value.preview.trim().length > 0
-    ? value.preview : firstUserPreview(projectCodexHistory(value))
+    ? value.preview : firstUserPreview(items ?? projectCodexHistory(value))
   return {
     id: `codex:${value.id}`,
     backend: 'codex',
@@ -526,7 +533,8 @@ export function projectCodexHistory(thread: unknown): DisplayHistoryItem[] {
 
 /** Creates a replaceable persisted baseline before live notifications are reduced. */
 export function createCodexTimelineState(thread: unknown): CodexTimelineState | undefined {
-  const session = projectCodexThread(thread)
+  const items = projectCodexHistory(thread)
+  const session = projectCodexThread(thread, items)
   if (session === undefined) return undefined
   const record = isRecord(thread) ? thread : {}
   const activeTurnId = findActiveTurnId(record.turns)
@@ -534,7 +542,7 @@ export function createCodexTimelineState(thread: unknown): CodexTimelineState | 
   const start = normalizeTimestamp(active?.startedAt)
   return {
     session,
-    items: projectCodexHistory(thread),
+    items,
     ...(activeTurnId === undefined ? {} : { activeTurnId }),
     ...(start ? { activeTurnStartedAt: start } : {}),
   }
@@ -572,6 +580,11 @@ function reduceCodexFrame(
   const params = isRecord(frame.params) ? frame.params : {}
   if (frame.method === 'thread/status/changed') {
     const status = projectThreadStatus(params.status)
+    if (isRecord(params.status) && params.status.type === 'notLoaded') {
+      // Losing live observation invalidates the turn handle without proving that
+      // the last received tool call or assistant message completed.
+      return { ...state, session: { ...state.session, status }, activeTurnId: undefined, activeTurnStartedAt: undefined, approval: undefined }
+    }
     // An inactive/system-error status is terminal evidence for the current
     // turn even if the App Server omits or delays turn/completed. Clear the
     // turn handle so a later approval resolution cannot revive `running`.
@@ -616,7 +629,8 @@ function reduceCodexFrame(
     const item = params.item
     const turnId = extractNotificationTurnId(params)
     if (turnId === undefined) return state
-    const projected = projectCodexItem(item, state.session.nativeId, turnId, state.session.id, state.items.length)
+    const projected = projectCodexItem(item, state.session.nativeId, turnId, state.session.id, state.items.length,
+      frame.method === 'item/started' ? 'running' : 'completed')
     if (turnId === state.activeTurnId && state.activeTurnStartedAt) projected.turnStartedAt = state.activeTurnStartedAt
     return {
       ...state,
@@ -671,7 +685,8 @@ function reduceCodexFrame(
       const marker = item.status === 'completed' ? '[x]' : item.status === 'inProgress' ? '[~]' : '[ ]'
       return [`${marker} ${item.step}`]
     }).join('\n')
-    return replaceOrCreateStatusItem(state, `plan:${turnId}`, turnId, 'plan', text)
+    // This is a snapshot of planned steps. It does not start a plan-writing activity.
+    return replaceOrCreateStatusItem(state, `plan:${turnId}`, turnId, 'plan', text, 'completed')
   }
 
   if ((frame.method === 'item/commandExecution/outputDelta'
@@ -722,13 +737,14 @@ function reduceCodexFrame(
     let items = state.items
     if (turn && typeof turn.id === 'string') {
       items = upsertItems(items, projectTurn(turn, state.session.nativeId))
-      if (state.activeTurnId && state.activeTurnId !== turn.id) return { ...state, items }
-      if (failed) items = items.map(item => item.nativeRef.turnId === turn.id && item.status === 'running' ? { ...item, status: 'failed' } : item)
+      items = items.map(item => item.nativeRef.turnId === turn.id && item.status === 'running'
+        ? { ...item, status: failed ? 'failed' : 'completed' } : item)
       // Some completion notifications omit the items already delivered as live events.
       const timing = projectTurnTiming(turn)
       if (timing.turnStartedAt === undefined && state.activeTurnId === turn.id && state.activeTurnStartedAt) timing.turnStartedAt = state.activeTurnStartedAt
       if (Object.keys(timing).length) items = items.map(item =>
         item.nativeRef.turnId === turn.id ? { ...item, ...timing } : item)
+      if (state.activeTurnId && state.activeTurnId !== turn.id) return { ...state, items }
     }
     const next = {
       ...state,
@@ -780,10 +796,12 @@ export function projectCodexItem(
   turnId: string,
   sessionId: string,
   index: number,
+  phase?: 'running' | 'completed',
 ): DisplayHistoryItem {
   const item = isRecord(value) ? value : {}
   const itemId = typeof item.id === 'string' ? item.id : `${turnId}:${index}`
   const type = typeof item.type === 'string' ? item.type : 'unknown'
+  const status = projectItemStatus(item.status, phase)
   const base = {
     id: `codex:${threadId}:${turnId}:${itemId}`,
     sessionId,
@@ -817,28 +835,28 @@ export function projectCodexItem(
       text: itemText(item),
       ...(Array.isArray(item.questions) && item.questions.length ? { questions: item.questions } : {}),
       ...(images.length === 0 ? {} : { images }),
-      status: projectItemStatus(item.status),
+      status,
     }
   }
   if (type === 'commandExecution') {
-    return { ...base, kind: 'tool', text: commandExecutionText(item), status: projectItemStatus(item.status), details: { type } }
+    return { ...base, kind: 'tool', text: commandExecutionText(item), status, details: { type } }
   }
   if (isToolItemType(type)) {
     const images = toolItemImages(item)
     return {
       ...base,
       kind: 'tool',
-      text: toolCallText(item),
+      text: toolCallText(item, status === 'running'),
       ...(images.length === 0 ? {} : { images }),
-      status: projectItemStatus(item.status),
+      status,
       details: { type },
     }
   }
   if (type === 'fileChange') {
-    return { ...base, kind: 'file-change', text: fileChangeText(item.changes), status: projectItemStatus(item.status), details: { type } }
+    return { ...base, kind: 'file-change', text: fileChangeText(item.changes), status, details: { type } }
   }
   if (type === 'plan' || type === 'reasoning') {
-    return { ...base, kind: 'status', text: itemText(item) ?? textArray(item.summary) ?? type, details: { type } }
+    return { ...base, kind: 'status', text: itemText(item) ?? textArray(item.summary) ?? '', status, details: { type } }
   }
   if (type === 'error') return { ...base, kind: 'error', text: itemText(item), status: 'failed', details: { type } }
   return { ...base, kind: 'unknown', text: `Unsupported Codex item: ${type}`, details: { type } }
@@ -859,8 +877,9 @@ function projectTurn(turn: Record<string, unknown>, threadId: string): DisplayHi
   if (typeof turn.id !== 'string') return []
   const sessionId = `codex:${threadId}`
   const timing = projectTurnTiming(turn)
+  const terminal = turn.status === 'completed' || turn.status === 'failed' || timing.turnCompletedAt !== undefined
   const items: DisplayHistoryItem[] = (Array.isArray(turn.items) ? turn.items : []).map((item, index) => ({
-    ...projectCodexItem(item, threadId, turn.id as string, sessionId, index), ...timing,
+    ...projectCodexItem(item, threadId, turn.id as string, sessionId, index, terminal ? 'completed' : undefined), ...timing,
   }))
   const limit = codexUsageLimit(turn.error)
   if (limit) items.push({ ...quotaItem(threadId, turn.id, limit), ...timing })
@@ -916,6 +935,7 @@ function replaceOrCreateStatusItem(
   turnId: string,
   type: 'reasoning' | 'plan',
   text: string,
+  status: 'running' | 'completed' = 'running',
 ): CodexTimelineState {
   const id = `codex:${state.session.nativeId}:${turnId}:${itemId}`
   const incoming: DisplayHistoryItem = {
@@ -924,7 +944,7 @@ function replaceOrCreateStatusItem(
     backend: 'codex',
     kind: 'status',
     text: boundedText(text),
-    status: 'running',
+    status,
     nativeRef: { threadId: state.session.nativeId, turnId, itemId },
     details: { type },
   }
@@ -972,11 +992,12 @@ function projectThreadStatus(value: unknown): DisplaySession['status'] {
   return Array.isArray(value.activeFlags) && value.activeFlags.includes('waitingOnApproval') ? 'waiting' : 'running'
 }
 
-function projectItemStatus(value: unknown): DisplayHistoryItem['status'] {
-  if (value === 'inProgress') return 'running'
+function projectItemStatus(value: unknown, phase?: 'running' | 'completed'): NonNullable<DisplayHistoryItem['status']> {
   if (value === 'failed') return 'failed'
   if (value === 'declined') return 'declined'
-  return 'completed'
+  // Several ThreadItem variants (including contextCompaction) carry no status.
+  // Live notifications carry the lifecycle in the method, history may only have the item.
+  return phase ?? (value === 'inProgress' || value === 'running' ? 'running' : 'completed')
 }
 
 function itemText(item: Record<string, unknown>): string | undefined {
@@ -1138,24 +1159,26 @@ function commandExecutionText(item: Record<string, unknown>): string | undefined
   return boundedText(output === undefined || output === '' ? command : `${command}\n\n${output}`)
 }
 
-function toolCallText(item: Record<string, unknown>): string | undefined {
+function toolCallText(item: Record<string, unknown>, running: boolean): string | undefined {
   const type = typeof item.type === 'string' ? item.type : undefined
   if (type === 'webSearch') {
+    if (running) return 'Web search'
     const count = Array.isArray(item.results) ? item.results.length : 0
     return count === 0 ? 'Web search completed.' : `Web search returned ${count} result${count === 1 ? '' : 's'}.`
   }
-  if (type === 'imageView') return `Viewed image: ${typeof item.path === 'string' ? item.path : 'image'}`
+  if (type === 'imageView') return `${running ? 'View' : 'Viewed'} image: ${typeof item.path === 'string' ? item.path : 'image'}`
   if (type === 'imageGeneration') {
+    if (running) return 'Image generation'
     return typeof item.savedPath === 'string'
       ? `Generated image: ${item.savedPath}`
       : `Image generation ${typeof item.status === 'string' ? item.status : 'completed'}.`
   }
-  if (type === 'contextCompaction') return 'CodeX compacted the conversation context.'
+  if (type === 'contextCompaction') return 'Context compaction'
   if (type === 'enteredReviewMode' || type === 'exitedReviewMode') {
     const action = type === 'enteredReviewMode' ? 'Entered' : 'Exited'
     return `${action} review mode${typeof item.review === 'string' ? `: ${item.review}` : '.'}`
   }
-  if (type === 'sleep') return `Waited ${typeof item.durationMs === 'number' && Number.isFinite(item.durationMs) ? item.durationMs : 0} ms.`
+  if (type === 'sleep') return running ? 'Wait' : `Waited ${typeof item.durationMs === 'number' && Number.isFinite(item.durationMs) ? item.durationMs : 0} ms.`
   if (type === 'subAgentActivity') {
     const kind = isRecord(item.kind) && typeof item.kind.type === 'string'
       ? item.kind.type

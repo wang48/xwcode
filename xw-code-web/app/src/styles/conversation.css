@@ -74,7 +74,22 @@
 }
 
 /* Keep a readable text label when the OS requests less motion or more contrast. */
+.turn-progress-icon {
+  display: inline-flex;
+  align-items: center;
+  margin-inline-end: 6px;
+  vertical-align: -0.14em;
+}
+
+@keyframes turn-progress-pulse {
+  0%, 100% { opacity: 0.6; }
+  50% { opacity: 1; }
+}
+
 @media (prefers-reduced-motion: no-preference) and (forced-colors: none) and (prefers-contrast: no-preference) {
+  .turn-progress-icon[data-animated='true'] {
+    animation: turn-progress-pulse 2.4s ease-in-out infinite;
+  }
   @supports (background-clip: text) or (-webkit-background-clip: text) {
     .working-text {
       background-image: linear-gradient(100deg, var(--text-tertiary) 28%, var(--text) 50%, var(--text-tertiary) 72%);

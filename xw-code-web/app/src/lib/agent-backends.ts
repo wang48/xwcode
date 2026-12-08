@@ -220,6 +220,8 @@ export function codexCatalog(
     const workspaceId = codexThreadWorkspace(thread, display, parsedProjects, projectById, workspaces)
     if (workspaceId === undefined) continue
     const session = codexSessionInfo(display, workspaceId)
+    // Background badges need a confirmed completion before marking a reply unread.
+    if (thread.observedState === 'unknown') delete session.running
     sessions.push(session)
     workspaces.get(workspaceId)?.sessionIds.push(session.sessionId)
   }
@@ -425,6 +427,7 @@ export function codexItemsToMessages(items: readonly DisplayHistoryItem[], sessi
         id: item.id,
         role: item.role,
         ...timing,
+        ...(item.role === 'assistant' && item.status ? { activityState: item.status === 'declined' ? 'failed' : item.status } : {}),
         ...(item.assistantPhase === undefined ? {} : { assistantPhase: item.assistantPhase }),
         ...(item.role === 'user' ? codexUserContent(item.text ?? '', item.images, item.clipboardFiles) :
           { text: codexAgentMessageText(item.text ?? '', item.questions) }),
@@ -432,8 +435,12 @@ export function codexItemsToMessages(items: readonly DisplayHistoryItem[], sessi
       })
       continue
     }
-    if (item.kind === 'status' && item.text !== undefined && item.text.length > 0) {
-      messages.push({ id: item.id, role: 'assistant', text: '', reasoning: item.text, ...timing, ...(createdAt === undefined ? {} : { createdAt }) })
+    if (item.kind === 'status') {
+      const kind = item.details?.type
+      messages.push({ id: item.id, role: 'assistant', text: '', reasoning: item.text,
+        ...(kind === 'reasoning' || kind === 'plan' ? { activityKind: kind } : {}),
+        ...(item.status ? { activityState: item.status === 'declined' ? 'failed' : item.status } : {}),
+        ...timing, ...(createdAt === undefined ? {} : { createdAt }) })
       continue
     }
     const text = item.text ?? (item.kind === 'file-change' ? 'File change' : item.kind)

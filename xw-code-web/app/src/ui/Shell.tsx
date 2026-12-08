@@ -192,10 +192,11 @@ export function Shell({
   const [cachedPreview, setCachedPreview] = useState(false)
   const loadedHistory = useRef<string | undefined>(undefined)
   const transcriptVersion = useRef(0)
+  const openingHistoryVersion = useRef(0)
   const openingBaseline = useRef<Set<ChatMessage> | undefined>(undefined)
   const deviceId = host?.deviceId
   const [outgoing, setOutgoing] = useState<OutgoingTurn>()
-  const [observedState, setObservedState] = useState<NonNullable<ComposerProps['observedState']>>('unknown')
+  const [observedState, setObservedState] = useState<ComposerProps['observedState']>()
   const [sendError, setSendError] = useState<string | undefined>(undefined)
   const [writeConflict, setWriteConflict] = useState<ReturnType<typeof sessionWriteConflict>>()
   const [writeControl, setWriteControl] = useState<CodexWriteControl & { status?: CodexWriteControlResult['status'] }>()
@@ -395,13 +396,8 @@ export function Shell({
             const newer = new Map(previous.filter(item => liveUpdates.has(item.sessionId)).map(item => [item.sessionId, item]))
             incoming = incoming.map(item => newer.get(item.sessionId) ?? item)
           }
-          if (current) {
-            // The selected Codex thread has a live status subscription. A native
-            // thread may also be missing from the index until its first turn.
-            if (!incoming.some(item => item.sessionId === current.sessionId)) incoming = [...incoming, current]
-            else if (source === 'codex') incoming = incoming.map(item => item.sessionId === current.sessionId
-              ? { ...item, running: current.running } : item)
-          }
+          // New threads may be absent from the index until their first turn.
+          if (current && !incoming.some(item => item.sessionId === current.sessionId)) incoming = [...incoming, current]
           return replaceCatalogSource(previous, source, incoming)
         })
       } catch {
@@ -469,7 +465,7 @@ export function Shell({
       setWriteControl(undefined)
       streamIdRef.current = null
       setOutgoing(outgoingBySession.current.get(sessionId))
-      setObservedState('unknown')
+      setObservedState(undefined)
       setSelectedId(sessionId)
       if (!same) setMessages(initial)
       setCachedPreview(previous => hasSnapshot || (same && previous))
@@ -491,10 +487,14 @@ export function Shell({
       try {
         if (reason !== 'reconnect') await client.closeSession()
         if (requestRef.current !== token || client.getState() !== 'connected') return
-        await client.openSession(sessionId)
+        const historyOptions = { limit: 200 }
+        await client.openSession(sessionId, historyOptions)
         if (requestRef.current !== token || client.getState() !== 'connected') return
         const version = transcriptVersion.current
-        const history = await client.history(sessionId, { limit: 200 })
+        // Older adapters may emit a provisional transcript while subscribing.
+        // Skip the history read only when the open delivered its verified snapshot.
+        if (version !== openingVersion && version === openingHistoryVersion.current) return
+        const history = await client.history(sessionId, historyOptions)
         if (requestRef.current !== token || transcriptVersion.current !== version) return
         loadedHistory.current = sessionId
         setCachedPreview(false)
@@ -574,7 +574,7 @@ export function Shell({
     setSelectedId(undefined)
     setMessages([])
     setOutgoing(undefined)
-    setObservedState('unknown')
+    setObservedState(undefined)
     setHistoryLoading(false)
     setAwaitingSync(false)
     setSendError(undefined)
@@ -758,6 +758,7 @@ export function Shell({
         case 'session/transcript': {
           if (event.sessionId === selectedRef.current) {
             transcriptVersion.current++
+            if (event.openingHistory) openingHistoryVersion.current = transcriptVersion.current
             if (openingBaseline.current) openingBaseline.current = new Set(event.messages)
             loadedHistory.current = event.sessionId
             setCachedPreview(false)
@@ -787,7 +788,8 @@ export function Shell({
           break
         }
         case 'session/updated': {
-          if (deviceId && event.running !== undefined) {
+          const unconfirmed = event.observedState === 'unknown'
+          if (deviceId && event.running !== undefined && !unconfirmed) {
             activity.observe(deviceId, event.sessionId, event.running,
               document.hasFocus() && !document.hidden && readingSession.current === event.sessionId)
           }
@@ -800,7 +802,7 @@ export function Shell({
                 ? {
                     ...session,
                     title: event.title ?? session.title,
-                    running: event.running ?? session.running,
+                    running: unconfirmed ? undefined : event.running ?? session.running,
                     blank: event.running ? false : session.blank,
                     updatedAt: event.updatedAt ?? (event.running && session.blank ? observedAt : session.updatedAt),
                   }
@@ -812,7 +814,7 @@ export function Shell({
           }
           const turn = outgoingBySession.current.get(event.sessionId)
           if (turn && event.running === true && !turn.started) publishOutgoing(event.sessionId, { ...turn, started: true })
-          if (turn?.started && event.running === false) finishOutgoing(event.sessionId)
+          if (turn?.started && event.running === false && !unconfirmed) finishOutgoing(event.sessionId)
           break
         }
         case 'usage/updated': {
@@ -886,11 +888,13 @@ export function Shell({
 
   const sending = outgoing !== undefined && !outgoing.finished
   const externalActive = observedState === 'active' || observedState === 'waitingApproval' || observedState === 'waitingInput'
-  const remoteRunning = externalActive || (observedState === 'unknown' && (selectedSession?.running === true || awaitingSync === 'active'))
+  // The catalog is an initial preview. Once the selected thread has been
+  // observed, even an explicit unknown supersedes its cached running flag.
+  const remoteRunning = externalActive || (observedState === undefined && (selectedSession?.running === true || awaitingSync === 'active'))
   const running = sending || remoteRunning
   const liveState = observedState === 'waitingApproval' || observedState === 'waitingInput'
     ? observedState : running ? 'running' : 'idle'
-  const liveSession: LiveSessionStatus | undefined = host && selectedId && (running || observedState === 'idle')
+  const liveSession: LiveSessionStatus | undefined = host && selectedId && (running || observedState !== undefined)
     ? { hostId: host.deviceId, sessionId: selectedId, state: liveState } : undefined
   const visibleMessages = useMemo(() => withOutgoingUser(messages, outgoing), [messages, outgoing])
   const busyCatalog = (catalogLoading && !allSessions.length) || switchingHostId !== undefined
@@ -943,8 +947,9 @@ export function Shell({
     if (!deviceId || connection !== 'connected' || !receivedCatalog.current || catalogLoading) return
     const reading = document.hasFocus() && !document.hidden ? readingSession.current : undefined
     for (const session of allSessions) {
-      const active = session.sessionId === selectedId && observedState !== 'unknown'
-        ? observedState !== 'idle' : session.running
+      const selected = session.sessionId === selectedId && observedState !== undefined
+      if (selected && observedState === 'unknown') continue
+      const active = selected ? observedState !== 'idle' : session.running
       if (active !== undefined) activity.observe(deviceId, session.sessionId, active, session.sessionId === reading)
     }
   }, [activity, deviceId, connection, catalogLoading, allSessions, selectedId, observedState])
@@ -1588,8 +1593,9 @@ export function Shell({
               backend={selectedBackend}
               workspace={selectedWorkspace}
               messages={visibleMessages}
+              liveAssistantId={streamIdRef.current ?? undefined}
               outgoing={sending ? outgoing : undefined}
-              awaitingSync={!sending && observedState === 'unknown' && awaitingSync}
+              awaitingSync={!sending && (observedState === undefined || observedState === 'unknown' && awaitingSync === 'pending') && awaitingSync}
               historyLoading={historyLoading}
               historyError={historyError}
               cachedPreview={cachedPreview}

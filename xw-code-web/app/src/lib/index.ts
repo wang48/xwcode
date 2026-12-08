@@ -335,8 +335,8 @@ class BrowserRemoteClient implements RemoteClient {
     return this.guard(() => this.requireConnection().history(sessionId, options))
   }
 
-  async openSession(sessionId: string): Promise<void> {
-    return this.guard(() => this.requireConnection().openSession(sessionId))
+  async openSession(sessionId: string, options?: { limit?: number }): Promise<void> {
+    return this.guard(() => this.requireConnection().openSession(sessionId, options))
   }
 
   async closeSession(): Promise<void> {
