@@ -106,9 +106,9 @@
   dialog.host-picker-dropdown .host-card { min-height: 56px; padding-inline: 4px; gap: 8px; }
   dialog.host-picker-dropdown .host-name { font-size: 15px; font-weight: 550; }
   dialog.host-picker-dropdown :is(.host-sub, .host-detail-identity small, .endpoint-current small) { font-size: 13px; }
-  dialog.host-picker-dropdown .host-card[aria-pressed="true"] { background: var(--mobile-control-bg); }
+  dialog.host-picker-dropdown :is(.host-scope-all[aria-pressed="true"], .host-settings-row[data-selected]) { background: var(--mobile-control-bg); }
   dialog.host-picker-dropdown .host-detail-link { color: var(--text-secondary); }
-  dialog.host-picker-dropdown :is(.host-detail-link, .host-detail-settings, .endpoint-current .link-btn, .connection-retry) {
+  dialog.host-picker-dropdown :is(.host-detail-link, .host-detail-settings, .host-manager-link button, .endpoint-current .link-btn, .connection-retry) {
     min-width: var(--mobile-target);
     min-height: var(--mobile-target);
     font-size: 14px;

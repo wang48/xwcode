@@ -13,8 +13,10 @@ import {
   IconCheck,
   IconChevronRight,
   IconGlobe,
+  IconInfo,
   IconMonitor,
   IconRefresh,
+  IconSettings,
   IconX,
 } from './icons'
 
@@ -217,7 +219,7 @@ export function HostPicker({
               const identifier = sameName ? deviceLabel(host.deviceId) : ''
               const selected = sessionFilter === host.deviceId
               return (
-                <div key={host.deviceId} className="host-settings-row">
+                <div key={host.deviceId} className="host-settings-row" data-selected={(sessionFilter === undefined ? current : selected) || undefined}>
                 <button
                   type="button"
                   className={
@@ -257,15 +259,15 @@ export function HostPicker({
                     ) : retry ? (
                       <><IconRefresh size={13} />重连</>
                     ) : online ? (
-                      <>在线<IconChevronRight size={13} /></>
+                      '在线'
                     ) : '离线'}
                   </span>
                 </button>
                 <button type="button" className="host-detail-link" data-testid="host-settings" data-details-for={host.deviceId}
-                  aria-label={name + ' 的主机详情'} onClick={() => {
+                  title={name + ' 的主机详情'} aria-label={name + ' 的主机详情'} onClick={() => {
                     listScroll.current = panel.current?.scrollTop ?? 0
                     setView({ id: host.deviceId, settings: false })
-                  }}>详情<IconChevronRight size={13}/></button>
+                  }}><IconInfo size={17}/></button>
                 </div>
               )
             })
@@ -277,7 +279,7 @@ export function HostPicker({
               await window.desktopSettings!.open('hosts')
               onDismiss()
             } catch { setManageError(true) }
-          }}>管理主机<IconChevronRight size={13}/></button>
+          }}><IconSettings size={16}/>管理主机<IconChevronRight size={14}/></button>
           {manageError && <span role="alert">无法打开主机设置，请重试。</span>}
         </div>}
       </>}
