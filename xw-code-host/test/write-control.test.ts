@@ -567,6 +567,44 @@ test('Codex writer recovery respects the precise turn, authenticated device and 
   await assert.rejects(control(desktop, 'takeover', 'old-turn'), {code: 'CODEX_CONTROL_CHANGED'})
   assert.deepEqual((await metadata(desktop)).writeControl, {canRelease:false, canTakeOver:true, turnId:'turn-1'})
   await control(reconnected, 'takeover', 'turn-1')
+  await t.test('native user input recovers across subscriptions, routes only owner answers and clears resolved requests', async () => {
+    const replies: unknown[] = []
+    domain.appServer.respond = async (id: number, response: unknown) => { replies.push([id, response]) }
+    const request = (id: number) => domain.handleInbound({kind:'request', id, method:'item/tool/requestUserInput', params:{
+      threadId, turnId:'turn-1', itemId:'ask-' + id, questions:[
+        {id:'choice', header:'选择', question:'选择后端', options:[{label:'DSH', description:'DSH 主机'}]},
+        {id:'note', header:'备注', question:'其他说明', isOther:true, options:null},
+      ],
+    }})
+    const current = (device: string) => [...frames].reverse().find(frame => frame.device === device && frame.method === 'dsh/question/changed')?.params.request
+    const answer = (peer: typeof phone, handle: string, first = 'DSH') => peer.call({method:'dsh/question/answer', params:{
+      threadId, handle, answers:[{id:'choice', value:first}, {id:'note', value:'手机回复'}],
+    }})
+    await request(81)
+    const handle = current('phone').handle
+    assert.equal(current('phone').questions[1].question, '其他说明')
+    assert.equal(current('phone').canAnswer, true)
+    assert.equal(current('desktop').canAnswer, false)
+    await assert.rejects(answer(desktop, handle), {code:'CODEX_TURN_OWNED'})
+    await assert.rejects(answer(reconnected, handle, 'invalid'), {code:'INVALID_MESSAGE'})
+    await reconnected.closeStream({streamId:'phone'})
+    await assert.rejects(answer(reconnected, handle), {code:'CODEX_THREAD_NOT_ALLOWED'})
+    await reconnected.openStream({streamId:'phone', threadId})
+    assert.equal(current('phone').handle, handle)
+    await answer(reconnected, handle)
+    assert.deepEqual(replies, [[81,{answers:{choice:{answers:['DSH']}, note:{answers:['手机回复']}}}]])
+    assert.equal(current('phone'), null)
+    await assert.rejects(answer(reconnected, handle), {code:'CODEX_QUESTION_EXPIRED'})
+    await request(82)
+    const stale = current('phone').handle
+    await domain.handleInbound({kind:'notification', method:'serverRequest/resolved', params:{threadId,requestId:82}})
+    assert.equal(current('desktop'), null)
+    await assert.rejects(answer(reconnected, stale), {code:'CODEX_QUESTION_EXPIRED'})
+    await request(83)
+    await reconnected.call({method:'dsh/question/answer', params:{threadId,handle:current('phone').handle,
+      answers:[{id:'choice', value:''}, {id:'note', value:''}]}})
+    assert.deepEqual(replies[1], [83,{answers:{choice:{answers:[]}, note:{answers:[]}}}])
+  })
   domain.appServer.respond = async () => {}
   let approvalStillPending = () => false
   domain.reportTask = (backend: string, id: string, kind: string, _key: string, eligible: () => boolean) => {

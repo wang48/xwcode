@@ -4,14 +4,18 @@ import type { ChatMessage } from './types.js'
  * together, including consecutive text fragments from a single response. */
 export function turnAnswers(messages: ChatMessage[]): ChatMessage[] {
   const text = (message: ChatMessage) => message.role === 'assistant' && message.text.trim() !== ''
+  const question = (message: ChatMessage) => message.role === 'assistant' && Boolean(message.codexAsyncQuestions?.length)
   const firstFinal = messages.findIndex(message => text(message) && message.assistantPhase === 'final_answer')
-  if (firstFinal >= 0) return messages.slice(firstFinal).filter(message => text(message) && message.assistantPhase !== 'commentary')
+  // Questions remain actionable after their turn finishes. Keep them outside
+  // the collapsed process even if the native window sent them as commentary.
+  if (firstFinal >= 0) return messages.filter((message, index) => question(message) ||
+    index >= firstFinal && text(message) && message.assistantPhase !== 'commentary')
   let last = messages.length - 1
   while (last >= 0 && (!text(messages[last]!) || messages[last]!.assistantPhase === 'commentary')) last--
-  if (last < 0) return []
+  if (last < 0) return messages.filter(question)
   let first = last
   while (first > 0 && text(messages[first - 1]!) && messages[first - 1]!.assistantPhase !== 'commentary') first--
-  return messages.slice(first, last + 1)
+  return messages.filter((message, index) => question(message) || index >= first && index <= last)
 }
 
 function validClock(value: number | undefined): value is number {

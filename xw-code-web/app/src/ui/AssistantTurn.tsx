@@ -3,6 +3,7 @@ import { turnAnswers, turnTiming } from '../lib/turn-presentation.js'
 import { classifyTool, currentTurnActivity, type ActivityKind, type ProgressKind } from '../lib/turn-activity.js'
 import type { ChatMessage, RemoteClient } from '../lib/types.js'
 import { CompletionTime, MessageActions } from './message-actions'
+import { CodexAsyncQuestions } from './CodexAsyncQuestions'
 import {
   IconChevronRight,
   IconArchive,
@@ -326,7 +327,10 @@ export interface AssistantTurnProps {
 
 function AnswerSegment({ message, streaming }: { message: ChatMessage; streaming: boolean }) {
   return <div className="turn-body-segment" data-testid="chat-message" data-role="assistant" data-message-id={message.id}>
-    <Markdown text={message.text} streaming={streaming} />
+    {message.codexAsyncQuestions?.length ? <>
+      {message.codexQuestionIntro && <Markdown text={message.codexQuestionIntro} streaming={streaming} />}
+      <CodexAsyncQuestions questions={message.codexAsyncQuestions} />
+    </> : <Markdown text={message.text} streaming={streaming} />}
     <MessageImageGallery text={message.text} streaming={streaming} />
   </div>
 }

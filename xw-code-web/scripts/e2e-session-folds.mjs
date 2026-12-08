@@ -2105,6 +2105,80 @@ try {
   })
   await mobile.ctx.close()
 
+  await check('Mobile / Codex questions submit selected and typed answers independently of the chat draft', async () => {
+    const { ctx, page, root } = await prepare(browser, true, 'ready', false, () => {
+      const client = window.__dshClient
+      const sessionId = 'codex:review-1'
+      let pending = {handle:'mock-question', canAnswer:true, questions:[
+        {id:'target',header:'目标',question:'选择设备',isSecret:false,isOther:false,options:[{label:'iPhone',description:'手机'}]},
+        {id:'note',header:'备注',question:'哪一行模糊？',isSecret:false,isOther:true,options:null},
+      ]}
+      client.codexQuestion = id => id === sessionId ? pending : undefined
+      client.answerCodexQuestion = async (id, handle, answers) => {
+        window.questionSubmission = {id, handle, answers}
+        pending = undefined
+        client.emit({type:'session/questionChanged',sessionId})
+      }
+    })
+    try {
+      await page.tap(row(root, 'Codex', 'codex:review-1'))
+      const card = 'form[aria-label="Codex 提问"]'
+      await page.waitForSelector(card, {visible:true})
+      const composer = '[data-testid=composer-input]'
+      await page.type(composer, '另一个问题稍后发')
+      assert.equal(await page.$eval(card + ' button[type=submit]', el => el.disabled), true)
+      await page.tap(card + ' input[type=radio]')
+      await page.type(card + ' input[type=text]', '第一行')
+      await page.tap(card + ' button[type=submit]')
+      await page.waitForSelector(card, {hidden:true})
+      assert.deepEqual(await page.evaluate(() => window.questionSubmission), {id:'codex:review-1',handle:'mock-question',
+        answers:[{id:'target',value:'iPhone'}, {id:'note',value:'第一行'}]})
+      assert.equal(await page.$eval(composer, el => el.value), '另一个问题稍后发')
+    } finally { await ctx.close() }
+  })
+
+  await check('Mobile / asynchronous Codex questions preserve drafts and match native answer receipts by item ID', async () => {
+    const { ctx, page, root } = await prepare(browser, true)
+    const sessionId = 'codex:review-1'
+    const oldId = JSON.stringify(['request_user_input_async', 'call_previous', 0])
+    const id = JSON.stringify(['request_user_input_async', 'call_async', 0])
+    const title = '看到模糊的是哪一行？'
+    const answer = '会话标题'
+    const envelope = (key, text) => '<send_user_message_question_reply>\n' +
+      JSON.stringify([{questionItemId:key, question:title, answer:text}]) + '\n</send_user_message_question_reply>'
+    const question = (messageId, key, at) => ({
+      id:messageId, role:'assistant', text:title, createdAt:at, codexAsyncQuestions:[{id:key, title, options:[]}],
+    })
+    try {
+      await page.evaluate(history => {
+        const client = window.__dshClient
+        client.history = async () => history
+        window.asyncReplies = []
+        client.submitCodexInput = async (sessionId, text) => {
+          window.asyncReplies.push({sessionId, text})
+          return 'queued'
+        }
+      }, [question('old-question', oldId, 1), {id:'old-answer',role:'user',text:envelope(oldId, '第一行'),createdAt:2},
+        question('new-question', id, 3)])
+      await page.tap(row(root, 'Codex', sessionId))
+      const card = '[data-message-id="new-question"] form[aria-label="Codex 异步提问"]'
+      const status = id => '[data-message-id="' + id + '"] .codex-question-summary [role=status]'
+      await page.waitForSelector(card, {visible:true})
+      assert.equal(await page.$eval(status('old-question'), el => el.textContent), '已发送回答')
+      const composer = '[data-testid=composer-input]'
+      await page.type(composer, '稍后发送的草稿')
+      await page.type(card + ' textarea', answer)
+      await page.tap(card + ' button[type=submit]')
+      await page.waitForFunction(selector => document.querySelector(selector)?.textContent === '回答已排队', {}, status('new-question'))
+      assert.deepEqual(await page.evaluate(() => window.asyncReplies), [{sessionId, text:envelope(id, answer)}])
+      await page.evaluate((sessionId, text) => window.__dshClient.emit({type:'message/added',sessionId,
+        message:{id:'native-answer',role:'user',text,createdAt:4}}), sessionId, envelope(id, answer))
+      await page.waitForFunction(selector => document.querySelector(selector)?.textContent === '已发送回答', {}, status('new-question'))
+      assert.equal(await page.$eval(composer, el => el.value), '稍后发送的草稿')
+      assert.equal(await page.$('form[aria-label="Codex 异步提问"]'), null)
+    } finally { await ctx.close() }
+  })
+
   const modelPhone = await prepare(browser, true)
   await check('Mobile / a loading model catalog keeps its dismiss button in place and scrolls to the last option', async () => {
     const { page, root } = modelPhone

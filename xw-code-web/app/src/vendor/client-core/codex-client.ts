@@ -58,6 +58,7 @@ export interface DisplayHistoryItem {
   text?: string
   /** Kept separate from streaming text until projected into the transcript. */
   questions?: unknown
+  delivery?: string
   clipboardFiles?: string[]
   images?: DisplayImage[]
   status?: 'running' | 'completed' | 'failed' | 'declined'
@@ -834,6 +835,7 @@ export function projectCodexItem(
       ...(item.phase === 'commentary' || item.phase === 'final_answer' ? { assistantPhase: item.phase } : {}),
       text: itemText(item),
       ...(Array.isArray(item.questions) && item.questions.length ? { questions: item.questions } : {}),
+      ...(typeof item.delivery === 'string' ? { delivery: item.delivery } : {}),
       ...(images.length === 0 ? {} : { images }),
       status,
     }

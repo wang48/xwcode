@@ -308,6 +308,8 @@ export interface ChatMessage {
   /** Completion timestamp of this message (ms since epoch). */
   completedAt?: number
   assistantPhase?: 'commentary' | 'final_answer'
+  codexAsyncQuestions?: { id: string; title: string; options: string[] }[]
+  codexQuestionIntro?: string
   /** Lifecycle of this assistant item, when reported by the host. */
   activityState?: ToolState
   activityKind?: 'reasoning' | 'plan'
@@ -363,6 +365,7 @@ export type ChatEvent =
   | { type: 'session/queueChanged'; sessionId: string }
   | { type: 'session/writeControl'; sessionId: string; control: CodexWriteControl }
   | { type: 'session/inputSubscription'; sessionId: string; connected: boolean }
+  | { type: 'session/questionChanged'; sessionId: string }
   | { type: 'session/permission'; sessionId: string; preset: string | undefined }
   | { type: 'session/observed'; sessionId: string; state: import('@dsh-remote/client-core').CodexObservedState }
   | { type: 'assistant/delta'; sessionId: string; text: string; kind?: AssistantDeltaKind }
@@ -393,6 +396,15 @@ export interface LoginInput extends ConnectOptions {
  *   -> listWorkspaces()/listSessions() -> openSession(id) -> history(id)
  *   -> prompt(id, text) -> events via onEvent()
  */
+export interface CodexQuestionRequest {
+  handle: string
+  canAnswer: boolean
+  questions: {
+    id: string; header: string; question: string; isSecret: boolean; isOther: boolean
+    options?: { label: string; description: string }[] | null
+  }[]
+}
+
 export interface RemoteClient {
   getState(): ConnectionState
   getAccount(): AccountInfo | undefined
@@ -429,6 +441,8 @@ export interface RemoteClient {
   submitCodexInput?(sessionId: string, text: string, images?: PromptImage[], followUpBehavior?: CodexFollowUpBehavior): Promise<CodexInputResult>
   queueExternalCodexTurn?(sessionId: string, text: string, images?: PromptImage[]): Promise<void>
   codexQueue?(sessionId: string): Promise<CodexQueueSnapshot>
+  codexQuestion?(sessionId: string): CodexQuestionRequest | undefined
+  answerCodexQuestion?(sessionId: string, handle: string, answers: { id: string; value: string }[]): Promise<void>
   manageCodexQueue?(sessionId: string, itemId: string, action: CodexQueueAction, expectedTurnId?: string): Promise<void>
   controlCodexSession?(sessionId: string, action: 'acquire' | 'release' | 'takeover', expectedTurnId?: string, signal?: AbortSignal): Promise<CodexWriteControlResult>
   createSession(options?: CreateSessionOptions): Promise<SessionInfo>

@@ -12,7 +12,6 @@
  * with recorded Host shapes.
  */
 import {
-  codexAgentMessageText,
   deriveCodexCwdWorkspaces,
   projectCodexThread,
   type DisplayHistoryItem,
@@ -20,6 +19,7 @@ import {
 } from '@dsh-remote/client-core'
 import type { HarnessHistoryEntry } from '@dsh-remote/client-core'
 import { usageLimitMessage } from './codex-usage-limit.js'
+import { codexAssistantContent } from './codex-question-reply.js'
 import { foldHistory } from './fold-history.js'
 import type {
   AgentBackend,
@@ -304,6 +304,12 @@ export function codexHistoryEntries(page: unknown): HarnessHistoryEntry[] {
     : {})))
 }
 
+export function codexHistoryMessages(page: unknown, sessionId: string): ChatMessage[] {
+  const questionItems = isRecord(page) && isRecord(page.questionItems) ? page.questionItems : undefined
+  return foldHistory(codexHistoryEntries(page), sessionId, questionItems).map(message =>
+    message.role === 'user' ? { ...message, ...codexUserContent(message.text) } : message)
+}
+
 /** Parse an ACP `dsh/sessionHistory` transfer reply (`{events: [...]}`). */
 export function acpHistoryEntries(result: unknown): HarnessHistoryEntry[] {
   const events = isRecord(result) && Array.isArray(result.events) ? result.events : []
@@ -430,7 +436,7 @@ export function codexItemsToMessages(items: readonly DisplayHistoryItem[], sessi
         ...(item.role === 'assistant' && item.status ? { activityState: item.status === 'declined' ? 'failed' : item.status } : {}),
         ...(item.assistantPhase === undefined ? {} : { assistantPhase: item.assistantPhase }),
         ...(item.role === 'user' ? codexUserContent(item.text ?? '', item.images, item.clipboardFiles) :
-          { text: codexAgentMessageText(item.text ?? '', item.questions) }),
+          codexAssistantContent(item.text ?? '', item.questions, item.nativeRef.itemId, item.delivery)),
         ...(createdAt === undefined ? {} : { createdAt }),
       })
       continue

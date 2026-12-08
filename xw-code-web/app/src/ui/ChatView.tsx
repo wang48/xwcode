@@ -10,6 +10,8 @@ import type {
 import { backendLabel } from './backend.js'
 import { AssistantTurn, WaitingLabel } from './AssistantTurn'
 import { Composer, type ComposerProps } from './Composer'
+import { CodexQuestions } from './CodexQuestions'
+import { AsyncQuestionContext, useAsyncQuestions } from './CodexAsyncQuestions'
 import { FileContextProvider } from './file-context'
 import { FilePreviewProvider } from './file-preview'
 import { Message } from './Message'
@@ -147,6 +149,7 @@ export function ChatView({
   const { handleChromeScroll, resetChrome } = useChromeAutoHide(onChromeAutoHide)
 
   const displayGroups = useMemo(() => groupMessages(messages), [messages])
+  const questions = useAsyncQuestions(messages, session?.sessionId, composer, client)
 
   // Notices can trail a running turn; keep streaming state attached to the last
   // assistant turn rather than the last array item.
@@ -298,6 +301,7 @@ export function ChatView({
             </div>
           </div>
         ) : (
+          <AsyncQuestionContext.Provider value={questions}>
           <HistoryList viewport={scrollRef} following={atBottomRef} sessionId={session?.sessionId}
             messages={messages} refreshing={historyLoading || Boolean(cachedPreview)}>
             {displayGroups.map((group, index) =>
@@ -327,6 +331,7 @@ export function ChatView({
               </div>
             ) : null}
           </HistoryList>
+          </AsyncQuestionContext.Provider>
         )}
       </div>
 
@@ -342,6 +347,7 @@ export function ChatView({
             <IconArrowDown size={16} />
           </button>
         ) : null}
+        {connection === 'connected' && backend === 'codex' && session && <CodexQuestions client={client} sessionId={session.sessionId} />}
         {readOnly ? (
           <p className="chat-readonly-note" data-testid="agent-readonly-notice">
             只读会话。要继续对话，请在主机上打开 {agent}。

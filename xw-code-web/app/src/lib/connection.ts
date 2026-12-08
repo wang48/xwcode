@@ -44,9 +44,8 @@ import {
   agentCwdWorkspacePath,
   codexCatalog,
   codexSessionInfo,
-  codexHistoryEntries,
+  codexHistoryMessages,
   codexItemsToMessages,
-  codexUserContent,
   foldAgentHistory,
   mergeAgentCatalogs,
   resolveCreateBackend,
@@ -87,6 +86,7 @@ import type {
   AgentBackendStatus,
   ChatEvent,
   ChatMessage,
+  CodexQuestionRequest,
   CodexWriteControl,
   CodexInputResult,
   CodexFollowUpBehavior,
@@ -172,6 +172,7 @@ export class RemoteConnection {
   private state: ConnectionState = 'idle'
   private closedByUser = false
   private codexStream?: CodexStream
+  private question?: CodexQuestionRequest
   private claudeSession?: ClaudeSession
   private claudeBackground = new Map<string, ClaudeSession>()
   private newClaudeSessions = new Set<string>()
@@ -333,6 +334,7 @@ export class RemoteConnection {
     this.core = undefined
     this.transport = undefined
     this.currentSessionId = undefined
+    this.question = undefined
     this.historyCache.clear()
     this.modelWindowCache.clear()
     this.usageContextCache.clear()
@@ -719,8 +721,7 @@ export class RemoteConnection {
         if ((quota || isSessionUnavailable(nativeError)) && isRecord(fallbackError) && fallbackError.code === 'CODEX_UPSTREAM_ERROR') throw nativeError
         throw fallbackError
       })
-      const messages = foldAgentHistory(codexHistoryEntries(page), sessionId).map(message =>
-        message.role === 'user' ? { ...message, ...codexUserContent(message.text) } : message)
+      const messages = codexHistoryMessages(page, sessionId)
       const messageIds = new Set(messages.map(message => message.id))
       for (const item of liveItems) {
         if (!item.usageLimit || messageIds.has(item.id)) continue
@@ -793,6 +794,7 @@ export class RemoteConnection {
     this.codexPermission = undefined
     this.mapper.reset(sessionId)
     this.currentSessionId = sessionId
+    this.question = undefined
     this.codexSubscriptionNotice = undefined
     this.lastWriteControl = undefined
     this.observedCodexState = undefined
@@ -819,6 +821,7 @@ export class RemoteConnection {
         this.options.onEvent({ type: 'usage/updated', sessionId, usage })
       }
       const observe = (state: CodexObservedState) => {
+        if (state === 'active' && this.question) state = 'waitingInput'
         if (selected() && state !== this.observedCodexState) {
           this.observedCodexState = state
           this.options.onEvent({ type: 'session/observed', sessionId, state })
@@ -834,6 +837,14 @@ export class RemoteConnection {
       const subscribe = () => codex.subscribe(nativeId, frame => {
         if (this.currentSessionId !== sessionId || generation !== this.selectionGeneration) return
         if (isRecord(frame.params) && typeof frame.params.threadId === 'string' && frame.params.threadId !== nativeId) return
+        if (frame.method === 'dsh/question/changed' && isRecord(frame.params) && frame.params.threadId === nativeId) {
+          const wasWaiting = Boolean(this.question)
+          this.question = readCodexQuestion(frame.params.request)
+          if (this.question) observe('waitingInput')
+          else if (wasWaiting && this.observedCodexState === 'waitingInput') observe(timeline.approval ? 'waitingApproval' : 'active')
+          this.options.onEvent({ type: 'session/questionChanged', sessionId })
+          return
+        }
         if (frame.method === 'thread/settings/updated') {
           ++this.permissionNotification
           this.publishCodexPermission(sessionId, codexPermissionMode(frame.params))
@@ -899,6 +910,8 @@ export class RemoteConnection {
       }, signal, () => {
         if (generation !== this.selectionGeneration || this.currentSessionId !== sessionId) return
         this.codexStream = undefined
+        this.question = undefined
+        this.options.onEvent({ type: 'session/questionChanged', sessionId })
         this.options.onEvent({ type: 'session/inputSubscription', sessionId, connected: false })
         observe('unknown')
         publishActivity('unknown')
@@ -984,7 +997,8 @@ export class RemoteConnection {
             metadataState = codexObservedState(result)
             if (metadataState !== 'unknown' || result.observedState === 'unknown') observe(metadataState)
             const { updatedAt, status, preview } = result.thread
-            metadata = JSON.stringify([updatedAt, status, preview, metadataState, result.observedTurnId, result.historyRevision])
+            metadata = JSON.stringify([updatedAt, status, preview, metadataState, result.observedTurnId,
+              result.historyRevision, result.desktopHistoryRevision])
           }
           const hasRevision = isRecord(result) && typeof result.historyRevision === 'string' && result.historyRevision.length > 0
           // A fresh subscription and metadata read recheck access and writability.
@@ -1252,16 +1266,26 @@ export class RemoteConnection {
     receipt.clear()
   }
 
-  private selectedQueueThread(sessionId: string) {
+  private selectedCodexThread(sessionId: string) {
     const { nativeId, backend } = splitAgentSessionId(sessionId)
     if (backend !== 'codex' || !nativeId || this.currentSessionId !== sessionId) {
-      throw new Error('会话已切换，请打开要管理队列的 Codex 会话。')
+      throw new Error('会话已切换，请重新打开对应的 Codex 会话。')
     }
     return nativeId
   }
 
+  codexQuestion(sessionId: string) {
+    return sessionId === this.currentSessionId ? this.question : undefined
+  }
+
+  async answerCodexQuestion(sessionId: string, handle: string, answers: { id: string; value: string }[]) {
+    const threadId = this.selectedCodexThread(sessionId)
+    if (this.question?.handle !== handle || !this.question.canAnswer) throw new Error('当前问题已变化。')
+    await new CodexRemoteClient(this.requireCore()).request('dsh/question/answer', { threadId, handle, answers })
+  }
+
   async codexQueue(sessionId: string): Promise<CodexQueueSnapshot> {
-    const threadId = this.selectedQueueThread(sessionId)
+    const threadId = this.selectedCodexThread(sessionId)
     if (this.hostRuntimeCapabilities()?.codexQueueManagement === 'unsupported') return { supported: false, items: [] }
     const generation = this.selectionGeneration
     let result: unknown
@@ -1296,7 +1320,7 @@ export class RemoteConnection {
   }
 
   async manageCodexQueue(sessionId: string, itemId: string, action: CodexQueueAction, expectedTurnId?: string): Promise<void> {
-    const threadId = this.selectedQueueThread(sessionId)
+    const threadId = this.selectedCodexThread(sessionId)
     if (!itemId || (action !== 'steer' && action !== 'remove')) throw new Error('请选择有效的排队消息和操作。')
     if (action === 'steer' && !expectedTurnId) throw new Error('请刷新队列，确认要引导的轮次。')
     const result = await new CodexRemoteClient(this.requireCore()).request('dsh/threadQueue/' + action, {
@@ -2309,6 +2333,16 @@ function readWriteControl(value: unknown): CodexWriteControl | undefined {
     ...(value.canQueue === true && { canQueue: true }),
     ...(value.turnId === undefined ? {} : { turnId: value.turnId }),
   }
+}
+
+function readCodexQuestion(value: unknown): CodexQuestionRequest | undefined {
+  if (!isRecord(value) || typeof value.handle !== 'string' || typeof value.canAnswer !== 'boolean' ||
+      !Array.isArray(value.questions) || !value.questions.length || !value.questions.every(q =>
+        isRecord(q) && typeof q.id === 'string' && typeof q.header === 'string' && typeof q.question === 'string' &&
+        typeof q.isSecret === 'boolean' && typeof q.isOther === 'boolean' &&
+        (q.options == null || (Array.isArray(q.options) && q.options.every(o =>
+          isRecord(o) && typeof o.label === 'string' && typeof o.description === 'string'))))) return
+  return { handle: value.handle, canAnswer: value.canAnswer, questions: value.questions }
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {

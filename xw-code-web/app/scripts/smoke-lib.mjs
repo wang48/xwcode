@@ -28,7 +28,7 @@ const { foldHistory } = await import(new URL('fold-history.ts', lib))
 const { waitForRelayCapacity } = await import(new URL('../vendor/webrtc/websocket-backpressure.ts', lib))
 const { turnAnswers, turnTiming } = await import(new URL('turn-presentation.ts', lib))
 const { currentTurnActivity } = await import(new URL('turn-activity.ts', lib))
-const { codexQuestionReplies } = await import(new URL('codex-question-reply.ts', lib))
+const { answeredCodexQuestionIds, codexQuestionReplies, encodeCodexQuestionReplies } = await import(new URL('codex-question-reply.ts', lib))
 const { codexMessageText } = await import(new URL('../ui/codex-message-text.ts', lib))
 const { HostReconnect, connectionIssue } = await import(new URL('../ui/host-reconnect.ts', lib))
 const { toReadableError, SignInRequiredError } = await import(new URL('errors.ts', lib))
@@ -48,6 +48,7 @@ const {
   agentCwdWorkspacePath,
   codexCatalog,
   codexHistoryEntries,
+  codexHistoryMessages,
   codexItemsToMessages,
   foldAgentHistory,
   mergeAgentCatalogs,
@@ -481,6 +482,15 @@ check('Codex question replies render from native history, live data and old plai
   }
   assert.equal(codexQuestionReplies('dsh-session', text), undefined)
   assert.deepEqual(codexQuestionReplies(sessionId, wrap({ ...replies[0], questionItemId: 'legacy-question' })), [replies[0]])
+  const encoded = encodeCodexQuestionReplies(items.map(({ questionItemId: id, question: title, answer }) => ({ id, title, answer })))
+  assert.deepEqual(codexQuestionReplies(sessionId, encoded), replies)
+  const ideReply = '# Context from my IDE setup:\nactive file: a.txt\n## My request for Codex:\n' + wrap(items[1])
+  const single = wrap(items[0])
+  assert.deepEqual([...answeredCodexQuestionIds([
+    { role: 'user', text: single }, { role: 'user', text: ideReply }, { role: 'user', text: single },
+    { role: 'assistant', text: wrap({ ...items[0], questionItemId: 'assistant-quote' }) },
+    { role: 'user', text: 'Quoted:\n' + wrap({ ...items[0], questionItemId: 'user-quote' }) },
+  ])], items.map(item => item.questionItemId))
 })
 
 check('structured questions appear with their options in native history and live items', () => {
@@ -492,10 +502,52 @@ check('structured questions appear with their options in native history and live
   for (const items of [projectCodexHistory(thread), live.items]) {
     const [message] = codexItemsToMessages(items, 'codex:q')
     assert.equal(message.text, '选哪一个？\n- 方案甲\n\n- 方案乙\n\n还有补充吗？')
+    assert.equal(message.codexQuestionIntro, undefined)
+    assert.deepEqual(message.codexAsyncQuestions, questions.map(({ title, options }, index) =>
+      ({ id: JSON.stringify(['request_user_input_async', 'ask', index]), title, options: options ?? [] })))
   }
   const ordinary = { ...input, text: '1. 普通列表', questions: null }
   const plain = reduceCodexTimelineFrame(live, { method: 'item/completed', params: { turnId: 'turn', item: ordinary } })
   assert.equal(codexItemsToMessages(plain.items, 'codex:q')[0].text, ordinary.text)
+  assert.equal(codexItemsToMessages(plain.items, 'codex:q')[0].codexAsyncQuestions, undefined)
+})
+
+check('native and virtual question ids match on replay, and old plain-text items stay readable', () => {
+  const sessionId = 'codex:q'
+  const questions = [null, { title: 'Choice?', options: ['A', 'B'] }, { title: 'Other?', options: null, questionItemId: 'explicit' }]
+  const nativeItem = { type: 'agentMessage', id: 'call_1', text: '', delivery: 'async', questions }
+  const native = item => codexItemsToMessages(projectCodexHistory({ id: 'q', turns: [{ id: 't', items: [item] }] }), sessionId)[0]
+  const page = { questionItems: { call_1: questions }, records: [{ event: { type: 'assistant/message', seq: 0,
+    data: { message: { id: 'call_1', role: 'assistant', content: [{ type: 'text', text: '' }] } } } }] }
+  const message = native(nativeItem)
+  assert.deepEqual(message.codexAsyncQuestions, [
+    { id: '["request_user_input_async","call_1",1]', title: 'Choice?', options: ['A', 'B'] },
+    { id: 'explicit', title: 'Other?', options: [] },
+  ])
+  const [virtual] = codexHistoryMessages(page, sessionId)
+  assert.deepEqual(virtual.codexAsyncQuestions, message.codexAsyncQuestions)
+  assert.equal(virtual.text, message.text)
+  assert.match(virtual.text, /- A\n- B/)
+  const oldPage = { records: [{ event: { type: 'assistant/message', seq: 0, data: { message: { id: 'call_1', content: message.text } } } }] }
+  assert.equal(codexHistoryMessages(oldPage, sessionId)[0].text, message.text)
+  assert.equal(codexHistoryMessages(oldPage, sessionId)[0].codexAsyncQuestions, undefined)
+  assert.deepEqual(native({ ...nativeItem, delivery: 'other' }).text, message.text)
+  assert.equal(native({ ...nativeItem, delivery: 'other' }).codexAsyncQuestions, undefined)
+  assert.deepEqual(native({ ...nativeItem, id: undefined }).codexAsyncQuestions, [message.codexAsyncQuestions[1]])
+  const intro = '部署前请确认，Choice? 需要你决定。\r\n\r\n    A\r\n\r\n~~~text\r\n- B\r\nChoice?\r\n~~~\r\n\r\n请看上面的代码。'
+  const body = intro + '\r\n1. Choice?\r\n- A\r\n• B\r\nOther?'
+  const withIntro = native({ ...nativeItem, text: body })
+  assert.equal(withIntro.codexQuestionIntro, intro)
+  assert.ok(withIntro.text.includes(body))
+  page.records[0].event.data.message.content[0].text = body
+  assert.equal(codexHistoryMessages(page, sessionId)[0].codexQuestionIntro, intro)
+  // A Markdown code span can contain whole lines of text identical to option labels.
+  const code = '请看 `\nA\n` 的写法。'
+  assert.equal(native({ ...nativeItem, text: code + '\nA' }).codexQuestionIntro, code)
+  assert.equal(native({ ...nativeItem, text: 'Choice?\n1) A\n* B\nOther?' }).codexQuestionIntro, undefined)
+  const earlierQuestion = { ...withIntro, assistantPhase: 'commentary' }
+  const finalAnswer = { id:'final', role:'assistant', text:'Finished', assistantPhase:'final_answer' }
+  assert.deepEqual(turnAnswers([earlierQuestion, finalAnswer]), [earlierQuestion, finalAnswer])
 })
 
 check('DSH keeps legacy multipart answers and omits unknown completion timing', () => {
@@ -665,6 +717,7 @@ await checkAsync('Codex reuses an unchanged journal, backs off on transfer limit
     items: [{ type: 'agentMessage', id: 'answer', text: 'first' }],
   }] }
   let revision = 'v1'
+  let desktopHistoryRevision
   let transfers = 0
   let limited = false
   let pendingRead
@@ -684,6 +737,7 @@ await checkAsync('Codex reuses an unchanged journal, backs off on transfer limit
       }
       if (payload.method === 'thread/read') return {
         thread: { ...thread, turns: [] }, observedState: 'idle', historyRevision: revision,
+        desktopHistoryRevision,
         ...(metadataPermission && { permissionPreset: metadataPermission }),
       }
       if (payload.method === 'model/list') return { data: [{ model: 'from-turn' }] }
@@ -754,6 +808,16 @@ await checkAsync('Codex reuses an unchanged journal, backs off on transfer limit
     assert.equal(transfers, stale + 1)
     await poll(120000)
     assert.equal(transfers, stale + 1)
+    // A separate desktop app may store the question without updating its ordinary rollout.
+    const beforeDesktopQuestion = transfers
+    desktopHistoryRevision = 'row-2'
+    thread.turns[0].items.push({ type: 'agentMessage', id: 'ask', text: '请选择', delivery: 'async',
+      questions: [{ title: '如何继续？', options: ['现在', '稍后'] }] })
+    await poll(2500)
+    assert.equal(transfers, beforeDesktopQuestion + 1)
+    assert.equal((await connection.history(sessionId)).at(-1).codexAsyncQuestions[0].title, '如何继续？')
+    await poll(120000)
+    assert.equal(transfers, beforeDesktopQuestion + 1)
     let complete
     pendingRead = resolve => { complete = resolve }
     revision = 'v4'
@@ -1059,13 +1123,17 @@ await checkAsync('Codex reconciles a missed terminal event without reviving an o
   const turn = { id:'turn', status:'inProgress', items:[] }
   const thread = { id:'peer', status:{type:'notLoaded'}, turns:[turn] }
   let observedState = 'unknown'
+  let fullReads = 0, desktopHistoryRevision = 'row-1'
   let notify, streamId, poll
   connection.core = {
     onEvent(callback) { notify = callback; return () => {} },
     async rpc(method, payload) {
       if (method === 'codex.app.stream.open') streamId = payload.streamId
-      if (method === 'codex.app.transfer.commit') return {kind:'inline', response:{thread, observedState, externalTurnStatus:turn.status}}
-      if (payload.method === 'thread/read') return {thread:{...thread, turns:[]}, observedState}
+      if (method === 'codex.app.transfer.commit') {
+        fullReads++
+        return {kind:'inline', response:{thread, observedState, externalTurnStatus:turn.status}}
+      }
+      if (payload.method === 'thread/read') return {thread:{...thread, turns:[]}, observedState, desktopHistoryRevision}
       return {}
     },
   }
@@ -1082,6 +1150,11 @@ await checkAsync('Codex reconciles a missed terminal event without reviving an o
     const send = (method, params) => notify({ event:'codex.app.frame', data:{streamId, frame:{method, params:{threadId:'peer', ...params}}} })
     send('turn/started', {turn})
     assert.equal(event('session/updated').running, true)
+    observedState = 'active'
+    desktopHistoryRevision = 'row-2'
+    await runPoll()
+    assert.equal(fullReads, 1) // The attached App Server supplies the new item over its own stream.
+    observedState = 'unknown'
     // No turn/completed frame. The persisted row cannot confirm this is still live.
     await runPoll()
     assert.equal(event('session/updated').observedState, 'unknown')

@@ -33,6 +33,7 @@
  *   - unknown event types are ignored.
  */
 import { projectedLimitNotice } from './codex-usage-limit.js'
+import { codexAssistantContent } from './codex-question-reply.js'
 import type { HarnessHistoryEntry, HarnessSessionEvent } from '@dsh-remote/client-core'
 import {
   hostMessageId,
@@ -52,7 +53,7 @@ import type { ChatMessage } from './types.js'
  * @param entries history entries as returned by `HarnessAlphaClient.sessionHistory`
  * @param sessionId used as the message id namespace (ids must only be unique per session)
  */
-export function foldHistory(entries: HarnessHistoryEntry[], sessionId = ''): ChatMessage[] {
+export function foldHistory(entries: HarnessHistoryEntry[], sessionId = '', codexQuestionItems?: Record<string, unknown>): ChatMessage[] {
   const messages: ChatMessage[] = []
   const toolRows = new Map<string, number>()
   const idPrefix = sessionId.length > 0 ? `${sessionId}:` : ''
@@ -157,15 +158,18 @@ export function foldHistory(entries: HarnessHistoryEntry[], sessionId = ''): Cha
         streamTime = undefined
         firstStreamTime = undefined
       } else flushStream()
-      if (text.length === 0 && reasoning.length === 0) continue
+      const id = hostMessageId(data) ?? `${idPrefix}e${event.seq}`
+      const content = codexQuestionItems && Object.hasOwn(codexQuestionItems, id)
+        ? codexAssistantContent(text, codexQuestionItems[id], id) : { text }
+      if (content.text.length === 0 && reasoning.length === 0) continue
       const usage = messageUsage(data)
       const { turn, step } = messageTurnStep(data)
       const phase = isRecord(data.message) ? data.message.phase : data.phase
       messages.push({
-        id: hostMessageId(data) ?? `${idPrefix}e${event.seq}`,
+        id,
         role: 'assistant',
         ...(phase === 'commentary' || phase === 'final_answer' ? { assistantPhase: phase } : {}),
-        text,
+        ...content,
         ...(reasoning.length === 0 ? {} : { reasoning }),
         ...(usage === undefined ? {} : { usage }),
         ...createdAt,

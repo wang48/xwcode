@@ -13,6 +13,8 @@ import { parseCodexCall } from '../vendor/ds-harness-remote/dist/codex/method-po
 import { paginateCodexNativeHistory, projectCodexNativeHistory } from '../vendor/ds-harness-remote/dist/codex/virtual-history.js'
 import { normalizeTime } from '../vendor/ds-harness-remote/dist/codex/virtual-values.js'
 import { SharedCodexAppServerClient } from './codex-shared-client.mjs'
+import { desktopHistoryRevision, pageQuestionItems, restoreDesktopQuestions } from './codex-question-history.mjs'
+import { CodexQuestions } from './codex-questions.mjs'
 import { RpcError } from '../vendor/ds-harness-remote/dist/safe-error.js'
 import { readCodexRolloutSnapshot } from './codex-usage.mjs'
 import { rateLimitsRequest, readCodexRateLimits } from './account-quota.mjs'
@@ -176,6 +178,7 @@ class WriteControlPeer extends CodexPeerBridge {
 
   async openStream(input) {
     const result = await super.openStream(input)
+    await this.domain.publishQuestion(result.threadId, this)
     if (!this.domain.sharedAppServer) return result
     try {
       await this.domain.observeSharedThread(result.threadId, this.context.connectionId)
@@ -196,6 +199,7 @@ class WriteControlPeer extends CodexPeerBridge {
 }
 
 export class CodexRemoteDomain extends UpstreamDomain {
+  #questions = new CodexQuestions()
   #threads = new Map()
   #runningTurns = new Map()
   #releases = new Map()
@@ -275,6 +279,16 @@ export class CodexRemoteDomain extends UpstreamDomain {
 
   async handleInbound(message) {
     const { threadId, turn, status } = message.params ?? {}
+    let questionNotice
+    if (threadId && message.kind === 'notification') {
+      const changed = this.#questions.clear(this.appServer, q => q.threadId === threadId && (
+        (message.method === 'serverRequest/resolved' && q.upstreamId === message.params.requestId) ||
+        (message.method === 'turn/completed' && q.turnId === turn?.id) ||
+        (message.method === 'turn/started' && turn?.id && q.turnId !== turn.id) ||
+        (message.method === 'thread/status/changed' && ['idle', 'systemError'].includes(status?.type)) ||
+        message.method === 'thread/closed'))
+      if (changed) questionNotice = this.#notifyQuestions(threadId)
+    }
     if (message.kind === 'notification' && message.method === 'turn/completed' && threadId &&
         turn?.status === 'completed' && typeof turn.id === 'string') {
       // A shared server may publish threads outside this Host's workspaces.
@@ -320,6 +334,9 @@ export class CodexRemoteDomain extends UpstreamDomain {
     const activeId = active?.id
     const quotaTurn = message.method === 'error' && message.params?.willRetry === false &&
       isRpcUsageLimit(message.params.error) ? message.params.turnId : undefined
+    if (threadId && quotaTurn && this.#questions.clear(this.appServer, q => q.threadId === threadId && q.turnId === quotaTurn)) {
+      questionNotice = this.#notifyQuestions(threadId)
+    }
     // Some App Servers emit only a terminal error. Wait for the start reply
     // to identify its turn if the notification won the race with the reply.
     if (active && !activeId && typeof quotaTurn === 'string') active.pendingQuotaTurn = quotaTurn
@@ -339,6 +356,7 @@ export class CodexRemoteDomain extends UpstreamDomain {
       await this.releaseNativeWriter(threadId)
     }
     await publish
+    await questionNotice
     if (threadId && (terminal || message.method === 'turn/started' || message.method === 'thread/closed')) {
       await this.#publishControl(threadId)
     }
@@ -410,6 +428,12 @@ export class CodexRemoteDomain extends UpstreamDomain {
   }
 
   async handleServerRequest(message) {
+    if (message.method === 'item/tool/requestUserInput') {
+      const threadId = message.params?.threadId
+      if (this.sharedAppServer && !this.hasSubscriber(threadId) && !this.#runningTurns.get(threadId)?.peerDeviceId) return
+      if (await this.#questions.receive(this.requireAppServer(), message)) await this.#notifyQuestions(threadId)
+      return
+    }
     // Other native subscribers can receive the same approval. An observing
     // Host must leave decisions on their turns to the originating client.
     if (this.sharedAppServer && !this.#runningTurns.get(message.params?.threadId)?.peerDeviceId) return
@@ -425,6 +449,25 @@ export class CodexRemoteDomain extends UpstreamDomain {
         break
       }
     }
+  }
+
+  #canAnswer(threadId, turnId, connectionId) {
+    const active = this.#runningTurns.get(threadId)
+    const owner = this.turnOwners.get(threadId)
+    const deviceId = this.peerDeviceIds.get(connectionId)
+    return Boolean(deviceId && (!owner || owner.connectionId === connectionId) &&
+      (active ? (!active.id || active.id === turnId) && active.peerDeviceId === deviceId
+        : owner?.turnId === turnId && owner.peerDeviceId === deviceId))
+  }
+
+  async publishQuestion(threadId, peer, clear = false) {
+    if (!peer.hasThreadSubscription(threadId)) return
+    const [request] = this.#questions.list(this.appServer, threadId, turnId => this.#canAnswer(threadId, turnId, peer.context.connectionId))
+    if (request || clear) await peer.publishInbound(threadId, { method: 'dsh/question/changed', params: { threadId, request: request ?? null } })
+  }
+
+  #notifyQuestions(threadId) {
+    return Promise.allSettled([...this.peers.values()].map(peer => this.publishQuestion(threadId, peer, true)))
   }
 
   async releaseNativeWriter(threadId) {
@@ -495,6 +538,7 @@ export class CodexRemoteDomain extends UpstreamDomain {
 
   async disposeAppServer(server) {
     if (server === this.appServer) {
+      this.#questions.clear(server, () => true)
       for (const id of this.#idleClaims.keys()) this.#clearIdleClaim(id)
       this.#runningTurns.clear()
       for (const release of this.#releases.values()) release.closed()
@@ -830,7 +874,7 @@ export class CodexRemoteDomain extends UpstreamDomain {
       const turnId = control.canSteer || control.canTakeOver ? control.turnId : recovered
       let unavailableReason
       if (!this.#queueReceiptDirectory) unavailableReason = 'unavailable'
-      else if (state === 'waitingApproval' || state === 'waitingInput' ||
+      else if (state === 'waitingApproval' || state === 'waitingInput' || this.#questions.has(this.appServer, threadId) ||
           [...this.approvals.values()].some(approval => approval.threadId === threadId)) unavailableReason = 'waiting'
       else if (!turnId) unavailableReason = control.canQueue ? 'external' : state === 'idle' ? 'idle' : 'unavailable'
       const items = previews.map(item => item.canSteer && turnId && !unavailableReason
@@ -907,6 +951,7 @@ export class CodexRemoteDomain extends UpstreamDomain {
     const notifications = []
     for (const [connectionId, peer] of this.peers) {
       if (!peer.hasThreadSubscription(threadId)) continue
+      notifications.push(this.publishQuestion(threadId, peer))
       const writeControl = this.#control(connectionId, threadId, {status:{type:'idle'}})
       notifications.push(peer.publishInbound(threadId, {
         method:'dsh/writeControl/changed', params:{threadId, writeControl},
@@ -945,7 +990,7 @@ export class CodexRemoteDomain extends UpstreamDomain {
     const {thread, cwd} = await this.readKnownThread(threadId)
     assertCurrent()
     if (action === 'takeover') await this.#joinSharedTurn(threadId, thread, expectedTurnId, assertCurrent)
-    if (forInput && (['waitingApproval','waitingInput'].includes(observedState(thread)) ||
+    if (forInput && (['waitingApproval','waitingInput'].includes(observedState(thread)) || this.#questions.has(this.appServer, threadId) ||
         [...this.approvals.values()].some(approval => approval.threadId === threadId))) {
       throw new RpcError('CODEX_INPUT_WAITING', '请先处理当前轮次的审批或输入请求，再发送消息。')
     }
@@ -1112,6 +1157,15 @@ export class CodexRemoteDomain extends UpstreamDomain {
   }
 
   async call(connectionId, input) {
+    if (input?.method === 'dsh/question/answer') {
+      const threadId = input.params?.threadId
+      if (!this.peers.get(connectionId)?.hasThreadSubscription(threadId)) {
+        throw new RpcError('CODEX_THREAD_NOT_ALLOWED', '请打开提问所在的会话。')
+      }
+      await this.#questions.answer(this.requireAppServer(), input.params, turnId => this.#canAnswer(threadId, turnId, connectionId))
+      await this.#notifyQuestions(threadId)
+      return { answered: true }
+    }
     const queue = input?.method === 'dsh/queueExternalTurn'
     const submit = input?.method === 'dsh/submitInput'
     const quota = input?.method === 'account/rateLimits/read'
@@ -1295,7 +1349,11 @@ export class CodexRemoteDomain extends UpstreamDomain {
       // the current workspace authority and can obtain this from thread/list
       // on versions that refuse a direct read of a stored thread.
       const { thread } = await this.readKnownThread(threadId)
-      const recorded = thread.status?.type === 'notLoaded' ? this.#checkedRecord(threadId, await readCodexIndex(db => latestTurnStatement(db).get(threadId))) : undefined
+      const desktop = await readCodexIndex(db => ({
+        revision: desktopHistoryRevision(db, threadId),
+        lastTurn: thread.status?.type === 'notLoaded' ? latestTurnStatement(db).get(threadId) : undefined,
+      }))
+      const recorded = this.#checkedRecord(threadId, desktop?.lastTurn)
       // The list fallback has no path. Resolve it by the already authorized ID.
       const rollout = thread.path ?? await readCodexIndex(db =>
         db.prepare('SELECT rollout_path FROM threads WHERE id = ?').get(threadId)?.rollout_path, 'state_5.sqlite')
@@ -1316,16 +1374,22 @@ export class CodexRemoteDomain extends UpstreamDomain {
       }
       return { thread: { ...thread, turns: [] }, observedState: observedState(thread, recorded), observedTurnId: recorded?.id,
         permissionPreset, writeControl: control, ...(snapshot && { historyRevision: snapshot.revision }),
+        ...(desktop?.revision !== undefined && { desktopHistoryRevision: desktop.revision }),
         ...(snapshot?.usage && { tokenUsage: snapshot.usage }) }
     }
     if (call.method === 'dsh/sessionHistory') {
       const thread = await this.readThreadForHistory(connectionId, threadId)
+      if (thread.id === threadId && thread.turns?.length) {
+        await readCodexIndex(db => restoreDesktopQuestions(db, thread))
+      }
       const recorded = thread.status?.type === 'notLoaded' ? this.#checkedRecord(threadId, await readCodexIndex(db => latestTurnStatement(db).get(threadId))) : undefined
       const permissionPreset = await this.reportedPermission(threadId, thread)
       assertCurrent()
       reconcileStoredTurn(thread, recorded)
       const state = observedState(thread, recorded)
       const page = paginateCodexNativeHistory(projectCodexNativeHistory(thread, `codex:${threadId}`), call.params)
+      const questions = pageQuestionItems(thread, page)
+      if (questions) page.questionItems = questions
       // The native projection scans *all* turns for an unfinished row. Only the
       // current turn can still be running, and the thread may already be idle.
       delete page.activeTurnId
@@ -1378,6 +1442,7 @@ export class CodexRemoteDomain extends UpstreamDomain {
         assertCurrent()
       }
       if (call.method === 'thread/read' && call.params.includeTurns && result.thread?.id === threadId) {
+        if (result.thread.turns?.length) await readCodexIndex(db => restoreDesktopQuestions(db, result.thread))
         const last = result.thread.turns?.at(-1)
         const recorded = result.thread.status?.type === 'notLoaded' ? this.#checkedRecord(threadId, await readCodexIndex(db => latestTurnStatement(db).get(threadId))) : undefined
         assertCurrent()

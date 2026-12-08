@@ -145,4 +145,60 @@ test('a listed Codex thread with unreadable native history uses its authorized l
   await assert.rejects(history('stored'), {code: 'CODEX_UPSTREAM_ERROR'})
   available = true
   assert.deepEqual((await history('stored')).records, [])
+
+  await t.test('desktop async questions supplement authorized native turns and only the requested history page', async () => {
+    available = false
+    db.exec(`ALTER TABLE thread_items ADD COLUMN item_type TEXT;
+      ALTER TABLE thread_items ADD COLUMN updated_at_ordinal INTEGER;
+      CREATE INDEX idx_thread_items_by_turn_page ON thread_items(thread_id,turn_id,rollout_ordinal);
+      CREATE INDEX idx_thread_items_updated_page ON thread_items(thread_id,updated_at_ordinal)`)
+    const insert = db.prepare('INSERT INTO thread_items VALUES(?,?,?,?,?,?,?)')
+    const item = (id: string) => ({ type: 'agentMessage', id, text: id })
+    const choices = [{ title: '选择环境', options: ['本地', '测试'] }]
+    const free = [{ title: '补充信息', options: null }]
+    function save(thread: string, turn: string, order: number, id: string, questions?: typeof choices | typeof free) {
+      const entry = questions ? { ...item(id), phase: 'final_answer', delivery: 'async', questions, unrelated: 'private-extra' } : item(id)
+      insert.run(thread, turn, id, order, JSON.stringify(entry), entry.type, order)
+    }
+    const selected = 'question-turn'
+    externalTurns.splice(0, externalTurns.length, { id: selected, status: 'completed', startedAt: 15,
+      items: ['first', 'call_stripped', 'last'].map(item) })
+    save('external', selected, 1, 'first')
+    save('external', selected, 2, 'call_stripped', choices)
+    save('external', selected, 3, 'call_missing', free)
+    save('external', selected, 4, 'call_second', choices)
+    save('external', selected, 5, 'last')
+    save('external', 'unrequested-turn', 6, 'call_wrong_turn', choices)
+    save('foreign', selected, 7, 'call_stripped', [{title:'foreign-only', options:null}])
+    const full = await peer.call({ method: 'thread/read', params: { threadId: 'external', includeTurns: true } })
+    const restored = full.thread.turns[0].items
+    assert.deepEqual(restored.map((entry: any) => entry.id), ['first', 'call_stripped', 'call_missing', 'call_second', 'last'])
+    assert.deepEqual(restored[1].questions, choices)
+    assert.equal(restored[1].phase, 'final_answer')
+    assert.deepEqual(restored[2].questions, free)
+    assert.doesNotMatch(JSON.stringify(restored), /call_wrong_turn|foreign-only|private-extra|requestId/)
+    const latest = await peer.call({ method: 'dsh/sessionHistory', params: { threadId: 'external', maxMessages: 1 } })
+    assert.equal(latest.questionItems, undefined)
+    const previous = await peer.call({ method: 'dsh/sessionHistory', params: {
+      threadId: 'external', beforeSeq: latest.records[0].event.seq, maxMessages: 2,
+    } })
+    assert.deepEqual(previous.questionItems, { call_missing: free, call_second: choices })
+    assert.doesNotMatch(JSON.stringify(previous), /call_wrong_turn|foreign-only|private-extra|call_stripped/)
+    const legacyQuestion = { ...item('old-item'), questions: [{ id: 'recorded-question', title: '旧版问题' }] }
+    externalTurns[0]!.items.push(legacyQuestion)
+    const legacy = await history('external')
+    assert.deepEqual(legacy.questionItems['old-item'], [{ questionItemId: 'recorded-question', title: '旧版问题', options: null }])
+    const summary = () => peer.call({ method: 'thread/read', params: { threadId: 'external', includeTurns: false } })
+    const first = await summary()
+    assert.deepEqual(first.thread.turns, [])
+    assert.equal(first.desktopHistoryRevision, '6')
+    save('foreign', selected, 9, 'another-private-question', free)
+    assert.equal((await summary()).desktopHistoryRevision, first.desktopHistoryRevision)
+    save('external', selected, 10, 'late-question', free)
+    const changed = await summary()
+    assert.equal(changed.desktopHistoryRevision, '10')
+    assert.equal(changed.questionItems, undefined)
+    assert.deepEqual((await history('external')).questionItems['late-question'], free)
+    await assert.rejects(history('foreign'), { code: 'CODEX_THREAD_NOT_ALLOWED' })
+  })
 })

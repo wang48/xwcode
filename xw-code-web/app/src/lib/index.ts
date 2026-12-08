@@ -379,6 +379,14 @@ class BrowserRemoteClient implements RemoteClient {
     return this.guard(() => this.requireConnection().codexQueue(sessionId))
   }
 
+  codexQuestion(sessionId: string) {
+    return this.connection?.codexQuestion(sessionId)
+  }
+
+  async answerCodexQuestion(sessionId: string, handle: string, answers: { id: string; value: string }[]) {
+    return this.guard(() => this.requireConnection().answerCodexQuestion(sessionId, handle, answers))
+  }
+
   async manageCodexQueue(sessionId: string, itemId: string, action: CodexQueueAction, expectedTurnId?: string) {
     return this.guard(() => this.requireConnection().manageCodexQueue(sessionId, itemId, action, expectedTurnId))
   }
