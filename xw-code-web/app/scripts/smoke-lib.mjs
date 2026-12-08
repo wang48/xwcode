@@ -23,6 +23,7 @@ register(new URL('./ts-resolve-hooks.mjs', import.meta.url))
 
 const lib = new URL('../src/lib/', import.meta.url)
 
+const { codexAccountQuota, codexPlanWindow } = await import(new URL('account-quota.ts', lib))
 const { foldHistory } = await import(new URL('fold-history.ts', lib))
 const { waitForRelayCapacity } = await import(new URL('../vendor/webrtc/websocket-backpressure.ts', lib))
 const { turnAnswers, turnTiming } = await import(new URL('turn-presentation.ts', lib))
@@ -1659,22 +1660,39 @@ await checkAsync('Codex account quota reads the current account once and respect
     return response
   } }
   assert.deepEqual(await connection.accountQuota('codex:s1'), { status: 'available', windows: [
-    { label: '主要额度', remainingPercent: 100, windowMinutes: 300, resetsAt: 1800000000000 },
-    { label: '次要额度', remainingPercent: 0 },
+    { label: '主要额度', limitId: 'codex', remainingPercent: 100, windowMinutes: 300, resetsAt: 1800000000000 },
+    { label: '次要额度', limitId: 'codex', remainingPercent: 0 },
   ], balances: [{ label: '账户点数', value: '0.00' }] })
   response = { rateLimits: limits, rateLimitsByLimitId: { fast: { limitName: 'Fast', primary: { usedPercent: 75 } } } }
   assert.deepEqual(await connection.accountQuota('codex:s2', { force: true }), { status: 'available',
-    windows: [{ label: 'Codex · 主要额度', remainingPercent: 100, windowMinutes: 300, resetsAt: 1800000000000 },
-      { label: 'Codex · 次要额度', remainingPercent: 0 }, { label: 'Fast · 主要额度', remainingPercent: 25 }],
+    windows: [{ label: 'Codex · 主要额度', limitId: 'codex', remainingPercent: 100, windowMinutes: 300, resetsAt: 1800000000000 },
+      { label: 'Codex · 次要额度', limitId: 'codex', remainingPercent: 0 }, { label: 'Fast · 主要额度', limitId: 'fast', remainingPercent: 25 }],
     balances: [{ label: 'Codex · 账户点数', value: '0.00' }] })
   response = { rateLimits: { ...limits, planType: 'prolite' }, rateLimitsByLimitId: {
     codex: { limitId: 'codex', primary: { usedPercent: 40, windowDurationMins: 10080 }, secondary: null, credits: null, planType: null },
   }, rateLimitResetCredits: { availableCount: 0 } }
   assert.deepEqual(await connection.accountQuota('codex:s2', { force: true }), { status: 'available', plan: 'Pro Lite',
-    windows: [{ label: '主要额度', remainingPercent: 60, windowMinutes: 10080 }, { label: '次要额度', remainingPercent: 0 }],
+    windows: [{ label: '主要额度', limitId: 'codex', remainingPercent: 60, windowMinutes: 10080 }, { label: '次要额度', limitId: 'codex', remainingPercent: 0 }],
     balances: [{ label: '账户点数', value: '0.00' }, { label: '可用额度重置次数', value: '0', unit: '次' }] })
   response = { rateLimits: { primary: { usedPercent: null }, credits: {} } }
   assert.deepEqual(await connection.accountQuota('codex:s1', { force: true }), { status: 'unavailable', reason: 'not-reported' })
+})
+
+check('Codex rail shows the weekly plan window or primary allowance, ignoring model limits and wallets', () => {
+  const model = { limitName: 'Codex', primary: { usedPercent: 50, windowDurationMins: 10080 } }
+  const plan = { limitName: 'Subscription', primary: { usedPercent: 0, windowDurationMins: 300 } }
+  const read = codex => codexPlanWindow(codexAccountQuota({ rateLimitsByLimitId: { fast: model, codex } }))
+  assert.equal(read({ ...plan, secondary: { usedPercent: 100, windowDurationMins: 10080 } }).remainingPercent, 0)
+  assert.equal(read(plan).remainingPercent, 100)
+  assert.equal(read(undefined), undefined)
+  const legacy = { status: 'available', balances: [], windows: [
+    { label: 'Fast · 主要额度', windowMinutes: 10080, remainingPercent: 40 },
+    { label: 'Codex · 主要额度', windowMinutes: 300, remainingPercent: 80 },
+  ] }
+  assert.equal(codexPlanWindow(legacy), legacy.windows[1])
+  assert.equal(codexPlanWindow({ ...legacy, windows: [{ label: '主要额度', remainingPercent: 70 }] }).remainingPercent, 70)
+  assert.equal(codexPlanWindow({ ...legacy, windows: [], balances: [{ label: '可用总余额', value: '10' }] }), undefined)
+  assert.equal(codexPlanWindow({ status: 'unavailable', reason: 'authentication' }), undefined)
 })
 
 await checkAsync('DSH account quota preserves wallet currency and precision and distinguishes a signed-out host', async () => {

@@ -46,7 +46,7 @@ export function codexAccountQuota(response: unknown): AccountQuota {
       if (typeof used !== 'number' || !Number.isFinite(used) || used < 0) continue
       const minutes = window?.windowDurationMins
       const reset = window?.resetsAt
-      windows.push({ label: prefix + label, remainingPercent: Math.max(0, 100 - used),
+      windows.push({ label: prefix + label, limitId: id, remainingPercent: Math.max(0, 100 - used),
         ...(typeof minutes === 'number' && Number.isSafeInteger(minutes) && minutes > 0 && { windowMinutes: minutes }),
         ...(typeof reset === 'number' && Number.isSafeInteger(reset) && reset > 0 && reset <= 8.64e12 && { resetsAt: reset * 1000 }) })
     }
@@ -62,6 +62,18 @@ export function codexAccountQuota(response: unknown): AccountQuota {
     balances.push({ label: '可用额度重置次数', value: String(resets), unit: '次' })
   }
   return windows.length || balances.length || plan ? { status: 'available', windows, balances, ...(plan && {plan}) } : { status: 'unavailable', reason: 'not-reported' }
+}
+
+/** Overall subscription allowance for the rail. The projection lists primary before secondary. */
+export function codexPlanWindow(quota: AccountQuota | undefined) {
+  if (quota?.status !== 'available') return undefined
+  const planWindows = quota.windows.filter(window => {
+    if (!Number.isFinite(window.remainingPercent) || window.remainingPercent < 0 || window.remainingPercent > 100) return false
+    if (window.limitId !== undefined) return window.limitId === 'codex'
+    // Older projections qualified model limits with a display-name prefix.
+    return !window.label.includes(' · ') || window.label.startsWith('Codex · ')
+  })
+  return planWindows.find(window => window.windowMinutes === 7 * 24 * 60) ?? planWindows[0]
 }
 
 export function dshAccountQuota(response: unknown): AccountQuota {

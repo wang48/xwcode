@@ -102,7 +102,7 @@ async function checkIndentation(page, root) {
   assert.ok(Math.abs(projectLeft - sessionLeft) <= 1, 'Project and session titles should share their text edge')
 }
 
-async function prepare(browser, mobile, harnessState = 'ready', includeClaude = false) {
+async function prepare(browser, mobile, harnessState = 'ready', includeClaude = false, configureClient) {
   const ctx = await browser.createBrowserContext()
   const page = await ctx.newPage()
   await page.setViewport(mobile
@@ -112,6 +112,7 @@ async function prepare(browser, mobile, harnessState = 'ready', includeClaude = 
   await page.goto(url)
   await page.waitForSelector('[data-testid="login-email"]')
   if (harnessState !== null) await page.evaluate(installFixture, harnessState, includeClaude)
+  if (configureClient) await page.evaluate(configureClient)
   await page.type('[data-testid="login-email"]', 'reader@example.test')
   await page.type('[data-testid="login-password"]', 'local-fixture')
   await page.click('[data-testid="login-submit"]')
@@ -1303,6 +1304,169 @@ try {
     assert.deepEqual(await measure(), before)
   })
   await check('Desktop / footer metrics open even with counts only and sit on one bottom row', () => checkUsageFooter(page, false))
+  await check('Desktop / the rail shows cached and live Codex allowance before opening a session or the quota panel', async () => {
+    const { ctx, page, root } = await prepare(browser, false, 'ready', false, () => {
+      const client = window.__dshClient
+      const connect = client.connect.bind(client)
+      let hostId
+      const quotaCache = new Map()
+      client.connect = async host => { quotaCache.clear(); hostId = host.deviceId; await connect(host) }
+      client.cachedAccountQuota = backend => quotaCache.get(backend)
+      window.railQuotaReads = []
+      window.studioWeeklyRemaining = 70
+      window.invalidateCodexQuota = () => {
+        quotaCache.delete('codex')
+        client.emit({ type: 'quota-invalidated', backend: 'codex' })
+      }
+      client.backendAccountQuota = async (backend, options) => {
+        if (!options?.force && quotaCache.has(backend)) return quotaCache.get(backend)
+        window.railQuotaReads.push([hostId, backend, options?.force === true])
+        let value
+        if (backend === 'harness') {
+          if (!options?.force) await new Promise(resolve => { window.finishWalletQuota = resolve })
+          const balances = [{ label: '可用余额', value: '8.75', unit: 'CNY' },
+            ...Array.from({length: 20}, (_, i) => ({ label: '钱包 ' + (i + 1), value: String(i + 1), unit: 'CNY' }))]
+          value = { status: 'available', windows: [], balances }
+        } else if (hostId === 'host-studio') {
+          value = { status: 'available', plan: 'Studio plan', balances: [], windows: [
+            { label: '主要额度', remainingPercent: 42, windowMinutes: 300 },
+            { label: '次要额度', remainingPercent: window.studioWeeklyRemaining, windowMinutes: 10080 },
+          ] }
+        } else {
+          await new Promise(resolve => { window.finishOfficeQuota = resolve })
+          value = { status: 'available', plan: 'Office plan', balances: [],
+            windows: [{ label: '主要额度', remainingPercent: 36, windowMinutes: 300 }] }
+        }
+        quotaCache.set(backend, value)
+        client.emit({ type: 'quota-updated', backend, value })
+        return value
+      }
+    })
+    const button = '[data-testid="host-quota-button"]'
+    const ring = button + ' [role="progressbar"]'
+    const waitForRemaining = value => page.waitForSelector(ring + '[aria-valuenow="' + value + '"]', { visible: true })
+    const panel = '[data-testid="host-quota-popover"]'
+    const layout = () => page.$eval(panel, async el => {
+      await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)))
+      const rect = node => {
+        const {x, y, width, height} = node.getBoundingClientRect()
+        return [x, y, width, height].map(Math.round)
+      }
+      return { panel: rect(el), heading: rect(el.querySelector('h3')),
+        tabs: Array.from(el.querySelectorAll('.host-source-picker button'), rect) }
+    })
+    const hostMenu = '[data-testid="host-menu"][data-placement="rail"]'
+    const waitForQuota = text => page.waitForFunction((selector, text) =>
+      document.querySelector(selector)?.innerText.includes(text), {}, panel, text)
+    try {
+      await page.setViewport({ width: 1024, height: 360 })
+      await page.emulateMediaFeatures([{ name: 'prefers-reduced-motion', value: 'reduce' }])
+      await page.waitForSelector(button, { visible: true })
+      const railOrder = await page.$$eval('.rail-bottom button', buttons => buttons
+        .filter(button => button.getBoundingClientRect().height > 0)
+        .sort((a, b) => a.getBoundingClientRect().top - b.getBoundingClientRect().top)
+        .map(button => button.dataset.testid))
+      const themeIndex = railOrder.indexOf('theme-toggle')
+      assert.deepEqual(railOrder.slice(themeIndex, themeIndex + 3), ['theme-toggle', 'host-quota-button', 'host-menu'])
+      assert.equal(await page.$(root + ' [aria-current="true"]'), null)
+      assert.equal(await page.$(panel), null)
+      await waitForRemaining(70)
+      assert.equal(await page.$eval(ring + ' text', el => el.textContent), '70%')
+      assert.match(await page.$eval(button, el => el.title), /每周额度剩余 70%/)
+      assert.deepEqual(await page.evaluate(() => window.railQuotaReads), [['host-studio', 'codex', false]])
+
+      await page.click(button)
+      await waitForQuota('Studio plan')
+      assert.match(await page.$eval(panel, el => el.innerText), /剩余 70%/)
+      await page.waitForFunction(selector => {
+        const { top, bottom, left, right } = document.querySelector(selector).getBoundingClientRect()
+        return top >= 0 && left >= 0 && bottom <= innerHeight && right <= innerWidth
+      }, {}, panel)
+      await page.evaluate(() => { window.studioWeeklyRemaining = 0 })
+      await page.click(panel + ' [aria-label="刷新账户额度"]')
+      await waitForRemaining(0)
+      await waitForQuota('剩余 0%')
+      const codexLayout = await layout()
+      await page.focus(panel + ' [data-testid="choose-harness"]')
+      await page.keyboard.press('Enter')
+      await page.waitForFunction(() => typeof window.finishWalletQuota === 'function')
+      await waitForQuota('正在读取额度')
+      assert.deepEqual(await layout(), codexLayout, 'switching to the pending wallet must keep the surface, heading and tabs fixed')
+      await page.evaluate(() => window.finishWalletQuota())
+      await waitForQuota('8.75 CNY')
+      assert.deepEqual(await layout(), codexLayout, 'long wallet details must keep the same surface and controls')
+      assert.ok(await page.$eval(panel + ' [data-testid="choose-harness"]', el => el === document.activeElement))
+      const details = panel + ' .stats-detail-rows'
+      await page.hover(details)
+      await page.mouse.wheel({deltaY: 1200})
+      await page.waitForFunction(sel => {
+        const pane = document.querySelector(sel)
+        const last = pane.querySelector('.stats-detail-row:last-of-type span:last-child')
+        return last && last.textContent === '20 CNY' && last.getBoundingClientRect().bottom <= pane.getBoundingClientRect().bottom + 1
+          && last.getBoundingClientRect().bottom <= innerHeight
+      }, {}, details)
+      assert.deepEqual(await layout(), codexLayout, 'scrolling balances must leave the header and source picker in place')
+      await page.click(panel + ' [data-testid="choose-codex"]')
+      await waitForQuota('Studio plan')
+      assert.deepEqual(await layout(), codexLayout)
+      assert.ok(await page.$eval(panel + ' [data-testid="choose-codex"]', el => el === document.activeElement))
+      await page.setViewport({ width: 1024, height: 240 })
+      const shortLayout = await layout()
+      const [, top, , height] = shortLayout.panel
+      assert.ok(top >= 0 && top + height <= 240)
+      await page.click(panel + ' [data-testid="choose-harness"]')
+      await waitForQuota('8.75 CNY')
+      assert.deepEqual(await layout(), shortLayout)
+      await page.setViewport({ width: 1024, height: 360 })
+      assert.deepEqual(await layout(), codexLayout)
+      await page.click(panel + ' [aria-label="刷新账户额度"]')
+      await page.waitForFunction(() => window.railQuotaReads.at(-1)?.[2] === true)
+      assert.deepEqual(await page.evaluate(() => window.railQuotaReads), [
+        ['host-studio', 'codex', false], ['host-studio', 'codex', true],
+        ['host-studio', 'harness', false], ['host-studio', 'harness', true],
+      ])
+      await waitForRemaining(0)
+      await page.keyboard.press('Escape')
+      await page.waitForSelector(panel, { hidden: true })
+      assert.ok(await page.$eval(button, el => el === document.activeElement))
+      await page.evaluate(() => { window.studioWeeklyRemaining = 100; window.invalidateCodexQuota() })
+      await waitForRemaining(100)
+      await page.click(button)
+      await waitForQuota('8.75 CNY')
+      assert.deepEqual(await page.evaluate(() => window.railQuotaReads.at(-1)), ['host-studio', 'codex', false])
+      await page.click(hostMenu)
+      await page.waitForSelector(panel, { hidden: true })
+      const office = '[data-testid="host-picker"] [data-testid="host-item"][data-host-id="host-office"]'
+      await page.waitForSelector(office, { visible: true })
+      await page.click(office)
+      await page.waitForSelector('[data-testid="host-picker"]', { hidden: true })
+      await page.waitForFunction(() => typeof window.finishOfficeQuota === 'function')
+      assert.equal(await page.$(ring + '[aria-valuenow]'), null, 'the previous host allowance is cleared while connecting')
+      await page.evaluate(() => window.finishOfficeQuota())
+      await waitForRemaining(36)
+      await page.click(button)
+      await waitForQuota('Office plan')
+      assert.doesNotMatch(await page.$eval(panel, el => el.innerText), /Studio plan/)
+      assert.deepEqual(await page.evaluate(() => window.railQuotaReads.at(-1)), ['host-office', 'codex', false])
+      await page.evaluate(() => window.__dshClient.emit({ type: 'quota-updated', backend: 'codex',
+        value: { status: 'available', windows: [], balances: [{ label: '账户点数', value: '5' }] } }))
+      await waitForQuota('账户点数')
+      assert.equal(await page.$(ring), null, 'credits alone do not define a remaining percentage')
+      const beforeDisconnect = await page.evaluate(() => window.railQuotaReads.length)
+      await page.evaluate(() => {
+        const client = window.__dshClient
+        client.connect = () => new Promise(() => {})
+        return client.disconnect()
+      })
+      await page.waitForSelector(button + ':disabled', { visible: true })
+      await page.waitForSelector(panel, { hidden: true })
+      assert.equal(await page.$(ring + '[aria-valuenow]'), null)
+      assert.match(await page.$eval(button, el => el.title), /连接|离线/)
+      await page.click(button)
+      assert.equal(await page.$(panel), null)
+      assert.equal(await page.evaluate(() => window.railQuotaReads.length), beforeDisconnect)
+    } finally { await ctx.close() }
+  })
   await check('Mobile / host details query only the connected host and isolate account results after switching', async () => {
     const { ctx, page, root } = await prepare(browser, true)
     const picker = '[data-testid="host-picker"]'

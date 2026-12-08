@@ -734,6 +734,7 @@ select:focus-visible {
   position: fixed;
   z-index: 100;
   right: auto;
+  transition-property: none;
   overflow-y: auto;
   overscroll-behavior: contain;
 }
@@ -762,6 +763,26 @@ select:focus-visible {
 .rail-server-panel > .connection-indicator { display: flex; align-items: center; gap: 7px; }
 .rail-server-panel p { margin: 4px 0 0 14px; font-size: var(--type-caption); color: var(--text-secondary); overflow-wrap: anywhere; }
 .rail-server-panel .connection-retry { margin-top: 8px; }
+.host-quota-button svg { fill: none; }
+.host-quota-button .host-quota-ring { width: 26px; height: 26px; }
+.host-quota-ring circle { stroke: currentColor; stroke-width: 2.5; }
+.host-quota-track { opacity: .25; }
+.host-quota-ring text { fill: currentColor; font-size: 11px; font-weight: 600; font-variant-numeric: tabular-nums; }
+.host-quota-button:disabled { opacity: .55; }
+.host-quota-popover { width: 304px; height: 16.5rem; padding: 12px 16px 16px; }
+.host-quota-popover .host-quota-details {
+  display: grid;
+  height: 100%;
+  grid-template-rows: auto auto minmax(0, 1fr);
+}
+.host-quota-popover .host-quota-heading { margin-bottom: 6px; }
+.host-quota-popover h3 { min-width: 0; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+.host-quota-popover .stats-detail-rows {
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  scrollbar-width: thin;
+  scrollbar-gutter: stable;
+}
 
 .composer-pop,
 .stats-detail-popover {

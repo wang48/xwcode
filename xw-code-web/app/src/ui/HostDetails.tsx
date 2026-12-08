@@ -1,6 +1,6 @@
 import { useEffect, useState, type ReactNode } from 'react'
 import type { HostRuntimeCapabilities, RemoteClient, RemoteHostInfo } from '../lib/types.js'
-import { AccountQuotaSection } from './AccountQuotaSection'
+import { HostAccountQuota, type QuotaProvider } from './AccountQuotaSection'
 import { BACKEND_META, BACKEND_ORDER } from './backend'
 import type { HostPreferences } from './host-preferences'
 import type { CatalogSnapshot } from './session-groups'
@@ -72,7 +72,7 @@ interface HostDetailsProps {
 
 export function HostDetails({ host, platform, deviceLabel, preferences, catalog, client, capabilities, settingsOpen,
   connecting, switchingHost, canConnect, error, onConnect, onSettings, onBack, onSave, onDismiss }: HostDetailsProps) {
-  const [provider, setProvider] = useState<'Codex' | 'DSH'>('Codex')
+  const [provider, setProvider] = useState<QuotaProvider>('Codex')
   const name = preferences.alias || host.name
   return <section className="host-detail-view" data-testid="host-details" data-host-id={host.deviceId}>
     <header className="host-detail-header">
@@ -93,15 +93,7 @@ export function HostDetails({ host, platform, deviceLabel, preferences, catalog,
           host.harnessVersion && `Harness ${host.harnessVersion}`, host.clientVersion && `Client ${host.clientVersion}`,
         ].filter(Boolean).join(' · ')}</p>}
         {client && <HostCapabilities hostId={host.deviceId} capabilities={capabilities} onDismiss={onDismiss}/>}
-      </> : client ? <div className="host-quota-details">
-        <AccountQuotaSection client={client} name={provider} providerPicker={
-          <div className="host-source-picker" role="group" aria-label="选择额度账户">
-            {(['Codex', 'DSH'] as const).map(name => <button type="button" key={name}
-              data-testid={name === 'Codex' ? 'choose-codex' : 'choose-harness'} aria-pressed={name === provider}
-              onClick={() => setProvider(name)}>{name}</button>)}
-          </div>
-        } />
-      </div> : <div className="host-quota-unavailable">
+      </> : client ? <HostAccountQuota client={client} provider={provider} onProviderChange={setProvider} /> : <div className="host-quota-unavailable">
         <p role="status">{connecting ? '正在连接主机…' : canConnect ? '连接此主机后可查看账户额度。' : '主机离线，上线后可查看账户额度。'}</p>
         {canConnect && <button type="button" className="btn-primary" data-testid="host-details-connect"
           disabled={connecting || switchingHost} onClick={onConnect}>连接此主机</button>}

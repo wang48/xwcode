@@ -32,6 +32,7 @@ import type { SessionActivity } from './session-activity.js'
 import { echoesPrompt, outgoingTurn, reconcileOutgoingSnapshot, withOutgoingUser, type OutgoingTurn } from './outgoing-turn'
 import { DesktopMenuBar } from './DesktopMenuBar'
 import { HostMenuButton } from './HostMenuButton'
+import { HostQuotaButton } from './HostQuotaButton'
 import { CreateSessionDialog } from './CreateSessionDialog'
 import type { ComposerProps } from './Composer'
 import { errorMessage } from './errors'
@@ -1339,6 +1340,7 @@ export function Shell({
 
   const settings = window.desktopSettings
   const settingsVisible = settingsSection !== null
+  const quotaHost = connection === 'connected' && !switchingHostId ? host : undefined
   const sessionListOpen = !settingsVisible && (isMobile ? drawerOpen : !sidebarCollapsed)
   const hideToolbar = chromeHidden && connection === 'connected' && !settingsVisible && !pickerOpen
   async function openHostPicker(mode?: 'session-scope') {
@@ -1464,6 +1466,8 @@ export function Shell({
         <div className="rail-bottom">
           {!isMobile && <>
             <ThemeToggle placement="rail" theme={theme} onToggleTheme={onToggleTheme} />
+            <HostQuotaButton key={JSON.stringify([account?.serverUrl, account?.account, quotaHost?.deviceId])}
+              client={client} hostName={quotaHost?.name} beforeOpen={settingsVisible ? closeSettings : undefined} />
             <HostMenuButton placement="rail" label="主机" connection={host || onReconnectHost ? connection : 'idle'}
               description={host ? '切换主机，当前主机：' + host.name : account ? '选择主机' : '连接服务器'}
               open={pickerOpen && !settingsVisible} busy={switchingHostId !== undefined} onClick={() => void openHostPicker()} />

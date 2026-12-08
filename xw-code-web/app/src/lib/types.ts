@@ -219,7 +219,7 @@ export type AccountQuota =
   | { status: 'available'
       plan?: string
       walletSource?: 'dsh-platform' | 'deepseek-api'
-      windows: { label: string; remainingPercent: number; windowMinutes?: number; resetsAt?: number }[]
+      windows: { label: string; limitId?: string; remainingPercent: number; windowMinutes?: number; resetsAt?: number }[]
       balances: { label: string; value: string; unit?: string }[] }
   | { status: 'unavailable'; reason: 'unsupported' | 'not-reported' | 'authentication' | 'unsupported-host' | 'custom-provider' | 'key-rejected' }
 
