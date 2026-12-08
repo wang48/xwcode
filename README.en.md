@@ -1,10 +1,18 @@
-# XW Code
+<p align="center">
+  <a href="https://xw.do/"><img src="xw-code-web/app/public/favicon.svg" width="72" height="72" alt="XW Code website"></a>
+</p>
+<h1 align="center">XW Code</h1>
 
-[简体中文](README.md) · **English**
+<p align="center">
+  <a href="README.md">简体中文</a> · <strong>English</strong>
+</p>
+<p align="center">
+  <a href="https://xw.do/">Visit xw.do</a> ·
+  <a href="https://github.com/wang48/xwcode/releases">Download for Windows / macOS</a> ·
+  <a href="#deploy-the-server-with-docker-compose">Docker Compose</a>
+</p>
 
 Continue a Codex or DeepSeek Harness (DSH) session from your phone. Follow tool activity and send a follow-up while the agent keeps working with the files and tools on its original computer. Claude Code requires a host with the ACP adapter installed and input enabled. [Compatibility](docs/COMPATIBILITY.md)
-
-**[Download for Windows or macOS](https://github.com/wang48/xwcode/releases)** · [Deploy with Docker Compose](#deploy-the-server-with-docker-compose) · [Project website](https://xw.do/)
 
 <p>
   <img src="docs/screenshots/desktop-dark-chat.png" width="70%" alt="Conversation and tool activity on desktop">

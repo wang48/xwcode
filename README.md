@@ -1,10 +1,18 @@
-# XW Code
+<p align="center">
+  <a href="https://xw.do/"><img src="xw-code-web/app/public/favicon.svg" width="72" height="72" alt="XW Code 官网"></a>
+</p>
+<h1 align="center">XW Code</h1>
 
-**简体中文** · [English](README.en.md)
+<p align="center">
+  <strong>简体中文</strong> · <a href="README.en.md">English</a>
+</p>
+<p align="center">
+  <a href="https://xw.do/">官网 xw.do</a> ·
+  <a href="https://github.com/wang48/xwcode/releases">下载 Windows / macOS 版</a> ·
+  <a href="#用-docker-compose-部署服务端">Docker Compose 部署</a>
+</p>
 
 在手机上继续电脑里的 Codex 或 DeepSeek Harness（DSH）会话，查看进度、发送消息。Agent 在原电脑上运行，沿用已有的文件和工具。使用 Claude Code 需在主机上安装 ACP 适配器并启用输入。[兼容范围](docs/COMPATIBILITY.md)
-
-**[下载桌面版 · Windows / macOS](https://github.com/wang48/xwcode/releases)** · [Docker Compose 部署](#用-docker-compose-部署服务端) · [项目官网](https://xw.do/)
 
 <p>
   <img src="docs/screenshots/desktop-dark-chat.png" width="70%" alt="桌面端查看会话和工具活动">
