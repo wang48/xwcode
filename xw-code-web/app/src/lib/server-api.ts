@@ -160,6 +160,22 @@ export class ServerApi {
     await this.request('/api/v1/devices/self', { method: 'DELETE' })
   }
 
+  async pushSettings() {
+    const data = await this.request('/api/v1/push/key').catch(error => {
+      if (error instanceof ServerApiError && error.status === 404) throw new Error('请升级这台服务器以启用任务通知。')
+      throw error
+    })
+    const value = record(data, 'push settings')
+    if (typeof value.publicKey !== 'string' || typeof value.subscribed !== 'boolean') throw new Error('服务器未提供通知配置。')
+    return { publicKey: value.publicKey, subscribed: value.subscribed }
+  }
+
+  async setPushSubscription(subscription: PushSubscriptionJSON | null): Promise<void> {
+    await this.request('/api/v1/push/subscription', subscription
+      ? { method: 'PUT', body: JSON.stringify(subscription) }
+      : { method: 'DELETE' })
+  }
+
   private async directoryRows() {
     const value = record(await this.request('/api/v1/devices'), 'device list')
     if (!Array.isArray(value.items)) throw new Error('The Server returned an invalid device list.')

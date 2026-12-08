@@ -19,6 +19,15 @@ if (container === null) throw new Error('missing #root')
 const params = new URLSearchParams(window.location.search)
 const isMock = params.get('mock') === '1'
 
+if (import.meta.env.PROD && !isMock && !('desktopClient' in window) && !window.desktopSettings
+  && window.isSecureContext && /^https?:$/.test(location.protocol) && 'serviceWorker' in navigator) {
+  // Registration can fail in private browsing or when a service is upgraded mid-load.
+  // The regular web client works without an offline shell.
+  void navigator.serviceWorker.register('/sw.js', { updateViaCache: 'none' }).catch(error => {
+    console.warn('XW Code 离线缓存未启用', error)
+  })
+}
+
 const root = createRoot(container)
 
 let client: RemoteClient | undefined

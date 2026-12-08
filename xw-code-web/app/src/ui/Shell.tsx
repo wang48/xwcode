@@ -26,6 +26,7 @@ import { isBackgroundBrowserTab } from '../lib/page-visibility.js'
 import { isSessionUnavailable, sessionWriteConflict } from '../lib/errors.js'
 import { ChatView } from './ChatView'
 import { instanceTitle } from './instance'
+import { saveResume, standalone } from './pwa'
 import { readCatalogPreview, saveCatalogPreview } from './catalog-preview'
 import type { LiveSessionStatus, ProjectActions } from './SessionList'
 import type { SessionActivity } from './session-activity.js'
@@ -195,6 +196,7 @@ export function Shell({
   const openingHistoryVersion = useRef(0)
   const openingBaseline = useRef<Set<ChatMessage> | undefined>(undefined)
   const deviceId = host?.deviceId
+  const historyHost = host && standalone() ? JSON.stringify([host.deviceId, host.membershipId, host.identityKey]) : deviceId
   const [outgoing, setOutgoing] = useState<OutgoingTurn>()
   const [observedState, setObservedState] = useState<ComposerProps['observedState']>()
   const [sendError, setSendError] = useState<string | undefined>(undefined)
@@ -216,6 +218,11 @@ export function Shell({
   const [collapsedGroups, setCollapsedGroups] = useState<Record<string, boolean>>({})
   const [sidebarCollapsed, setSidebarCollapsed] = useState(false)
   const [mobileScreen, setMobileScreen] = useState<MobileScreen>('sessions')
+  useEffect(() => {
+    const device = client.getDeviceId?.()
+    if (!account || !host || !device || !selectedId || !standalone() || !historyCache?.isCurrent()) return
+    saveResume(account, device, host, isMobile && mobileScreen === 'sessions' ? undefined : selectedId)
+  }, [client, account, host, selectedId, mobileScreen, isMobile, historyCache])
   const [chromeHidden, setChromeHidden] = useState(false)
   const shellViewport = useRef<HTMLDivElement>(null)
   const holdChrome = useRef(false)
@@ -453,8 +460,8 @@ export function Shell({
     async (sessionId: string, reason: 'select' | 'retry' | 'reconnect' = 'select'): Promise<void> => {
       const same = selectedRef.current === sessionId
       if (same && reason === 'select') return
-      const full = !same && deviceId ? historyCache?.readFull(deviceId, sessionId) : undefined
-      const initial = same ? latestMessages.current : full ?? (deviceId ? historyCache?.read(deviceId, sessionId) : undefined) ?? []
+      const full = !same && historyHost ? historyCache?.readFull(historyHost, sessionId) : undefined
+      const initial = same ? latestMessages.current : full ?? (historyHost ? historyCache?.read(historyHost, sessionId) : undefined) ?? []
       const hasSnapshot = full !== undefined || initial.length > 0 || (same && loadedHistory.current === sessionId)
       openingBaseline.current = new Set(initial)
       if (!same) setModels(undefined)
@@ -511,7 +518,7 @@ export function Shell({
             loadedHistory.current = undefined
             setCachedPreview(false)
             setMessages([])
-            if (deviceId) historyCache?.forget(deviceId, sessionId)
+            if (historyHost) historyCache?.forget(historyHost, sessionId)
           } else if (transcriptVersion.current !== openingVersion) {
             // The subscription already supplied a fresh transcript during this read.
             return
@@ -526,15 +533,15 @@ export function Shell({
         }
       }
     },
-    [client, deviceId, historyCache, observeMessages],
+    [client, historyHost, historyCache, observeMessages],
   )
 
   useEffect(() => {
-    if (!selectedId || selectedId !== loadedHistory.current || !deviceId || !historyCache) return
+    if (!selectedId || selectedId !== loadedHistory.current || !historyHost || !historyCache) return
     const observedAt = Date.now()
     let saved = false
     const flush = () => {
-      if (!saved) historyCache.write(deviceId, selectedId, messages, observedAt)
+      if (!saved) historyCache.write(historyHost, selectedId, messages, observedAt)
       saved = true
     }
     const onHidden = () => { if (document.hidden) flush() }
@@ -547,7 +554,7 @@ export function Shell({
       window.removeEventListener('pagehide', flush)
       if (selectedRef.current !== selectedId) flush()
     }
-  }, [messages, deviceId, historyCache, selectedId])
+  }, [messages, historyHost, historyCache, selectedId])
 
   const previousConnection = useRef(connection)
   useEffect(() => {
@@ -588,14 +595,43 @@ export function Shell({
     if (active && !visibleSources.includes(active.backend ?? 'harness')) clearSession()
   }, [allSessions, selectedId, visibleSources, clearSession])
 
-  // Consume a cross-host pending session once the new host catalog is loaded.
+  const pendingListed = !!pendingSessionId && sessions.some(session => session.sessionId === pendingSessionId)
   useEffect(() => {
-    if (pendingSessionId === undefined) return
-    if (!sessions.some(session => session.sessionId === pendingSessionId)) return
-    onConsumePendingSession()
-    setMobileScreen('chat')
-    void selectSession(pendingSessionId)
-  }, [onConsumePendingSession, pendingSessionId, selectSession, sessions])
+    if (!pendingSessionId || switchingHostId) return
+    if (pendingListed) {
+      onConsumePendingSession()
+      setDrawerOpen(false)
+      setMobileScreen('chat')
+      void selectSession(pendingSessionId)
+      return
+    }
+    const source = sessionBackendFromId(pendingSessionId)
+    if (!visibleSources.includes(source)) {
+      onConsumePendingSession()
+      setShellError(`此主机已隐藏 ${backendLabel(source)} 会话。可在主机设置中开启此来源。`)
+      return
+    }
+    if (connection !== 'connected' || catalogLoading) return
+
+    // The combined catalog may have fallen back to an empty source while the
+    // Host was connecting. Confirm against that source before declaring it gone.
+    let cancelled = false
+    void client.listBackendCatalog(source).then(catalog => {
+      if (cancelled) return
+      const row = catalog.sessions.find(session => session.sessionId === pendingSessionId)
+      if (row) {
+        setSessions(previous => previous.some(session => session.sessionId === pendingSessionId) ? previous : [...previous, row])
+        return
+      }
+      onConsumePendingSession()
+      setShellError('未在主机上找到这条会话，可能已归档或删除。')
+    }).catch(() => {
+      if (cancelled || client.getState() !== 'connected') return
+      onConsumePendingSession()
+      setShellError(`暂时无法读取 ${backendLabel(source)} 会话列表，请稍后重试。`)
+    })
+    return () => { cancelled = true }
+  }, [catalogLoading, client, connection, onConsumePendingSession, pendingListed, pendingSessionId, selectSession, switchingHostId, visibleSources])
 
   const selectedSession = useMemo(
     () => sessions.find(session => session.sessionId === selectedId),
@@ -956,6 +992,7 @@ export function Shell({
 
   const handleSelectGroupSession = useCallback(
     (group: { hostId: string }, session: SessionInfo): void => {
+      onConsumePendingSession()
       if (group.hostId !== host?.deviceId) {
         const target = hosts.find(item => item.deviceId === group.hostId)
         if (target !== undefined) onOpenSessionOnHost(target, session.sessionId)
@@ -965,7 +1002,7 @@ export function Shell({
       setDrawerOpen(false)
       void selectSession(session.sessionId)
     },
-    [host?.deviceId, hosts, onOpenSessionOnHost, selectSession],
+    [host?.deviceId, hosts, onConsumePendingSession, onOpenSessionOnHost, selectSession],
   )
 
   const handleNewSession = useCallback(async (): Promise<void> => {
@@ -1483,7 +1520,7 @@ export function Shell({
             onClick={() => void settings.open('network')}>
             <IconServer className="rail-server-glyph"/><span className="sr-only">服务</span>
           </button>}
-          <AccountMenu placement="rail" account={account} theme={theme} host={host} isMock={isMock}
+          <AccountMenu placement="rail" client={client} account={account} theme={theme} host={host} isMock={isMock}
             settingsSelected={settingsVisible && settingsSection !== 'network'} beforeOpen={settingsVisible ? closeSettings : undefined}
             onOpenHostPicker={openHostPicker} onToggleTheme={onToggleTheme} onDisconnect={onDisconnect} onLogout={onLogout} />
         </div>
@@ -1502,6 +1539,7 @@ export function Shell({
           }}
         >
           <Topbar
+            client={client}
             settingsVisible={settingsVisible}
             isMobile={isMobile}
             screen={screen}

@@ -408,6 +408,9 @@ export interface CodexQuestionRequest {
 export interface RemoteClient {
   getState(): ConnectionState
   getAccount(): AccountInfo | undefined
+  getDeviceId?(): string | undefined
+  pushSettings?(): Promise<{ publicKey: string; subscribed: boolean }>
+  setPushSubscription?(subscription: PushSubscriptionJSON | null): Promise<void>
 
   /** Restore a persisted device session (no network unless a refresh is needed). */
   restore(): Promise<AccountInfo | undefined>

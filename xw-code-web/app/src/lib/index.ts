@@ -97,6 +97,18 @@ class BrowserRemoteClient implements RemoteClient {
     return this.account
   }
 
+  getDeviceId() {
+    return this.credentials?.deviceId
+  }
+
+  pushSettings() {
+    return this.authorized(api => api.pushSettings())
+  }
+
+  setPushSubscription(subscription: PushSubscriptionJSON | null) {
+    return this.authorized(api => api.setPushSubscription(subscription))
+  }
+
   /**
    * Restore a persisted device session. No network is used unless the stored
    * access token is about to expire and must be rotated. A rejected refresh

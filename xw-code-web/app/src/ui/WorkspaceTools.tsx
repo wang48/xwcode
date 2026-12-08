@@ -1,8 +1,11 @@
 import { useId, useRef, useState, type Ref } from 'react'
 import { createPortal } from 'react-dom'
-import type { AccountInfo, RemoteHostInfo } from '../lib/types'
+import type { AccountInfo, RemoteClient, RemoteHostInfo } from '../lib/types'
 import type { Theme } from './theme'
 import { AboutDialog } from './AboutDialog'
+import { PwaDialog } from './PwaDialog'
+import { PwaInstallAction } from './PwaInstallAction'
+import { IconSmartphone } from './icons'
 import { IconArchive, IconInfo, IconLogOut, IconMonitor, IconMoon, IconMore, IconSearch, IconSettings, IconSun, IconWifiOff } from './icons'
 import { useToolPopup } from './useToolPopup'
 
@@ -27,6 +30,7 @@ export function SearchToggle({ onToggleSearch, ref }: {
 }
 
 interface AccountMenuProps {
+  client: RemoteClient
   placement?: 'toolbar' | 'rail'
   account: AccountInfo | undefined
   host: RemoteHostInfo | undefined
@@ -41,10 +45,11 @@ interface AccountMenuProps {
   onLogout: () => void
 }
 
-export function AccountMenu({ placement, account, theme, host, isMock, settingsSelected, beforeOpen, onToggleTheme, onOpenHostPicker, onShowArchive, onDisconnect, onLogout }: AccountMenuProps) {
+export function AccountMenu({ client, placement, account, theme, host, isMock, settingsSelected, beforeOpen, onToggleTheme, onOpenHostPicker, onShowArchive, onDisconnect, onLogout }: AccountMenuProps) {
   const settings = window.desktopSettings
   const [open, setOpen] = useState(false)
   const [aboutOpen, setAboutOpen] = useState(false)
+  const [pwaOpen, setPwaOpen] = useState(false)
   const buttonRef = useRef<HTMLButtonElement>(null)
   const panelRef = useRef<HTMLDivElement>(null)
   const rail = placement === 'rail'
@@ -73,6 +78,8 @@ export function AccountMenu({ placement, account, theme, host, isMock, settingsS
         </span>
       </div>
       <div className="menu-sep" />
+      {!settings && !isMock && !('desktopClient' in window) && <button type="button" className="menu-item" role="menuitem" data-testid="pwa-settings" aria-haspopup="dialog"
+        onClick={() => { setOpen(false); setPwaOpen(true) }}><IconSmartphone size={16}/>安装与通知</button>}
       {onShowArchive && <button type="button" className="menu-item" role="menuitem"
         data-testid="mobile-show-archived-sessions" aria-haspopup="dialog"
         onClick={() => { setOpen(false); buttonRef.current?.focus(); onShowArchive() }}>
@@ -132,17 +139,22 @@ export function AccountMenu({ placement, account, theme, host, isMock, settingsS
       </button>
     </div>
   )
-  return <div className={rail ? 'rail-account' : 'menu'} data-menu-root>
-    <button type="button" className={rail ? 'rail-button avatar-btn' : 'icon-btn mobile-more-button'} ref={buttonRef} data-testid="account-menu"
-      aria-current={settingsSelected ? 'page' : undefined}
-      aria-haspopup="menu" aria-expanded={open} aria-controls={open ? menuId : undefined}
-      aria-label={rail ? '账号菜单' : '更多选项'} title={rail ? '账号 · ' + name : '更多选项'}
-      onClick={async () => {
-        if (open) { setOpen(false); return }
-        if (beforeOpen && await beforeOpen() === false) return
-        setOpen(true)
-      }}>{rail ? <span aria-hidden="true">{account ? name.slice(0, 1).toUpperCase() : '?'}</span> : <IconMore size={20} />}</button>
-    {rail && panel ? createPortal(panel, document.body) : panel}
-    {aboutOpen && <AboutDialog onClose={() => { setAboutOpen(false); buttonRef.current?.focus() }} />}
-  </div>
+  return <>
+    {!isMock && <PwaInstallAction placement={rail ? 'rail' : 'toolbar'} />}
+    <div className={rail ? 'rail-account' : 'menu'} data-menu-root>
+      <button type="button" className={rail ? 'rail-button avatar-btn' : 'icon-btn mobile-more-button'} ref={buttonRef} data-testid="account-menu"
+        aria-current={settingsSelected ? 'page' : undefined}
+        aria-haspopup="menu" aria-expanded={open} aria-controls={open ? menuId : undefined}
+        aria-label={rail ? '账号菜单' : '更多选项'} title={rail ? '账号 · ' + name : '更多选项'}
+        onClick={async () => {
+          if (open) { setOpen(false); return }
+          if (beforeOpen && await beforeOpen() === false) return
+          setOpen(true)
+        }}>{rail ? <span aria-hidden="true">{account ? name.slice(0, 1).toUpperCase() : '?'}</span> : <IconMore size={20} />}</button>
+      {rail && panel ? createPortal(panel, document.body) : panel}
+      {aboutOpen && <AboutDialog onClose={() => { setAboutOpen(false); buttonRef.current?.focus() }} />}
+      {pwaOpen && <PwaDialog key={account?.serverUrl + '/' + account?.account} client={client} account={account}
+        onClose={() => { setPwaOpen(false); buttonRef.current?.focus() }} />}
+    </div>
+  </>
 }

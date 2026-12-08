@@ -1,3 +1,37 @@
+.pwa-status-edge { display: none; }
+
+/* Give the iOS Home Screen status bar a fixed, opaque surface to sample,
+   even when the chat toolbar scrolls away or the keyboard resizes the shell. */
+html[data-ios-standalone] { --pwa-status-height: max(12px, env(safe-area-inset-top, 0px)); }
+[data-ios-standalone] .pwa-status-edge {
+  display: block;
+  position: fixed;
+  inset: var(--mobile-viewport-top, 0px) 0 auto;
+  height: var(--pwa-status-height);
+  z-index: 61;
+  background: var(--workspace-canvas);
+  pointer-events: none;
+}
+[data-ios-standalone] .shell {
+  position: fixed;
+  top: calc(var(--mobile-viewport-top, 0px) + var(--pwa-keyboard-pan, 0px));
+  inset-inline: 0;
+  padding-block-start: var(--pwa-status-height);
+  background: var(--workspace-canvas);
+}
+[data-ios-standalone] .shell-main {
+  height: 100%;
+  padding-block-start: 0;
+  overflow: clip;
+}
+[data-ios-standalone] .topbar {
+  -webkit-backdrop-filter: none;
+  backdrop-filter: none;
+}
+@media (min-width: 720px) {
+  [data-ios-standalone] .sidebar { height: 100%; }
+}
+
 @media (max-width: 719px) {
   :root {
     --mobile-target: 44px;

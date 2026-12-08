@@ -10,6 +10,7 @@ import { tmpdir } from 'node:os'
 import path from 'node:path'
 import { setTimeout as delay } from 'node:timers/promises'
 import puppeteer from 'puppeteer-core'
+import { verifyPwaConversation } from './pwa-conversation.mjs'
 
 const root = path.resolve(import.meta.dirname, '../..')
 const webDist = path.join(root, 'xw-code-web/app/dist')
@@ -194,6 +195,9 @@ try {
   await checkMessage(page, 'Acknowledged after upgrade')
   assert.deepEqual(await enrollments(), devices, 'device IDs and public keys must survive maintenance')
   assert.deepEqual(registration, [], 'the returning browser must not log in or pair again')
+  if (!process.env.XW_BASELINE_HOST_ENTRY?.includes('upstream-plugin-host')) {
+    await verifyPwaConversation(page, { origin, hostId, sessionId: 'upgrade-transcript', checkHistory: () => checkMessage(page, 'Acknowledged after upgrade') })
+  }
   console.log('PASS: replacement Web and Relay serve the same mobile browser and running Host; both messages survived in the original session')
 } catch (error) {
   const healthState = await hostHealth()

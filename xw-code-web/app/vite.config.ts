@@ -1,4 +1,5 @@
 import fs from 'node:fs'
+import { createHash } from 'node:crypto'
 import path from 'node:path'
 import react from '@vitejs/plugin-react'
 import { defineConfig, type Plugin } from 'vite'
@@ -37,6 +38,31 @@ function rewriteOrigin(proxy: { on: (event: string, handler: (req: { setHeader: 
 export default defineConfig({
   base: './',
   plugins: [tsFromJs(), react(), {
+    name: 'offline-app-shell',
+    apply: 'build',
+    enforce: 'post',
+    generateBundle: {
+      order: 'post',
+      handler(_, bundle) {
+        const publicDir = path.join(import.meta.dirname, 'public')
+        const icons = ['apple-touch-icon.png', 'favicon.svg', 'manifest.webmanifest', 'pwa-192.png', 'pwa-512.png', 'pwa-maskable-512.png']
+        const files = Object.keys(bundle).filter(file => file === 'index.html' ||
+          (file.startsWith('assets/') && !file.endsWith('.map')))
+        if (!files.includes('index.html')) this.error('PWA build is missing index.html')
+        const shell = [...files, ...icons].sort().map(file => '/' + file)
+        const digest = createHash('sha256')
+        for (const url of shell) {
+          const file = url.slice(1)
+          const entry = bundle[file]
+          digest.update(url).update(entry?.type === 'chunk' ? entry.code : entry?.source ?? fs.readFileSync(path.join(publicDir, file)))
+        }
+        const worker = fs.readFileSync(path.join(import.meta.dirname, 'src/service-worker.js'), 'utf8')
+        this.emitFile({ type: 'asset', fileName: 'sw.js', source: worker
+          .replace('__XW_SHELL_FILES__', JSON.stringify(shell))
+          .replace('__XW_SHELL_REVISION__', digest.digest('hex').slice(0, 20)) })
+      },
+    },
+  }, {
     name: 'project-licenses',
     generateBundle() {
       const license = (file: string) => fs.readFileSync(path.join(import.meta.dirname, file), 'utf8').trim()

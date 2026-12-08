@@ -35,7 +35,10 @@ export function applyTheme(theme: Theme): void {
     void root.offsetWidth
     root.classList.remove('theme-switching')
   }
-  document.querySelector('meta[name="theme-color"]')?.setAttribute('content', theme === 'dark' ? '#1b1c1d' : '#f5f5f4')
+  const iosStandalone = (navigator as Navigator & { standalone?: boolean }).standalone === true
+  root.toggleAttribute('data-ios-standalone', iosStandalone)
+  const surface = iosStandalone ? '--workspace-canvas' : '--workspace-shell'
+  document.querySelector('meta[name="theme-color"]')?.setAttribute('content', getComputedStyle(root).getPropertyValue(surface).trim())
 }
 
 export interface ThemeController {

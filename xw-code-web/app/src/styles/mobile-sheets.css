@@ -80,7 +80,7 @@
     z-index: 1;
     padding: 8px 0 4px;
   }
-  dialog.host-picker-dropdown header strong, .about-dialog article h2, .server-connect-dialog .auth-brand h1 {
+  dialog.host-picker-dropdown header strong, .about-dialog article h2, .server-connect-dialog .login-title-row h1 {
     font-size: 19px;
     line-height: 1.3;
     font-weight: 650;
@@ -179,25 +179,20 @@
     border-radius: 0;
     background: transparent;
   }
-  .server-connect-dialog .auth-brand {
-    position: relative;
-    align-items: start;
-    padding-top: 18px;
-    text-align: start;
-    gap: 6px;
+  dialog.server-login {
+    background: var(--workspace-canvas);
+    scroll-padding-block: 8px var(--sheet-bottom);
   }
-  .server-connect-dialog .auth-brand:has(.icon-btn) h1 { padding-inline-end: var(--mobile-target); }
-  .server-connect-dialog .auth-brand h1:focus { outline: 0; }
-  .server-connect-dialog .auth-brand .icon-btn { position: absolute; top: 6px; right: 0; }
+  .server-connect-dialog .login-header { padding-top: 12px; gap: 4px; }
+  .server-connect-dialog .login-title-row { min-height: var(--mobile-target); }
   .server-connect-dialog .input-wrap { min-height: 48px; border-radius: 12px; }
   .server-connect-dialog .input-action { width: var(--mobile-target); height: var(--mobile-target); }
   .server-connect-dialog .input-wrap:has(.input-action) { padding-inline-end: 2px; }
   .server-connect-dialog .auth-card .field-label { font-size: 14px; }
-  .server-connect-dialog > .endpoint-picker {
-    border-top: 1px solid var(--border);
-    padding: 0 var(--sheet-inline-end) var(--sheet-bottom) var(--sheet-inline-start);
+  .server-connect-dialog .login-footer {
+    padding: 4px var(--sheet-inline-end) max(4px, env(safe-area-inset-bottom)) var(--sheet-inline-start);
   }
-  .server-connect-dialog .endpoint-current .link-btn { min-height: var(--mobile-target); }
+  .server-connect-dialog .login-footer .link-btn { min-height: var(--mobile-target); }
   .about-dialog article > header > div { min-width: 0; flex: 1; }
   .about-dialog article > header p { overflow-wrap: anywhere; font-size: 13px; }
   .about-dialog article > header .icon-btn { align-self: center; }

@@ -22,6 +22,7 @@ import type { CatalogSnapshot, HostFilter } from './session-groups.js'
 import { useTheme } from './theme'
 import { useServerHealth } from './useServerHealth'
 import { useMobileViewport } from './useMobileViewport'
+import { clearLaunchHash, conversationTarget, discardLocalNotifications, launchTarget, readResume, saveResume, standalone, type ConversationTarget } from './pwa'
 
 type Phase = 'boot' | 'login' | 'hosts' | 'shell'
 
@@ -100,8 +101,10 @@ export function App({ client, isMock }: AppProps) {
   const hostOperation = useRef(0)
   const switching = useRef(false)
   const [pendingSessionId, setPendingSessionId] = useState<string | undefined>(undefined)
+  const consumePendingSession = useCallback(() => setPendingSessionId(undefined), [])
   const [loginError, setLoginError] = useState<string | undefined>(undefined)
   const [loggingIn, setLoggingIn] = useState(false)
+  const notificationTarget = useRef(launchTarget(location.hash))
 
   const preferenceKey = JSON.stringify(['remote.hostPreferences.v1', account?.serverUrl, account?.account])
   const [preferenceRevision, refreshPreferences] = useState(0)
@@ -118,7 +121,8 @@ export function App({ client, isMock }: AppProps) {
   const visibleCatalogs = useMemo(() => Object.fromEntries(Object.entries(catalogs).map(([id, snapshot]) => {
     const sources = (preferences[id] ?? defaultHostPreferences).sources
     const original = hosts.find(host => host.deviceId === id) ?? snapshot.host
-    return [id, {...snapshot, host:displayHost(original), sessions:snapshot.sessions.filter(item => sources.includes(item.backend ?? 'harness'))}]
+    const sameHost = original.identityKey === snapshot.host.identityKey && original.membershipId === snapshot.host.membershipId
+    return [id, {...snapshot, host:displayHost(original), sessions:sameHost ? snapshot.sessions.filter(item => sources.includes(item.backend ?? 'harness')) : []}]
   })), [catalogs, preferences, displayHost, hosts])
 
   const readHostDirectory = useCallback(() => {
@@ -201,8 +205,23 @@ export function App({ client, isMock }: AppProps) {
     }
   }, [client, recovery, showLogin])
 
-  const loadHosts = useCallback(async (resume?: AccountInfo, background = false): Promise<void> => {
+  const loadHosts = useCallback(async (resume?: AccountInfo, background = false, restoreView = false): Promise<void> => {
     const request = ++directoryRequest.current
+    const device = client.getDeviceId?.()
+    const requested = notificationTarget.current
+    const notification = resume?.serverUrl === location.origin && requested?.deviceId === device ? requested : undefined
+    if (resume && requested && !notification) {
+      notificationTarget.current = undefined
+      clearLaunchHash()
+    }
+    const saved = resume && device && standalone() ? readResume(resume, device) : undefined
+    const lastHost = resume ? readChoice(hostKey(resume)) : null
+    const preview = restoreView && saved && saved.host.deviceId === (notification?.hostId ?? lastHost) ? saved : undefined
+    if (preview) {
+      setCurrentHost(preview.host)
+      setPendingSessionId(notification?.sessionId ?? preview.sessionId)
+      setPhase('shell')
+    }
     if (resume) setConnection('connecting')
     else if (!background) setPhase('hosts')
     if (resume || !background) setHostsLoading(true)
@@ -214,7 +233,7 @@ export function App({ client, isMock }: AppProps) {
       setHostsError(undefined)
       if (resume) {
         setReconnectError(null)
-        let id = readChoice(hostKey(resume))
+        let id = notification?.hostId ?? lastHost
         let waitingForLocalHost = false
         if (id === null) {
           const local = window.desktopShell
@@ -228,14 +247,30 @@ export function App({ client, isMock }: AppProps) {
         if (target) {
           setRetryDirectory(false)
           setCurrentHost(target)
+          if (saved?.host.deviceId === target.deviceId && (saved.host.identityKey !== target.identityKey || saved.host.membershipId !== target.membershipId)) {
+            if (device) saveResume(resume, device)
+            notificationTarget.current = undefined
+            clearLaunchHash()
+            setPendingSessionId(undefined)
+            setSwitchError('这台主机的设备身份已更换，请重新选择会话。')
+          } else if (notification) {
+            notificationTarget.current = undefined
+            clearLaunchHash()
+            setPendingSessionId(notification.sessionId)
+          }
           setPhase('shell')
           recovery.watch(target)
           await recovery.retry(target)
           return
         }
         if (id || waitingForLocalHost) {
+          if (saved && saved.host.deviceId === id) {
+            if (device) saveResume(resume, device)
+            setCurrentHost(undefined)
+            setPendingSessionId(undefined)
+          }
           const reason = waitingForLocalHost ? '正在等待本机主机出现在服务器列表中。'
-            : '上次连接的主机暂未出现在服务器列表中。可以重试或选择其他主机。'
+            : notification ? '此通知对应的主机暂未出现在服务器列表中。' : '上次连接的主机暂未出现在服务器列表中。可以重试或选择其他主机。'
           setHostsError(reason)
           setReconnectError(reason)
           setRetryDirectory(true)
@@ -255,7 +290,7 @@ export function App({ client, isMock }: AppProps) {
         setRetryDirectory(!needsConnectionAction(error))
         setConnection('error')
       }
-      if (!background) setPhase('hosts')
+      if (!background && !preview) setPhase('hosts')
     } finally {
       if (request === directoryRequest.current) setHostsLoading(false)
     }
@@ -307,7 +342,7 @@ export function App({ client, isMock }: AppProps) {
         }
         setAccount(restored)
         setLoginError(undefined)
-        await loadHosts(restored)
+        await loadHosts(restored, false, true)
       } catch (error) {
         if (cancelled) return
         setLoginError(errorMessage(error, '恢复登录状态失败，请重新登录'))
@@ -394,7 +429,7 @@ export function App({ client, isMock }: AppProps) {
         if (!options?.keepPickerOpen) setPhase('shell')
         setCurrentHost(target)
         setHostFilter(options?.filter ?? 'all')
-        if (options?.sessionId !== undefined) setPendingSessionId(options.sessionId)
+        setPendingSessionId(options?.sessionId)
       } catch (error) {
         if (hostOperation.current !== operation) return
         const message = connectionIssue(error, 'host')
@@ -442,12 +477,51 @@ export function App({ client, isMock }: AppProps) {
     [switchHost],
   )
 
+  // A notification can cold-start the PWA, or focus a different, already open
+  // conversation. Resolve only against this signed-in device's host directory.
+  useEffect(() => {
+    if (desktopHome || isMock) return
+    const accept = (target: ConversationTarget) => {
+      const owner = client.getAccount()
+      if (!owner) { notificationTarget.current = target; return true }
+      if (owner.serverUrl !== location.origin || target.deviceId !== client.getDeviceId?.()) return false
+      if (switching.current) cancelHostIntent()
+      const host = hosts.find(item => item.deviceId === target.hostId)
+      if (host?.online) {
+        notificationTarget.current = undefined
+        clearLaunchHash()
+        void switchHost(host, { sessionId: target.sessionId, filter: host.deviceId })
+      } else {
+        notificationTarget.current = target
+        void loadHosts(owner)
+      }
+      return true
+    }
+    const open = (event: MessageEvent) => {
+      if (event.origin !== location.origin || event.data?.type !== 'xw-open-conversation') return
+      const target = conversationTarget(event.data)
+      if (target && accept(target)) event.ports[0]?.postMessage({ type: 'xw-conversation-received' })
+    }
+    const followHash = () => {
+      const target = launchTarget(location.hash)
+      if (target && !accept(target)) clearLaunchHash()
+    }
+    window.addEventListener('hashchange', followHash)
+    navigator.serviceWorker?.addEventListener('message', open)
+    return () => {
+      window.removeEventListener('hashchange', followHash)
+      navigator.serviceWorker?.removeEventListener('message', open)
+    }
+  }, [client, desktopHome, isMock, hosts, switchHost, loadHosts, cancelHostIntent])
+
   const handleCatalogLoaded = useCallback((snapshot: CatalogSnapshot): void => {
     setCatalogs(previous => ({ ...previous, [snapshot.host.deviceId]: snapshot }))
   }, [])
 
   const backToHosts = useCallback(async (): Promise<void> => {
     cancelHostIntent()
+    notificationTarget.current = undefined
+    clearLaunchHash()
     if (account) rememberChoice(hostKey(account), '')
     setCurrentHost(undefined)
     setHostFilter('all')
@@ -463,6 +537,11 @@ export function App({ client, isMock }: AppProps) {
   }, [account, cancelHostIntent, client, loadHosts])
 
   const handleLogout = useCallback(async (): Promise<void> => {
+    notificationTarget.current = undefined
+    clearLaunchHash()
+    const device = client.getDeviceId?.()
+    if (account && device) saveResume(account, device)
+    if (!desktopHome && !isMock) void discardLocalNotifications().catch(() => {})
     activity.clear()
     historyCache?.clear()
     cancelHostIntent()
@@ -478,7 +557,7 @@ export function App({ client, isMock }: AppProps) {
       // logging out locally is still the right outcome
     }
     showLogin()
-  }, [account, activity, cancelHostIntent, client, historyCache, showLogin])
+  }, [account, activity, cancelHostIntent, client, desktopHome, historyCache, isMock, showLogin])
 
   useEffect(() => settings?.onReadHostDirectory?.(async () => {
     const owner = client.getAccount()
@@ -548,7 +627,7 @@ export function App({ client, isMock }: AppProps) {
       drafts={drafts}
       historyCache={historyCache}
       pickerOpen={phase === 'hosts' || (desktopHome && desktopRoute === '#connect')}
-      key={currentHost?.deviceId ?? 'none'}
+      key={currentHost ? JSON.stringify([currentHost.deviceId, currentHost.membershipId, currentHost.identityKey]) : 'none'}
       client={client}
       account={account}
       host={displayCurrent}
@@ -568,7 +647,7 @@ export function App({ client, isMock }: AppProps) {
       onToggleTheme={toggleTheme}
       onOpenSessionOnHost={handleOpenSessionOnHost}
       onCatalogLoaded={handleCatalogLoaded}
-      onConsumePendingSession={() => setPendingSessionId(undefined)}
+      onConsumePendingSession={consumePendingSession}
       onDismissSwitchError={() => setSwitchError(undefined)}
       onOpenHostPicker={mode => {
         setPickerMode(mode)
@@ -615,6 +694,8 @@ export function App({ client, isMock }: AppProps) {
         error={hostsError ?? switchError ?? (hostConnection === 'error' || hostConnection === 'disconnected' ? reconnectError ?? undefined : undefined)}
         connectingHostId={connectingHostId ?? switchingHostId}
         onConnect={(host, keepPickerOpen) => {
+          notificationTarget.current = undefined
+          clearLaunchHash()
           if (currentHost) void switchHost(host, {
             filter: host.deviceId !== currentHost.deviceId || pickerMode === 'session-scope' ? host.deviceId : undefined,
             keepPickerOpen,

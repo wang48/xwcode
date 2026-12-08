@@ -39,6 +39,7 @@ jobs:
         run: |
           npm ci
           npm run verify
+          node scripts/e2e-pwa-shell.mjs
       - name: Build and test the Host with the pinned upstream runtime
         working-directory: xw-code-host
         run: |

@@ -16,6 +16,16 @@ docker compose -f app/deploy/compose.yaml up -d --build
 
 浏览器打开 [本机 Web](http://localhost:8080) 并登录。默认映射端口为 8080。手机访问前，在启动 Compose 的环境中将 `DSH_SERVER_PUBLIC_URL` 设置为手机实际访问的 origin，再执行相同的 `up` 命令。例如通过 HTTPS 域名访问时，填该域名的 HTTPS 地址；反代应同时转发普通 HTTP 和 WebSocket。局域网访问需要放通 Web 端口。
 
+## 手机主屏应用与通知
+
+1. 为 Web 配置手机信任的 HTTPS 证书，将 `DSH_SERVER_PUBLIC_URL` 设为手机实际打开的地址，例如 `https://code.example.com`。反向代理将同一域名的网页、`/api/` 和 `/ws/` 转发至 Web 容器。局域网 HTTP 地址仍可用于扫码和聊天。
+2. 打开 Web 页面，在登录窗口选择安装入口。Chrome 或 Edge 满足安装条件时，点击可打开浏览器的安装确认框。iPhone 在 Safari 分享菜单中选「添加到主屏幕」，如有「作为网页 App 打开」选项，将其开启。安装后从图标打开并登录。打开过的会话可在断网时显示最近缓存的内容，恢复连接后同步。
+3. 在会话列表点右上角「更多 → 安装与通知 → 开启任务通知」，允许系统通知。iPhone 需要 iOS 16.4 或更高版本，并且要从主屏幕打开。Android 需要支持 Web Push 的浏览器。再次进入同一位置可以关闭通知。
+
+更新 Web、Relay 和运行 Agent 的 XW Code Host 后，已订阅的设备可收到该账号下主机报告的任务完成和待批准提醒。通知只显示事件类型，点击后再从对应主机打开会话。主机必须保持运行，Relay 需要能访问设备所用浏览器的推送服务。独立运行的旧 Host 和原版上游插件可以继续聊天，其会话不会自动产生这些通知。
+
+Relay 自行生成 Web Push 签名密钥，和订阅一起保存在数据卷的 `state.json.push.json` 中。备份时与 `state.json` 一并保留。更换服务地址或重置账号凭据后，请在对应主屏应用中重新登录、开启通知。
+
 ## 一个容器
 
 这个方式把 Web 和 Relay 放在一个镜像中，通过命名卷持久化 Server 状态。先准备 Web 构建产物：

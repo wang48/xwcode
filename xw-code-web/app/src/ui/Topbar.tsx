@@ -9,6 +9,7 @@ import { CONNECTION_LABEL } from './host-connection'
 import { backendLabel, backendOf } from './backend'
 import type {
   AccountInfo,
+  RemoteClient,
   ConnectionState,
   RemoteHostInfo,
   SessionInfo,
@@ -18,6 +19,7 @@ import type { Theme } from './theme.js'
 import { IconChevronLeft, IconMenu } from './icons'
 
 export interface TopbarProps {
+  client: RemoteClient
   settingsVisible: boolean
   isMobile: boolean
   screen: 'sessions' | 'chat'
@@ -46,6 +48,7 @@ export interface TopbarProps {
 }
 
 export function Topbar({
+  client,
   settingsVisible,
   isMobile,
   screen,
@@ -131,7 +134,7 @@ export function Topbar({
 
       {isMobile && !isChatScreen && <div className="topbar-right">
         {window.desktopSettings && <ThemeToggle theme={theme} onToggleTheme={onToggleTheme} />}
-        {!window.desktopSettings && <AccountMenu account={account} theme={theme} host={host} isMock={isMock}
+        {!window.desktopSettings && <AccountMenu client={client} account={account} theme={theme} host={host} isMock={isMock}
           onShowArchive={connection === 'connected' && !switchingHostId ? onShowArchive : undefined}
           onToggleTheme={onToggleTheme} onOpenHostPicker={onOpenHostPicker} onDisconnect={onDisconnect} onLogout={onLogout} />}
       </div>}

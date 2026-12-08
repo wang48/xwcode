@@ -1,5 +1,6 @@
 import { ConnectionCheck } from './ConnectionCheck'
 import { ServerEndpoints } from './ServerEndpoints'
+import { PwaInstallAction } from './PwaInstallAction'
 import { previewInstance } from './instance'
 import { hostMenuButton, useHostPopoverPosition } from './useHostPopoverPosition'
 import { useMediaQuery } from './useMediaQuery'
@@ -9,6 +10,7 @@ import type { AccountInfo, LoginInput } from '../lib/types.js'
 import { requiresServerPage } from '../lib/server-api'
 import type { Theme } from './theme'
 import {
+  BrandMark,
   IconAlertCircle,
   IconEye,
   IconEyeOff,
@@ -160,13 +162,16 @@ export function LoginScreen({
 
   const form = (
     <form className="auth-card" onSubmit={handleSubmit} onChange={() => setLocalError(undefined)} noValidate>
-        <div className="auth-brand">
-          <h1 id="login-title" tabIndex={mobile ? -1 : undefined}>{client ? '连接已有服务器' : previewInstance ? '登录预览实例' : '登录服务器'}</h1>
-          {mobile && onDismiss && <button type="button" className="icon-btn" aria-label="关闭登录" disabled={connecting || loading}
-            onClick={onDismiss}><IconX size={20}/></button>}
-          <p>{client ? '服务地址可在那台电脑的「设置 → 本机服务」中查看。' : destination
-            ? '此地址需要在服务器自己的网页上登录。' : '使用服务器账号登录。桌面版的账号和密码可在「设置 → 本机服务」查看。'}</p>
-        </div>
+        <header className="login-header">
+          <div className="login-title-row">
+            <BrandMark size={30} />
+            <h1 id="login-title" tabIndex={mobile ? -1 : undefined}>{client ? '连接已有服务器' : previewInstance ? '登录预览实例' : '登录服务器'}</h1>
+            {onDismiss && <button type="button" className="icon-btn" aria-label="关闭登录" disabled={connecting || loading}
+              onClick={onDismiss}><IconX size={18}/></button>}
+          </div>
+          <p id="login-description">{client ? '服务地址可在那台电脑的「设置 → 本机服务」中查看。' : destination
+            ? '请在目标服务器的网页上登录。' : '使用服务器账号登录。账号和密码可在桌面版的「设置 → 本机服务」中查看。'}</p>
+        </header>
 
         <div className="field">
           <label className="field-label" htmlFor="login-server">服务器地址</label>
@@ -266,16 +271,21 @@ export function LoginScreen({
           </div>
         ) : null}
 
-        {!mobile && onDismiss && <button type="button" className="link-btn" disabled={connecting || loading} onClick={onDismiss}>取消</button>}
       </form>
   )
   if (modal) return (
-    <dialog data-testid="login-screen" ref={dialog} className={client && !mobile ? 'server-connect-dropdown' : 'server-connect-dialog'} aria-labelledby="login-title" onCancel={event => {
+    <dialog data-testid="login-screen" ref={dialog} className={client && !mobile ? 'server-login server-connect-dropdown' : 'server-login server-connect-dialog'} aria-labelledby="login-title" aria-describedby="login-description" onCancel={event => {
       event.preventDefault()
       if (!connecting && !loading) onDismiss?.()
     }} onClick={event => {
       if (mobile && !connecting && !loading && isDialogBackdrop(event)) onDismiss?.()
-    }}>{form}<ServerEndpoints /></dialog>
+    }}>
+      {form}
+      <footer className="login-footer">
+        <ServerEndpoints />
+        {!isMock && !client && <PwaInstallAction placement="login" />}
+      </footer>
+    </dialog>
   )
 
   return (

@@ -1,0 +1,202 @@
+// Run after building app/dist. PWA_DIST and CHROME_PATH can override the test inputs.
+import assert from 'node:assert/strict'
+import { spawn } from 'node:child_process'
+import { once } from 'node:events'
+import fs from 'node:fs/promises'
+import os from 'node:os'
+import path from 'node:path'
+import { createInterface } from 'node:readline'
+import puppeteer from 'puppeteer-core'
+
+async function checkInstallAction(browser, origin) {
+  const context = await browser.createBrowserContext()
+  try {
+    const page = await context.newPage()
+    await page.goto(origin)
+    const installButton = '[data-testid="pwa-install-login"]'
+    await page.waitForSelector(installButton, { visible: true })
+    // Supply a one-use browser offer. The click is real; the OS dialog and
+    // dismissal are simulated so the suite never installs a system application.
+    const defaultAllowed = await page.evaluate(() => {
+      const offer = new Event('beforeinstallprompt', { cancelable: true })
+      let resolveChoice
+      offer.userChoice = new Promise(resolve => { resolveChoice = resolve })
+      offer.prompt = async () => {
+        window.installClickWasActive = navigator.userActivation.isActive
+        const choice = { outcome: 'dismissed', platform: 'web' }
+        resolveChoice(choice)
+        return choice
+      }
+      return window.dispatchEvent(offer)
+    })
+    assert.equal(defaultAllowed, true, 'browser installation promotion was suppressed')
+    await page.click(installButton)
+    await page.waitForFunction(() => window.installClickWasActive === true)
+    await page.evaluate(() => window.dispatchEvent(new Event('appinstalled')))
+    await page.waitForSelector(installButton, { hidden: true })
+    await page.close()
+
+    // Model iOS's lack of a native install event and its standalone flag.
+    // The real Share sheet belongs to iOS, outside the web page.
+    const ios = await context.newPage()
+    await ios.setUserAgent('Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15 Version/18.0 Mobile/15E148 Safari/604.1')
+    await ios.setViewport({ width: 390, height: 844, isMobile: true, hasTouch: true })
+    await ios.evaluateOnNewDocument(() => {
+      window.addEventListener('beforeinstallprompt', event => event.stopImmediatePropagation(), { capture: true })
+    })
+    await ios.goto(origin)
+    await ios.waitForSelector(installButton, { visible: true })
+    await ios.tap(installButton)
+    const guide = await ios.waitForSelector('.pwa-install-guide[open]', { visible: true })
+    assert.match(await guide.evaluate(el => el.textContent), /分享.*添加到主屏幕/)
+    await ios.tap('.pwa-install-guide[open] button[aria-label="关闭安装指引"]')
+    await ios.waitForSelector('#login-password', { visible: true })
+    await ios.evaluateOnNewDocument(() => Object.defineProperty(navigator, 'standalone', { value: true }))
+    await ios.reload()
+    await ios.waitForSelector('#login-password', { visible: true })
+    assert.equal(await ios.$(installButton), null)
+  } finally {
+    await context.close()
+  }
+}
+
+async function checkNotificationClick(worker, page, target) {
+  // A system-trusted click is unavailable in headless mode. Use the deployed
+  // worker and real MessagePorts, recording only the OS-level window actions.
+  // Start with a controlled document before its application scripts mount.
+  await page.setJavaScriptEnabled(false)
+  try {
+    await page.reload()
+  } finally {
+    await page.setJavaScriptEnabled(true)
+  }
+  assert.equal(await page.evaluate(() => !!navigator.serviceWorker.controller && !window.__dshClient), true)
+  const click = () => worker.evaluate(async target => {
+    const originalFocus = WindowClient.prototype.focus
+    const originalOpen = clients.openWindow
+    const actions = []
+    WindowClient.prototype.focus = async function () { actions.push('focus'); return this }
+    clients.openWindow = async url => { actions.push(url); return { url } }
+    try {
+      let work
+      self.dispatchEvent(Object.assign(new Event('notificationclick'), {
+        notification: { close() {}, data: target }, waitUntil(promise) { work = promise },
+      }))
+      await work
+      return actions
+    } finally {
+      WindowClient.prototype.focus = originalFocus
+      clients.openWindow = originalOpen
+    }
+  }, target)
+  await page.evaluate(() => {
+    navigator.serviceWorker.addEventListener('message', event => {
+      if (event.data?.type === 'xw-open-conversation') event.ports[0].postMessage({ type: 'xw-conversation-received' })
+    }, { once: true })
+  })
+  assert.deepEqual(await click(), ['focus'])
+  // The one-shot listener is now gone; the same still-open tab cannot ACK.
+  const query = new URLSearchParams({ host: target.hostId, session: target.sessionId, device: target.deviceId })
+  assert.deepEqual(await click(), [new URL('/#conversation?' + query, page.url()).href])
+}
+
+const app = path.resolve(import.meta.dirname, '../app')
+const copyPrefix = path.join(os.tmpdir(), 'xw-pwa-shell-')
+const dist = await fs.mkdtemp(copyPrefix)
+await fs.cp(path.resolve(process.env.PWA_DIST || path.join(app, 'dist')), dist, { recursive: true })
+const server = spawn(process.execPath, ['server/serve.mjs'], {
+  cwd: app,
+  env: { ...process.env, PORT: '0', HOST: '127.0.0.1', BACKEND: 'http://127.0.0.1:1',
+    STATIC_ROOT: dist },
+  stdio: ['ignore', 'pipe', 'inherit'],
+  windowsHide: true,
+})
+const lines = createInterface({ input: server.stdout })
+let browser
+try {
+  const [line] = await once(lines, 'line', { signal: AbortSignal.timeout(15_000) })
+  const origin = line.match(/http:\/\/127\.0\.0\.1:\d+/)?.[0]
+  assert.ok(origin, line)
+  browser = await puppeteer.launch({ ...(process.env.CHROME_PATH ? { executablePath: process.env.CHROME_PATH } : { channel: 'chrome' }),
+    headless: true, args: ['--no-sandbox', '--disable-dev-shm-usage'] })
+  await browser.defaultBrowserContext().overridePermissions(origin, ['notifications'])
+  let page = await browser.newPage()
+  const devtools = await page.createCDPSession()
+  let registrationId
+  devtools.on('ServiceWorker.workerRegistrationUpdated', ({ registrations }) => {
+    registrationId = registrations.find(item => item.scopeURL === origin + '/')?.registrationId ?? registrationId
+  })
+  await devtools.send('ServiceWorker.enable')
+  await page.goto(origin)
+  await page.waitForFunction(() => !!navigator.serviceWorker.controller)
+  const { errors, data } = await devtools.send('Page.getAppManifest')
+  assert.deepEqual(errors, [])
+  assert.equal(JSON.parse(data).display, 'standalone')
+  assert.deepEqual((await devtools.send('Page.getInstallabilityErrors')).installabilityErrors, [])
+  await checkInstallAction(browser, origin)
+  await page.evaluate(async () => {
+    await fetch('/api/v1/account/devices', { headers: { Authorization: 'Bearer test-only' } })
+    await fetch('/?secret=test-only')
+  })
+  const cacheEntries = await page.evaluate(async () => {
+    const [key] = (await caches.keys()).filter(key => key.startsWith('xw-code-pwa-shell-'))
+    return (await (await caches.open(key)).keys()).map(req => new URL(req.url).pathname + new URL(req.url).search)
+  })
+  assert.ok(cacheEntries.includes('/index.html') && cacheEntries.some(path => /^\/assets\/.+\.js$/.test(path)))
+  assert.ok(cacheEntries.every(path => !path.includes('?') && !path.startsWith('/api/') && !path.endsWith('.map')))
+
+  // DevTools delivers the payload to the real worker; no live push account is required.
+  assert.ok(registrationId)
+  const target = { hostId: 'host-A', sessionId: 'session-B', deviceId: 'device-C' }
+  for (const kind of ['approval', 'completed']) {
+    await devtools.send('ServiceWorker.deliverPushMessage', { origin, registrationId, data: JSON.stringify({ ...target, kind }) })
+    const body = kind === 'approval' ? '会话正在等待你的批准' : '本轮任务已完成'
+    await page.waitForFunction(async (body, sessionId) =>
+      (await (await navigator.serviceWorker.ready).getNotifications()).some(n => n.body === body && n.data.sessionId === sessionId),
+    {}, body, target.sessionId)
+  }
+  const worker = await (await browser.waitForTarget(item => item.type() === 'service_worker' && item.url() === origin + '/sw.js')).worker()
+  await checkNotificationClick(worker, page, target)
+
+  // Simulate a deployment removing the previous hashed bundle. A live tab
+  // must still read it, while the replacement worker waits with its own shell.
+  const script = cacheEntries.find(url => /^\/assets\/.+\.js$/.test(url))
+  const replacement = script.replace('.js', '-upgrade.js')
+  await fs.rename(path.join(dist, script), path.join(dist, replacement))
+  for (const name of ['index.html', 'sw.js']) {
+    const file = path.join(dist, name)
+    const contents = await fs.readFile(file, 'utf8')
+    await fs.writeFile(file, contents.replace(script.slice(1), replacement.slice(1))
+      .replace(/(cacheName = prefix \+ '[a-f0-9]+)'/, "$1-test-upgrade'"))
+  }
+  const otherCache = 'unrelated-test-cache'
+  await page.evaluate(async key => {
+    await caches.open(key)
+    await (await navigator.serviceWorker.ready).update()
+  }, otherCache)
+  await page.waitForFunction(async () => (await navigator.serviceWorker.ready).waiting?.state === 'installed')
+  assert.equal(await page.evaluate(async url => (await fetch(url)).status, script), 200)
+
+  // Cold start using the installed shell after stopping the actual origin server.
+  await page.close()
+  const stopped = once(server, 'exit')
+  server.kill()
+  await stopped
+  page = await browser.newPage()
+  const response = await page.goto(origin + '/#conversation?host=host-A&session=session-B&device=device-C')
+  assert.equal(response.fromServiceWorker(), true)
+  await page.waitForFunction(() => !!window.__dshClient)
+  await page.waitForFunction(() => [...document.scripts].some(script => script.src.endsWith('-upgrade.js')))
+  const cachesAfterUpgrade = await page.evaluate(() => caches.keys())
+  assert.ok(cachesAfterUpgrade.includes(otherCache))
+  assert.equal(cachesAfterUpgrade.filter(key => key.startsWith('xw-code-pwa-shell-')).length, 1)
+  assert.equal(await page.evaluate(async () => {
+    try { await fetch('/api/v1/account/devices'); return true } catch { return false }
+  }), false)
+  console.log('PWA shell passed: installability, two notification kinds, shell upgrade, offline cold start and private-request isolation.')
+} finally {
+  lines.close()
+  if (!server.killed) server.kill()
+  await browser?.close()
+  if (path.dirname(dist) === path.dirname(copyPrefix) && dist.startsWith(copyPrefix)) await fs.rm(dist, { recursive: true, force: true })
+}
