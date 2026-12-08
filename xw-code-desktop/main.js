@@ -950,15 +950,16 @@ function createWindow(url) {
     // Settings remain available in the rail and the tray; keep one window toolbar.
     win.setMenu(null)
   }
+  const windowStyles = [fs.readFileSync(path.join(ROOT, 'src', 'desktop-interaction.css'), 'utf8')]
   if (process.platform === 'win32' || process.platform === 'darwin') {
-    const frameStyles = fs.readFileSync(path.join(ROOT, 'src', 'desktop-frame.css'), 'utf8')
-    win.webContents.on('dom-ready', () => {
-      win.webContents.insertCSS(frameStyles).catch(error => appLog('Window frame styling failed: ' + error.message))
-    })
+    windowStyles.push(fs.readFileSync(path.join(ROOT, 'src', 'desktop-frame.css'), 'utf8'))
   } else if (process.platform === 'linux') {
     win.setMenu(Menu.buildFromTemplate([{ label: '设置', submenu: settingsItems() }]))
     win.setMenuBarVisibility(true)
   }
+  win.webContents.on('dom-ready', () => {
+    win.webContents.insertCSS(windowStyles.join('\n')).catch(error => appLog('Window styling failed: ' + error.message))
+  })
   const restrictNavigation = event => event.preventDefault()
   attachUnreadBadge(win, isClientWorkspace)
   win.webContents.on('will-navigate', restrictNavigation)
