@@ -56,7 +56,13 @@ const { profile, kind: instanceKind } = desktopInstance({
 const isPreview = instanceKind === 'preview'
 const displayTitle = isPreview ? APP_TITLE + ' · 预览' : APP_TITLE
 const appId = IS_PACKAGED ? 'com.deepseek.dsh.remote.desktop' : 'com.deepseek.dsh.remote.desktop.Dev'
-const APP_USER_MODEL_ID = isPreview ? appId + '.Preview' : appId
+const profileAppId = isPreview ? appId + '.Preview' : appId
+// Explorer keeps its implicit taskbar shortcut (including its first icon
+// source) by AppUserModelID across launches of different dev executables.
+const APP_USER_MODEL_ID = process.platform === 'win32' && !IS_PACKAGED
+  ? profileAppId + '.' + crypto.createHash('sha256')
+    .update(fs.readFileSync(path.join(__dirname, 'assets', 'icon.ico'))).digest('hex').slice(0, 16)
+  : profileAppId
 const READY_TIMEOUT_MS = 45_000
 const LOG_MAX_BYTES = 2 * 1024 * 1024
 
@@ -941,7 +947,6 @@ function createWindow(url) {
     const relaunch = IS_PACKAGED ? `"${executable}"` : `"${executable}" "${ROOT}"`
     win.setAppDetails({
       appId: APP_USER_MODEL_ID,
-      // Explorer caches one shortcut per taskbar group across development checkouts.
       appIconPath: executable,
       appIconIndex: 0,
       relaunchCommand: isPreview ? relaunch + ' --preview' : relaunch,
