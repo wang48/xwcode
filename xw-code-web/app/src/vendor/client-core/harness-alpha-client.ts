@@ -477,6 +477,33 @@ export class HarnessAlphaClient {
       : { kind: 'subagent' as const, parentSessionId, childSessionId: sessionId, mode: 'unknown' as const }
   }
 
+  private supportsTextPreview = true
+  async sessionPreview(sessionId: string, maxMessages: number, signal: AbortSignal): Promise<HarnessHistoryEntry[]> {
+    signal.throwIfAborted()
+    if (!this.supportsTextPreview) return []
+    if (!Number.isInteger(maxMessages) || maxMessages < 1 || maxMessages > 16) throw new RangeError('Invalid DSH preview size')
+    let page: unknown
+    try {
+      page = await this.gateway.call('xw/sessionTextPreview', {args:{sessionId, maxMessages}}, signal, {maxResponseBytes: 32 * 1024})
+    } catch (error) {
+      if (!signal.aborted && isRecord(error) && ['METHOD_NOT_ALLOWED', 'METHOD_NOT_FOUND', 'FEATURE_NOT_SUPPORTED',
+        'TYPERT_ENDPOINT_NOT_ALLOWED'].includes(String(error.code))) {
+        this.supportsTextPreview = false
+        return []
+      }
+      throw error
+    }
+    signal.throwIfAborted()
+    if (!isRecord(page) || page.sessionId !== sessionId || !Array.isArray(page.records) || page.records.length > maxMessages ||
+        !page.records.every(row => isRecord(row) && row.type === 'event' && isRecord(row.event) &&
+          ['user/message','assistant/message'].includes(String(row.event.type)) && isRecord(row.event.data) &&
+          typeof row.event.data.content === 'string' && row.event.data.content.length <= 4097) ||
+        new TextEncoder().encode(JSON.stringify(page)).byteLength > 32 * 1024) {
+      throw new RemoteGatewayError('INVALID_MESSAGE', 'Invalid DSH history preview.')
+    }
+    return historyEntriesFromRecords(page.records)
+  }
+
   async sessionHistory(sessionId: string, beforeSeq?: number, maxMessages = 60, parentSessionId?: string): Promise<HarnessSessionHistoryPage> {
     if (beforeSeq !== undefined) {
       const throughSeq = this.followCursors.get(sessionId) ?? beforeSeq

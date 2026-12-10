@@ -25,6 +25,8 @@ test('a listed Codex thread with unreadable native history uses its authorized l
   db.exec(`
     CREATE TABLE thread_turns (thread_id,turn_id,rollout_ordinal,status,started_at,completed_at,duration_ms,error_json);
     CREATE TABLE thread_items (thread_id,turn_id,item_id,rollout_ordinal,item_json);
+    CREATE INDEX turn_page ON thread_turns(thread_id,rollout_ordinal);
+    CREATE INDEX idx_thread_items_by_turn_page ON thread_items(thread_id,turn_id,rollout_ordinal);
     INSERT INTO thread_turns VALUES ('stored','t',1,'failed',1,2,1000,'{"codexErrorInfo":"usageLimitExceeded","message":"local diagnostic text"}');
     INSERT INTO thread_turns VALUES ('foreign','t',1,'completed',1,2,1000,NULL);
     INSERT INTO thread_items VALUES ('stored','t','reply',3,'{"type":"agentMessage","id":"reply","text":"hello"}');
@@ -35,7 +37,8 @@ test('a listed Codex thread with unreadable native history uses its authorized l
   const vendor = resolve(import.meta.dirname, '../../xw-code-web/app/src/vendor')
   const {codexUsageLimitPlugin} = await import(pathToFileURL(resolve(import.meta.dirname, '../scripts/codex-usage-limit-plugin.mjs')).href)
   await build({
-    entryPoints: [resolve(import.meta.dirname, '../src/codex-domain.mjs')], outfile: entry,
+    entryPoints: {domain: resolve(import.meta.dirname, '../src/codex-domain.mjs'), client: join(vendor, 'client-core/codex-client.ts')},
+    outdir: directory, outExtension: {'.js': '.cjs'},
     bundle: true, platform: 'node', format: 'cjs', plugins: [codexUsageLimitPlugin],
     alias: {
       '@dsh-remote/client-core': join(vendor, 'client-core/codex-client.ts'),
@@ -43,6 +46,7 @@ test('a listed Codex thread with unreadable native history uses its authorized l
     },
   })
   const { CodexRemoteDomain } = await import(pathToFileURL(entry).href)
+  const { CodexRemoteClient } = await import(pathToFileURL(join(directory, 'client.cjs')).href)
   const domain = new CodexRemoteDomain({ enabled: true }, { warn() {}, debug() {} })
   let externalStatus: {type:string; activeFlags?:string[]} = {type:'notLoaded'}
   const firstTurn = {id:'open', status:'inProgress', startedAt:10, items:[{id:'comment', type:'agentMessage', text:'partial progress'}]}
@@ -70,6 +74,119 @@ test('a listed Codex thread with unreadable native history uses its authorized l
   domain.available = true
   const peer = domain.createPeer({ connectionId: 'phone', peerDeviceId: 'device' }, async () => {})
   const history = (threadId: string) => peer.call({method: 'dsh/sessionHistory', params: {threadId}})
+  const preview = (threadId: string, maxTurns = 2) => peer.call({method:'dsh/threadHistoryTail', params:{threadId, maxTurns}})
+  await t.test('background previews only read indexed items of authorized recent turns', async () => {
+    const data = await preview('stored')
+    assert.equal(data.hasMoreTurns, false)
+    assert.deepEqual(data.items.filter((item: any) => item.kind === 'message').map((item: any) => item.text), ['question', 'hello'])
+    assert.doesNotMatch(JSON.stringify(data), /another transcript|local diagnostic text/)
+    await assert.rejects(preview('foreign'), {code:'CODEX_THREAD_NOT_ALLOWED'})
+    await assert.rejects(preview('unknown'), {code:'CODEX_TAIL_UNAVAILABLE'})
+    await assert.rejects(preview('stored', 0), {code:'INVALID_MESSAGE'})
+  })
+  for (const count of [240, 2400]) await t.test(`a two-turn preview stays bounded across ${count} native turns`, async t => {
+    const turns = Array.from({length: count}, (_, n) => ({
+      id: 'turn-' + n, status: 'completed', startedAt: 10 + n, completedAt: 11 + n, items: [
+        {id: 'u' + n, type: 'userMessage', content: [{type:'text', text:'Question ' + n}]},
+        {id: 'a' + n, type: 'agentMessage', text: 'Response ' + n + ' ' + 'x'.repeat(2048)},
+      ],
+    }))
+    let fullReads = 0
+    let pages = 0
+    const upstream = domain.appServer.call
+    domain.appServer.call = (method: string, params: any) => {
+      if (method === 'thread/read' && params.includeTurns && params.threadId === 'external') {
+        fullReads++
+        return {thread:{...metadata('external'), turns}}
+      }
+      if (method === 'thread/turns/list' && params.threadId === 'external') {
+        pages++
+        assert.equal(params.limit, 2)
+        assert.equal(params.sortDirection, 'desc')
+        assert.equal(params.itemsView, 'summary')
+        return {data: turns.slice(-2).reverse().map(({items, ...turn}) => ({...turn, itemsView:'summary'})), nextCursor: 'older'}
+      }
+      if (method === 'thread/items/list' && params.threadId === 'external') {
+        assert.equal(params.limit, 32)
+        assert.equal(params.sortDirection, 'desc')
+        return {data: turns[Number(params.turnId.slice(5))]!.items.map(item => ({item})).reverse(), nextCursor: null}
+      }
+      return upstream(method, params)
+    }
+    try {
+      const read = () => peer.call({method:'thread/read', params:{threadId:'external', includeTurns:true}})
+      const full = await read()
+      const last = await preview('external')
+      assert.equal(fullReads, 1)
+      assert.equal(pages, 1)
+      assert.equal(last.hasMoreTurns, true)
+      assert.deepEqual(last.items.map((item: any) => item.nativeRef.itemId), [`u${count-2}`,`a${count-2}`,`u${count-1}`,`a${count-1}`])
+      const beforeBytes = Buffer.byteLength(JSON.stringify(full))
+      const afterBytes = Buffer.byteLength(JSON.stringify(last))
+      assert.ok(afterBytes * 10 < beforeBytes)
+      t.diagnostic(`${count} turns, two most recent: full JSON ${beforeBytes} B, preview ${afterBytes} B (${(beforeBytes / afterBytes).toFixed(1)}x smaller)`)
+      const rpcCalls: string[] = []
+      const handlers: Record<string, string> = {
+        'codex.app.call': 'call', 'codex.app.transfer.open': 'openTransfer', 'codex.app.transfer.chunk': 'appendTransfer',
+        'codex.app.transfer.commit': 'commitTransfer', 'codex.app.transfer.read': 'readTransfer', 'codex.app.transfer.close': 'closeTransfer',
+      }
+      // Exercise the production transfer/chunk/JSON and projection paths on
+      // loopback, with no artificial RTT or throughput limit.
+      const client = new CodexRemoteClient({async rpc(method: string, params: unknown) {
+        rpcCalls.push(method)
+        const result = await peer[handlers[method]!](JSON.parse(JSON.stringify(params)))
+        return JSON.parse(JSON.stringify(result))
+      }})
+      const samples = [[], []] as [number[], number[]]
+      let fullCalls = 0
+      for (let i = 0; i < 8; i++) {
+        for (const mode of (i % 2 ? [1, 0] : [0, 1]) as (0|1)[]) {
+          rpcCalls.length = 0
+          const start = performance.now()
+          const data = mode === 0 ? await client.history('external') : await client.historyTail('external', 2)
+          if (i > 0) samples[mode].push(performance.now() - start)
+          assert.equal(data.items.at(-1)?.nativeRef.itemId, `a${count - 1}`)
+          if (mode === 0) fullCalls = rpcCalls.length
+          else assert.deepEqual(rpcCalls, ['codex.app.call'])
+        }
+      }
+      const [fullMs, tailMs] = samples.map(values => values.sort((a,b) => a-b)[3]!)
+      t.diagnostic(`Same-process RPC median (7 samples, ${count} turns): ${fullMs!.toFixed(2)} ms across ${fullCalls} RPCs → ${tailMs!.toFixed(2)} ms across 1 RPC`)
+    } finally { domain.appServer.call = upstream }
+  })
+  await t.test('a busy turn only previews recent text and rechecks access before delivery', async () => {
+    const upstream = domain.appServer.call
+    const turns = [{id:'busy', status:'inProgress', itemsView:'summary'}]
+    let revoke = false
+    let itemPages = 0
+    domain.appServer.call = (method: string, params: any) => {
+      if (method === 'thread/turns/list') return {data:turns}
+      if (method === 'thread/items/list') {
+        itemPages++
+        assert.equal(params.cursor, undefined)
+        if (revoke) revoked = true
+        const data = Array.from({length:30}, (_, n) => ({item:{id:'reply-'+n, type:'agentMessage', text:'word '.repeat(1600)}}))
+        return {data:[
+          {item:{id:'latest', type:'userMessage', content:[{type:'text',text:'new message'},{type:'image',url:'data:image/png;base64,private-image'}]}},
+          {item:{id:'tool', type:'commandExecution', command:'private-command', aggregatedOutput:'x'.repeat(1024 * 1024)}},
+          ...data,
+        ], nextCursor:'older-items'}
+      }
+      return upstream(method, params)
+    }
+    try {
+      const latest = await preview('external')
+      assert.equal(itemPages, 1)
+      assert.equal(latest.items.at(-1).text, 'new message')
+      assert.ok(Buffer.byteLength(JSON.stringify(latest)) <= 48 * 1024)
+      assert.doesNotMatch(JSON.stringify(latest), /private-command|private-image/)
+      revoke = true
+      await assert.rejects(preview('external'), {code:'CODEX_THREAD_NOT_ALLOWED'})
+    } finally {
+      revoked = false
+      domain.appServer.call = upstream
+    }
+  })
   await t.test('unloaded unfinished history is not permanent live activity', async () => {
     const id = 'external'
     db.prepare('INSERT INTO thread_turns VALUES (?, ?, 1, ?, 10, NULL, NULL, NULL)').run(id, 'open', 'inProgress')
@@ -150,7 +267,6 @@ test('a listed Codex thread with unreadable native history uses its authorized l
     available = false
     db.exec(`ALTER TABLE thread_items ADD COLUMN item_type TEXT;
       ALTER TABLE thread_items ADD COLUMN updated_at_ordinal INTEGER;
-      CREATE INDEX idx_thread_items_by_turn_page ON thread_items(thread_id,turn_id,rollout_ordinal);
       CREATE INDEX idx_thread_items_updated_page ON thread_items(thread_id,updated_at_ordinal)`)
     const insert = db.prepare('INSERT INTO thread_items VALUES(?,?,?,?,?,?,?)')
     const item = (id: string) => ({ type: 'agentMessage', id, text: id })
@@ -192,11 +308,14 @@ test('a listed Codex thread with unreadable native history uses its authorized l
     const first = await summary()
     assert.deepEqual(first.thread.turns, [])
     assert.equal(first.desktopHistoryRevision, '6')
+    const catalogRevision = async () => (await peer.call({method:'thread/list', params:{}})).data[0].historyRevision
+    assert.equal(await catalogRevision(), '6')
     save('foreign', selected, 9, 'another-private-question', free)
     assert.equal((await summary()).desktopHistoryRevision, first.desktopHistoryRevision)
     save('external', selected, 10, 'late-question', free)
     const changed = await summary()
     assert.equal(changed.desktopHistoryRevision, '10')
+    assert.equal(await catalogRevision(), '10')
     assert.equal(changed.questionItems, undefined)
     assert.deepEqual((await history('external')).questionItems['late-question'], free)
     await assert.rejects(history('foreign'), { code: 'CODEX_THREAD_NOT_ALLOWED' })

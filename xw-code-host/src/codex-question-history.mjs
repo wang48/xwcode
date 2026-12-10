@@ -18,13 +18,17 @@ function questionsOf(item) {
 
 // One index lookup on the already authorized thread. Desktop-only writes can
 // advance this cursor without changing the CLI preview or its rollout file.
-export function desktopHistoryRevision(db, threadId) {
+export function desktopRevisionStatement(db) {
   try {
-    const row = db.prepare(`SELECT updated_at_ordinal AS revision
+    return db.prepare(`SELECT updated_at_ordinal AS revision
       FROM thread_items INDEXED BY idx_thread_items_updated_page
-      WHERE thread_id = ? ORDER BY updated_at_ordinal DESC LIMIT 1`).get(threadId)
-    if (Number.isSafeInteger(row?.revision)) return String(row.revision)
+      WHERE thread_id = ? ORDER BY updated_at_ordinal DESC LIMIT 1`)
   } catch { /* Legacy indexes do not have an item update cursor. */ }
+}
+
+export function desktopHistoryRevision(db, threadId) {
+  const revision = desktopRevisionStatement(db)?.get(threadId)?.revision
+  if (Number.isSafeInteger(revision)) return String(revision)
 }
 
 /** Supplement only the turns returned by a successful authorized history read. */

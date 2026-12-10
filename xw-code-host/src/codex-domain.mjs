@@ -4,7 +4,7 @@ import { spawn } from 'node:child_process'
 import { basename, dirname, join } from 'node:path'
 import { tmpdir, homedir } from 'node:os'
 import { z } from 'zod'
-import { codexPermissionMode } from '@dsh-remote/client-core'
+import { codexPermissionMode, projectCodexHistoryView } from '@dsh-remote/client-core'
 import { CodexRemoteDomain as UpstreamDomain, codexBinaryCandidates } from '../vendor/ds-harness-remote/dist/codex/domain.js'
 import { codexAppServerCandidates } from './util/proc.ts'
 import { CodexAppServerClient } from '../vendor/ds-harness-remote/dist/codex/app-server.js'
@@ -13,7 +13,8 @@ import { parseCodexCall } from '../vendor/ds-harness-remote/dist/codex/method-po
 import { paginateCodexNativeHistory, projectCodexNativeHistory } from '../vendor/ds-harness-remote/dist/codex/virtual-history.js'
 import { normalizeTime } from '../vendor/ds-harness-remote/dist/codex/virtual-values.js'
 import { SharedCodexAppServerClient } from './codex-shared-client.mjs'
-import { desktopHistoryRevision, pageQuestionItems, restoreDesktopQuestions } from './codex-question-history.mjs'
+import { indexedHistoryTail, nativeHistoryTail } from './codex-history-tail.mjs'
+import { desktopHistoryRevision, desktopRevisionStatement, pageQuestionItems, restoreDesktopQuestions } from './codex-question-history.mjs'
 import { CodexQuestions } from './codex-questions.mjs'
 import { RpcError } from '../vendor/ds-harness-remote/dist/safe-error.js'
 import { readCodexRolloutSnapshot } from './codex-usage.mjs'
@@ -28,6 +29,10 @@ import {
 const clipboardName = /^codex-clipboard-[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}\.png$/i
 const pngHeader = Buffer.from([137, 80, 78, 71, 13, 10, 26, 10])
 const id = z.string().min(1).max(256)
+const historyTailRequest = z.object({
+  method: z.literal('dsh/threadHistoryTail'),
+  params: z.object({ threadId: id, maxTurns: z.number().int().min(1).max(4) }).strict(),
+}).strict()
 const idleClaimMs = 90_000
 // Another App Server's unfinished journal row can survive a crash indefinitely.
 // Recent activity is only a display hint. Native active/waiting states have no age limit.
@@ -76,8 +81,10 @@ async function readCodexIndex(read, file = 'thread_history_1.sqlite') {
   }
 }
 
-function latestTurnStatement(db) {
+function latestTurnStatement(db, indexedOnly = false) {
   const latest = ' FROM thread_turns WHERE thread_id = ? ORDER BY rollout_ordinal DESC LIMIT 1'
+  if (indexedOnly && db.prepare('EXPLAIN QUERY PLAN SELECT turn_id' + latest).all('').some(row =>
+    /\bSCAN\b|TEMP B-TREE/i.test(row.detail))) return
   try {
     return db.prepare('SELECT turn_id AS id, status, started_at AS startedAt, completed_at AS completedAt, duration_ms AS durationMs' + latest)
   } catch {
@@ -1157,6 +1164,7 @@ export class CodexRemoteDomain extends UpstreamDomain {
   }
 
   async call(connectionId, input) {
+    if (input?.method === 'dsh/threadHistoryTail') return this.#historyTail(connectionId, input)
     if (input?.method === 'dsh/question/answer') {
       const threadId = input.params?.threadId
       if (!this.peers.get(connectionId)?.hasThreadSubscription(threadId)) {
@@ -1209,6 +1217,52 @@ export class CodexRemoteDomain extends UpstreamDomain {
       return {...record, status: 'interrupted'}
     }
     return record
+  }
+
+  async #historyTail(connectionId, input) {
+    if (!this.peers.has(connectionId) || !this.peerDeviceIds.get(connectionId)) {
+      throw new RpcError('CODEX_THREAD_NOT_ALLOWED', 'This connection is no longer available.')
+    }
+    const req = historyTailRequest.safeParse(input)
+    if (!req.success) throw new RpcError('INVALID_MESSAGE', 'Invalid Codex history preview request.')
+    const {threadId, maxTurns} = req.data.params
+    const assertCurrent = this.captureCallScope(connectionId)
+    await this.readKnownThread(threadId)
+    assertCurrent()
+    let tail
+    try { tail = await nativeHistoryTail(this, threadId, maxTurns) }
+    catch (error) {
+      if (!['CODEX_UPSTREAM_ERROR', 'CODEX_INVALID_RESPONSE', 'METHOD_NOT_FOUND', 'METHOD_NOT_ALLOWED',
+        'CODEX_USAGE_LIMIT_EXCEEDED', 'CODEX_THREAD_BUSY', 'CODEX_REQUEST_TIMEOUT'].includes(error.code)) throw error
+    }
+    assertCurrent()
+    // Re-check workspace membership after waiting on the native app-server,
+    // whether we are about to serve its response or the authorized index.
+    const {thread} = await this.readKnownThread(threadId)
+    assertCurrent()
+    if (!tail) {
+      tail = await readCodexIndex(db => indexedHistoryTail(db, threadId, maxTurns))
+    }
+    assertCurrent()
+    if (!tail) throw new RpcError('CODEX_TAIL_UNAVAILABLE', 'No bounded Codex history preview is available.')
+    const bounded = { ...thread, preview: typeof thread.preview === 'string' ? thread.preview.slice(0, 160) : undefined, turns: tail.turns }
+    const recorded = thread.status?.type === 'notLoaded'
+      ? this.#checkedRecord(threadId, await readCodexIndex(db => latestTurnStatement(db, true)?.get(threadId))) : undefined
+    assertCurrent()
+    reconcileStoredTurn(bounded, recorded)
+    const preview = { ...projectCodexHistoryView({thread: bounded, observedState: observedState(bounded, recorded)}),
+      hasMoreTurns: tail.hasMoreTurns }
+    const items = preview.items
+    preview.items = []
+    let bytesLeft = 48 * 1024 - Buffer.byteLength(JSON.stringify(preview))
+    if (bytesLeft < 0) throw new RpcError('CODEX_TAIL_UNAVAILABLE', 'The thread metadata exceeds the inline preview limit.')
+    for (let index = items.length - 1; index >= 0; index--) {
+      bytesLeft -= Buffer.byteLength(JSON.stringify(items[index])) + 1
+      if (bytesLeft < 0) break
+      preview.items.push(items[index])
+    }
+    preview.items.reverse()
+    return preview
   }
 
   async readThreadForHistory(connectionId, threadId) {
@@ -1330,10 +1384,20 @@ export class CodexRemoteDomain extends UpstreamDomain {
     }
     if (call.method === 'thread/list') {
       const result = await super.callInternal(connectionId, call, assertCurrent)
-      const unloaded = result.data.filter(thread => thread.status?.type === 'notLoaded')
-      if (unloaded.length) await readCodexIndex(db => {
-        const latest = latestTurnStatement(db)
-        for (const thread of unloaded) {
+      if (result.data.length) await readCodexIndex(db => {
+        db.exec('BEGIN')
+        const cursor = desktopRevisionStatement(db)
+        if (cursor) for (const thread of result.data) {
+          const revision = cursor.get(thread.id)?.revision
+          if (Number.isSafeInteger(revision)) thread.historyRevision = String(revision)
+        }
+        const latest = latestTurnStatement(db, true)
+        for (const thread of result.data) {
+          if (thread.status?.type !== 'notLoaded') continue
+          if (!latest) {
+            thread.observedState = 'unknown'
+            continue
+          }
           const recorded = this.#checkedRecord(thread.id, latest.get(thread.id))
           if (isOpenTurn(recorded?.status)) {
             thread.observedState = observedState(thread, recorded)

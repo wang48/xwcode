@@ -260,22 +260,18 @@ export class CodexRemoteClient {
 
   async history(threadId: string, signal?: AbortSignal, includeTurns = true): Promise<CodexHistoryView> {
     const result = await this.call('thread/read', { threadId, includeTurns }, includeTurns, signal)
-    if (!isRecord(result) || !isRecord(result.thread)) throw invalidResponse('thread history')
-    const items = projectCodexHistory(result.thread)
-    const session = projectCodexThread(result.thread, items)
-    if (session === undefined) throw invalidResponse('thread history')
-    const turns = result.thread.turns
-    const latest = Array.isArray(turns) ? turns.at(-1) : undefined
-    const observedState = codexObservedState(result)
-    const external = isRecord(result.thread.status) && result.thread.status.type === 'notLoaded'
-    const running = !external && (observedState === 'active' || observedState === 'waitingApproval' || observedState === 'waitingInput')
-    // A different writer's unfinished turn is projected as interrupted by
-    // thread/read when this App Server has not loaded the thread.
-    const unfinished = isRecord(latest) && latest.completedAt == null && ['inProgress', 'running', 'interrupted'].includes(String(latest.status))
-    const awaitingSync = external && observedState === 'active' ? 'active' : external && observedState === 'unknown' && unfinished ? 'pending' : false
-    const permissionPreset = codexPermissionMode(result)
-    return { session, running, awaitingSync, observedState, hasExplicitObservation: result.observedState === observedState,
-      ...('permissionPreset' in result || permissionPreset ? { permissionPreset } : {}), items }
+    return projectCodexHistoryView(result)
+  }
+
+  /** Request one bounded preview. Older Hosts may reject it without loading the full transcript. */
+  async historyTail(threadId: string, maxTurns: number, signal?: AbortSignal): Promise<CodexHistoryView & { hasMoreTurns: boolean }> {
+    const result = await this.call('dsh/threadHistoryTail', { threadId, maxTurns }, false, signal)
+    if (!isRecord(result) || !isRecord(result.session) || result.session.id !== `codex:${threadId}` ||
+        !Array.isArray(result.items) || typeof result.hasMoreTurns !== 'boolean' ||
+        !result.items.every(item => isRecord(item) && item.sessionId === `codex:${threadId}`)) {
+      throw invalidResponse('thread history preview')
+    }
+    return result as unknown as CodexHistoryView & { hasMoreTurns: boolean }
   }
 
   async start(cwd: string, model?: string, signal?: AbortSignal): Promise<DisplaySession> {
@@ -521,6 +517,25 @@ export function deriveCodexCwdWorkspaces(values: unknown[]): CodexCwdWorkspace[]
     })
   }
   return [...byPath.values()]
+}
+
+export function projectCodexHistoryView(result: unknown): CodexHistoryView {
+  if (!isRecord(result) || !isRecord(result.thread)) throw invalidResponse('thread history')
+  const items = projectCodexHistory(result.thread)
+  const session = projectCodexThread(result.thread, items)
+  if (session === undefined) throw invalidResponse('thread history')
+  const turns = result.thread.turns
+  const latest = Array.isArray(turns) ? turns.at(-1) : undefined
+  const observedState = codexObservedState(result)
+  const external = isRecord(result.thread.status) && result.thread.status.type === 'notLoaded'
+  const running = !external && (observedState === 'active' || observedState === 'waitingApproval' || observedState === 'waitingInput')
+  // A different writer's unfinished turn is projected as interrupted by
+  // thread/read when this App Server has not loaded the thread.
+  const unfinished = isRecord(latest) && latest.completedAt == null && ['inProgress', 'running', 'interrupted'].includes(String(latest.status))
+  const awaitingSync = external && observedState === 'active' ? 'active' : external && observedState === 'unknown' && unfinished ? 'pending' : false
+  const permissionPreset = codexPermissionMode(result)
+  return { session, running, awaitingSync, observedState, hasExplicitObservation: result.observedState === observedState,
+    ...('permissionPreset' in result || permissionPreset ? { permissionPreset } : {}), items }
 }
 
 export function projectCodexHistory(thread: unknown): DisplayHistoryItem[] {

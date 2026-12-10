@@ -17,8 +17,74 @@ const unsupported = new Set([
   'FEATURE_NOT_SUPPORTED', 'METHOD_NOT_FOUND', 'METHOD_NOT_ALLOWED', 'TYPERT_ENDPOINT_NOT_ALLOWED',
 ])
 
+const previewRequest = z.object({
+  endpoint: z.literal('xw/sessionTextPreview'),
+  payload: z.object({args: z.object({
+    sessionId: z.string().min(1).max(256), maxMessages: z.number().int().min(1).max(16),
+  }).strict()}).strict(),
+}).strict()
+
+// session/page and compactHistory preserve attachments, tool identities and
+// reasoning for an open transcript. The passive cache only uses durable text.
+function textRecord(row) {
+  const event = row?.event
+  if (row?.type !== 'event' || !['user/message','assistant/message'].includes(event?.type) ||
+      !Number.isSafeInteger(event.seq) || !Number.isFinite(event.time)) return
+  const data = event.data
+  const message = data?.message ?? data
+  if (!message) return
+  const source = message.source?.kind ?? data.source?.kind
+  if (typeof source === 'string' && /^(?:subagent|agent-message$)/i.test(source.trim())) return
+  const content = message.content
+  let text = ''
+  if (typeof content === 'string') text = content.slice(0, 4097)
+  else if (Array.isArray(content)) {
+    for (const block of content.slice(0, 256)) {
+      if (block?.type !== 'text' || typeof block.text !== 'string') continue
+      text += (text ? '\n' : '') + block.text.slice(0, 4097 - text.length)
+      if (text.length >= 4097) break
+    }
+  }
+  if (!text) return
+  const id = message.id ?? data.id
+  return {type:'event', event:{type:event.type, seq:event.seq, time:event.time, data:{
+    content: text.slice(0, 4096).replace(/data:[^\s)<>]+/gi, '[内嵌数据]') + (text.length > 4096 ? '…' : ''),
+    ...(typeof id === 'string' && id.length && id.length <= 400 && {id}),
+    ...(Number.isSafeInteger(data.turn) && {turn:data.turn}), ...(Number.isSafeInteger(data.step) && {step:data.step}),
+    ...(['commentary','final_answer'].includes(message.phase) && {phase:message.phase}),
+  }}}
+}
+
 export class HarnessRemoteBridge extends UpstreamBridge {
   async call(input) {
+    if (input?.endpoint === 'xw/sessionTextPreview') {
+      const parsed = previewRequest.safeParse(input)
+      if (!parsed.success) throw new RpcError('INVALID_MESSAGE', 'Invalid DSH history preview request.')
+      const {sessionId, maxMessages} = parsed.data.payload.args
+      const timeout = AbortSignal.timeout(15_000)
+      const signal = this.gateway.peer?.signal ? AbortSignal.any([timeout, this.gateway.peer.signal]) : timeout
+      signal.throwIfAborted()
+      const response = await this.gateway.dispatch('session/page', {args:{request:{
+        address:{kind:'session', sessionId}, maxMessages,
+      }}}, signal)
+      signal.throwIfAborted()
+      if (!response?.ok || !Array.isArray(response.value?.records)) {
+        if (unsupported.has(response?.error?.code)) throw new RpcError('FEATURE_NOT_SUPPORTED', 'DSH history previews are unavailable.')
+        throw new RpcError('DSH_PREVIEW_UNAVAILABLE', 'The DSH preview is unavailable.')
+      }
+      const records = []
+      let remaining = 32 * 1024 - Buffer.byteLength(JSON.stringify({ok:true, value:{sessionId, records:[]}}))
+      // Native pages may include many chunk/tool records per requested message.
+      const page = response.value.records
+      for (let i = page.length - 1; i >= Math.max(0, page.length - 256) && records.length < maxMessages; i--) {
+        const row = textRecord(page[i])
+        if (!row) continue
+        remaining -= Buffer.byteLength(JSON.stringify(row)) + 1
+        if (remaining < 0) break
+        records.push(row)
+      }
+      return {ok:true, value:{sessionId, records:records.reverse()}}
+    }
     if (input?.endpoint !== 'account/getBalance') return super.call(input)
     const parsed = balanceRequest.safeParse(input)
     if (!parsed.success) throw new RpcError('INVALID_MESSAGE', 'Invalid DSH balance request.')
