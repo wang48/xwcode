@@ -147,6 +147,9 @@ export async function verifyMobileKeyboard(page) {
     await page.waitForFunction(() => document.documentElement.hasAttribute('data-keyboard-open') &&
       Math.abs(document.querySelector('.shell').getBoundingClientRect().bottom - visualViewport.height) < 1 &&
       getComputedStyle(document.querySelector('.composer-dock')).paddingBottom === '4px')
+    // Scroll-follow runs in ResizeObserver, after the frame's layout. Measure
+    // the painted result, even if CDP observed the new shell size before that callback.
+    await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))))
     const typing = await geometry()
     assert.ok(typing.bottomGap >= 0 && typing.bottomGap <= 5, JSON.stringify(typing))
     assert.ok(typing.replyGap >= 0 && typing.replyGap <= 5 && typing.target >= 44, JSON.stringify(typing))
