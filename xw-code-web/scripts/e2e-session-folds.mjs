@@ -907,7 +907,7 @@ async function checkCodexLimitNotice(page) {
   await page.waitForSelector(stopHint, { hidden: true })
 }
 
-async function verifyRailPopover(page, selector) {
+async function verifyRailPopover(page, selector, beforeDismiss) {
   const trigger = '[data-testid="host-menu"]'
   await page.waitForSelector(trigger, { visible: true })
   for (const delayAnchor of [false, true]) {
@@ -943,6 +943,7 @@ async function verifyRailPopover(page, selector) {
     }, selector, trigger, delayAnchor)
     assert.ok(frames.length >= 6)
     assert.ok(frames.every(f => f.anchorWidth > 0 && Math.abs(f.dx) <= 1 && Math.abs(f.dy) <= 1), JSON.stringify(frames))
+    await beforeDismiss?.()
     await page.keyboard.press('Escape')
     await page.waitForSelector(selector, { hidden: true })
   }
@@ -1265,9 +1266,18 @@ try {
       await home.setViewport({ width: 1200, height: 780 })
       await home.evaluateOnNewDocument(() => {
         window.desktopClient = { status: async () => ({ defaultAddress: 'http://localhost' }) }
+        window.desktopLoginServers = { list: async () => ['http://localhost', 'https://workspace.example.test'] }
       })
       await home.goto(url)
-      await verifyRailPopover(home, '.server-connect-dropdown')
+      const panel = '.server-connect-dropdown'
+      await verifyRailPopover(home, panel, async () => {
+        await home.click('#login-server')
+        const suggestions = panel + ' [role="listbox"]'
+        await home.waitForSelector(suggestions, { visible: true })
+        await home.keyboard.press('Escape')
+        await home.waitForSelector(suggestions, { hidden: true })
+        await home.waitForSelector(panel, { visible: true })
+      })
     } finally { await ctx.close() }
   })
   await check('Desktop / compact source indent and aligned session titles', () => checkIndentation(page, root))
