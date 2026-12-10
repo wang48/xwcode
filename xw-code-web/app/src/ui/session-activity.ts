@@ -1,9 +1,10 @@
-import type { AccountInfo } from '../lib/types.js'
+import type { AccountInfo, AgentBackend, SessionInfo } from '../lib/types.js'
 
 export const sessionActivityKey = (hostId: string, sessionId: string) => JSON.stringify([hostId, sessionId])
 
 /** Track observed turns across host switches and reloads of this client window. */
 export class SessionActivity {
+  private catalogs = new Map<string, Map<string, SessionInfo>>()
   private running = new Set<string>()
   private unread = new Set<string>()
   private readonly listeners = new Set<() => void>()
@@ -43,15 +44,52 @@ export class SessionActivity {
     if (this.running.has(key) === running) return
     if (running) this.running.add(key)
     else this.running.delete(key)
-    this.setUnread(key, !running && !reading)
+    if (!running) this.setUnread(key, !reading)
     this.save()
   }
+
+  // A whole turn can begin and finish between catalog reads. The journal
+  // revision (or old Hosts' updatedAt) still advances in that interval.
+  observeCatalog(host: string, source: AgentBackend, rows: SessionInfo[], reading?: string, baseline?: SessionInfo[], savedAt?: number) {
+    const key = JSON.stringify([host, source])
+    const known = this.catalogs.get(key)
+    const previous = known ?? (baseline
+      ? new Map(baseline.map(row => [row.sessionId, row])) : undefined)
+    this.catalogs.set(key, new Map(rows.map(row => [row.sessionId, row])))
+    if (!previous) return
+    const cutoff = savedAt ? Math.floor(savedAt / 1000) * 1000 : this.startedAt
+    let changed = false
+    for (const row of rows) {
+      if (row.blank || row.sessionId === reading) continue
+      const prior = previous.get(row.sessionId)
+      const journalChanged = row.historyRevision && prior?.historyRevision && row.historyRevision !== prior.historyRevision
+      const newer = prior && (row.updatedAt ?? 0) > (prior.updatedAt ?? 0)
+      // A live directory is authoritative even when the Host clock differs.
+      // A persisted directory may have been truncated to the most recent rows.
+      const added = !prior && (known !== undefined || (row.updatedAt ?? 0) >= cutoff)
+      if (journalChanged || (newer && row.title === prior?.title) || added) {
+        const id = sessionActivityKey(host, row.sessionId)
+        if (!this.unread.has(id)) {
+          if (!changed) this.unread = new Set(this.unread)
+          this.unread.add(id)
+          changed = true
+        }
+      }
+    }
+    if (changed) {
+      this.save()
+      this.listeners.forEach(listener => listener())
+    }
+  }
+
+  private readonly startedAt = Math.floor(Date.now() / 1000) * 1000
 
   read(hostId: string, sessionId: string) {
     if (this.setUnread(sessionActivityKey(hostId, sessionId), false)) this.save()
   }
 
   clear() {
+    this.catalogs.clear()
     this.running.clear()
     this.unread = new Set()
     this.save()
@@ -60,6 +98,7 @@ export class SessionActivity {
 
   forgetHost(hostId: string) {
     const prefix = JSON.stringify([hostId]).slice(0, -1) + ','
+    for (const key of this.catalogs.keys()) if (key.startsWith(prefix)) this.catalogs.delete(key)
     for (const key of this.running) if (key.startsWith(prefix)) this.running.delete(key)
     this.unread = new Set([...this.unread].filter(key => !key.startsWith(prefix)))
     this.save()

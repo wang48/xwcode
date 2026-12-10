@@ -3,7 +3,7 @@ import type { LiveSessionStatus } from './SessionList'
 export type SessionIndicatorState = LiveSessionStatus['state'] | 'unread'
 export const sessionStatusText = {
   running: '运行中',
-  unread: '已完成，未读',
+  unread: '会话有新动态，未读',
   waitingApproval: '等待批准',
   waitingInput: '等待输入',
 }

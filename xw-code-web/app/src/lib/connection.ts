@@ -214,8 +214,16 @@ export class RemoteConnection {
   /** On-demand context breakdown cache (5 minute TTL, `undefined` included). */
   private readonly contextBreakdownCache = new Map<string, ContextBreakdownCacheEntry>()
   private readonly catalogRequests = new Map<AgentBackend, Promise<SessionCatalog>>()
+  private codexTailUnsupported = false
+  private refreshCodexSelection?: () => void
   private readonly lastCatalogs = new Map<AgentBackend, SessionCatalog>()
-  private codexCatalogCache?: { head:string; refreshedAt:number; catalog:ReturnType<typeof codexCatalog> }
+  private codexCatalogCache?: {
+    head: string
+    membership: string
+    refreshedAt: number
+    projects: Record<string, unknown>[]
+    catalog: SessionCatalog
+  }
   private codexCatalogVersion = 0
   /** Last turn started per Codex thread (needed for `turn/interrupt`). */
   private readonly codexTurnByThread = new Map<string, string>()
@@ -241,6 +249,7 @@ export class RemoteConnection {
   async connect(): Promise<void> {
     if (this.core !== undefined) return
     this.accountQuotas.clear()
+    this.codexTailUnsupported = false
     this.closedByUser = false
     this.setState('connecting')
     const { serverUrl, identity, host, accessToken } = this.options
@@ -263,6 +272,11 @@ export class RemoteConnection {
       this.transport = transport
       core = new RemoteClientCore(new SecureTransport(transport, identity, host), RPC_TIMEOUT_MS)
       this.core = core
+      core.onEvent(event => {
+        if (this.core !== core || event.event !== 'xw.catalog.changed' || !isRecord(event.data)) return
+        const backend = event.data.backend
+        if (backend === 'codex' || backend === 'harness') this.options.onEvent({ type: 'catalog/changed', backend })
+      })
       core.onClose(error => this.handleCoreClose(core!, error))
       await core.connect()
 
@@ -482,7 +496,16 @@ export class RemoteConnection {
       : backend === 'codex' ? this.readCodexCatalog() : this.readAcpCatalog(backend)
     const request = read.then(catalog => {
       if (this.core !== core) throw new Error('The remote connection changed.')
-      if (this.catalogRequests.get(backend) === request) this.lastCatalogs.set(backend, catalog)
+      if (this.catalogRequests.get(backend) === request) {
+        const previous = this.lastCatalogs.get(backend)
+        this.lastCatalogs.set(backend, catalog)
+        if (backend === 'codex' && this.refreshCodexSelection && this.currentSessionId) {
+          const id = this.currentSessionId
+          const before = previous?.sessions.find(row => row.sessionId === id)
+          const after = catalog.sessions.find(row => row.sessionId === id)
+          if (before && after && (before.historyRevision !== after.historyRevision || before.updatedAt !== after.updatedAt)) this.refreshCodexSelection()
+        }
+      }
       return backend === 'harness' ? catalog : this.sidebarPreferences.apply(backend, catalog)
     }).finally(() => {
       if (this.catalogRequests.get(backend) === request) this.catalogRequests.delete(backend)
@@ -583,9 +606,28 @@ export class RemoteConnection {
       })
       return {workspaces:[], sessions}
     }
-    const head = JSON.stringify(first)
+    const head = JSON.stringify(first.rows)
+    // Cursors can encode timestamps and change during a mere reorder. The
+    // boundary matters when it appears/disappears or a thread crosses it.
+    const membership = JSON.stringify([Boolean(first.cursor), first.rows.map(row =>
+      JSON.stringify([row.id, row.projectId, row.cwd, row.archived === true])).sort()])
     const cached = this.codexCatalogCache
-    if (cached && cached.head === head && Date.now() - cached.refreshedAt < 60000) return cached.catalog
+    if (cached && cached.membership === membership && Date.now() - cached.refreshedAt < 60000) {
+      if (cached.head === head) return cached.catalog
+      const recent = codexCatalog(first.rows, cached.projects)
+      const ids = new Set(first.rows.map(row => `codex:${row.id}`))
+      const workspaceRows = new Map(recent.workspaces.map(row => [row.workspaceId, row.sessionIds]))
+      const catalog = {
+        sessions: [...recent.sessions, ...cached.catalog.sessions.filter(row => !ids.has(row.sessionId))]
+          .sort((left, right) => (right.updatedAt ?? 0) - (left.updatedAt ?? 0)),
+        workspaces: cached.catalog.workspaces.map(row => {
+          const recentIds = workspaceRows.get(row.workspaceId)
+          return recentIds?.length ? {...row, sessionIds: [...recentIds, ...row.sessionIds.filter(id => !ids.has(id))]} : row
+        }),
+      }
+      if (core === this.core && version === this.codexCatalogVersion) this.codexCatalogCache = {...cached, head, catalog}
+      return catalog
+    }
     const [threads, projects] = await Promise.all([
       collect('thread/list', first),
       readPage('project/list', 100).then(page => collect('project/list', page)).catch(error => {
@@ -595,7 +637,7 @@ export class RemoteConnection {
     ])
     const catalog = codexCatalog(threads, projects)
     if (core === this.core && version === this.codexCatalogVersion) {
-      this.codexCatalogCache = { head, refreshedAt:Date.now(), catalog }
+      this.codexCatalogCache = { head, membership, refreshedAt:Date.now(), projects, catalog }
     }
     return catalog
   }
@@ -679,6 +721,31 @@ export class RemoteConnection {
       this.hiddenSessionIds.add(sessionId)
       return []
     }
+  }
+
+  async previewHistory(sessionId: string, signal: AbortSignal): Promise<ChatMessage[]> {
+    const { backend, nativeId } = splitAgentSessionId(sessionId)
+    if (backend === 'codex') {
+      if (this.codexTailUnsupported) return []
+      const core = this.requireCore()
+      try {
+        const page = await new CodexRemoteClient(core).historyTail(nativeId, 2, signal)
+        return codexItemsToMessages(page.items, sessionId)
+      } catch (error) {
+        if (isRecord(error) && ['METHOD_NOT_ALLOWED', 'METHOD_NOT_FOUND', 'FEATURE_NOT_SUPPORTED', 'INVALID_MESSAGE'].includes(String(error.code))) {
+          if (core === this.core) this.codexTailUnsupported = true
+          return []
+        }
+        throw error
+      }
+    }
+    if (backend === 'harness') {
+      const alpha = this.requireAlpha()
+      const entries = await alpha.sessionPreview(sessionId, 16, signal)
+      if (alpha !== this.alpha) return []
+      return foldHistory(entries, sessionId)
+    }
+    return []
   }
 
   private publishCodexPermission(sessionId: string, preset: string | undefined) {
@@ -966,8 +1033,32 @@ export class RemoteConnection {
       let lastSnapshotState: CodexObservedState = 'unknown'
       let awaitingSync: false | 'pending' | 'active' = false
       let retryDelay = 2500
+      let retryNotBefore = 0
+      let timer: ReturnType<typeof setTimeout> | undefined
+      let reconciling = false
+      let dirty = false
+      let phase: 'updating' | 'current' | 'retrying' = 'current'
+      const publishSync = (next: typeof phase) => {
+        if (selected() && next !== phase) this.options.onEvent({ type: 'session/historySync', sessionId, phase: next })
+        phase = next
+      }
+      const scheduleRead = (delay: number) => {
+        clearTimeout(timer)
+        if (selected() && !signal.aborted) timer = setTimeout(() => { void reconcile() }, Math.max(delay, retryNotBefore - Date.now()))
+      }
+      this.refreshCodexSelection = () => {
+        dirty = true
+        if (!reconciling) scheduleRead(0)
+      }
+      signal.addEventListener('abort', () => {
+        clearTimeout(timer)
+        this.refreshCodexSelection = undefined
+      }, { once: true })
       const reconcile = async (initial = false): Promise<void> => {
-        if (!selected()) return
+        if (!selected() || reconciling) return
+        reconciling = true
+        const changed = dirty
+        dirty = false
         const before = timeline
         let metadataState: CodexObservedState = 'unknown'
         try {
@@ -1015,6 +1106,7 @@ export class RemoteConnection {
             return
           }
           if (!initial && this.codexStream && timeline.activeTurnId && metadataState !== 'unknown' && metadataState !== 'idle') {
+            publishSync('current')
             retryDelay = 2500
             return
           }
@@ -1026,12 +1118,14 @@ export class RemoteConnection {
             const settled = hasRevision && lastSnapshotState === 'idle' && metadataState === 'idle' && !awaitingSync
             if (active && (lastRunning || awaitingSync === 'active') && elapsed < 8000 ||
                 metadata === lastMetadata && publishedActivity === (active ? 'active' : metadataState)
-                  && (settled || elapsed < (active || lastSnapshotState !== metadataState ? 10000 : 60000))) {
+                  && (!changed || hasRevision) && (settled || elapsed < (active || lastSnapshotState !== metadataState ? 10000 : 60000))) {
               retryDelay = 2500
+              publishSync(metadata && metadata !== lastMetadata ? 'updating' : 'current')
               return
             }
           }
           const limit = Math.max(200, clampHistoryLimit(options?.limit), this.historyCache.get(sessionId)?.limit ?? 0)
+          if (!initial) publishSync('updating')
           const snapshot = await this.readCodexHistory(codex, nativeId, sessionId, limit, timeline.items, signal)
           if (!selected() || timeline !== before || controlVersion !== this.writeControlVersion) return
           const state = snapshot.observedState === 'unknown' && !snapshot.hasExplicitObservation ? metadataState : snapshot.observedState
@@ -1063,15 +1157,19 @@ export class RemoteConnection {
           lastSnapshotState = snapshot.observedState
           lastMetadata = metadata
           lastRead = Date.now()
+          publishSync('current')
           retryDelay = 2500
         } catch (error) {
+          if (!initial) publishSync('retrying')
           retryDelay = Math.min(retryDelay * 2, 30000)
+          retryNotBefore = Date.now() + retryDelay
           // A new thread may have no readable history until its first turn.
           if (timeline === before && metadataState !== 'unknown') observe(metadataState)
           if (initial && selected() && !this.newCodexThreads.has(nativeId)) throw error
         } finally {
           openingSnapshot = undefined
-          if (selected()) setTimeout(() => { void reconcile() }, retryDelay)
+          reconciling = false
+          scheduleRead(dirty ? 200 : retryDelay)
         }
       }
       await reconcile(true)
@@ -2278,6 +2376,7 @@ function toSessionInfo(session: HarnessRemoteSession, workspaceId: string | unde
     ...(typeof session.cwd === 'string' && session.cwd.length > 0 ? { cwd: session.cwd } : {}),
     title,
     ...(typeof session.updatedAt === 'number' ? { updatedAt: session.updatedAt } : {}),
+    ...(Number.isSafeInteger(session.projections?.asOfSeq) ? { historyRevision: String(session.projections!.asOfSeq) } : {}),
     running: session.running === true,
     ...(session.blank === undefined ? {} : { blank: session.blank }),
   }

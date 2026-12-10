@@ -28,6 +28,7 @@ export interface TopbarProps {
   connection: ConnectionState
   serverHealth: ServerHealth
   session: SessionInfo | undefined
+  syncStatus: string
   workspace: WorkspaceInfo | undefined
   account: AccountInfo | undefined
   theme: Theme
@@ -57,6 +58,7 @@ export function Topbar({
   connection,
   serverHealth,
   session,
+  syncStatus,
   workspace,
   account,
   theme,
@@ -125,6 +127,7 @@ export function Topbar({
         ) : session && !settingsVisible ? (
           <div className="topbar-chat-title" data-testid="chat-header">
             <SessionTitle title={session.title} subtitle={subtitle} path={workspace?.path ?? session.cwd} singleLine={!isMobile} />
+            <span className="session-sync-label" data-testid="session-sync-status" role="status">{syncStatus}</span>
           </div>
         ) : null}
       </div>

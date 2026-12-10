@@ -79,6 +79,8 @@ export interface SessionInfo {
   cwd?: string
   title: string
   updatedAt?: number
+  /** Opaque Host history cursor; useful when multiple writes share a timestamp. */
+  historyRevision?: string
   running?: boolean
   blank?: boolean
   pinned?: boolean
@@ -360,6 +362,8 @@ export interface CodexQueueSnapshot {
 }
 
 export type ChatEvent =
+  | { type: 'catalog/changed'; backend: 'codex' | 'harness' }
+  | { type: 'session/historySync'; sessionId: string; phase: 'current' | 'updating' | 'retrying' }
   | { type: 'quota-invalidated'; backend: AccountQuotaBackend }
   | { type: 'quota-updated'; backend: AccountQuotaBackend; value: AccountQuota }
   | { type: 'session/queueChanged'; sessionId: string }
@@ -435,6 +439,8 @@ export interface RemoteClient {
   /** Availability of the native Harness + optional Codex/ACP agent backends. */
   agentBackends(): Promise<AgentBackendStatus[]>
   history(sessionId: string, options?: { limit?: number }): Promise<ChatMessage[]>
+  /** Read a small recent page without selecting the session or claiming input. */
+  previewHistory?(sessionId: string, signal: AbortSignal): Promise<ChatMessage[]>
 
   /** Create a session on the Host and return it (caller refreshes the catalog). */
   clipboardImage?(sessionId: string, name: string): Promise<string>

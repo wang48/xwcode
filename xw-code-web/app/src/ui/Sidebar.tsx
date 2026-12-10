@@ -7,6 +7,7 @@ import { SourceOrderEditor, SourceOrderToggle, useSessionSourceOrder } from './S
 import type { SessionGroup } from './session-groups.js'
 
 export interface SidebarProps {
+  syncStatus: string
   wide?: WideListActions | undefined
   onShowArchive: () => void
   inert: boolean
@@ -34,6 +35,7 @@ export interface SidebarProps {
 }
 
 export function Sidebar({
+  syncStatus,
   wide,
   onShowArchive,
   inert,
@@ -94,7 +96,9 @@ export function Sidebar({
 
         <div className="sidebar-list-head">
           <div className="side-label">
-            <span className="source-order-heading">会话<SourceOrderToggle order={order} /></span>
+            <span className="source-order-heading">会话<SourceOrderToggle order={order} />
+              <small className="session-sync-label" aria-label={'会话列表' + syncStatus}>{syncStatus}</small>
+            </span>
             {wide ? <button type="button" className="source-order-toggle" disabled={!wide.connected || wide.pending}
               data-testid="show-archived-sessions" aria-label="已归档会话" title="已归档会话" onClick={onShowArchive}>
               <IconArchive size={16} />

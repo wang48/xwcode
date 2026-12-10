@@ -220,6 +220,7 @@ export function codexCatalog(
     const workspaceId = codexThreadWorkspace(thread, display, parsedProjects, projectById, workspaces)
     if (workspaceId === undefined) continue
     const session = codexSessionInfo(display, workspaceId)
+    if (typeof thread.historyRevision === 'string') session.historyRevision = thread.historyRevision
     // Background badges need a confirmed completion before marking a reply unread.
     if (thread.observedState === 'unknown') delete session.running
     sessions.push(session)

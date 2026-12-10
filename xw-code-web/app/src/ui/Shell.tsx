@@ -28,6 +28,7 @@ import { ChatView } from './ChatView'
 import { instanceTitle } from './instance'
 import { saveResume, standalone } from './pwa'
 import { readCatalogPreview, saveCatalogPreview } from './catalog-preview'
+import { useHistoryPrefetch } from './useHistoryPrefetch'
 import type { LiveSessionStatus, ProjectActions } from './SessionList'
 import type { SessionActivity } from './session-activity.js'
 import { echoesPrompt, outgoingTurn, reconcileOutgoingSnapshot, withOutgoingUser, type OutgoingTurn } from './outgoing-turn'
@@ -54,7 +55,7 @@ import { IconServer, IconMessageSquare } from './icons'
 import type { Theme } from './theme.js'
 
 import type { PromptDrafts } from './prompt-draft'
-import type { SessionHistoryCache } from './session-history-cache.js'
+import { historyPreview, type SessionHistoryCache } from './session-history-cache.js'
 
 export interface ShellProps {
   settingsSection: string | null
@@ -181,6 +182,7 @@ export function Shell({
   const workspaces = useMemo(() => allWorkspaces.filter(item => visibleSources.includes(item.backend ?? 'harness')), [allWorkspaces, visibleSources])
   const sessions = useMemo(() => allSessions.filter(item => visibleSources.includes(item.backend ?? 'harness')), [allSessions, visibleSources])
   const [catalogLoading, setCatalogLoading] = useState(true)
+  const [catalogSync, setCatalogSync] = useState('同步中')
   const [harnessCatalogState, setHarnessCatalogState] = useState<'pending' | 'ready' | 'failed'>('pending')
   const [selectedId, setSelectedId] = useState<string | undefined>(undefined)
   const [messages, setMessages] = useState<ChatMessage[]>([])
@@ -188,6 +190,7 @@ export function Shell({
   latestMessages.current = messages
   const [awaitingSync, setAwaitingSync] = useState<false | 'pending' | 'active'>(false)
   const [historyLoading, setHistoryLoading] = useState(false)
+  const [historySync, setHistorySync] = useState<'current' | 'updating' | 'retrying'>('current')
   const [subscribedInputSession, setSubscribedInputSession] = useState<string>()
   const [historyError, setHistoryError] = useState<string>()
   const [cachedPreview, setCachedPreview] = useState(false)
@@ -197,6 +200,8 @@ export function Shell({
   const openingBaseline = useRef<Set<ChatMessage> | undefined>(undefined)
   const deviceId = host?.deviceId
   const historyHost = host && standalone() ? JSON.stringify([host.deviceId, host.membershipId, host.identityKey]) : deviceId
+  useHistoryPrefetch(client, historyCache, historyHost, sessions, selectedId,
+    connection === 'connected' && receivedCatalog.current && !switchingHostId && !catalogLoading)
   const [outgoing, setOutgoing] = useState<OutgoingTurn>()
   const [observedState, setObservedState] = useState<ComposerProps['observedState']>()
   const [sendError, setSendError] = useState<string | undefined>(undefined)
@@ -381,18 +386,42 @@ export function Shell({
   useEffect(() => {
     if (!host || connection !== 'connected' || switchingHostId || catalogLoading) return
     const sources = visibleSources.filter(source => backendStatuses.some(status => status.backend === source && status.available))
-    if (sources.length === 0) return
+    if (sources.length === 0) { setCatalogSync(''); return }
     let stopped = false
+    const status = new Map<AgentBackend, 'slow' | 'failed'>(sources.map(source => [source, 'slow']))
+    const publish = () => {
+      if (stopped) return
+      const failed = sources.filter(source => status.get(source) === 'failed')
+      setCatalogSync(failed.length ? failed.map(backendLabel).join('、') + ' 等待重试' : status.size ? '同步中' : '已同步')
+    }
+    publish()
     const inFlight = new Set<AgentBackend>()
+    const dirty = new Set<AgentBackend>()
+    const pending = new Map<AgentBackend, number>()
+    const lastInvalidationRead = new Map<AgentBackend, number>()
+    function schedule(source: AgentBackend) {
+      dirty.add(source)
+      if (stopped || inFlight.has(source) || pending.has(source) || isBackgroundBrowserTab()) return
+      const delay = Math.max(0, (lastInvalidationRead.get(source) ?? 0) + 800 - Date.now())
+      pending.set(source, window.setTimeout(() => { pending.delete(source); void sync(source) }, delay))
+    }
     const sync = async (source: AgentBackend) => {
       if (stopped || inFlight.has(source) || isBackgroundBrowserTab() || readingCatalog.current) return
+      if (dirty.delete(source)) lastInvalidationRead.set(source, Date.now())
+      window.clearTimeout(pending.get(source))
+      pending.delete(source)
       inFlight.add(source)
       const version = catalogTokenRef.current
       const liveUpdates = new Set<string>()
       catalogLiveUpdates.current.set(source, liveUpdates)
+      const slow = window.setTimeout(() => { if (!status.has(source)) { status.set(source, 'slow'); publish() } }, 650)
       try {
         const catalog = await client.listBackendCatalog(source)
         if (stopped || catalogTokenRef.current !== version || creatingOnGeneration.current === hostGeneration.current) return
+        activity.observeCatalog(host.deviceId, source, catalog.sessions,
+          !document.hidden && document.hasFocus() ? readingSession.current : undefined,
+          preview?.sessions.filter(row => backendOf(row) === source), preview?.savedAt)
+        status.delete(source)
         if (source === 'harness') setHarnessCatalogState('ready')
         setWorkspaces(previous => replaceCatalogSource(previous, source, catalog.workspaces))
         setSessions(previous => {
@@ -409,13 +438,20 @@ export function Shell({
         })
       } catch {
         // Retry this source on its own schedule, keeping its last good rows.
+        status.set(source, 'failed')
         if (source === 'harness' && !stopped && catalogTokenRef.current === version) setHarnessCatalogState('failed')
       } finally {
+        window.clearTimeout(slow)
+        publish()
         inFlight.delete(source)
+        if (dirty.has(source)) schedule(source)
         if (catalogLiveUpdates.current.get(source) === liveUpdates) catalogLiveUpdates.current.delete(source)
       }
     }
     const syncVisible = () => { for (const source of sources) void sync(source) }
+    const unsubscribe = client.onEvent(event => {
+      if (event.type === 'catalog/changed' && sources.includes(event.backend)) schedule(event.backend)
+    })
     const timers = sources.map(source => window.setInterval(() => void sync(source),
       source === 'harness' || source === 'codex' ? 5000 : 30000))
     syncVisible()
@@ -424,12 +460,14 @@ export function Shell({
     document.addEventListener('visibilitychange', syncVisible)
     return () => {
       stopped = true
+      unsubscribe()
+      pending.forEach(timer => window.clearTimeout(timer))
       timers.forEach(timer => window.clearInterval(timer))
       window.removeEventListener('focus', syncVisible)
       window.removeEventListener('pageshow', syncVisible)
       document.removeEventListener('visibilitychange', syncVisible)
     }
-  }, [backendStatuses, catalogLoading, client, connection, host, switchingHostId, visibleSources])
+  }, [activity, preview, backendStatuses, catalogLoading, client, connection, host, switchingHostId, visibleSources])
 
   // Agent capabilities of the connected Host (native Harness + Codex/ACP).
   useEffect(() => {
@@ -479,6 +517,7 @@ export function Shell({
       loadedHistory.current = undefined
       setAwaitingSync(false)
       setHistoryLoading(true)
+      setHistorySync('current')
       setHistoryError(undefined)
       setSendError(undefined)
       setWriteConflict(undefined)
@@ -555,6 +594,24 @@ export function Shell({
       if (selectedRef.current !== selectedId) flush()
     }
   }, [messages, historyHost, historyCache, selectedId])
+
+  // On a cold Codex open, show the recent turns while the authoritative
+  // subscription checks control and loads the complete conversation.
+  useEffect(() => {
+    if (!selectedId?.startsWith('codex:') || !historyLoading || cachedPreview ||
+        connection !== 'connected' || !client.previewHistory) return
+    const token = requestRef.current
+    const controller = new AbortController()
+    void client.previewHistory(selectedId, controller.signal).then(messages => {
+      if (controller.signal.aborted || token !== requestRef.current || loadedHistory.current === selectedId) return
+      const rows = historyPreview(messages)
+      if (!rows.length) return
+      openingBaseline.current = new Set(rows)
+      setCachedPreview(true)
+      setMessages(previous => previous.reduce(upsertMessage, rows))
+    }).catch(() => { /* The foreground read owns access checks and errors. */ })
+    return () => controller.abort()
+  }, [selectedId, historyLoading, cachedPreview, connection, client])
 
   const previousConnection = useRef(connection)
   useEffect(() => {
@@ -785,6 +842,9 @@ export function Shell({
           }
           break
         }
+        case 'session/historySync':
+          if (event.sessionId === selectedRef.current) setHistorySync(event.phase)
+          break
         case 'session/observed': {
           if (event.sessionId === selectedRef.current) setObservedState(event.state)
           const turn = outgoingBySession.current.get(event.sessionId)
@@ -959,8 +1019,9 @@ export function Shell({
   const screen: MobileScreen =
     isMobile && mobileScreen === 'chat' && selectedSession !== undefined ? 'chat' : 'sessions'
 
+  const catalogStatusLabel = !host ? '' : connection !== 'connected' ? '等待连接' : catalogLoading ? '同步中' : catalogSync
   const displayedSession = (!isMobile || screen === 'chat') && !drawerOpen && !pickerOpen &&
-    settingsSection === null && !historyLoading && !historyError && connection === 'connected' &&
+    settingsSection === null && !historyLoading && !historyError && historySync === 'current' && connection === 'connected' &&
     loadedHistory.current === selectedId ? selectedId : undefined
   readingSession.current = displayedSession
   useEffect(() => {
@@ -1433,6 +1494,7 @@ export function Shell({
   }
   const sidebar = (
     <Sidebar
+      syncStatus={catalogStatusLabel}
       wide={isMobile ? undefined : {
         selectedHostId: host?.deviceId, connected: connection === 'connected' && !switchingHostId,
         pending: organizing, searching: !!searchTerm,
@@ -1548,6 +1610,9 @@ export function Shell({
             connection={connection}
             serverHealth={serverHealth}
             session={selectedSession}
+            syncStatus={connection !== 'connected' ? (cachedPreview || messages.length ? '离线缓存' : '等待连接')
+              : historyError ? '同步失败' : historySync === 'retrying' ? '等待重试'
+              : historyLoading || cachedPreview || historySync === 'updating' ? '同步中' : '已同步'}
             workspace={selectedWorkspace}
             account={account}
             theme={theme}
@@ -1605,6 +1670,7 @@ export function Shell({
 
         {isMobile && screen === 'sessions' ? (
           <SessionsScreen
+            syncStatus={catalogStatusLabel}
             selectedHostId={deviceId}
             searching={!!searchTerm}
             folds={listFolds}

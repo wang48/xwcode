@@ -4,18 +4,20 @@ import { copyText } from './clipboard'
 import { IconChevronRight, IconClipboard, IconCompose, IconFolder, IconFolderOpen, IconMore, IconPin } from './icons'
 import type { ProjectActions } from './SessionList'
 import type { SessionGroup } from './session-groups'
+import { SessionIndicator } from './SessionIndicator'
 import { useToolPopup } from './useToolPopup'
 
 interface ProjectRowProps {
   group: SessionGroup
   open: boolean
+  unread: boolean
   wide: boolean
   showHost: boolean
   onToggle: () => void
   actions: ProjectActions
 }
 
-export function ProjectRow({ group, open, wide, showHost, onToggle, actions }: ProjectRowProps) {
+export function ProjectRow({ group, open, unread, wide, showHost, onToggle, actions }: ProjectRowProps) {
   const [menuOpen, setMenuOpen] = useState(false)
   const [feedback, setFeedback] = useState('')
   const trigger = useRef<HTMLButtonElement>(null)
@@ -44,6 +46,7 @@ export function ProjectRow({ group, open, wide, showHost, onToggle, actions }: P
       {!wide && <IconChevronRight className="chev" size={13} />}
       <Folder size={wide ? 16 : 14} />
       <span className="session-group-title">{group.workspaceTitle}</span>
+      {unread && <SessionIndicator state="unread" />}
       {pinned && <span className="project-pin-indicator" role="img" aria-label="已置顶"><IconPin size={12} /></span>}
       {showHost && <span className="session-group-host" title={group.hostName}>{group.hostName}</span>}
       <span className="ws-count" aria-label={group.sessions.length + ' 个会话'}>{group.sessions.length}</span>

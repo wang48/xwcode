@@ -94,6 +94,7 @@ const {
 } = await import(new URL('host-files.ts', lib))
 const { RemoteConnection } = await import(new URL('connection.ts', lib))
 const { buildSessionGroups, reconcileSessionActivity } = await import(new URL('../ui/session-groups.ts', lib))
+const { SessionActivity, sessionActivityKey } = await import(new URL('../ui/session-activity.ts', lib))
 const { buildComposerStats } = await import(new URL('../ui/usage.ts', lib))
 const { SessionHistoryCache } = await import(new URL('../ui/session-history-cache.ts', lib))
 const { RemoteGatewayError } = await import('@dsh-remote/client-core')
@@ -205,6 +206,39 @@ check('history previews survive reopening, exclude payloads, expire and invalida
   assert.equal(otherTab.readFull('hostB', 'other'), undefined)
   otherTab.write('hostA', 'codex:main', messages, clock + 16)
   assert.deepEqual(new SessionHistoryCache(account, false, storage).read('hostA', 'codex:main'), [])
+})
+check('passive pages preserve matching full history and cannot overwrite a newer foreground response', () => {
+  const cache = new SessionHistoryCache({serverUrl:'https://test.invalid', account:'preview-test'}, true, undefined)
+  const now = Date.now()
+  const history = [{id:'t', role:'tool', text:'live tool output'}, {id:'a', role:'assistant', text:'first reply'}]
+  cache.write('host', 's', history, now)
+  cache.writePreview('host', 's', [history[1]], now + 1)
+  assert.deepEqual(cache.readFull('host', 's'), history)
+  const next = {id:'b', role:'assistant', text:'second reply', codexAsyncQuestions:[{id:'stale'}]}
+  cache.writePreview('host', 's', [next], now + 2)
+  assert.equal(cache.readFull('host', 's'), undefined)
+  assert.deepEqual(cache.read('host', 's'), [{id:'b', role:'assistant', text:'second reply'}])
+  cache.write('host', 's', history, now + 3)
+  cache.writePreview('host', 's', [next], now + 2)
+  assert.deepEqual(cache.readFull('host', 's'), history)
+  cache.forget('host', 's')
+  assert.deepEqual(cache.read('host', 's'), [])
+})
+check('unread uses host revisions for background completions and preserves active reading and cache baselines', () => {
+  const activity = new SessionActivity(undefined, false)
+  const base = {sessionId:'codex:a', title:'A', updatedAt:Date.now() - 5000, historyRevision:'1'}
+  const id = sessionActivityKey('host', base.sessionId)
+  activity.observeCatalog('host', 'codex', [base])
+  assert.equal(activity.snapshot().size, 0)
+  activity.observeCatalog('host', 'codex', [{...base, historyRevision:'2'}])
+  assert.deepEqual([...activity.snapshot()], [id])
+  activity.read('host', base.sessionId)
+  activity.observeCatalog('host', 'codex', [{...base, historyRevision:'3'}], base.sessionId)
+  assert.equal(activity.snapshot().size, 0)
+  activity.observeCatalog('second', 'codex', [base], undefined, [], base.updatedAt - 2000)
+  assert.deepEqual([...activity.snapshot()], [sessionActivityKey('second', base.sessionId)])
+  activity.forgetHost('second')
+  assert.equal(activity.snapshot().size, 0)
 })
 check('warm history keeps recent complete transcripts within a memory budget and drops expired actions', () => {
   const cache = new SessionHistoryCache({ serverUrl: 'https://a.test', account: 'reader' }, true, undefined)
@@ -3038,6 +3072,63 @@ check('Codex observation distinguishes native waiting flags, persisted turns and
   }
   assert.equal(codexObservedState({...external,observedState:'waitingApproval'}), 'waitingApproval')
   assert.equal(codexObservedState(legacyRead({type:'notLoaded'},[{status:'completed'}])), 'idle')
+})
+
+await checkAsync('Codex catalog activity refreshes only the recent page until membership changes or reconciliation is due', async () => {
+  const connection = makeConnection()
+  const row = (id, updatedAt) => ({id, name:id, cwd:'/repo', projectId:'p', updatedAt, status:{type:'idle'}})
+  const head = Array.from({length:20}, (_, n) => row('t' + n, 100 - n))
+  let older = [row('older', 10)]
+  let cursor = 'older:1'
+  let projectName = 'Original'
+  const calls = []
+  connection.core = {async rpc(method, request) {
+    assert.equal(method, 'codex.app.call')
+    calls.push(request.method + (request.params.cursor ? ':next' : ''))
+    if (request.method === 'project/list') return {data:[{id:'p',name:projectName,roots:[{path:'/repo'}]}]}
+    if (request.params.cursor) return {data:structuredClone(older)}
+    assert.equal(request.params.limit, 20)
+    return {data:structuredClone(head), nextCursor:cursor}
+  }}
+  const read = () => connection.listBackendCatalog('codex')
+  const assertReads = full => {
+    assert.deepEqual(calls.splice(0).sort(), full ? ['project/list','thread/list','thread/list:next'] : ['thread/list'])
+  }
+  const initial = await read()
+  assertReads(true)
+  const fullAt = connection.codexCatalogCache.refreshedAt
+  const originalTail = initial.sessions.at(-1)
+  const moved = head.pop()
+  head.unshift({...moved, updatedAt:110, historyRevision:'7', status:{type:'active'}})
+  cursor = 'older:2'
+  projectName = 'Renamed'
+  older[0].name = 'Changed outside the recent page'
+  const active = await read()
+  assertReads(false)
+  assert.equal(active.sessions[0].sessionId, 'codex:t19')
+  assert.equal(active.sessions[0].historyRevision, '7')
+  assert.equal(active.sessions[0].running, true)
+  assert.equal(active.workspaces[0].sessionIds[0], 'codex:t19')
+  assert.equal(active.sessions.at(-1), originalTail)
+  assert.equal(active.workspaces[0].title, 'Original')
+  assert.equal(connection.codexCatalogCache.refreshedAt, fullAt)
+  assert.equal(await read(), active)
+  assertReads(false)
+  connection.codexCatalogCache.refreshedAt = Date.now() - 60_001
+  const reconciled = await read()
+  assertReads(true)
+  assert.equal(reconciled.workspaces[0].title, projectName)
+  assert.equal(reconciled.sessions.at(-1).title, older[0].name)
+  head[0] = {...head[0], cwd:'/another', projectId:null}
+  const regrouped = await read()
+  assertReads(true)
+  assert.equal(regrouped.sessions[0].workspaceId, 'codex:cwd:%2Fanother')
+  older = [head.pop(), ...older]
+  head.unshift(row('new', 120))
+  const expanded = await read()
+  assertReads(true)
+  assert.equal(expanded.sessions[0].sessionId, 'codex:new')
+  assert.equal(expanded.sessions.length, 22)
 })
 
 check('codexCatalog maps projects/threads onto unified workspace/session shapes', () => {

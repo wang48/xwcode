@@ -157,6 +157,7 @@ export function SessionList({
   }
 
   const pinned = wide || mobileHome ? groups.flatMap(group => group.sessions.filter(s => s.pinned).map(session => ({group, session}))) : []
+  const hasUnread = (group: SessionGroup, rows = group.sessions) => rows.some(session => unreadSessions.has(sessionActivityKey(group.hostId, session.sessionId)))
   return (
     <div className="session-list" data-testid="session-list">
       {pinned.length > 0 && <section className="pinned-sessions" aria-label="置顶">
@@ -174,6 +175,7 @@ export function SessionList({
         return <section className="backend-section" key={backend} aria-label={BACKEND_META[backend].label}>
           <h3><button className="backend-section-toggle" type="button" aria-expanded={!collapsed[backend]} onClick={() => toggle(backend)}>
             <IconChevronRight size={12} /><span>{BACKEND_META[backend].label}</span>
+            {collapsed[backend] && sections.some(group => hasUnread(group)) && <SessionIndicator state="unread" />}
             <span className="ws-count">{sections.reduce((count, group) => count + group.sessions.length, 0)}</span>
           </button></h3>
           {notice && !collapsed[backend] && <p className="source-status-note">{notice}</p>}
@@ -189,7 +191,7 @@ export function SessionList({
             const open = collapsed[group.key] !== true
             return (
               <section className="session-group" key={group.key}>
-                <ProjectRow group={group} open={open} wide={!!wide} showHost={showHost}
+                <ProjectRow group={group} open={open} unread={!open && hasUnread(group, rows)} wide={!!wide} showHost={showHost}
                   onToggle={() => toggle(group.key)} actions={projectActions} />
 
                 {open ? (
@@ -198,6 +200,7 @@ export function SessionList({
                     {canExpand && <button type="button" className="session-show-more" aria-expanded={expanded}
                       onClick={() => setExpandedProjects(previous => ({ ...previous, [group.key]: !expanded }))}>
                       {expanded ? '收起' : '展开显示'}
+                      {!expanded && hasUnread(group, rows.filter(row => !visible.includes(row))) && <SessionIndicator state="unread" />}
                     </button>}
                   </div>
                 ) : null}

@@ -351,6 +351,10 @@ class BrowserRemoteClient implements RemoteClient {
     return this.guard(() => this.requireConnection().openSession(sessionId, options))
   }
 
+  async previewHistory(sessionId: string, signal: AbortSignal): Promise<ChatMessage[]> {
+    return this.guard(() => this.requireConnection().previewHistory(sessionId, signal))
+  }
+
   async closeSession(): Promise<void> {
     return this.guard(() => this.requireConnection().closeSession())
   }

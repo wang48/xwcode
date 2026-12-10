@@ -26,7 +26,7 @@ function browserStorage(): Storage | undefined {
 
 // Only a bounded preview of conversation text survives a reload. Tool arguments,
 // attachments, action requests and internal reasoning come from the live host.
-function preview(messages: ChatMessage[]): ChatMessage[] {
+export function historyPreview(messages: ChatMessage[]): ChatMessage[] {
   let remaining = maxEntryChars
   const rows: ChatMessage[] = []
   for (let i = messages.length - 1; i >= 0 && rows.length < 48; i--) {
@@ -54,6 +54,7 @@ export class SessionHistoryCache {
   readonly generation: string
   private closed = false
   private readonly full = new Map<string, { messages: ChatMessage[]; observedAt: number }>()
+  private readonly tails = new Map<string, { messages: ChatMessage[]; observedAt: number }>()
 
   constructor(account: Pick<AccountInfo, 'account' | 'serverUrl'>, mock: boolean, private readonly store = browserStorage()) {
     this.scopeKey = JSON.stringify([mock ? 'mock' : 'live', account.serverUrl, account.account])
@@ -74,6 +75,13 @@ export class SessionHistoryCache {
     const key = this.key(host, session)
     const entry = this.full.get(key)
     if (!entry) return undefined
+    const tail = this.tails.get(key)
+    if (tail && tail.observedAt > entry.observedAt) return undefined
+    // Another window can warm this same session while this tab is suspended.
+    try {
+      const other = this.store?.getItem(key)
+      if (other && Number(other.slice(0, other.indexOf('\n'))) > entry.observedAt) return undefined
+    } catch { /* In-memory snapshots still work without storage. */ }
     this.full.delete(key)
     if (entry.observedAt < Date.now() - maxAge) return undefined
     this.full.set(key, entry)
@@ -84,38 +92,64 @@ export class SessionHistoryCache {
     if (!this.isCurrent()) return
     const key = this.key(host, session)
     this.full.delete(key)
+    this.tails.delete(key)
     try { this.store?.removeItem(key) } catch { /* Optional storage. */ }
   }
 
   read(host: string, session: string): ChatMessage[] {
-    if (!this.isCurrent() || !this.store) return []
+    if (!this.isCurrent()) return []
     const key = this.key(host, session)
+    const tail = this.tails.get(key)
+    const recent = tail && tail.observedAt >= Date.now() - maxAge ? tail.messages : []
     try {
-      const entry = this.store.getItem(key)
-      if (!entry) return []
+      const entry = this.store?.getItem(key)
+      if (!entry) return recent
       const newline = entry.indexOf('\n')
       const time = Number(entry.slice(0, newline))
       if (!Number.isFinite(time) || time < Date.now() - maxAge || entry.length > maxEntryChars + 32) {
-        this.store.removeItem(key)
-        return []
+        this.store?.removeItem(key)
+        return recent
       }
+      if (tail && tail.observedAt >= time) return recent
       const messages: ChatMessage[] = JSON.parse(entry.slice(newline + 1))
       if (!Array.isArray(messages) || messages.some(m => !m || typeof m.id !== 'string' || typeof m.text !== 'string')) return []
-      return preview(messages)
-    } catch { return [] }
+      return historyPreview(messages)
+    } catch { return recent }
+  }
+
+  writePreview(host: string, session: string, messages: ChatMessage[], observedAt: number): void {
+    // Background pages can contain actions, tool data and attachments. Only
+    // keep inert text until the foreground subscription verifies current state.
+    const rows = historyPreview(messages)
+    if (rows.length) this.storeSnapshot(host, session, rows, observedAt, true)
   }
 
   write(host: string, session: string, messages: ChatMessage[], observedAt: number): void {
+    this.storeSnapshot(host, session, messages, observedAt, false)
+  }
+
+  private storeSnapshot(host: string, session: string, messages: ChatMessage[], observedAt: number, partial: boolean): void {
     const store = this.store
     if (!this.isCurrent()) return
     const key = this.key(host, session)
     const entry = this.full.get(key)
-    if (entry && entry.observedAt > observedAt) return
+    if ((entry?.observedAt ?? 0) > observedAt || (this.tails.get(key)?.observedAt ?? 0) > observedAt) return
     try {
       const previous = store?.getItem(key)
       if (previous && Number(previous.split('\n', 1)[0]) > observedAt) return
-      this.full.delete(key)
-      if (estimatedBytes(messages) <= maxFullEntryBytes) {
+      this.tails.delete(key)
+      if (partial) {
+        // Keep the detailed foreground snapshot when its entire text suffix still matches.
+        const suffix = entry && historyPreview(entry.messages).slice(-messages.length)
+        if (suffix?.length === messages.length && messages.every((row, i) =>
+          row.id === suffix[i]?.id && row.text === suffix[i]?.text && row.role === suffix[i]?.role)) return
+        this.tails.set(key, { messages, observedAt })
+        const oldest = this.tails.keys().next()
+        if (this.tails.size > maxEntries && !oldest.done) this.tails.delete(oldest.value)
+      } else {
+        this.full.delete(key)
+      }
+      if (!partial && estimatedBytes(messages) <= maxFullEntryBytes) {
         // Permissions belong to the live subscription that issued their handles.
         const snapshot = messages.map(row => row.claudePermission ? { ...row, claudePermission: undefined } : row)
         this.full.set(key, { messages: snapshot, observedAt })
@@ -123,7 +157,7 @@ export class SessionHistoryCache {
         if (this.full.size > maxFullEntries && !oldest.done) this.full.delete(oldest.value)
       }
       if (!store) return
-      const rows = preview(messages)
+      const rows = partial ? messages : historyPreview(messages)
       if (!rows.length) { store.removeItem(key); return }
       const data = JSON.stringify(rows)
       if (previous?.slice(previous.indexOf('\n') + 1) === data &&
@@ -148,6 +182,7 @@ export class SessionHistoryCache {
 
   clear(): void {
     this.full.clear()
+    this.tails.clear()
     if (!this.isCurrent()) return
     this.closed = true
     if (!this.store) return

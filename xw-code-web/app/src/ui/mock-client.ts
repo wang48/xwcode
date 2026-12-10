@@ -978,6 +978,11 @@ export class MockRemoteClient implements RemoteClient {
     ]
   }
 
+  async previewHistory(sessionId: string, signal: AbortSignal): Promise<ChatMessage[]> {
+    signal.throwIfAborted()
+    return (this.requireCatalog().histories.get(sessionId) ?? []).slice(-16).map(message => ({ ...message }))
+  }
+
   async history(sessionId: string, options?: { limit?: number }): Promise<ChatMessage[]> {
     const catalog = this.requireCatalog()
     await sleep(200)

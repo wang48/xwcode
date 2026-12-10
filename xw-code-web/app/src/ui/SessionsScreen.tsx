@@ -7,6 +7,7 @@ import type { SessionInfo } from '../lib/types.js'
 import { useChromeAutoHide } from './useChromeAutoHide'
 
 export interface SessionsScreenProps {
+  syncStatus: string
   harnessNotice?: string | undefined
   folds: SessionListFolds
   projectActions: ProjectActions
@@ -27,6 +28,7 @@ export interface SessionsScreenProps {
 
 /** Mobile-first full-screen session browser (Codex-style). */
 export function SessionsScreen({
+  syncStatus,
   harnessNotice,
   folds,
   projectActions,
@@ -56,7 +58,10 @@ export function SessionsScreen({
   return (
     <section className="sessions-screen" data-testid="sessions-screen">
       <div className="sessions-head">
-        <div className="source-order-heading"><h2>会话</h2><SourceOrderToggle order={order} /></div>
+        <div className="source-order-heading"><h2>会话</h2>
+          <small className="session-sync-label" aria-label={'会话列表' + syncStatus}>{syncStatus}</small>
+          <SourceOrderToggle order={order} />
+        </div>
       </div>
 
       <div

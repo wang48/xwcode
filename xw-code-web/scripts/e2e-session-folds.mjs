@@ -9,6 +9,7 @@ import { once } from 'node:events'
 import { verifyFirstConnection } from './e2e-first-connection.mjs'
 import { verifyArchiveSearch } from './archive-search.mjs'
 import { verifyOfflineDraft } from './offline-draft.mjs'
+import { verifyBackgroundSync, verifyCatalogStatus, verifyColdCodexPreview } from './background-sync.mjs'
 import { verifyProjectActions } from './project-actions.mjs'
 import { verifyMobileKeyboard } from './mobile-keyboard.mjs'
 
@@ -103,7 +104,7 @@ async function checkIndentation(page, root) {
   assert.ok(Math.abs(projectLeft - sessionLeft) <= 1, 'Project and session titles should share their text edge')
 }
 
-async function prepare(browser, mobile, harnessState = 'ready', includeClaude = false, configureClient) {
+async function prepare(browser, mobile, harnessState = 'ready', includeClaude = false, configureClient, ...fixtureArgs) {
   const ctx = await browser.createBrowserContext()
   const page = await ctx.newPage()
   await page.setViewport(mobile
@@ -113,7 +114,7 @@ async function prepare(browser, mobile, harnessState = 'ready', includeClaude = 
   await page.goto(url)
   await page.waitForSelector('[data-testid="login-email"]')
   if (harnessState !== null) await page.evaluate(installFixture, harnessState, includeClaude)
-  if (configureClient) await page.evaluate(configureClient)
+  if (configureClient) await page.evaluate(configureClient, ...fixtureArgs)
   await page.type('[data-testid="login-email"]', 'reader@example.test')
   await page.type('[data-testid="login-password"]', 'local-fixture')
   await page.click('[data-testid="login-submit"]')
@@ -258,6 +259,7 @@ async function checkMobileControls(browser, width, theme) {
     await fits(fullTitle)
     await page.keyboard.press('Escape')
     await page.type(tid('composer-input'), '查看最近的修改')
+    await page.waitForFunction(() => document.querySelector('[data-testid="session-sync-status"]')?.textContent.includes('已同步'))
     await buttons(tid('back-button'), tid('host-menu'), tid('composer-plus'), tid('composer-model'),
       tid('composer-permission'), tid('composer-send'))
     await fits(tid('chat-screen'))
@@ -338,7 +340,7 @@ async function checkCompletionBadges(browser, mobile) {
       await page.waitForSelector(state(item, 'running') + ' [role="img"][aria-label="运行中"]', { visible: true })
     }
     await change('codex:other', false)
-    await page.waitForSelector(state(first, 'unread') + ' [role="img"][aria-label="已完成，未读"]', { visible: true })
+    await page.waitForSelector(state(first, 'unread') + ' [role="img"][aria-label="会话有新动态，未读"]', { visible: true })
     await waitCount(1)
     // A background host can report completion on the next catalog poll without sending a live frame.
     await change('s-3', false, true)
@@ -456,6 +458,7 @@ async function checkInputHandoff(browser, mobile) {
     await page.evaluate(() => { window.__dshClient.forkSession = async () => 'codex:branch' })
     await page.click(row(root, 'Codex', 'codex:review-1'))
     await page.waitForSelector('[data-testid="chat-message"]', { visible: true })
+    await page.waitForFunction(() => document.querySelector('[data-testid="session-sync-status"]')?.textContent.includes('已同步'))
     await exerciseInputHandoff(page)
   } finally {
     await ctx.close()
@@ -1075,6 +1078,14 @@ try {
     } finally { await ctx.close() }
   })
   await check('Archives / search, distinguish and restore with touch or keyboard', () => verifyArchiveSearch(browser, prepare))
+  await check('Mobile / offscreen Codex and DSH updates prefetch before selecting, then reconcile with live history',
+    () => verifyBackgroundSync(browser, prepare))
+  await check('Mobile / cold Codex opens the tail and complete history concurrently and renders only inert preview text',
+    () => verifyColdCodexPreview(browser, prepare))
+  for (const mobile of [true, false]) {
+    await check((mobile ? 'Mobile 320px' : 'Desktop') + ' / list status tracks slow, failed, recovered and offline catalogs beside the sort control',
+      () => verifyCatalogStatus(browser, prepare, mobile))
+  }
   await check('Desktop / project actions create in the targeted Codex workspace', () => verifyProjectActions(browser, prepare, false))
   await check('Codex / an unconfirmed historical turn releases the timer and sidebar spinner', async () => {
     const { ctx, page, root } = await prepare(browser, false)
@@ -1836,8 +1847,8 @@ try {
     } finally { await ctx.close() }
   })
   await check('Desktop / a failed Codex turn shows one quota notice and leaves stop mode', () => checkCodexLimitNotice(page))
-  await check('Desktop / cached histories stay readable while switching and refreshing in the background', async () => {
-    const { ctx, page, root } = await prepare(browser, false)
+  await check('Desktop / cached histories on a host without previews stay readable while switching and refreshing', async () => {
+    const { ctx, page, root } = await prepare(browser, false, 'ready', false, () => { window.__dshClient.previewHistory = undefined })
     try {
       const full = 'codex:review-1'
       const empty = 'codex:other'

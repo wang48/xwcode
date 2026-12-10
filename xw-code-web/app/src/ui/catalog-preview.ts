@@ -12,7 +12,7 @@ const prefix = (scope: CacheScope) => JSON.stringify(['remote.catalog.v1', scope
 const keyFor = (scope: CacheScope, host: RemoteHostInfo) =>
   prefix(scope) + JSON.stringify([scope.generation, host.deviceId, host.identityKey, host.membershipId])
 
-export function readCatalogPreview(scope: CacheScope, host: RemoteHostInfo): SessionCatalog | undefined {
+export function readCatalogPreview(scope: CacheScope, host: RemoteHostInfo): (SessionCatalog & { savedAt: number }) | undefined {
   try {
     if (!scope.isCurrent()) return
     const key = keyFor(scope, host)
@@ -27,7 +27,7 @@ export function readCatalogPreview(scope: CacheScope, host: RemoteHostInfo): Ses
       localStorage.removeItem(key)
       return
     }
-    return { sessions: entry.sessions, workspaces: entry.workspaces }
+    return { sessions: entry.sessions, workspaces: entry.workspaces, savedAt: entry.savedAt }
   } catch { return undefined }
 }
 
@@ -35,8 +35,8 @@ export function saveCatalogPreview(scope: CacheScope, host: RemoteHostInfo, cata
   try {
     if (!scope.isCurrent()) return
     const sessions = [...catalog.sessions].sort((a, b) => (b.updatedAt ?? 0) - (a.updatedAt ?? 0)).slice(0, 600)
-      .map(({ sessionId, workspaceId, title, updatedAt, backend, cwd, blank, pinned }) =>
-        ({ sessionId, workspaceId, title: title.slice(0, 256), updatedAt, backend, cwd, blank, pinned }))
+      .map(({ sessionId, workspaceId, title, updatedAt, historyRevision, backend, cwd, blank, pinned }) =>
+        ({ sessionId, workspaceId, title: title.slice(0, 256), updatedAt, historyRevision, backend, cwd, blank, pinned }))
     const ids = new Set(sessions.map(s => s.sessionId))
     const workspaceIds = new Set(sessions.map(s => s.workspaceId))
     const workspaces = catalog.workspaces.filter(w => workspaceIds.has(w.workspaceId))
