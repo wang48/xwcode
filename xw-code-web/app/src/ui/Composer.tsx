@@ -1570,12 +1570,9 @@ export function Composer({
             </>
           ) : (
             <>
-              {pickerHeading('权限模式')}
+              {pickerHeading('权限模式 · ' + permissionLabel)}
 
               <div className="pop-scroll">
-                {!permissionOptions.some(option => option.id === permission) && (
-                  <div className="pop-note">{permission ? `当前权限：${permissionLabel}` : permissionLabel}</div>
-                )}
                 {permissionOptions.map(option => {
                   const active = option.id === permission
                   return (
@@ -1585,7 +1582,8 @@ export function Composer({
                       className={active ? 'pop-item active' : 'pop-item'}
                       data-testid="permission-option"
                       data-preset={option.id}
-                      role="menuitem"
+                      role="menuitemradio"
+                      aria-checked={active}
                       disabled={busy || !hasSession}
                       onClick={() => {
                         void handleSelectPermission(option.id)
@@ -1595,7 +1593,7 @@ export function Composer({
                         <span className="pop-item-title">{option.label}</span>
                         <span className="pop-item-sub">{option.description}</span>
                       </span>
-                      {active ? <span className="pop-check">✓</span> : null}
+                      <span className="pop-check" aria-hidden="true" style={{ visibility: active ? 'visible' : 'hidden' }}>✓</span>
                     </button>
                   )
                 })}

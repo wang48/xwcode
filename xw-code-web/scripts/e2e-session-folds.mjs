@@ -1080,7 +1080,20 @@ try {
           await page.tap(trigger)
           await page.waitForSelector('[data-testid="permission-option"]', { visible: true })
           assert.equal(await page.$(active), null)
-          await page.tap('.composer-pop[data-kind="permissions"] [aria-label="关闭"]')
+          const close = '.composer-pop[data-kind="permissions"] [aria-label="关闭"]'
+          const point = await page.$eval(close, button => {
+            const rect = button.getBoundingClientRect()
+            return { x: rect.left + rect.width / 2, y: rect.top + rect.height / 2 }
+          })
+          // A host can report the current permission between touchstart and touchend.
+          const touch = await page.touchscreen.touchStart(point.x, point.y)
+          await page.evaluate(sessionId => window.__dshClient.emit({
+            type: 'session/permission', sessionId, preset: 'workspace-write',
+          }), id)
+          await page.waitForSelector(active + '[data-preset="workspace-write"]', { visible: true })
+          assert.ok(await page.$eval(close, (button, point) => button.contains(document.elementFromPoint(point.x, point.y)), point))
+          await touch.end()
+          await page.waitForSelector(close, { hidden: true })
         }
         await page.tap('[data-testid="back-button"]')
         await page.waitForSelector(root, { visible: true })
