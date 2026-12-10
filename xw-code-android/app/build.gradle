@@ -1,0 +1,16 @@
+plugins {
+    id 'com.android.application' version '8.5.2'
+}
+
+android {
+    namespace 'io.xwcode.mobile'
+    compileSdk 34
+
+    defaultConfig {
+        applicationId 'io.xwcode.mobile'
+        minSdk 24
+        targetSdk 34
+        versionCode 1
+        versionName '0.1.0'
+    }
+}

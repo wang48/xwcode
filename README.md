@@ -20,6 +20,8 @@
 
 如果服务使用 HTTPS，还可以把 XW Code 添加到手机主屏幕，开启任务完成和待批准提醒。[主屏幕安装与通知](xw-code-web/DEPLOYMENT.md#手机主屏应用与通知)
 
+也可以安装 Android 或 iPhone 客户端。首次打开时粘贴同一个服务地址，就能在 App 里使用移动网页版。[手机壳构建与试用](docs/MOBILE-APP.md)
+
 [桌面端截图](docs/screenshots/desktop-dark-chat.png) · [手机端截图](docs/screenshots/mobile-dark-sessions.png) · [连接指南](docs/SERVER-MANAGEMENT.md)
 
 ## 用 Docker Compose 部署服务端

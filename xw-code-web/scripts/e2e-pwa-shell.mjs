@@ -97,6 +97,13 @@ async function checkMobileInstall(browser, origin) {
     await ios.reload()
     await ios.waitForSelector('#login-password', { visible: true })
     assert.equal(await ios.$(loginInstall), null)
+
+    const mobileShell = await context.newPage()
+    await mobileShell.setUserAgent((await browser.userAgent()) + ' XWCodeMobile/1.0')
+    await mobileShell.goto(origin)
+    await mobileShell.waitForSelector('#login-password', { visible: true })
+    assert.equal(await mobileShell.$(loginInstall), null)
+    assert.equal(await mobileShell.$(notice), null)
   } finally {
     await context.close()
   }
