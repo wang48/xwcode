@@ -33,6 +33,61 @@ test('Codex writer recovery respects the precise turn, authenticated device and 
   })
   db.exec('CREATE TABLE thread_turns (thread_id,turn_id,status,rollout_ordinal,started_at,completed_at,duration_ms)')
   const {CodexRemoteDomain} = await import(pathToFileURL(entry).href)
+  await t.test('authenticated goal commands and automatic review use the native thread and respect its writer', async () => {
+    const domain = new CodexRemoteDomain({enabled:true}, {warn() {}})
+    const threadId = 'goal-thread'
+    const thread = {id:threadId, cwd:directory, status:{type:'idle'}}
+    let goal: {threadId:string; objective:string; status:string} | null = null
+    let supportsReviewer = true
+    const writes: string[] = []
+    domain.available = true
+    domain.readKnownThread = async (id: string) => {
+      if (id !== threadId) throw Object.assign(new Error('denied'), {code:'CODEX_THREAD_NOT_ALLOWED'})
+      return {thread, cwd:directory}
+    }
+    domain.appServer = {
+      isReady: () => true,
+      async call(method: string, params: Record<string, string>) {
+        assert.equal(params.threadId, threadId)
+        switch (method) {
+          case 'thread/resume': return {thread}
+          case 'thread/goal/get': return {goal}
+          case 'thread/goal/set':
+            assert.equal(params.origin, 'user')
+            writes.push(method)
+            goal = {threadId, objective:params.objective!, status:'active'}
+            return {goal}
+          case 'thread/settings/update':
+            assert.deepEqual(params, {threadId, approvalPolicy:'on-request', approvalsReviewer:'auto_review', permissions:':workspace'})
+            await domain.handleInbound({kind:'notification', method:'thread/settings/updated', params:{
+              threadId, threadSettings:{approvalPolicy:'on-request', approvalsReviewer:supportsReviewer ? 'auto_review' : 'user', sandboxPolicy:{type:'workspaceWrite'}},
+            }})
+            return {}
+          default: throw new Error(method)
+        }
+      },
+    }
+    const phone = domain.createPeer({connectionId:'phone-goal', peerDeviceId:'phone'}, async () => {})
+    const other = domain.createPeer({connectionId:'other-goal', peerDeviceId:'other'}, async () => {})
+    const get = {method:'thread/goal/get', params:{threadId}}
+    const set = {method:'thread/goal/set', params:{threadId, objective:'Verify the release'}}
+    const review = {method:'thread/resume', params:{threadId, permissionPreset:'auto-review'}}
+    assert.deepEqual(await phone.call(get), {goal:null})
+    await assert.rejects(phone.call({...get, params:{threadId:'private'}}), {code:'CODEX_THREAD_NOT_ALLOWED'})
+    await assert.rejects(phone.call({...set, params:{...set.params, origin:'automatic'}}), {code:'INVALID_MESSAGE'})
+    assert.deepEqual(await phone.call(review), {permissionPreset:'auto-review'})
+    assert.equal(await domain.reportedPermission(threadId, thread), 'auto-review')
+    supportsReviewer = false
+    await assert.rejects(phone.call(review), {code:'CODEX_PERMISSION_UNCONFIRMED'})
+    const result = await phone.call(set)
+    assert.equal(result.goal.objective, set.params.objective)
+    assert.deepEqual(await other.call(get), result)
+    await assert.rejects(other.call(set), {code:'CODEX_THREAD_BUSY'})
+    await assert.rejects(other.call(review), {code:'CODEX_THREAD_BUSY'})
+    await domain.handleInbound({kind:'notification', method:'turn/started', params:{threadId, turn:{id:'goal-turn'}}})
+    assert.equal(domain.turnOwners.get(threadId)?.connectionId, 'phone-goal')
+    assert.deepEqual(writes, ['thread/goal/set'])
+  })
   await t.test('a successful Codex turn can notify without a phone stream, subject to Host workspace access', async () => {
     const instance = new CodexRemoteDomain({ enabled: true }, { warn() {} })
     const results: unknown[][] = []

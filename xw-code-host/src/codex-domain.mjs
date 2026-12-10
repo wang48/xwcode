@@ -18,6 +18,7 @@ import { desktopHistoryRevision, desktopRevisionStatement, pageQuestionItems, re
 import { CodexQuestions } from './codex-questions.mjs'
 import { RpcError } from '../vendor/ds-harness-remote/dist/safe-error.js'
 import { readCodexRolloutSnapshot } from './codex-usage.mjs'
+import { turnPermission } from './codex-turn-permission.mjs'
 import { rateLimitsRequest, readCodexRateLimits } from './account-quota.mjs'
 import { isRpcUsageLimit } from './codex-usage-limit.mjs'
 import { submissionHash, submitWithReceipt, withQueueReceipts } from './codex-queue-receipts.mjs'
@@ -29,6 +30,11 @@ import {
 const clipboardName = /^codex-clipboard-[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}\.png$/i
 const pngHeader = Buffer.from([137, 80, 78, 71, 13, 10, 26, 10])
 const id = z.string().min(1).max(256)
+const threadControlRequest = z.discriminatedUnion('method', [
+  z.object({method:z.literal('thread/goal/get'), params:z.object({threadId:id}).strict()}).strict(),
+  z.object({method:z.literal('thread/goal/set'), params:z.object({threadId:id, objective:z.string().trim().min(1).max(32000)}).strict()}).strict(),
+  z.object({method:z.literal('thread/resume'), params:z.object({threadId:id, permissionPreset:z.literal('auto-review')}).strict()}).strict(),
+])
 const historyTailRequest = z.object({
   method: z.literal('dsh/threadHistoryTail'),
   params: z.object({ threadId: id, maxTurns: z.number().int().min(1).max(4) }).strict(),
@@ -214,6 +220,8 @@ export class CodexRemoteDomain extends UpstreamDomain {
   #idleClaims = new Map()
   #rejectedStarts = new WeakMap()
   #usageCache = new Map()
+  #turnPermissions = new Map()
+  #pendingPermissions = new Map()
   #writeQueue = new Map()
   #verifiedIdleTurns = new Map()
   #emptyThreads = new Set()
@@ -249,14 +257,21 @@ export class CodexRemoteDomain extends UpstreamDomain {
     // For a loaded thread, its current settings can be newer than the index.
     const loadedHere = thread?.status?.type ? thread.status.type !== 'notLoaded' : this.#resumedBy.has(threadId)
     if (live && loadedHere) return live
-    const persisted = await readCodexIndex(db => {
-      const row = db.prepare('SELECT sandbox_policy, approval_mode FROM threads WHERE id = ?').get(threadId)
+    const indexed = await readCodexIndex(db => {
+      const row = db.prepare('SELECT sandbox_policy, approval_mode, rollout_path FROM threads WHERE id = ?').get(threadId)
       if (!row?.sandbox_policy) return
-      return codexPermissionMode({ sandbox: JSON.parse(row.sandbox_policy), approvalPolicy: row.approval_mode })
+      const sandbox = JSON.parse(row.sandbox_policy)
+      return { path:row.rollout_path, managed:sandbox?.type === 'managed',
+        mode:codexPermissionMode({sandbox, approvalPolicy:row.approval_mode}) }
     }, 'state_5.sqlite')
+    const canRefine = !indexed?.mode || indexed.managed || indexed.mode === 'workspace-write'
+    const path = canRefine && (thread?.path ?? indexed?.path)
+    const turn = path && await readCodexIndex(db => db.prepare('SELECT turn_id AS id, rollout_byte_offset AS offset FROM thread_turns WHERE thread_id = ? ORDER BY rollout_ordinal DESC LIMIT 1').get(threadId))
+    const recorded = turn && await turnPermission(threadId, path, process.env.CODEX_HOME || join(homedir(), '.codex'), turn, this.#turnPermissions)
     const latest = this.permissionPresets.get(threadId)
     if (latest && latest !== live) return latest
-    return persisted ?? latest ?? null
+    if (recorded && (!indexed?.mode || indexed.managed || recorded === 'auto-review')) return recorded
+    return indexed?.mode || latest || null
   }
 
   async startOnce() {
@@ -286,6 +301,9 @@ export class CodexRemoteDomain extends UpstreamDomain {
 
   async handleInbound(message) {
     const { threadId, turn, status } = message.params ?? {}
+    if (message.kind === 'notification' && message.method === 'thread/settings/updated') {
+      this.#pendingPermissions.get(threadId)?.(codexPermissionMode(message.params))
+    }
     let questionNotice
     if (threadId && message.kind === 'notification') {
       const changed = this.#questions.clear(this.appServer, q => q.threadId === threadId && (
@@ -330,6 +348,11 @@ export class CodexRemoteDomain extends UpstreamDomain {
       const queued = this.#ownedQueues.get(threadId)
       if (queued && queued.fromTurn !== turn.id) queued.started?.()
       this.#externalQueues.delete(threadId)
+      const claim = this.#idleClaims.get(threadId)
+      if (claim?.goal && !this.sharedAppServer && this.peers.has(claim.connectionId)) {
+        this.#runningTurns.set(threadId, {id:turn.id, peerDeviceId:claim.peerDeviceId})
+        this.turnOwners.set(threadId, {connectionId:claim.connectionId, peerDeviceId:claim.peerDeviceId, turnId:turn.id})
+      }
       this.#clearIdleClaim(threadId)
       this.#emptyThreads.delete(threadId)
       const active = this.#runningTurns.get(threadId)
@@ -611,6 +634,9 @@ export class CodexRemoteDomain extends UpstreamDomain {
 
   async callUpstream(method, params) {
     const id = params?.threadId
+    // Explicitly switching back to the manual presets must also reset the reviewer.
+    if (['thread/settings/update','thread/resume'].includes(method) && params?.approvalPolicy &&
+        (params.sandboxPolicy || params.sandbox) && !params.approvalsReviewer) params = {...params, approvalsReviewer:'user'}
     const owner = method === 'turn/start' ? this.turnOwners.get(id) : undefined
     // The upstream connection lease disappears when a phone sleeps. Keep the
     // authenticated device for this turn so only that device may stop it later.
@@ -626,6 +652,7 @@ export class CodexRemoteDomain extends UpstreamDomain {
     }
     try {
       const result = await super.callUpstream(method, params)
+      if (method === 'thread/resume' && result?.thread?.id === id && result.approvalsReviewer) this.rememberPermission(id, result)
       if (active && result?.turn?.id) {
         this.#clearIdleClaim(id)
         active.id = result.turn.id
@@ -1163,6 +1190,62 @@ export class CodexRemoteDomain extends UpstreamDomain {
     })
   }
 
+  async #threadControl(connectionId, input, assertCurrent) {
+    const parsed = threadControlRequest.safeParse(input)
+    if (!parsed.success) throw new RpcError('INVALID_MESSAGE', '无效的会话目标或权限请求。')
+    const {method, params} = parsed.data
+    const {threadId} = params
+    if (method === 'thread/goal/get') {
+      await this.readKnownThread(threadId)
+      assertCurrent()
+      return this.callUpstream(method, {threadId})
+    }
+    return this.#withWriter(threadId, async () => {
+      const control = await this.#changeWriter(connectionId, {threadId, action:'acquire'}, assertCurrent, true)
+      assertCurrent()
+      if (control.status !== 'ready' && !control.canSteer) {
+        throw new RpcError('CODEX_THREAD_BUSY', '当前会话由其他客户端控制，请先在原窗口完成本轮或接管输入。')
+      }
+      if (method === 'thread/goal/set') {
+        // Codex starts the goal turn itself. A shared daemon also serves other native
+        // clients, so its next turn/started alone cannot establish remote ownership.
+        let claim
+        if (control.status === 'ready' && !this.sharedAppServer) {
+          this.#reserveIdleWriter(threadId, connectionId, this.peerDeviceIds.get(connectionId))
+          claim = this.#idleClaims.get(threadId)
+          claim.goal = true
+        }
+        try {
+          return await this.callUpstream(method, {threadId, objective:params.objective, origin:'user', status:'active'})
+        } catch (error) {
+          if (claim) {
+            delete claim.goal
+            if (this.#emptyThreads.has(threadId) && this.#idleClaims.get(threadId) === claim) this.#clearIdleClaim(threadId)
+          }
+          throw error
+        }
+      }
+      let confirm
+      let timer
+      const confirmation = new Promise(resolve => { confirm = resolve })
+      this.#pendingPermissions.set(threadId, confirm)
+      try {
+        await this.callUpstream('thread/settings/update', {
+          threadId, approvalPolicy:'on-request', approvalsReviewer:'auto_review', permissions:':workspace',
+        })
+        // Older servers may ignore an unknown field and still acknowledge the RPC.
+        timer = setTimeout(() => confirm(undefined), 2000)
+        if (await confirmation !== 'auto-review') {
+          throw new RpcError('CODEX_PERMISSION_UNCONFIRMED', 'Codex 未确认「帮我批准」，请检查主机版本和会话权限。')
+        }
+        return {permissionPreset:'auto-review'}
+      } finally {
+        clearTimeout(timer)
+        this.#pendingPermissions.delete(threadId)
+      }
+    })
+  }
+
   async call(connectionId, input) {
     if (input?.method === 'dsh/threadHistoryTail') return this.#historyTail(connectionId, input)
     if (input?.method === 'dsh/question/answer') {
@@ -1176,13 +1259,24 @@ export class CodexRemoteDomain extends UpstreamDomain {
     }
     const queue = input?.method === 'dsh/queueExternalTurn'
     const submit = input?.method === 'dsh/submitInput'
+    const control = ['thread/goal/set','thread/goal/get'].includes(input?.method) ||
+      (input?.method === 'thread/resume' && input.params?.permissionPreset === 'auto-review')
     const quota = input?.method === 'account/rateLimits/read'
     const manageQueue = typeof input?.method === 'string' && input.method.startsWith('dsh/threadQueue/')
-    if (!queue && !submit && !quota && !manageQueue && input?.method !== 'dsh/threadWriteControl') return super.call(connectionId, input)
+    if (!queue && !submit && !quota && !manageQueue && !control && input?.method !== 'dsh/threadWriteControl') return super.call(connectionId, input)
     if (!this.peers.has(connectionId) || !this.peerDeviceIds.get(connectionId)) {
       throw new RpcError('CODEX_THREAD_NOT_ALLOWED', 'This connection is no longer available.')
     }
     const assertCurrent = this.captureCallScope(connectionId)
+    if (control) {
+      const result = await this.#threadControl(connectionId, input, assertCurrent)
+      assertCurrent()
+      if (input.method.startsWith('thread/goal/') && !(input.method === 'thread/goal/get' && result?.goal === null) &&
+          (result?.goal?.threadId !== input.params.threadId || typeof result.goal.objective !== 'string' || typeof result.goal.status !== 'string')) {
+        throw new RpcError('CODEX_INVALID_RESPONSE', 'Codex 未返回当前会话的目标。')
+      }
+      return result
+    }
     if (manageQueue) {
       const result = await this.#manageQueue(connectionId, input, assertCurrent)
       assertCurrent()

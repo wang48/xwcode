@@ -639,9 +639,30 @@ await checkAsync('permission changes display the mode confirmed by the Host', as
   let response = { threadSettings: { sandbox: 'workspace-write', approvalPolicy: 'on-request' } }
   connection.core = { rpc: async method => method === 'codex.app.transfer.commit' ? { kind: 'inline', response } : {} }
   await connection.selectPermission('codex:session', 'danger-full-access')
+  response = { threadSettings: {sandboxPolicy:{type:'workspaceWrite'}, approvalPolicy:'on-request', approvalsReviewer:'guardian_subagent'} }
+  await connection.selectPermission('codex:session', 'auto-review')
   response = {}
   await connection.selectPermission('codex:session', 'danger-full-access')
-  assert.deepEqual(events.map(event => event.preset), ['workspace-write', undefined])
+  assert.deepEqual(events.map(event => event.preset), ['workspace-write', 'auto-review', undefined])
+})
+
+await checkAsync('Codex goal commands read and update the native goal without sending a second prompt', async () => {
+  const connection = makeConnection()
+  const calls = []
+  let goal = null
+  connection.core = {rpc: async (method, request) => {
+    assert.equal(method, 'codex.app.call')
+    calls.push(request.method)
+    assert.equal(request.params.threadId, 'session')
+    if (request.method === 'thread/goal/set') goal = {...request.params, status:'active'}
+    return {goal}
+  }}
+  assert.match((await connection.executeCommand('codex:session', '/goal')).text, /尚未设置目标/)
+  assert.match((await connection.executeCommand('codex:session', '/goal  检查构建')).text, /进行中.*检查构建/)
+  assert.match((await connection.executeCommand('codex:session', '/goal')).text, /检查构建/)
+  assert.deepEqual(calls, ['thread/goal/get', 'thread/goal/set', 'thread/goal/get'])
+  goal.threadId = 'other'
+  await assert.rejects(connection.executeCommand('codex:session', '/goal'), /当前会话目标/)
 })
 
 await checkAsync('Codex paged-history fallback retains a live quota notice', async () => {

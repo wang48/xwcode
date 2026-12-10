@@ -13,7 +13,7 @@ import {
 import { PROMPT_IMAGE_TYPES, type PromptImage } from '../lib/types'
 import type { CodexObservedState } from '@dsh-remote/client-core'
 import type { PromptDraft } from './prompt-draft'
-import { createPortal } from 'react-dom'
+import { createPortal, flushSync } from 'react-dom'
 import type {
   ChatMessage,
   CodexFollowUpBehavior,
@@ -132,6 +132,7 @@ const PERMISSION_OPTIONS: PermissionOption[] = [
   { id: 'workspace-write', label: '工作区写入', description: '允许修改当前工作区内的文件' },
   { id: 'danger-full-access', label: '完全访问', description: '允许执行任意命令（谨慎使用）' },
 ]
+const AUTO_REVIEW = { id: 'auto-review', label: '帮我批准', description: '在工作区内运行，由 Codex 审核需要批准的操作' }
 
 const MAX_HEIGHT = 200
 const TOAST_MS = 5000
@@ -417,6 +418,19 @@ export function Composer({
     })
     try {
       const attachments = current.images.length ? current.images : undefined
+      if ((backend === 'codex' || harnessQueue) && /^\/goal(?:\s|$)/.test(text)) {
+        if (attachments) {
+          showToast('error', '目标只支持文字，请先移除附件。')
+          return
+        }
+        try {
+          showToast('success', await onExecuteCommand(text))
+          if (draft.snapshot().text === current.text) draft.update({ text: '' })
+        } catch (cause) {
+          showToast('error', errorMessage(cause, '设置或读取会话目标失败。'))
+        }
+        return
+      }
       const receipt = !automaticInput && running && onSteer
         ? await onSteer(text, attachments) : await onSend(text, attachments, behavior, request ? {
           signal: request.signal,
@@ -441,7 +455,7 @@ export function Composer({
       resize()
       if (!window.matchMedia('(pointer: coarse)').matches) textareaRef.current?.focus()
     })
-  }, [automaticInput, canSubmit, harnessQueue, onSend, onSteer, resize, running, draft, refreshQueue])
+  }, [automaticInput, backend, canSubmit, harnessQueue, onExecuteCommand, onSend, onSteer, resize, running, draft, refreshQueue, showToast])
 
   const handleKeyDown = (event: ReactKeyboardEvent<HTMLTextAreaElement>): void => {
     if (!connected) return
@@ -496,16 +510,15 @@ export function Composer({
     const start = textarea?.selectionStart ?? value.length
     const end = textarea?.selectionEnd ?? value.length
     const next = `${value.slice(0, start)}${command}${value.slice(end)}`
-    setValue(next)
-    closeMenu()
-    requestAnimationFrame(() => {
-      const element = textareaRef.current
-      if (element === null) return
-      const caret = start + command.length
-      element.focus()
-      element.setSelectionRange(caret, caret)
-      resize()
+    flushSync(() => {
+      setValue(next)
+      closeMenu()
     })
+    // Keep focus inside the originating tap on iOS. Moving the caret on the
+    // next frame can insert new keystrokes in the middle of the objective.
+    textarea?.focus()
+    textarea?.setSelectionRange(start + command.length, start + command.length)
+    resize()
   }
 
   const runHostCommand = async (command: string): Promise<void> => {
@@ -595,7 +608,7 @@ export function Composer({
       return { id: option.id, label: option.name?.trim() || known?.label || option.id,
         description: option.description?.trim() || known?.description || '' }
     })
-    : backend === 'codex' ? PERMISSION_OPTIONS.filter(option => option.id !== 'read-only') : []
+    : backend === 'codex' ? [PERMISSION_OPTIONS[1], AUTO_REVIEW, PERMISSION_OPTIONS[2]] : []
   const canSetPermission = canConfigure && permissionOptions.length > 0
   const permissionLabel = permissionOptions.find(option => option.id === permission)?.label
     ?? PERMISSION_OPTIONS.find(option => option.id === permission)?.label ?? (permission === 'custom' ? '自定义' : permission || '权限未知')
@@ -1385,7 +1398,7 @@ export function Composer({
                 )}
               </div>
 
-              {isHarness && canConfigure && (<div className="pop-section">
+              {(isHarness || backend === 'codex') && canConfigure && (<div className="pop-section">
                 <div className="pop-section-label">任务</div>
                 <CommandRow
                   icon={<IconSparkle size={15} />}
@@ -1396,6 +1409,7 @@ export function Composer({
                   disabled={!connected}
                   onClick={() => insertCommand('/goal ')}
                 />
+                {isHarness && <>
                 <CommandRow
                   icon={<IconList size={15} />}
                   title="计划"
@@ -1417,6 +1431,7 @@ export function Composer({
                   disabled={!connected}
                   onClick={() => insertCommand('/feedback ')}
                 />
+                </>}
               </div>)}
 
               <div className="pop-section">

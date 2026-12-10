@@ -33,14 +33,20 @@ function lastSnapshot(text, startsAtBeginning) {
 }
 
 // The caller supplies metadata returned by readKnownThread after its workspace check.
-export async function readCodexRolloutSnapshot(threadId, rollout, home, cache) {
+export async function codexRolloutPath(threadId, rollout, home) {
   if (!uuid.test(threadId) || typeof rollout !== 'string') return
+  const path = await realpath(rollout)
+  const root = await realpath(home)
+  const parts = relative(root, path).split(sep)
+  if (!['sessions', 'archived_sessions'].includes(parts[0]) ||
+      !basename(path).startsWith('rollout-') || !basename(path).endsWith('-' + threadId + '.jsonl')) return
+  return path
+}
+
+export async function readCodexRolloutSnapshot(threadId, rollout, home, cache) {
   try {
-    const path = await realpath(rollout)
-    const root = await realpath(home)
-    const parts = relative(root, path).split(sep)
-    if (!['sessions', 'archived_sessions'].includes(parts[0]) ||
-        !basename(path).startsWith('rollout-') || !basename(path).endsWith('-' + threadId + '.jsonl')) return
+    const path = await codexRolloutPath(threadId, rollout, home)
+    if (!path) return
     const handle = await open(path, 'r')
     try {
       const stat = await handle.stat()

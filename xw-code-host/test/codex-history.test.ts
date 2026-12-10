@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict'
-import { mkdtemp, rm } from 'node:fs/promises'
+import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
@@ -319,5 +319,25 @@ test('a listed Codex thread with unreadable native history uses its authorized l
     assert.equal(changed.questionItems, undefined)
     assert.deepEqual((await history('external')).questionItems['late-question'], free)
     await assert.rejects(history('foreign'), { code: 'CODEX_THREAD_NOT_ALLOWED' })
+  })
+  await t.test('unloaded permission follows the latest indexed native turn and respects a newer explicit sandbox', async () => {
+    const threadId = '11111111-1111-4111-8111-111111111111'
+    const path = join(directory, 'sessions', 'rollout-test-' + threadId + '.jsonl')
+    await mkdir(join(directory, 'sessions'), {recursive:true})
+    const context = (turn_id: string, approvals_reviewer: string) => JSON.stringify({type:'turn_context', payload:{
+      turn_id, approvals_reviewer, approval_policy:'on-request', sandbox_policy:{type:'workspace-write'},
+    }}) + '\n'
+    const earlier = context('old', 'user')
+    await writeFile(path, earlier + context('old', 'user') + context('latest', 'auto_review'))
+    state.prepare('INSERT INTO threads VALUES (?, ?, ?, ?, 1)').run(threadId, '{"type":"managed"}', 'on-request', path)
+    db.exec('ALTER TABLE thread_turns ADD COLUMN rollout_byte_offset INTEGER')
+    db.prepare('INSERT INTO thread_turns(thread_id,turn_id,rollout_ordinal,rollout_byte_offset) VALUES(?,?,?,?)')
+      .run(threadId, 'latest', 2, Buffer.byteLength(earlier))
+    const read = () => domain.reportedPermission(threadId, {status:{type:'notLoaded'}})
+    assert.equal(await read(), 'auto-review')
+    state.prepare('UPDATE threads SET sandbox_policy=? WHERE id=?').run('{"type":"read-only"}', threadId)
+    assert.equal(await read(), 'read-only')
+    domain.rememberPermission(threadId, {sandbox:{type:'workspaceWrite'}, approvalPolicy:'on-request', approvalsReviewer:'user'})
+    assert.equal(await domain.reportedPermission(threadId, {status:{type:'idle'}}), 'workspace-write')
   })
 })

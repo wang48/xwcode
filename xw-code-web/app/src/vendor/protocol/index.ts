@@ -742,7 +742,7 @@ export interface HarnessTransportDescription {
   workspaceTypes?: RemoteWorkspaceTypeDescription[]
 }
 
-export type CodexPermissionPreset = 'workspace-write' | 'danger-full-access'
+export type CodexPermissionPreset = 'workspace-write' | 'auto-review' | 'danger-full-access'
 
 /** Optional dsh/sessionHistory metadata; null means the Host has no confirmed preset. */
 export interface CodexPermissionSnapshot {

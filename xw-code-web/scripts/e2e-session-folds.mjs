@@ -1045,11 +1045,11 @@ try {
       await page.evaluate(() => {
         window.__dshClient.sessionModels = async id => ({
           current: { provider: 'codex', model: 'fixture' }, groups: [], routable: false,
-          permissionPreset: id === 'codex:review-1' ? 'workspace-write' : 'danger-full-access',
+          permissionPreset: id === 'codex:review-1' ? 'auto-review' : 'danger-full-access',
         })
       })
       for (const [id, preset, label] of [
-        ['codex:review-1', 'workspace-write', '工作区写入'],
+        ['codex:review-1', 'auto-review', '帮我批准'],
         ['codex:other', 'danger-full-access', '完全访问'],
       ]) {
         await page.tap(row(root, 'Codex', id))
@@ -1059,6 +1059,14 @@ try {
         assert.equal(await page.$eval(active, item => item.dataset.preset), preset)
         await page.tap('.composer-pop[data-kind="permissions"] [aria-label="关闭"]')
         if (id === 'codex:review-1') {
+          await page.tap('[data-testid="composer-plus"]')
+          await page.tap('[data-testid="command-goal"]')
+          const input = '[data-testid="composer-input"]'
+          assert.equal(await page.$eval(input, el => el.value), '/goal ')
+          await page.type(input, 'Verify release')
+          await page.tap('[data-testid="composer-send"]')
+          await page.waitForFunction(() => document.querySelector('[data-testid="composer-toast"]')?.textContent.includes('目标（进行中）：Verify release'))
+          assert.equal(await page.$eval(input, el => el.value), '')
           await page.evaluate(sessionId => {
             const client = window.__dshClient
             client.emit({ type: 'session/permission', sessionId, preset: 'danger-full-access' })

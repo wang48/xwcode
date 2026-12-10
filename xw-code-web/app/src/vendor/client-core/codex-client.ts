@@ -127,7 +127,7 @@ export function codexPermissionMode(value: unknown): string | undefined {
   if (!isRecord(value)) return undefined
   if ('permissionPreset' in value) {
     const preset = value.permissionPreset
-    return typeof preset === 'string' && ['read-only', 'workspace-write', 'danger-full-access', 'custom'].includes(preset) ? preset : undefined
+    return typeof preset === 'string' && ['read-only', 'workspace-write', 'auto-review', 'danger-full-access', 'custom'].includes(preset) ? preset : undefined
   }
   const settings = isRecord(value.threadSettings) ? value.threadSettings : value
   const sandbox = settings.sandboxPolicy ?? settings.sandbox
@@ -135,7 +135,9 @@ export function codexPermissionMode(value: unknown): string | undefined {
   const approval = settings.approvalPolicy
   if (typeof type !== 'string' || !type || !approval) return undefined
   if (type === 'readOnly' || type === 'read-only') return 'read-only'
-  if ((type === 'workspaceWrite' || type === 'workspace-write') && approval === 'on-request') return 'workspace-write'
+  if ((type === 'workspaceWrite' || type === 'workspace-write') && approval === 'on-request') {
+    return settings.approvalsReviewer === 'auto_review' || settings.approvalsReviewer === 'guardian_subagent' ? 'auto-review' : 'workspace-write'
+  }
   if ((type === 'dangerFullAccess' || type === 'danger-full-access') && approval === 'never') return 'danger-full-access'
   return 'custom'
 }

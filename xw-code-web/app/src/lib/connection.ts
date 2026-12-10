@@ -1823,6 +1823,22 @@ export class RemoteConnection {
     return toModelSelection(selected)
   }
 
+  private async codexGoal(nativeId: string, objective?: string): Promise<CommandResult> {
+    const result = await new CodexRemoteClient(this.requireCore()).request(
+      objective === undefined ? 'thread/goal/get' : 'thread/goal/set',
+      { threadId: nativeId, ...(objective !== undefined && { objective }) },
+    )
+    if (isRecord(result) && result.goal === null && objective === undefined) return {kind:'success', text:'当前会话尚未设置目标。'}
+    const goal = isRecord(result) ? result.goal : undefined
+    if (!isRecord(goal) || goal.threadId !== nativeId || typeof goal.objective !== 'string' || typeof goal.status !== 'string') {
+      throw new Error('未收到 Codex 对当前会话目标的确认。')
+    }
+    const labels: Record<string, string> = {
+      active:'进行中', paused:'已暂停', blocked:'受阻', usageLimited:'用量受限', budgetLimited:'预算受限', complete:'已完成',
+    }
+    return { kind:'success', text:`目标（${labels[goal.status] ?? goal.status}）：${goal.objective}` }
+  }
+
   /** Switch the Host-side permission preset (e.g. `workspace-write`). */
   async selectPermission(sessionId: string, preset: PermissionPreset): Promise<void> {
     if (typeof preset !== 'string' || preset.trim().length === 0) throw new Error('Invalid permission preset.')
@@ -1832,7 +1848,7 @@ export class RemoteConnection {
     const stillCurrent = () => this.currentSessionId === sessionId
       && this.selectionGeneration === generation && this.permissionNotification === notification
     if (backend === 'codex') {
-      if (preset !== 'workspace-write' && preset !== 'danger-full-access') throw new Error('Codex 不支持此权限模式。')
+      if (preset !== 'workspace-write' && preset !== 'danger-full-access' && preset !== 'auto-review') throw new Error('Codex 不支持此权限模式。')
       const result = await new CodexRemoteClient(this.requireCore()).request('thread/resume', {threadId:splitAgentSessionId(sessionId).nativeId, permissionPreset:preset})
       if (stillCurrent()) this.publishCodexPermission(sessionId, codexPermissionMode(result))
       return
@@ -2118,6 +2134,10 @@ export class RemoteConnection {
    */
   async executeCommand(sessionId: string, line: string): Promise<CommandResult> {
     try {
+      const {backend, nativeId} = splitAgentSessionId(sessionId)
+      if (backend === 'codex' && /^\/goal(?:\s|$)/.test(line.trim())) {
+        return await this.codexGoal(nativeId, line.trim().slice(5).trim() || undefined)
+      }
       return await executeHostCommand(
         (id, command) => this.requireAlpha().sessionExecuteCommand(id, command),
         sessionId,

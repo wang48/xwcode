@@ -251,6 +251,7 @@ interface HostCatalog {
   defaultSelection: ModelSelection
   sessionModels: Map<string, ModelSelection>
   sessionPermissions: Map<string, string>
+  sessionGoals?: Map<string, string>
 }
 
 const OPENAI_EFFORTS = {
@@ -1066,7 +1067,7 @@ export class MockRemoteClient implements RemoteClient {
     const catalog = this.requireCatalog()
     this.requireSession(catalog, sessionId)
     await sleep(300)
-    if (!PERMISSION_PRESETS.includes(preset)) {
+    if (!PERMISSION_PRESETS.includes(preset) && !(sessionId.startsWith('codex:') && preset === 'auto-review')) {
       throw new Error(`不支持的权限模式：${preset}`)
     }
     catalog.sessionPermissions.set(sessionId, preset)
@@ -1457,10 +1458,18 @@ export class MockRemoteClient implements RemoteClient {
     }
   }
 
-  async executeCommand(sessionId: string, line: string): Promise<CommandResult> {    const catalog = this.requireCatalog()
+  async executeCommand(sessionId: string, line: string): Promise<CommandResult> {
+    const catalog = this.requireCatalog()
     this.requireSession(catalog, sessionId)
     await sleep(420)
     const command = line.trim()
+    if (/^\/goal(?:\s|$)/.test(command)) {
+      catalog.sessionGoals ??= new Map()
+      const objective = command.slice(5).trim()
+      if (objective) catalog.sessionGoals.set(sessionId, objective)
+      const goal = catalog.sessionGoals.get(sessionId)
+      return {kind:'success', text:goal ? `目标（进行中）：${goal}` : '当前会话尚未设置目标。'}
+    }
     if (command === '/plan') {
       return { kind: 'success', text: '已进入计划模式：后续动作会先给出计划，确认后再执行。' }
     }
