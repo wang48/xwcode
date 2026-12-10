@@ -8,6 +8,19 @@ function amount(value: unknown): value is string {
   return typeof value === 'string' && value.length <= 80 && /^-?(?:\d+(?:\.\d*)?|\.\d+)(?:e[+-]?\d+)?$/i.test(value)
 }
 
+// Public labels from Codex KnownPlan::display_name. The wire IDs also distinguish Pro tiers.
+const codexPlans = new Map([
+  ['free', 'Free'], ['go', 'Go'], ['plus', 'Plus'], ['prolite', 'Pro'], ['pro', 'Pro (More)'], ['promax', 'Pro (Max)'],
+  ['team', 'Team'], ['business', 'Business'], ['enterprise', 'Enterprise'], ['ent26', 'Enterprise'],
+  ['self_serve_business_prolite', 'Self Serve Business ProLite'], ['self_serve_business_usage_based', 'Self Serve Business Usage Based'],
+  ['enterprise_cbp_automation', 'Enterprise (Automation)'], ['enterprise_cbp_usage_based', 'Enterprise CBP Usage Based'],
+  ['edu', 'Edu'], ['edu_plus', 'Edu Plus'], ['edu_pro', 'Edu Pro'], ['sci', 'Academic Researchers'], ['sci_plus', 'Academic Researchers Plus'],
+])
+
+function planName(bucket?: Record<string, unknown>) {
+  return typeof bucket?.planType === 'string' ? codexPlans.get(bucket.planType) : undefined
+}
+
 /** DSH reports provider failures on turn/end or on a rejected prompt RPC. */
 export function isDshQuotaFailure(error: unknown): boolean {
   const failure = record(error)
@@ -32,12 +45,8 @@ export function codexAccountQuota(response: unknown): AccountQuota {
   }
   const windows: Extract<AccountQuota, { status: 'available' }>['windows'] = []
   const balances: Extract<AccountQuota, { status: 'available' }>['balances'] = []
-  let plan: string | undefined
+  const plan = planName(primary) ?? planName(buckets.get('codex'))
   for (const [id, bucket] of buckets) {
-    if (!plan && typeof bucket.planType === 'string' && /^[a-z][a-z\d_]{0,48}$/.test(bucket.planType) && bucket.planType !== 'unknown') {
-      plan = bucket.planType === 'prolite' ? 'Pro Lite' : bucket.planType === 'promax' ? 'Pro Max' :
-        bucket.planType.replaceAll('_', ' ').replace(/\b[a-z]/g, value => value.toUpperCase())
-    }
     const name = typeof bucket.limitName === 'string' && bucket.limitName.trim() ? bucket.limitName : id === 'codex' ? 'Codex' : id
     const prefix = buckets.size === 1 && id === 'codex' ? '' : name + ' · '
     for (const [key, label] of [['primary', '主要额度'], ['secondary', '次要额度']] as const) {

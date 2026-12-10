@@ -13,6 +13,10 @@ export function quotaWindowDuration(minutes?: number): string | undefined {
   return `${minutes} 分钟`
 }
 
+export function quotaPercent(value: number): string {
+  return Number(value.toFixed(1)) + '%'
+}
+
 export type QuotaProvider = 'Codex' | 'DSH'
 
 type QuotaRead = ReturnType<typeof useAccountQuota>
@@ -60,7 +64,7 @@ export function HostAccountQuota({ client, provider: name, onProviderChange, hea
               <div key={index}>
                 <div className="stats-detail-row">
                   <span>{[window.label, quotaWindowDuration(window.windowMinutes)].filter(Boolean).join(' · ')}</span>
-                  <span className="stats-detail-value">剩余 {window.remainingPercent}%</span>
+                  <span className="stats-detail-value">剩余 {quotaPercent(window.remainingPercent)}</span>
                 </div>
                 {window.resetsAt !== undefined && (
                   <div className="stats-quota-reset">重置于 {resetTime.format(window.resetsAt)}</div>
@@ -73,7 +77,6 @@ export function HostAccountQuota({ client, provider: name, onProviderChange, hea
                 <span className="stats-detail-value">{[balance.value, balance.unit].filter(Boolean).join(' ')}</span>
               </div>
             ))}
-            {name === 'DSH' && !result.windows.length && <p className="stats-quota-reset">此钱包未提供周期套餐余量。其他服务商的用量请在相应账户查看。</p>}
           </>}
       </div>
     </section>

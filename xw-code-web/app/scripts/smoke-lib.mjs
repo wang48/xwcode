@@ -1932,7 +1932,7 @@ await checkAsync('Codex account quota reads the current account once and respect
   response = { rateLimits: { ...limits, planType: 'prolite' }, rateLimitsByLimitId: {
     codex: { limitId: 'codex', primary: { usedPercent: 40, windowDurationMins: 10080 }, secondary: null, credits: null, planType: null },
   }, rateLimitResetCredits: { availableCount: 0 } }
-  assert.deepEqual(await connection.accountQuota('codex:s2', { force: true }), { status: 'available', plan: 'Pro Lite',
+  assert.deepEqual(await connection.accountQuota('codex:s2', { force: true }), { status: 'available', plan: 'Pro',
     windows: [{ label: '主要额度', limitId: 'codex', remainingPercent: 60, windowMinutes: 10080 }, { label: '次要额度', limitId: 'codex', remainingPercent: 0 }],
     balances: [{ label: '账户点数', value: '0.00' }, { label: '可用额度重置次数', value: '0', unit: '次' }] })
   response = { rateLimits: { primary: { usedPercent: null }, credits: {} } }
@@ -1940,6 +1940,11 @@ await checkAsync('Codex account quota reads the current account once and respect
 })
 
 check('Codex rail shows the weekly plan window or primary allowance, ignoring model limits and wallets', () => {
+  const bucketPlan = id => ({ planType: id })
+  assert.equal(codexAccountQuota({ rateLimitsByLimitId: { fast: bucketPlan('plus'), codex: bucketPlan('pro') } }).plan, 'Pro (More)')
+  assert.equal(codexAccountQuota({ rateLimits: bucketPlan('prolite'), rateLimitsByLimitId: { codex: bucketPlan('promax') } }).plan, 'Pro')
+  assert.equal(codexAccountQuota({ rateLimits: bucketPlan('promax') }).plan, 'Pro (Max)')
+  assert.equal(codexAccountQuota({ rateLimitsByLimitId: { fast: bucketPlan('plus') } }).plan, undefined)
   const model = { limitName: 'Codex', primary: { usedPercent: 50, windowDurationMins: 10080 } }
   const plan = { limitName: 'Subscription', primary: { usedPercent: 0, windowDurationMins: 300 } }
   const read = codex => codexPlanWindow(codexAccountQuota({ rateLimitsByLimitId: { fast: model, codex } }))

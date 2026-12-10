@@ -1496,6 +1496,7 @@ try {
       assert.deepEqual(await layout(), codexLayout, 'switching to the pending wallet must keep the surface, heading and tabs fixed')
       await page.evaluate(() => window.finishWalletQuota())
       await waitForQuota('8.75 CNY')
+      assert.doesNotMatch(await page.$eval(panel, el => el.innerText), /此钱包未提供周期套餐余量/)
       assert.deepEqual(await layout(), codexLayout, 'long wallet details must keep the same surface and controls')
       assert.ok(await page.$eval(panel + ' [data-testid="choose-harness"]', el => el === document.activeElement))
       const details = panel + ' .stats-detail-rows'
@@ -1533,6 +1534,10 @@ try {
       assert.ok(await page.$eval(button, el => el === document.activeElement))
       await page.evaluate(() => { window.studioWeeklyRemaining = 100; window.invalidateCodexQuota() })
       await waitForRemaining(100)
+      assert.ok(await page.$eval(ring + ' text', el => {
+        const box = el.getBBox()
+        return el.textContent === '100%' && box.x >= 5 && box.x + box.width <= 31
+      }), 'the full allowance label stays clear of the ring stroke')
       await page.click(button)
       await waitForQuota('8.75 CNY')
       assert.deepEqual(await page.evaluate(() => window.railQuotaReads.at(-1)), ['host-studio', 'codex', false])
