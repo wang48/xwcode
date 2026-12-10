@@ -4,6 +4,7 @@ import type { ServerHealth } from './useServerHealth'
 import { HostMenuButton } from './HostMenuButton'
 import { useRef } from 'react'
 import { AccountMenu, SearchToggle, ThemeToggle } from './WorkspaceTools'
+import { PwaInstallAction } from './PwaInstallAction'
 import { SessionSearch } from './SessionSearch'
 import { CONNECTION_LABEL } from './host-connection'
 import { backendLabel, backendOf } from './backend'
@@ -131,6 +132,7 @@ export function Topbar({
           </div>
         ) : null}
       </div>
+      {isChatScreen && !isMock && <PwaInstallAction placement="toolbar" />}
       {isChatScreen && <HostMenuButton placement="chat" label={hostLabel} description={hostDescription}
         connection={indicatorState} statusLabel={indicatorLabel}
         open={pickerOpen} busy={switchingHostId !== undefined} onClick={() => onOpenHostPicker()} />}

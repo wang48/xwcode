@@ -632,6 +632,7 @@ export function App({ client, isMock }: AppProps) {
       drafts={drafts}
       historyCache={historyCache}
       pickerOpen={phase === 'hosts' || (desktopHome && desktopRoute === '#connect')}
+      showInstallNotice={phase === 'shell' && !isMock}
       key={currentHost ? JSON.stringify([currentHost.deviceId, currentHost.membershipId, currentHost.identityKey]) : 'none'}
       client={client}
       account={account}

@@ -1527,6 +1527,26 @@ select:focus-visible {
   font-size: var(--type-control);
   white-space: nowrap;
 }
+.pwa-install-notice {
+  display: flex;
+  flex: none;
+  align-items: center;
+  gap: 8px;
+  padding: 6px 8px 6px 14px;
+  border-radius: var(--radius-md);
+  background: var(--workspace-input);
+  color: var(--text);
+}
+.shell-main > .pwa-install-notice { margin: 4px 12px 6px; }
+.host-picker-dropdown .pwa-install-notice { margin-block: 6px; }
+.pwa-notice-copy { flex: 1; min-width: 0; display: grid; gap: 2px; }
+.pwa-notice-copy strong { font-size: var(--type-control); font-weight: 600; }
+.pwa-notice-copy span { font-size: var(--type-caption); color: var(--text-secondary); }
+.pwa-install-notice .pwa-install-action { flex: none; color: var(--text); font-weight: 600; }
+.auth-card > .pwa-install-action { align-self: flex-start; }
+@media (max-width: 719px) {
+  .pwa-install-notice :is(.icon-btn, .link-btn) { min-width: 44px; min-height: 44px; }
+}
 .host-source-picker { display: flex; align-items: center; gap: 4px; }
 .sessions-new-btn, .host-action-dialog button, .host-action-dialog select, .host-action-dialog input { min-height: 44px; }
 .host-source-picker button { flex: 1; min-height: 44px; border-radius: var(--radius-md); color: var(--text-secondary); }

@@ -47,6 +47,7 @@ import { Sidebar } from './Sidebar'
 import { ArchivedSessionsDialog } from './ArchivedSessionsDialog'
 import { SessionSearch } from './SessionSearch'
 import { AccountMenu, ThemeToggle } from './WorkspaceTools'
+import { PwaInstallAction } from './PwaInstallAction'
 import { ServerConnectionStatus } from './ServerConnectionStatus'
 import type { ServerHealth } from './useServerHealth'
 import { Topbar } from './Topbar'
@@ -64,6 +65,7 @@ export interface ShellProps {
   drafts: PromptDrafts
   historyCache: SessionHistoryCache | undefined
   pickerOpen: boolean
+  showInstallNotice: boolean
   client: RemoteClient
   account: AccountInfo | undefined
   host: RemoteHostInfo | undefined
@@ -148,6 +150,7 @@ export function Shell({
   drafts,
   historyCache,
   pickerOpen,
+  showInstallNotice,
   client,
   account,
   host,
@@ -1636,6 +1639,7 @@ export function Shell({
           />
         </div>
 
+        {showInstallNotice && <PwaInstallAction placement="workspace" />}
         {switchError !== undefined ? (
           <div className="banner-error banner-dismissable" role="alert" data-testid="switch-error">
             <IconAlertCircle size={15} />

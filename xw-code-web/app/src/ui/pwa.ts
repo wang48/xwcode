@@ -38,6 +38,19 @@ let installOffer: InstallPrompt | undefined
 let installedHere = false
 let prompting = false
 const installChange = () => window.dispatchEvent(new Event('xw-install-change'))
+const noticeKey = 'xw.pwa.installNoticeDismissed'
+let dismissedWithoutStorage = false
+
+export function installNoticeDismissed() {
+  try { return dismissedWithoutStorage || localStorage.getItem(noticeKey) === '1' }
+  catch { return dismissedWithoutStorage }
+}
+
+export function dismissInstallNotice() {
+  try { localStorage.setItem(noticeKey, '1') }
+  catch { dismissedWithoutStorage = true }
+  installChange()
+}
 
 export function iosBrowser() {
   return /iPad|iPhone|iPod/.test(navigator.userAgent) || (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1)
@@ -54,11 +67,14 @@ export function installState() {
 
 export function subscribeInstall(listener: () => void) {
   const display = window.matchMedia('(display-mode: standalone)')
+  const onStorage = (event: StorageEvent) => { if (event.key === noticeKey || event.key === null) listener() }
   display.addEventListener('change', listener)
   window.addEventListener('xw-install-change', listener)
+  window.addEventListener('storage', onStorage)
   return () => {
     display.removeEventListener('change', listener)
     window.removeEventListener('xw-install-change', listener)
+    window.removeEventListener('storage', onStorage)
   }
 }
 
@@ -85,7 +101,7 @@ window.addEventListener('beforeinstallprompt', event => {
 window.addEventListener('appinstalled', () => {
   installOffer = undefined
   installedHere = true
-  installChange()
+  dismissInstallNotice()
 })
 export async function promptInstall() {
   const offer = installOffer

@@ -232,6 +232,7 @@ export function LoginScreen({
             ? '请在目标服务器的网页上登录。' : '使用服务器账号登录。账号和密码可在桌面版的「设置 → 本机服务」中查看。'}</p>
         </header>
 
+        {!isMock && !client && <PwaInstallAction placement="login" />}
         <LoginSuggestionField id="login-server" label="服务器地址" icon={<IconServer size={15} />}
           inputRef={serverInput} type="url" placeholder="http://192.168.1.10:8080"
           disabled={connecting || loading} value={server} suggestions={servers}
@@ -309,7 +310,6 @@ export function LoginScreen({
       {form}
       <footer className="login-footer">
         <ServerEndpoints />
-        {!isMock && !client && <PwaInstallAction placement="login" />}
       </footer>
     </dialog>
   )

@@ -8,6 +8,7 @@ import { hostMenuButton, useHostPopoverPosition } from './useHostPopoverPosition
 import { useMediaQuery } from './useMediaQuery'
 import { isDialogBackdrop } from './dialog-backdrop'
 import { ServerEndpoints } from './ServerEndpoints'
+import { PwaInstallAction } from './PwaInstallAction'
 import {
   IconAlertCircle,
   IconCheck,
@@ -180,6 +181,7 @@ export function HostPicker({
         )}
         {mobile && <button type="button" className="icon-btn" aria-label="关闭主机列表" onClick={onDismiss}><IconX size={20}/></button>}
       </header>
+      {!isMock && <PwaInstallAction placement="workspace" />}
       <ServerEndpoints current={serverHealth.target} />
       {errorBanner}
 

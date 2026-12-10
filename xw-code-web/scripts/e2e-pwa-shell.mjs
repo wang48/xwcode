@@ -8,13 +8,27 @@ import path from 'node:path'
 import { createInterface } from 'node:readline'
 import puppeteer from 'puppeteer-core'
 
+const notice = '[data-testid="pwa-install-notice"]'
+const loginInstall = '[data-testid="pwa-install-login"]'
+const guide = '.pwa-install-guide[open]'
+
+async function checkNoticeInView(page, parent) {
+  // Seeing the button before scrolling matters here, especially in the mobile dialog.
+  await page.waitForFunction(selector => {
+    const button = document.querySelector(selector)
+    if (!button) return false
+    const { left, right, top, bottom } = button.getBoundingClientRect()
+    return top >= 0 && bottom <= innerHeight && left >= 0 && right <= innerWidth
+      && button.contains(document.elementFromPoint((left + right) / 2, (top + bottom) / 2))
+  }, {}, parent + ' ' + notice + ' [data-testid^="pwa-install-"]')
+}
+
 async function checkInstallAction(browser, origin) {
   const context = await browser.createBrowserContext()
   try {
     const page = await context.newPage()
     await page.goto(origin)
-    const installButton = '[data-testid="pwa-install-login"]'
-    await page.waitForSelector(installButton, { visible: true })
+    await checkNoticeInView(page, '[data-testid="login-screen"]')
     // Supply a one-use browser offer. The click is real; the OS dialog and
     // dismissal are simulated so the suite never installs a system application.
     const defaultAllowed = await page.evaluate(() => {
@@ -30,12 +44,18 @@ async function checkInstallAction(browser, origin) {
       return window.dispatchEvent(offer)
     })
     assert.equal(defaultAllowed, true, 'browser installation promotion was suppressed')
-    await page.click(installButton)
+    await page.click(loginInstall)
     await page.waitForFunction(() => window.installClickWasActive === true)
     await page.evaluate(() => window.dispatchEvent(new Event('appinstalled')))
-    await page.waitForSelector(installButton, { hidden: true })
-    await page.close()
+    await page.waitForSelector(loginInstall, { hidden: true })
+  } finally {
+    await context.close()
+  }
+}
 
+async function checkMobileInstall(browser, origin) {
+  const context = await browser.createBrowserContext()
+  try {
     // Model iOS's lack of a native install event and its standalone flag.
     // The real Share sheet belongs to iOS, outside the web page.
     const ios = await context.newPage()
@@ -45,16 +65,56 @@ async function checkInstallAction(browser, origin) {
       window.addEventListener('beforeinstallprompt', event => event.stopImmediatePropagation(), { capture: true })
     })
     await ios.goto(origin)
-    await ios.waitForSelector(installButton, { visible: true })
-    await ios.tap(installButton)
-    const guide = await ios.waitForSelector('.pwa-install-guide[open]', { visible: true })
-    assert.match(await guide.evaluate(el => el.textContent), /分享.*添加到主屏幕/)
+    await checkNoticeInView(ios, '[data-testid="login-screen"]')
+    await ios.tap(loginInstall)
+    await ios.waitForSelector(guide, { visible: true })
+    assert.match(await ios.$eval(guide, el => el.textContent), /分享.*添加到主屏幕/)
     await ios.tap('.pwa-install-guide[open] button[aria-label="关闭安装指引"]')
     await ios.waitForSelector('#login-password', { visible: true })
+
+    // The shell runs in its normal browser mode. Only login and the empty host
+    // directory are fixtures, so this flow needs no relay or real credentials.
+    await ios.evaluate(() => {
+      window.__dshClient.login = async () => ({ account: 'reader@example.test', serverUrl: location.origin })
+      window.__dshClient.listHosts = async () => []
+    })
+    await ios.type('#login-email', 'reader@example.test')
+    await ios.type('#login-password', 'local-fixture')
+    await ios.tap('[data-testid="login-submit"]')
+    await checkNoticeInView(ios, '[data-testid="host-picker"]')
+    await ios.tap('[aria-label="关闭主机列表"]')
+    await checkNoticeInView(ios, '.shell-main')
+    await ios.tap(notice + ' [aria-label="关闭安装提示"]')
+    await ios.waitForSelector(notice, { hidden: true })
+    await ios.tap('[data-testid="pwa-install-toolbar"]')
+    await ios.waitForSelector(guide, { visible: true })
+    await ios.reload()
+    await ios.waitForSelector(loginInstall, { visible: true })
+    assert.equal(await ios.$(notice), null, 'dismissal must survive a reload')
+    await ios.tap(loginInstall)
+    await ios.waitForSelector(guide, { visible: true })
     await ios.evaluateOnNewDocument(() => Object.defineProperty(navigator, 'standalone', { value: true }))
     await ios.reload()
     await ios.waitForSelector('#login-password', { visible: true })
-    assert.equal(await ios.$(installButton), null)
+    assert.equal(await ios.$(loginInstall), null)
+  } finally {
+    await context.close()
+  }
+}
+
+async function checkInsecureInstall(browser, origin) {
+  const context = await browser.createBrowserContext()
+  try {
+    const page = await context.newPage()
+    const lan = new URL(origin)
+    lan.hostname = 'pwa-http.test'
+    await page.goto(lan.href)
+    assert.equal(await page.evaluate(() => isSecureContext), false)
+    await checkNoticeInView(page, '[data-testid="login-screen"]')
+    assert.match(await page.$eval(notice, el => el.textContent), /HTTPS/)
+    await page.click(loginInstall)
+    await page.waitForSelector(guide, { visible: true })
+    assert.match(await page.$eval(guide, el => el.textContent), /HTTPS/)
   } finally {
     await context.close()
   }
@@ -118,7 +178,7 @@ try {
   const origin = line.match(/http:\/\/127\.0\.0\.1:\d+/)?.[0]
   assert.ok(origin, line)
   browser = await puppeteer.launch({ ...(process.env.CHROME_PATH ? { executablePath: process.env.CHROME_PATH } : { channel: 'chrome' }),
-    headless: true, args: ['--no-sandbox', '--disable-dev-shm-usage'] })
+    headless: true, args: ['--no-sandbox', '--disable-dev-shm-usage', '--no-proxy-server', '--host-resolver-rules=MAP pwa-http.test 127.0.0.1'] })
   await browser.defaultBrowserContext().overridePermissions(origin, ['notifications'])
   let page = await browser.newPage()
   const devtools = await page.createCDPSession()
@@ -134,6 +194,8 @@ try {
   assert.equal(JSON.parse(data).display, 'standalone')
   assert.deepEqual((await devtools.send('Page.getInstallabilityErrors')).installabilityErrors, [])
   await checkInstallAction(browser, origin)
+  await checkMobileInstall(browser, origin)
+  await checkInsecureInstall(browser, origin)
   await page.evaluate(async () => {
     await fetch('/api/v1/account/devices', { headers: { Authorization: 'Bearer test-only' } })
     await fetch('/?secret=test-only')
@@ -193,7 +255,7 @@ try {
   assert.equal(await page.evaluate(async () => {
     try { await fetch('/api/v1/account/devices'); return true } catch { return false }
   }), false)
-  console.log('PWA shell passed: installability, two notification kinds, shell upgrade, offline cold start and private-request isolation.')
+  console.log('PWA shell passed: install notices and guides, browser installability, notifications, shell upgrade, offline cold start and private-request isolation.')
 } finally {
   lines.close()
   if (!server.killed) server.kill()
