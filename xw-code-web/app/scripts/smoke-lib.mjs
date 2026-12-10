@@ -100,6 +100,38 @@ const { SessionHistoryCache } = await import(new URL('../ui/session-history-cach
 const { RemoteGatewayError } = await import('@dsh-remote/client-core')
 
 const results = []
+const { readBookmarks, readLoginAccounts, rememberLoginAccount, changeBookmark } = await import(new URL('../ui/login-history.ts', lib))
+check('login suggestions reuse bookmarks and remember only email hints for the matching server', () => {
+  const first = 'https://one.test'
+  const second = 'https://one.test:8443'
+  const values = new Map([['xw.serverBookmarks.v1', JSON.stringify([first + '/', first, 'https://user:secret@host.test'])]])
+  const previousStorage = Object.getOwnPropertyDescriptor(globalThis, 'localStorage')
+  Object.defineProperty(globalThis, 'localStorage', { configurable: true, value: {
+    getItem: key => values.get(key) ?? null, setItem: (key, value) => values.set(key, value), removeItem: key => values.delete(key),
+  } })
+  globalThis.window = new EventTarget()
+  try {
+    assert.deepEqual(readBookmarks(), [first])
+    const remember = (serverUrl, account) => rememberLoginAccount({serverUrl, account, password: 'private-password'})
+    remember(first, 'reader@one.test')
+    remember(first, 'admin@one.test')
+    remember(second, 'reader@two.test')
+    remember(first + '/', 'reader@one.test')
+    assert.deepEqual(readBookmarks(), [second, first])
+    assert.deepEqual(readLoginAccounts(first.toUpperCase()), ['reader@one.test', 'admin@one.test'])
+    assert.deepEqual(readLoginAccounts(second), ['reader@two.test'])
+    assert.deepEqual(readLoginAccounts('http://one.test'), [])
+    assert.doesNotMatch([...values.values()].join(''), /private-password/)
+    changeBookmark(first, false)
+    changeBookmark(first, true)
+    assert.deepEqual(readLoginAccounts(first), [])
+    assert.deepEqual(readLoginAccounts(second), ['reader@two.test'])
+  } finally {
+    delete globalThis.window
+    if (previousStorage) Object.defineProperty(globalThis, 'localStorage', previousStorage)
+    else delete globalThis.localStorage
+  }
+})
 await checkAsync('rejected saved logins request new credentials; network and origin failures keep the login', async () => {
   const { createRemoteClient } = await import(new URL('index.ts', lib))
   const { clearLocalSession, generateDeviceIdentity, loadCredentials, loadIdentity, saveIdentity, saveCredentials } =

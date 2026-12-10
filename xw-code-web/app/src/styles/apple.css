@@ -1572,6 +1572,42 @@ dialog.server-login {
   outline: 2px solid var(--text-secondary);
   outline-offset: 1px;
 }
+.login-suggestion-field { position: relative; }
+.login-suggestions {
+  position: absolute;
+  z-index: 2;
+  inset-inline: 0;
+  top: calc(100% + 4px);
+  max-height: min(224px, 32dvh);
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  margin: 0;
+  padding: 4px;
+  list-style: none;
+  border: 1px solid var(--workspace-edge);
+  border-radius: var(--radius-md);
+  background: var(--bg-elevated);
+  box-shadow: var(--shadow-md);
+}
+.login-suggestions li {
+  display: grid;
+  align-content: center;
+  gap: 2px;
+  min-height: 40px;
+  padding: 6px 10px;
+  border-radius: var(--radius-sm);
+  cursor: pointer;
+  overflow-wrap: anywhere;
+  font-size: var(--type-control);
+  color: var(--text);
+}
+.login-suggestions li:hover, .login-suggestions li[aria-selected=true] { background: var(--bg-hover); }
+.login-suggestions small { color: var(--text-secondary); font-size: var(--type-caption); }
+.server-connect-dropdown .login-suggestions { position: static; }
+@media (max-width: 719px) {
+  .login-suggestions { position: static; }
+  .login-suggestions li { min-height: 44px; }
+}
 .server-login .auth-card > .btn-primary {
   background: var(--text);
   color: var(--workspace-canvas);

@@ -1,4 +1,9 @@
 interface Window {
+  desktopLoginServers?: {
+    list?(): Promise<string[]>
+    pick?(x: number, y: number): Promise<'current' | 'cancel' | 'switched'>
+    connect(address: string): Promise<boolean>
+  }
   desktopShell?: {
     getHostStatus(): Promise<{ hostDeviceId?: string; updatePending?: boolean }>
     openCodexThread?(hostId: string, threadId: string): Promise<void>

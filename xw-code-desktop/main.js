@@ -900,7 +900,7 @@ function windowsOverlay(theme, height = 32) {
 }
 
 const rendererPreferences = {
-  additionalArguments: ['--dsh-workspace-settings', '--dsh-shared-theme', '--xw-open-codex-thread',
+  additionalArguments: ['--dsh-workspace-settings', '--dsh-shared-theme', '--xw-open-codex-thread', '--xw-login-servers',
     ...(process.platform === 'darwin' ? ['--xw-mac-titlebar'] : []), ...(isPreview ? ['--xw-preview'] : [])],
   preload: PRELOAD,
   contextIsolation: true,
@@ -1221,8 +1221,8 @@ let workspaceHasDrafts = false
 ipcMain.on('desktop:workspace-drafts', (event, pending) => {
   if (isWorkspaceFrame(event) && event.senderFrame.url !== settingsUrl) workspaceHasDrafts = pending === true
 })
-ipcMain.handle('desktop:connect-remote', async (event, address, discardDrafts) => {
-  requireEndpointEditor(event)
+async function connectEndpoint(event, address, discardDrafts, checkSender) {
+  checkSender(event)
   const target = serverOrigin(address)
   if (!target) throw new Error('请输入 HTTP 或 HTTPS 服务地址和端口')
   if (switchingEndpoint) throw new Error('正在连接服务器，请稍候')
@@ -1232,7 +1232,7 @@ ipcMain.handle('desktop:connect-remote', async (event, address, discardDrafts) =
     }
     return closeSettings()
   }
-  const confirmDrafts = () => workspaceHasDrafts && !(isManagerFrame(event) && discardDrafts === true)
+  const confirmDrafts = () => workspaceHasDrafts && !discardDrafts
   if (state.phase === 'ready' && target === state.url) {
     if (confirmDrafts()) return { needsDraftConfirmation: true }
     return openConsole()
@@ -1242,7 +1242,7 @@ ipcMain.handle('desktop:connect-remote', async (event, address, discardDrafts) =
     const response = await fetch(new URL('/healthz', target), { signal: AbortSignal.timeout(5000), redirect: 'error' })
       .catch(() => { throw new Error('无法连接服务器，请确认服务已启动并检查地址和端口') })
     if (!response.ok) throw new Error('服务健康检查失败，请确认地址和端口')
-    requireEndpointEditor(event)
+    checkSender(event)
     if (confirmDrafts()) return { needsDraftConfirmation: true }
     // The settings view can reopen as soon as navigation commits, before
     // loadURL resolves. Make the reachable origin available to its first read.
@@ -1253,6 +1253,80 @@ ipcMain.handle('desktop:connect-remote', async (event, address, discardDrafts) =
     saveResume({ destination: target })
   } finally {
     switchingEndpoint = false
+  }
+}
+ipcMain.handle('desktop:connect-remote', (event, address, discardDrafts) =>
+  connectEndpoint(event, address, isManagerFrame(event) && discardDrafts === true, requireEndpointEditor))
+
+function requireLoginWorkspace(event) {
+  if (settingsView || !isClientWorkspace(event)) throw new Error('请在桌面工作区的登录窗口操作')
+}
+function trustedLoginPage(event) {
+  const url = event.senderFrame.url.split('#')[0]
+  return url === homeUrl || (isReadyWorkspace(event) && url === state.url + '/')
+}
+function loginServers(current) {
+  const local = state.phase === 'ready' && state.url
+  return [...new Set([current, local, ...resumeState.endpoints].filter(Boolean))]
+}
+ipcMain.handle('desktop:login-servers', event => {
+  requireLoginWorkspace(event)
+  if (!trustedLoginPage(event)) throw new Error('仅本机页面可以读取服务器列表')
+  return loginServers()
+})
+
+async function connectLoginServer(event, address, fromMenu) {
+  requireLoginWorkspace(event)
+  const origin = serverOrigin(address)
+  if (!origin) throw new Error('请输入 HTTP 或 HTTPS 服务地址和端口')
+  // A remote page can request a switch, but only a native user action may
+  // authorize the main process to contact another server on its behalf.
+  if (!fromMenu && !trustedLoginPage(event)) {
+    const { response } = await dialog.showMessageBox(mainWindow, {
+      type: 'question', message: '连接到这个服务器？', detail: origin,
+      buttons: ['取消', '连接'], defaultId: 0, cancelId: 0,
+    })
+    if (response !== 1) return false
+  }
+  const result = await connectEndpoint(event, origin, false, requireLoginWorkspace)
+  if (result?.needsDraftConfirmation) {
+    const { response } = await dialog.showMessageBox(mainWindow, {
+      type: 'question', message: '切换服务器并放弃未发送的草稿？', detail: origin,
+      buttons: ['保留草稿', '放弃并切换'], defaultId: 0, cancelId: 0,
+    })
+    if (response !== 1) return false
+    await connectEndpoint(event, origin, true, requireLoginWorkspace)
+  }
+  return true
+}
+ipcMain.handle('desktop:connect-login-server', (event, address) => connectLoginServer(event, address, false))
+ipcMain.handle('desktop:pick-login-server', async (event, left, bottom) => {
+  requireLoginWorkspace(event)
+  if (trustedLoginPage(event) || !Number.isFinite(left) || !Number.isFinite(bottom)) return 'cancel'
+  const current = new URL(event.senderFrame.url).origin
+  const [width, height] = mainWindow.getContentSize()
+  const zoom = mainWindow.webContents.getZoomFactor()
+  // The menu and the selected destination stay in the main process. The
+  // calling remote origin never receives another server's address or account.
+  const origin = await new Promise(resolve => {
+    let selected
+    const menu = Menu.buildFromTemplate(loginServers(current).map(origin => ({
+      label: origin, type: 'radio', checked: origin === current, click: () => { selected = origin },
+    })))
+    menu.popup({
+      window: mainWindow,
+      x: Math.max(0, Math.min(width - 1, Math.round(left * zoom))),
+      y: Math.max(0, Math.min(height - 1, Math.round(bottom * zoom))),
+      callback: () => setImmediate(() => resolve(selected)),
+    })
+  })
+  if (!origin) return 'cancel'
+  if (origin === current) return 'current'
+  if (!loginServers().includes(origin)) return 'cancel'
+  try {
+    return await connectLoginServer(event, origin, true) ? 'switched' : 'cancel'
+  } catch {
+    throw new Error('无法切换到所选服务器，请检查连接后重试。')
   }
 })
 let networkSaving = false

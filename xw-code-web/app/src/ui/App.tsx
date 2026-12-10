@@ -13,6 +13,7 @@ import { HostPicker } from './HostPicker'
 import { connectionIssue, HostReconnect, HOST_RETRY_DELAYS, needsConnectionAction } from './host-reconnect'
 import { IconAlertCircle } from './icons'
 import { LoginScreen } from './LoginScreen'
+import { rememberLoginAccount } from './login-history'
 import { PromptDrafts } from './prompt-draft'
 import { Shell } from './Shell'
 import { SessionHistoryCache } from './session-history-cache.js'
@@ -77,8 +78,12 @@ export function App({ client, isMock }: AppProps) {
   const unreadSessions = useSyncExternalStore(activity.subscribe, activity.snapshot)
   useEffect(() => { settings?.reportUnreadCount?.(unreadSessions.size) }, [settings, unreadSessions.size])
   const [loginHint, setLoginHint] = useState<AccountInfo>()
-  const draftOwner = account ?? loginHint
-  const drafts = useMemo(() => new PromptDrafts(), [draftOwner?.serverUrl, draftOwner?.account])
+  const knownAccount = account ?? loginHint
+  useEffect(() => {
+    // Include sessions restored from versions that predate the login picker.
+    if (!isMock && knownAccount) rememberLoginAccount(knownAccount)
+  }, [knownAccount, isMock])
+  const drafts = useMemo(() => new PromptDrafts(), [knownAccount?.serverUrl, knownAccount?.account])
   useEffect(() => settings?.reportPendingDrafts && drafts.watchPending(settings.reportPendingDrafts), [settings, drafts])
   const historyCache = useMemo(() => account ? new SessionHistoryCache(account, isMock) : undefined,
     [account?.serverUrl, account?.account, isMock])

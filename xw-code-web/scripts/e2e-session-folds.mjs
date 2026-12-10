@@ -6,7 +6,7 @@ import { createServer } from 'node:http'
 import { createRequire } from 'node:module'
 import path from 'node:path'
 import { once } from 'node:events'
-import { verifyFirstConnection } from './e2e-first-connection.mjs'
+import { verifyFirstConnection, verifyLoginServerPicker } from './e2e-first-connection.mjs'
 import { verifyArchiveSearch } from './archive-search.mjs'
 import { verifyOfflineDraft } from './offline-draft.mjs'
 import { verifyBackgroundSync, verifyCatalogStatus, verifyColdCodexPreview } from './background-sync.mjs'
@@ -1037,6 +1037,7 @@ try {
       () => checkMobileControls(browser, width, theme))
   }
   await check('Web / first login opens the destination and discovers a new host', () => verifyFirstConnection(browser, url))
+  await check('Web / saved server and account selection isolates login credentials', () => verifyLoginServerPicker(browser, url))
   await check('Mobile / permission label and selected option follow the current Codex conversation', async () => {
     const { ctx, page, root } = await prepare(browser, true)
     const trigger = '[data-testid="composer-permission"]'

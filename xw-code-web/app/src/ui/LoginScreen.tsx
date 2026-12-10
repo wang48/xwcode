@@ -1,11 +1,13 @@
 import { ConnectionCheck } from './ConnectionCheck'
 import { ServerEndpoints } from './ServerEndpoints'
+import { LoginSuggestionField } from './LoginSuggestionField'
+import { readBookmarks, readLoginAccounts, serverOrigin, subscribeLoginHistory } from './login-history'
 import { PwaInstallAction } from './PwaInstallAction'
 import { previewInstance } from './instance'
 import { hostMenuButton, useHostPopoverPosition } from './useHostPopoverPosition'
 import { useMediaQuery } from './useMediaQuery'
 import { isDialogBackdrop } from './dialog-backdrop'
-import { useEffect, useLayoutEffect, useRef, useState, type FormEvent } from 'react'
+import { useEffect, useLayoutEffect, useMemo, useRef, useState, type FormEvent } from 'react'
 import type { AccountInfo, LoginInput } from '../lib/types.js'
 import { requiresServerPage } from '../lib/server-api'
 import type { Theme } from './theme'
@@ -56,6 +58,7 @@ export function LoginScreen({
   onDismiss,
 }: LoginScreenProps) {
   const client = (window as Window & { desktopClient?: { connect(address: string): Promise<void>; settings(): Promise<void>; status(): Promise<{ defaultAddress: string }> } }).desktopClient
+  const desktopServers = window.desktopLoginServers
   const guideOpen = location.hash === '#setup'
   const modal = !(client && guideOpen)
   const mobile = useMediaQuery('(max-width: 719px)')
@@ -65,6 +68,15 @@ export function LoginScreen({
   const emailInput = useRef<HTMLInputElement>(null)
   const passwordInput = useRef<HTMLInputElement>(null)
   const [connecting, setConnecting] = useState(false)
+  const [saved, setSaved] = useState(readBookmarks)
+  const [desktopOrigins, setDesktopOrigins] = useState<string[]>()
+  useEffect(() => subscribeLoginHistory(() => setSaved(readBookmarks())), [])
+  useEffect(() => {
+    if (suspended || !desktopServers?.list) return
+    let active = true
+    void desktopServers.list().then(origins => { if (active) setDesktopOrigins(origins) }).catch(() => {})
+    return () => { active = false }
+  }, [desktopServers, suspended])
   useLayoutEffect(() => {
     const element = dialog.current
     if (suspended || !modal || !element) return
@@ -85,12 +97,57 @@ export function LoginScreen({
   }, [client])
   const [email, setEmail] = useState(() => {
     const hint = new URLSearchParams(location.hash.slice(1)).get('account') ?? ''
-    if (!client && server === location.origin && hint.length <= 254 && /^[^\s@]+@[^\s@]+$/.test(hint)) return hint
-    return previousAccount?.account ?? ''
+    const origin = serverOrigin(server)
+    if (!client && origin === location.origin && hint.length <= 254 && /^[^\s@]+@[^\s@]+$/.test(hint)) return hint
+    if (previousAccount && origin && serverOrigin(previousAccount.serverUrl) === origin) return previousAccount.account
+    return readLoginAccounts(server)[0] ?? ''
   })
   const [password, setPassword] = useState('')
   const [showPassword, setShowPassword] = useState(false)
   const [localError, setLocalError] = useState<string | undefined>(undefined)
+  const servers = useMemo(() => {
+    if (desktopServers?.pick) return []
+    const known = new Set([location.origin, previousAccount?.serverUrl, ...(desktopOrigins ?? saved)].map(serverOrigin))
+    return [...known].filter((origin): origin is string => !!origin)
+      .map(value => ({ value, detail: readLoginAccounts(value)[0] }))
+  }, [desktopServers, desktopOrigins, saved, previousAccount])
+  const accounts = useMemo(() => readLoginAccounts(server).map(value => ({ value })), [server, saved])
+
+  function changeServer(next: string) {
+    const origin = serverOrigin(next)
+    if (next !== server && (!origin || origin !== serverOrigin(server))) {
+      setEmail(readLoginAccounts(next)[0] ?? '')
+      setPassword('')
+      setShowPassword(false)
+    }
+    setLocalError(undefined)
+    setServer(next)
+  }
+
+  function changeEmail(next: string) {
+    if (next !== email) {
+      setPassword('')
+      setShowPassword(false)
+    }
+    setEmail(next)
+  }
+
+  function selectServer(next: string) {
+    changeServer(next)
+    const remembered = readLoginAccounts(next)[0]
+    if (remembered) changeEmail(remembered)
+  }
+
+  function pickDesktopServer() {
+    const bounds = serverInput.current?.getBoundingClientRect()
+    if (!bounds || !desktopServers?.pick) return
+    void desktopServers.pick(bounds.left, bounds.bottom).then(result => {
+      if (result === 'current') {
+        selectServer(location.origin)
+        emailInput.current?.focus({ preventScroll: true })
+      }
+    }).catch(() => setLocalError('无法打开服务器列表，请重新点击或手动输入地址。'))
+  }
 
   useEffect(() => {
     if (!client || !modal || mobile || connecting) return
@@ -110,28 +167,30 @@ export function LoginScreen({
 
   let serverUrl: URL | undefined
   try { serverUrl = new URL(server.trim() || (client ? '' : location.origin)) } catch { /* Validate incomplete input on submit. */ }
-  const destination = !client && !isMock && serverUrl && !serverUrl.username && !serverUrl.password && requiresServerPage(serverUrl)
+  const destination = !client && !isMock && serverUrl && !serverUrl.username && !serverUrl.password &&
+    (desktopServers ? serverUrl.origin !== location.origin : requiresServerPage(serverUrl))
     ? serverUrl.origin : undefined
-  const message = destination ? undefined : localError ?? error
+  const message = localError ?? (destination ? undefined : error)
 
   const handleSubmit = (event: FormEvent<HTMLFormElement>): void => {
     event.preventDefault()
     if (loading || connecting) return
     const address = server.trim() || (client ? '' : window.location.origin)
     if (!serverUrl || !['https:', 'http:'].includes(serverUrl.protocol) || serverUrl.username || serverUrl.password
-        || (client && (serverUrl.pathname !== '/' || serverUrl.search || serverUrl.hash))) {
+        || ((client || desktopServers) && (serverUrl.pathname !== '/' || serverUrl.search || serverUrl.hash))) {
       serverInput.current?.focus()
       setLocalError('请输入完整的服务器地址，例如 http://192.168.1.10:8080')
       return
     }
-    if (destination) {
+    if (destination && !desktopServers) {
       window.location.assign(destination)
       return
     }
-    if (client) {
+    if (client || (destination && desktopServers)) {
       setLocalError(undefined)
       setConnecting(true)
-      void client.connect(address).catch(() => {
+      const connect = desktopServers ? desktopServers.connect(address) : client!.connect(address)
+      void connect.then(connected => { if (connected === false) setConnecting(false) }).catch(() => {
         setLocalError('无法连接。请核对电脑上显示的服务地址和端口，并确认服务已启动。')
         setConnecting(false)
       })
@@ -173,49 +232,16 @@ export function LoginScreen({
             ? '请在目标服务器的网页上登录。' : '使用服务器账号登录。账号和密码可在桌面版的「设置 → 本机服务」中查看。'}</p>
         </header>
 
-        <div className="field">
-          <label className="field-label" htmlFor="login-server">服务器地址</label>
-          <div className="input-wrap">
-            <IconServer size={15} />
-            <input
-              id="login-server"
-              data-testid="login-server"
-              type="text"
-              ref={serverInput}
-              disabled={connecting}
-              inputMode="url"
-              autoComplete="url"
-              spellCheck={false}
-              value={server}
-              placeholder="http://192.168.1.10:8080"
-              onChange={event => setServer(event.target.value)}
-            />
-          </div>
-        </div>
+        <LoginSuggestionField id="login-server" label="服务器地址" icon={<IconServer size={15} />}
+          inputRef={serverInput} type="url" placeholder="http://192.168.1.10:8080"
+          disabled={connecting || loading} value={server} suggestions={servers}
+          onChange={changeServer} onSelect={selectServer} openNativePicker={desktopServers?.pick ? pickDesktopServer : undefined} />
 
         {!client && !isMock && !destination && <ConnectionCheck server={server} />}
         {!client && !destination && <>
-        <div className="field">
-          <label className="field-label" htmlFor="login-email">
-            邮箱
-          </label>
-          <div className="input-wrap">
-            <IconMail size={15} />
-            <input
-              id="login-email"
-              data-testid="login-email"
-              type="email"
-              inputMode="email"
-              autoComplete="username"
-              spellCheck={false}
-              ref={emailInput}
-              value={email}
-              placeholder="you@example.com"
-              disabled={loading}
-              onChange={event => setEmail(event.target.value)}
-            />
-          </div>
-        </div>
+        <LoginSuggestionField id="login-email" label="邮箱" icon={<IconMail size={15} />}
+          inputRef={emailInput} type="email" placeholder="you@example.com"
+          disabled={loading} value={email} suggestions={accounts} onChange={changeEmail} onSelect={changeEmail} />
 
         <div className="field">
           <label className="field-label" htmlFor="login-password">

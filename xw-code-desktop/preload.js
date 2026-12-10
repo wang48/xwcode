@@ -230,6 +230,22 @@ const localConsole = process.isMainFrame && location.pathname === '/' && ipcRend
 if (localConsole) {
   contextBridge.exposeInMainWorld('desktopLocalLogin', () => ipcRenderer.invoke('desktop:local-login'))
 }
+if (process.isMainFrame && process.argv.includes('--xw-login-servers')) {
+  const home = location.protocol === 'file:' && location.pathname.endsWith('/index.html')
+  if (home || localConsole) {
+    contextBridge.exposeInMainWorld('desktopLoginServers', {
+      list: () => ipcRenderer.invoke('desktop:login-servers'),
+      connect: address => ipcRenderer.invoke('desktop:connect-login-server', address),
+    })
+  } else if (location.pathname === '/__dsh_console__/index.html') {
+    contextBridge.exposeInMainWorld('desktopLoginServers', {
+      pick: (x, y) => navigator.userActivation.isActive
+        ? ipcRenderer.invoke('desktop:pick-login-server', x, y) : Promise.resolve('cancel'),
+      connect: address => navigator.userActivation.isActive
+        ? ipcRenderer.invoke('desktop:connect-login-server', address) : Promise.resolve(false),
+    })
+  }
+}
 if (location.protocol === 'file:' && location.pathname.endsWith('/index.html')) {
   contextBridge.exposeInMainWorld('desktopClient', {
     status: () => ipcRenderer.invoke('desktop:home-status'),

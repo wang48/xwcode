@@ -1,24 +1,6 @@
 import { useEffect, useId, useState } from 'react'
 import { IconArrowUpRight, IconServer, IconTrash } from './icons'
-
-const storageKey = 'xw.serverBookmarks.v1'
-
-function serverOrigin(value: unknown): string | undefined {
-  if (typeof value !== 'string') return
-  try {
-    const url = new URL(value.trim())
-    if ((url.protocol === 'http:' || url.protocol === 'https:') && !url.username && !url.password &&
-        url.pathname === '/' && !url.search && !url.hash) return url.origin
-  } catch { /* An incomplete address cannot be opened. */ }
-}
-
-function readBookmarks(): string[] {
-  try {
-    const saved: unknown = JSON.parse(localStorage.getItem(storageKey) ?? '[]')
-    if (Array.isArray(saved)) return [...new Set(saved.map(serverOrigin).filter((url): url is string => !!url))]
-  } catch { /* Storage can be disabled in a private browser. */ }
-  return []
-}
+import { changeBookmark, readBookmarks, serverOrigin, subscribeLoginHistory } from './login-history'
 
 // Each Web installation owns its bookmarks. Opening another origin separately
 // preserves the active chat and lets the destination use its own login.
@@ -27,20 +9,11 @@ function BrowserEndpoints({ current }: { current?: string }) {
   const [address, setAddress] = useState('')
   const [error, setError] = useState('')
   const field = useId()
-  useEffect(() => {
-    function refresh(event: StorageEvent) {
-      if (event.key === null || event.key === storageKey) setSaved(readBookmarks())
-    }
-    window.addEventListener('storage', refresh)
-    return () => window.removeEventListener('storage', refresh)
-  }, [])
+  useEffect(() => subscribeLoginHistory(() => setSaved(readBookmarks())), [])
 
   function change(address: string, add: boolean) {
-    const next = readBookmarks().filter(item => item !== address)
-    if (add) next.unshift(address)
     try {
-      localStorage.setItem(storageKey, JSON.stringify(next))
-      setSaved(next)
+      changeBookmark(address, add)
       setError('')
       if (add) setAddress('')
     } catch {

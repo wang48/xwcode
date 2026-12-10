@@ -771,6 +771,9 @@ async function main() {
       }
       await submitAddress()
       await setup.waitFor("Boolean(document.querySelector('dialog[open] #login-email'))", 15000, 'remote login screen')
+      record('remote login offers the native server picker without exposing the desktop address list', await setup.evaluate(
+        "typeof window.desktopLoginServers?.pick === 'function' && typeof window.desktopLoginServers.list === 'undefined'"
+      ))
       record('remote workspace cannot open native Codex chat links', await setup.evaluate(
         `location.origin === ${JSON.stringify(remoteOrigin)} && typeof window.desktopShell?.openCodexThread === 'undefined'`
       ))
@@ -803,6 +806,9 @@ async function main() {
       record('remote workspace host picker reflects the confirmed removal', true)
       await setup.send('Page.navigate', { url: setupTarget.url })
       await setup.waitFor(`location.href === ${JSON.stringify(setupTarget.url)} && Boolean(document.querySelector('[data-testid=account-menu]'))`, 15000, 'client home')
+      record('the desktop login picker includes the saved server after returning home', await setup.evaluate(
+        `window.desktopLoginServers.list().then(origins => origins.includes(${JSON.stringify(remoteOrigin)}))`
+      ))
     } finally { remote.kill() }
     await clickRail(setup, '设置')
     let manager = await settingsView(debugPort, 'overview')
