@@ -1575,8 +1575,12 @@ try {
       await page.keyboard.press('Escape')
       await page.waitForSelector(panel, { hidden: true })
       assert.ok(await page.$eval(button, el => el === document.activeElement))
-      await page.evaluate(() => { window.studioWeeklyRemaining = 100; window.invalidateCodexQuota() })
+      await page.evaluate(() => {
+        window.studioWeeklyRemaining = 100
+        for (let i = 0; i < 3; i++) window.invalidateCodexQuota()
+      })
       await waitForRemaining(100)
+      assert.equal(await page.evaluate(() => window.railQuotaReads.length), 5)
       assert.ok(await page.$eval(ring + ' text', el => {
         const box = el.getBBox()
         return el.textContent === '100%' && box.x >= 5 && box.x + box.width <= 31
@@ -1615,6 +1619,36 @@ try {
       await page.click(button)
       assert.equal(await page.$(panel), null)
       assert.equal(await page.evaluate(() => window.railQuotaReads.length), beforeDisconnect)
+    } finally { await ctx.close() }
+  })
+  await check('Desktop / an idle quota ring polls while visible and catches up on return', async () => {
+    const { ctx, page } = await prepare(browser, false, 'ready', false, () => {
+      const setInterval = window.setInterval.bind(window)
+      window.setInterval = (callback, ms, ...args) => setInterval(callback, ms === 60_000 ? 200 : ms, ...args)
+      window.remaining = 72
+      window.reads = 0
+      window.__dshClient.backendAccountQuota = async () => {
+        window.reads++
+        return { status: 'available', balances: [], windows: [{ label: '每周额度', remainingPercent: window.remaining }] }
+      }
+    })
+    const waitRing = value => page.waitForSelector('[data-testid="host-quota-button"] [aria-valuenow="' + value + '"]')
+    try {
+      await waitRing(72)
+      await page.evaluate(() => { window.remaining = 64 })
+      await waitRing(64)
+      const away = await ctx.newPage()
+      await away.bringToFront()
+      const before = await page.evaluate(() => {
+        if (!document.hidden) throw new Error('Fixture tab must be in the background')
+        window.remaining = 38
+        window.__dshClient.emit({ type: 'quota-invalidated', backend: 'codex' })
+        return window.reads
+      })
+      await new Promise(resolve => setTimeout(resolve, 900))
+      assert.equal(await page.evaluate(() => window.reads), before, 'hidden tabs defer timer and event reads')
+      await page.bringToFront()
+      await waitRing(38)
     } finally { await ctx.close() }
   })
   await check('Mobile / host details query only the connected host and isolate account results after switching', async () => {

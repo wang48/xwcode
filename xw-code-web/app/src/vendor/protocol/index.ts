@@ -201,6 +201,7 @@ export const rpcMethods = [
 
 export const remoteEvents = [
   'xw.catalog.changed',
+  'xw.accountQuota.changed',
   'harness.api.frame',
   'harness.api.stream.closed',
   'harness.remote.frame',

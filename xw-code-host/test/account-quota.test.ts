@@ -47,6 +47,11 @@ test('authenticated quota reads use native account APIs and project only wallet 
     },
   }
   domain.available = true
+  const notices: unknown[][] = []
+  domain.onAccountQuotaChanged = (...args: unknown[]) => notices.push(args)
+  await domain.handleInbound({kind: 'notification', method: 'account/rateLimits/updated', params: {rateLimits: {accountId: 'private'}}})
+  await domain.handleInbound({kind: 'notification', method: 'account/updated', params: {email: 'private'}})
+  assert.deepEqual(notices, [[], []], 'account-wide invalidations do not require a thread or disclose native account fields')
   assert.deepEqual(await peer.call(quota), {
     rateLimits: {limitId: null, limitName: null, planType: 'prolite', primary: limit, secondary: null, credits: {hasCredits: true, unlimited: false, balance: '0.00'}},
     rateLimitsByLimitId: {codex: {limitId: 'codex', limitName: null, planType: null, primary: null, secondary: {...limit, usedPercent: 100}, credits: null}},

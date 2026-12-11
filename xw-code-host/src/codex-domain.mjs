@@ -301,6 +301,10 @@ export class CodexRemoteDomain extends UpstreamDomain {
 
   async handleInbound(message) {
     const { threadId, turn, status } = message.params ?? {}
+    if (message.kind === 'notification' && ['account/rateLimits/updated', 'account/updated'].includes(message.method)) {
+      this.onAccountQuotaChanged?.()
+      return
+    }
     if (message.kind === 'notification' && message.method === 'thread/settings/updated') {
       this.#pendingPermissions.get(threadId)?.(codexPermissionMode(message.params))
     }

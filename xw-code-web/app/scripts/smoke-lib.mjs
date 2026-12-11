@@ -23,7 +23,7 @@ register(new URL('./ts-resolve-hooks.mjs', import.meta.url))
 
 const lib = new URL('../src/lib/', import.meta.url)
 
-const { codexAccountQuota, codexPlanWindow } = await import(new URL('account-quota.ts', lib))
+const { CODEX_QUOTA_REFRESH_MS, codexAccountQuota, codexPlanWindow } = await import(new URL('account-quota.ts', lib))
 const { foldHistory } = await import(new URL('fold-history.ts', lib))
 const { waitForRelayCapacity } = await import(new URL('../vendor/webrtc/websocket-backpressure.ts', lib))
 const { turnAnswers, turnTiming } = await import(new URL('turn-presentation.ts', lib))
@@ -1422,6 +1422,12 @@ await checkAsync('Codex stream handles a terminal quota before start acknowledge
     assert.deepEqual([...new Set(notices.map(event => event.message.id))], ['codex:thread:turn-1:usage-limit'])
     assert.equal(events.filter(event => event.type === 'error').length, 0)
     assert.equal(prompts, 2)
+    const quotaChanges = () => events.filter(event => event.type === 'quota-invalidated' && event.backend === 'codex').length
+    const before = quotaChanges()
+    const complete = { threadId: thread.id, turn: { id: 'turn-2', status: 'completed', items: [] } }
+    sendFrame('turn/completed', complete)
+    sendFrame('turn/completed', complete)
+    assert.equal(quotaChanges(), before + 1, 'successful turns invalidate the account cache once')
   } finally {
     await connection.closeSession()
   }
@@ -2236,6 +2242,43 @@ await checkAsync('Account quota distinguishes old hosts, unsupported providers, 
   }
   connection.core = { rpc: async () => { throw new Error('test transport interruption') } }
   await assert.rejects(connection.accountQuota('codex:s1'), /transport interruption/)
+})
+
+await checkAsync('Codex quota expires and coalesces invalidations during a visible refresh', async () => {
+  const connection = makeConnection()
+  const reads = []
+  connection.core = {rpc: () => {
+    const request = Promise.withResolvers()
+    reads.push(request)
+    return request.promise
+  }}
+  const resolveRead = percent => reads.at(-1).resolve({rateLimits: {primary: {usedPercent: percent}}})
+  const now = Date.now
+  let time = now()
+  Date.now = () => time
+  try {
+    const first = connection.backendAccountQuota('codex')
+    resolveRead(10)
+    await first
+    time += CODEX_QUOTA_REFRESH_MS - 1
+    assert.equal((await connection.backendAccountQuota('codex')).windows[0].remainingPercent, 90)
+    assert.equal(reads.length, 1)
+    time++
+    const expired = connection.backendAccountQuota('codex')
+    connection.invalidateAccountQuota('codex')
+    const rail = connection.backendAccountQuota('codex')
+    connection.invalidateAccountQuota('codex')
+    const details = connection.backendAccountQuota('codex')
+    assert.equal(reads.length, 2)
+    resolveRead(20)
+    await expired
+    await new Promise(resolve => setImmediate(resolve))
+    assert.equal(reads.length, 3)
+    resolveRead(30)
+    assert.equal((await rail).windows[0].remainingPercent, 70)
+    assert.equal((await details).windows[0].remainingPercent, 70)
+    assert.equal(connection.cachedAccountQuota('codex').windows[0].remainingPercent, 70)
+  } finally { Date.now = now }
 })
 
 await checkAsync('Host details and sessions share quota reads per backend and connection', async () => {

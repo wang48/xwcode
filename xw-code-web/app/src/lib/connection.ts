@@ -31,7 +31,7 @@ import {
 } from '@dsh-remote/client-core'
 import { AdaptiveTransport } from '@dsh-remote/webrtc'
 import appPackage from '../../package.json' with { type: 'json' }
-import { codexAccountQuota, dshAccountQuota, isDshQuotaFailure } from './account-quota.js'
+import { CODEX_QUOTA_REFRESH_MS, codexAccountQuota, dshAccountQuota, isDshQuotaFailure } from './account-quota.js'
 import { readHostRuntimeCapabilities } from './host-runtime-capabilities.js'
 import { isBackgroundBrowserTab } from './page-visibility.js'
 import {
@@ -195,7 +195,8 @@ export class RemoteConnection {
   private readonly accountQuotas = new Map<AccountQuotaBackend, {
     snapshot?: AccountQuota
     pending?: Promise<AccountQuota>
-    retry?: boolean
+    invalidated?: boolean
+    expiresAt?: number
   }>()
   /** Model selection/context window per session (avoids a catalog RPC per usage poll). */
   private readonly modelWindowCache = new Map<string, ModelWindowCacheEntry>()
@@ -276,9 +277,10 @@ export class RemoteConnection {
       core = new RemoteClientCore(new SecureTransport(transport, identity, host), RPC_TIMEOUT_MS)
       this.core = core
       core.onEvent(event => {
-        if (this.core !== core || event.event !== 'xw.catalog.changed' || !isRecord(event.data)) return
+        if (this.core !== core || !isRecord(event.data)) return
         const backend = event.data.backend
-        if (backend === 'codex' || backend === 'harness') this.options.onEvent({ type: 'catalog/changed', backend })
+        if (event.event === 'xw.accountQuota.changed' && backend === 'codex') this.invalidateAccountQuota(backend)
+        if (event.event === 'xw.catalog.changed' && (backend === 'codex' || backend === 'harness')) this.options.onEvent({ type: 'catalog/changed', backend })
       })
       core.onClose(error => this.handleCoreClose(core!, error))
       await core.connect()
@@ -964,7 +966,7 @@ export class RemoteConnection {
         const alreadyEnded = this.lastTerminalCodexTurn?.sessionId === sessionId && this.lastTerminalCodexTurn.turnId === turnId
         const terminal = (completion || quotaFailure) && !timeline.activeTurnId && !alreadyEnded
         if (terminal && typeof turnId === 'string') this.lastTerminalCodexTurn = { sessionId, turnId }
-        if (terminal && quotaFailure) this.invalidateAccountQuota('codex')
+        if (terminal) this.invalidateAccountQuota('codex')
         if (frame.method === 'thread/status/changed' && isRecord(frame.params)) {
           const state = codexObservedState({thread: {status: frame.params.status}})
           observe(state)
@@ -1946,32 +1948,43 @@ export class RemoteConnection {
   }
 
   private invalidateAccountQuota(backend: AccountQuotaBackend): void {
-    this.accountQuotas.delete(backend)
+    const entry = this.accountQuotas.get(backend)
+    if (entry) {
+      entry.invalidated = true
+      entry.snapshot = undefined
+    }
     this.options.onEvent({ type: 'quota-invalidated', backend })
   }
 
   async backendAccountQuota(backend: AccountQuotaBackend, options?: AccountQuotaOptions): Promise<AccountQuota> {
     if (this.closedByUser) throw new Error('尚未连接主机，请先连接后再试。')
     const entry = this.accountQuotas.get(backend) ?? {}
-    if (entry.pending) return entry.pending
-    if (!options?.force && !entry.retry && entry.snapshot) return entry.snapshot
+    if (entry.pending) {
+      if (!entry.invalidated) return entry.pending
+      // An event arrived during the previous RPC. Serialize the follow-up and
+      // share it between the rail and any open quota panel.
+      await entry.pending.catch(() => undefined)
+      if (this.accountQuotas.get(backend) !== entry) throw new Error('主机连接已切换。')
+      return this.backendAccountQuota(backend)
+    }
+    const now = Date.now()
+    if (!options?.force && !entry.invalidated && entry.snapshot && now < (entry.expiresAt ?? Infinity)) return entry.snapshot
+    entry.invalidated = false
     entry.pending = this.readAccountQuota(backend)
     this.accountQuotas.set(backend, entry)
     let quota: AccountQuota
     try {
       quota = await entry.pending
     } catch (error) {
-      entry.retry = true
-      if (!entry.snapshot && this.accountQuotas.get(backend) === entry) this.accountQuotas.delete(backend)
+      entry.expiresAt = 0
       throw error
     } finally {
       entry.pending = undefined
     }
-    // Invalidating an entry detaches its request from all later reads and notices.
-    if (this.accountQuotas.get(backend) !== entry) return quota
+    if (this.accountQuotas.get(backend) !== entry || entry.invalidated) return quota
     if (quota.status === 'available') {
       entry.snapshot = quota
-      entry.retry = false
+      entry.expiresAt = backend === 'codex' ? now + CODEX_QUOTA_REFRESH_MS : undefined
     } else {
       this.accountQuotas.delete(backend)
     }

@@ -7,14 +7,17 @@ import { observeCatalogChanges } from './catalog-changes.mjs'
 export class HostPluginRuntime extends UpstreamRuntime {
   async start() {
     await super.start()
+    const notify = (event, backend) => {
+      if (!this.closed && this.connections.connectionCount()) {
+        void this.connections.send(createEvent(event, { backend })).catch(() => {})
+      }
+    }
+    // Only signal staleness. Peers read the complete, sanitized multi-window snapshot.
+    this.codex.onAccountQuotaChanged = () => notify('xw.accountQuota.changed', 'codex')
     this.stopCatalogObserver ??= observeCatalogChanges({
       codexEnabled: this.codex.status().enabled,
       gateway: this.localGateway,
-      notify: backend => {
-        if (!this.closed && this.connections.connectionCount()) {
-          void this.connections.send(createEvent('xw.catalog.changed', { backend })).catch(() => {})
-        }
-      },
+      notify: backend => notify('xw.catalog.changed', backend),
     })
     if (!this.serverApi || this.stopTaskObserver) return
     const report = createTaskPushReporter(this.serverApi, () =>

@@ -1,5 +1,7 @@
 import type { AccountQuota } from './types.js'
 
+export const CODEX_QUOTA_REFRESH_MS = 60_000
+
 function record(value: unknown): Record<string, unknown> | undefined {
   return value !== null && typeof value === 'object' && !Array.isArray(value) ? value as Record<string, unknown> : undefined
 }
