@@ -35,6 +35,7 @@
   },
   "build": {
     "beforePack": "./scripts/audit-distribution.mjs",
+    "afterPack": "./scripts/macos-update-helper.mjs",
     "appId": "com.deepseek.dsh.remote.desktop",
     "productName": "XW Code",
     "copyright": "Copyright © 2026 XW Code contributors and upstream contributors",
