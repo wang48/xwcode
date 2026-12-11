@@ -28,7 +28,7 @@ const { foldHistory } = await import(new URL('fold-history.ts', lib))
 const { waitForRelayCapacity } = await import(new URL('../vendor/webrtc/websocket-backpressure.ts', lib))
 const { turnAnswers, turnTiming } = await import(new URL('turn-presentation.ts', lib))
 const { currentTurnActivity } = await import(new URL('turn-activity.ts', lib))
-const { answeredCodexQuestionIds, codexQuestionReplies, encodeCodexQuestionReplies } = await import(new URL('codex-question-reply.ts', lib))
+const { codexQuestionHistory, codexQuestionReplies, encodeCodexQuestionReplies } = await import(new URL('codex-question-reply.ts', lib))
 const { codexMessageText } = await import(new URL('../ui/codex-message-text.ts', lib))
 const { HostReconnect, connectionIssue } = await import(new URL('../ui/host-reconnect.ts', lib))
 const { toReadableError, SignInRequiredError } = await import(new URL('errors.ts', lib))
@@ -582,15 +582,15 @@ check('Codex question replies render from native history, live data and old plai
     id:'q', turns:[{id:'t', items:[item]}],
   }), sessionId)
   for (const item of [{...steer, status:'accepted'}, {...steer, steerAcknowledged:true}]) {
-    assert.deepEqual([...answeredCodexQuestionIds(project(item))], [items[0].questionItemId])
+    assert.deepEqual([...codexQuestionHistory(project(item)).answered], [items[0].questionItemId])
   }
-  assert.equal(answeredCodexQuestionIds(project({...steer, status:'pending'})).size, 0)
-  assert.deepEqual([...answeredCodexQuestionIds([
+  assert.equal(codexQuestionHistory(project({...steer, status:'pending'})).answered.size, 0)
+  assert.deepEqual([...codexQuestionHistory([
     { role: 'user', text: single }, { role: 'user', text: ideReply }, { role: 'user', text: single },
     { role: 'assistant', text: wrap({ ...items[0], questionItemId: 'assistant-quote' }) },
     { id:'local-user-42-1', role:'user', text:wrap({ ...items[0], questionItemId:'optimistic' }) },
     { role: 'user', text: 'Quoted:\n' + wrap({ ...items[0], questionItemId: 'user-quote' }) },
-  ])], items.map(item => item.questionItemId))
+  ]).answered], items.map(item => item.questionItemId))
 })
 
 check('structured questions appear with their options in native history and live items', () => {
@@ -622,10 +622,26 @@ check('native and virtual question ids match on replay, and old plain-text items
   const message = native(nativeItem)
   assert.deepEqual(message.codexAsyncQuestions, [
     { id: '["request_user_input_async","call_1",1]', title: 'Choice?', options: ['A', 'B'] },
-    { id: '["request_user_input_async","call_1",2]', title: 'Other?', options: [] },
+    { id: '["request_user_input_async","call_1",2]', legacyId: 'explicit', title: 'Other?', options: [] },
   ])
   const [virtual] = codexHistoryMessages(page, sessionId)
   assert.deepEqual(virtual.codexAsyncQuestions, message.codexAsyncQuestions)
+  const canonicalId = message.codexAsyncQuestions[1].id
+  const answer = (id, title, text) => ({ role: 'user', text: encodeCodexQuestionReplies([{ id, title, answer: text }]) })
+  const legacyReply = answer('explicit', 'Other?', 'keep this old reply')
+  const other = native({ ...nativeItem, id: 'call_2', questions: [{ title: 'Other?', id: 'explicit' }] })
+  const different = native({ ...nativeItem, id: 'call_3', questions: [{ title: 'Different?', id: 'explicit' }] })
+  for (const question of [message, virtual]) {
+    const history = codexQuestionHistory([legacyReply, question, { ...legacyReply, id: 'local-user-1' }])
+    assert.equal(history.legacyAnswers.size, 0)
+    const recovered = codexQuestionHistory([question, legacyReply, other, answer('explicit', 'Other?', 'ambiguous'),
+      different, answer('explicit', 'Different?', 'unambiguous')])
+    assert.equal(recovered.answered.size, 0)
+    assert.deepEqual([...recovered.legacyAnswers], [[canonicalId, 'keep this old reply'],
+      [different.codexAsyncQuestions[0].id, 'unambiguous']])
+    const sent = answer(canonicalId, 'Other?', recovered.legacyAnswers.get(canonicalId))
+    assert.deepEqual([...codexQuestionHistory([question, legacyReply, sent]).answered], [canonicalId])
+  }
   assert.equal(virtual.text, message.text)
   assert.match(virtual.text, /- A\n- B/)
   const oldPage = { records: [{ event: { type: 'assistant/message', seq: 0, data: { message: { id: 'call_1', content: message.text } } } }] }

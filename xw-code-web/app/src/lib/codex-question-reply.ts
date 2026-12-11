@@ -42,9 +42,11 @@ export function codexAssistantContent(rawText: string, value: unknown, itemId?: 
     // The original array index and native item id stay the same across live events and history.
     if (!itemId?.trim()) return []
     const id = JSON.stringify(['request_user_input_async', itemId, index])
+    // Older XW clients addressed answers by this field instead of the item/index pair.
+    const legacyId = [question.questionItemId, question.id].find(key => typeof key === 'string' && key.trim())
     const options: string[] = Array.isArray(question.options)
       ? question.options.filter((option: unknown) => typeof option === 'string' && option.trim()) : []
-    return [{ id, title: question.title, options }]
+    return [{ id, title: question.title, options, ...(legacyId && legacyId !== id && { legacyId }) }]
   })
   if (!codexAsyncQuestions.length) return { text }
   const intro = questionIntro(rawText, codexAsyncQuestions)
@@ -62,11 +64,24 @@ export function codexQuestionReplies(sessionId: string | undefined, text: string
   return parseReplies(text)?.map(({ question, answer }) => ({ question, answer }))
 }
 
-export function answeredCodexQuestionIds(messages: readonly ChatMessage[]): Set<string> {
-  const ids = new Set<string>()
+export function codexQuestionHistory(messages: readonly ChatMessage[]) {
+  const answered = new Set<string>()
+  const legacyAnswers = new Map<string, string>()
+  const legacyQuestions = new Map<string, string | null>()
   for (const message of messages) {
+    for (const question of message.role === 'assistant' ? message.codexAsyncQuestions ?? [] : []) {
+      if (!question.legacyId) continue
+      const key = JSON.stringify([question.legacyId, question.title])
+      const earlier = legacyQuestions.get(key)
+      legacyQuestions.set(key, earlier === undefined || earlier === question.id ? question.id : null)
+    }
     if (message.role !== 'user' || message.id?.startsWith('local-user-')) continue
-    for (const reply of parseReplies(message.text) ?? []) ids.add(reply.questionItemId)
+    for (const reply of parseReplies(message.text) ?? []) {
+      // An old answer may only be reused on a uniquely matching earlier question.
+      const legacy = legacyQuestions.get(JSON.stringify([reply.questionItemId, reply.question]))
+      if (legacy) legacyAnswers.set(legacy, reply.answer)
+      else if (legacy === undefined && reply.questionItemId.startsWith('["request_user_input_async",')) answered.add(reply.questionItemId)
+    }
   }
-  return ids
+  return { answered, legacyAnswers }
 }

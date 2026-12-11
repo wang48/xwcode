@@ -314,7 +314,7 @@ export interface ChatMessage {
   /** Completion timestamp of this message (ms since epoch). */
   completedAt?: number
   assistantPhase?: 'commentary' | 'final_answer'
-  codexAsyncQuestions?: { id: string; title: string; options: string[] }[]
+  codexAsyncQuestions?: { id: string; legacyId?: string; title: string; options: string[] }[]
   codexQuestionIntro?: string
   /** Lifecycle of this assistant item, when reported by the host. */
   activityState?: ToolState
@@ -457,7 +457,7 @@ export interface RemoteClient {
   codexQueue?(sessionId: string): Promise<CodexQueueSnapshot>
   codexQuestion?(sessionId: string): CodexQuestionRequest | undefined
   answerCodexQuestion?(sessionId: string, handle: string, answers: { id: string; value: string }[]): Promise<void>
-  manageCodexQueue?(sessionId: string, itemId: string, action: CodexQueueAction, expectedTurnId?: string): Promise<void>
+  manageCodexQueue?(sessionId: string, itemId: string, action: CodexQueueAction, expectedTurnId?: string): Promise<boolean | void>
   controlCodexSession?(sessionId: string, action: 'acquire' | 'release' | 'takeover', expectedTurnId?: string, signal?: AbortSignal): Promise<CodexWriteControlResult>
   createSession(options?: CreateSessionOptions): Promise<SessionInfo>
 

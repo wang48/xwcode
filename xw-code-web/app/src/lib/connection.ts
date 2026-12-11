@@ -1440,7 +1440,7 @@ export class RemoteConnection {
     return { supported: result.supported, items }
   }
 
-  async manageCodexQueue(sessionId: string, itemId: string, action: CodexQueueAction, expectedTurnId?: string): Promise<void> {
+  async manageCodexQueue(sessionId: string, itemId: string, action: CodexQueueAction, expectedTurnId?: string): Promise<boolean> {
     const threadId = this.selectedCodexThread(sessionId)
     if (!itemId || (action !== 'steer' && action !== 'remove')) throw new Error('请选择有效的排队消息和操作。')
     if (action === 'steer' && !expectedTurnId) throw new Error('请刷新队列，确认要引导的轮次。')
@@ -1451,6 +1451,7 @@ export class RemoteConnection {
       throw new Error('主机尚未确认这项操作，请刷新队列查看结果。')
     }
     if (action === 'steer' && !result.steered) throw new Error('这条消息已离开队列。')
+    return action === 'steer' || result.deleted === true
   }
 
   private async dispatchExternalQueue(threadId: string, input: ReturnType<typeof codexPromptInput>, id: string) {

@@ -23,7 +23,8 @@ function unavailableDescription(item: CodexQueueSnapshot['items'][number]) {
 }
 
 export function CodexQueue({ client, sessionId, receipt }: Props) {
-  const receiveQueue = useContext(AsyncQuestionContext)?.receiveQueue
+  const questions = useContext(AsyncQuestionContext)
+  const receiveQueue = questions?.receiveQueue
   const [items, setItems] = useState<CodexQueueSnapshot['items']>([])
   const [readError, setReadError] = useState(false)
   const [actionError, setActionError] = useState('')
@@ -139,7 +140,9 @@ export function CodexQueue({ client, sessionId, receipt }: Props) {
         }
         expectedTurnId = latest.turnId
       }
-      await client.manageCodexQueue(sessionId, id, action, expectedTurnId)
+      const changed = await client.manageCodexQueue(sessionId, id, action, expectedTurnId)
+      if (!startedIn || scope.current !== startedIn) return
+      if (action === 'remove' && changed === true) questions?.removedQueueItem(id)
       setItems(previous => previous.filter(item => item.id !== id))
     } catch (error) {
       setActionError(errorMessage(error, action === 'steer' ? '引导失败，请重试。' : '删除失败，请重试。'))

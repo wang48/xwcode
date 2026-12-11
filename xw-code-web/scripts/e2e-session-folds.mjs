@@ -2310,11 +2310,17 @@ try {
         client.manageCodexQueue = async (sessionId, itemId) => {
           queue = queue.filter(item => item.id !== itemId)
           client.emit({type:'session/queueChanged', sessionId})
+          return !window.consumedBeforeDelete
+        }
+        window.consumeAnswers = sessionId => {
+          queue = []
+          client.emit({type:'session/queueChanged', sessionId})
         }
         client.submitCodexInput = async (sessionId, text) => {
           window.asyncReplies.push({sessionId, text})
-          // Legacy hosts only supply the bounded text preview for short replies.
-          queue.push({id:'current-reply', text, imageCount:0, canRemove:true, canSteer:false})
+          // Legacy Hosts omit question IDs and truncate the raw envelope at 512 characters.
+          queue.push({id:'current-reply', text:text.slice(0, 512), imageCount:0, canRemove:true, canSteer:false})
+          if (text.length > 512) queue.push({id:'unrelated', text:'其他排队消息', imageCount:0, canRemove:true, canSteer:false})
           return 'queued'
         }
       }, [question('old-question', oldId, 1), {id:'old-answer',role:'user',text:envelope(oldId, '第一行'),createdAt:2},
@@ -2339,10 +2345,38 @@ try {
       await page.tap(remove)
       await page.waitForSelector(card, {visible:true})
       assert.equal(await page.$eval(card + ' textarea', el => el.value), answer)
+      const longAnswer = answer + 'abc'.repeat(180)
+      await page.focus(card + ' textarea')
+      await page.$eval(card + ' textarea', el => el.setSelectionRange(el.value.length, el.value.length))
+      await page.type(card + ' textarea', 'abc'.repeat(180))
       await page.tap(card + ' button[type=submit]')
+      await page.waitForFunction(() => document.querySelectorAll('.codex-queue-item').length === 2)
       await queued()
+      await page.tap('.codex-queue-item:nth-child(2) button[aria-label="删除排队消息"]')
+      await page.waitForFunction(() => document.querySelectorAll('.codex-queue-item').length === 1)
+      await queued()
+      await page.tap(remove)
+      await page.waitForSelector(card, {visible:true})
+      assert.equal(await page.$eval(card + ' textarea', el => el.value), longAnswer)
+      await page.tap(card + ' button[type=submit]')
+      await page.waitForFunction(() => document.querySelectorAll('.codex-queue-item').length === 2)
+      await page.evaluate(() => { window.consumedBeforeDelete = true })
+      await page.tap(remove)
+      const submitted = () => page.waitForFunction(selector => document.querySelector(selector)?.textContent === '回答已提交，等待 Codex 确认', {}, status('new-question'))
+      await submitted()
+      assert.equal(await page.$(card), null, 'a raced deletion cannot reopen a consumed answer')
+      await page.tap('[data-message-id="new-question"] .codex-question-summary button')
+      await page.waitForSelector(card, {visible:true})
+      assert.equal(await page.$eval(card + ' textarea', el => el.value), longAnswer)
+      await page.evaluate(sessionId => window.consumeAnswers(sessionId), sessionId)
+      await page.tap(card + ' button[type=submit]')
+      await page.waitForFunction(() => document.querySelectorAll('.codex-queue-item').length === 2)
+      await queued()
+      await page.evaluate(sessionId => window.consumeAnswers(sessionId), sessionId)
+      await submitted()
+      assert.equal(await page.$(card), null, 'consumption must wait for history even when the queue is empty')
       await page.evaluate((sessionId, text) => window.__dshClient.emit({type:'message/added',sessionId,
-        message:{id:'native-answer',role:'user',text,createdAt:4}}), sessionId, envelope(id, answer))
+        message:{id:'native-answer',role:'user',text,createdAt:4}}), sessionId, envelope(id, longAnswer))
       await page.waitForFunction(selector => document.querySelector(selector)?.textContent === 'Codex 已收到回答', {}, status('new-question'))
       assert.equal(await page.$eval(composer, el => el.value), '稍后发送的草稿')
       assert.equal(await page.$('form[aria-label="Codex 异步提问"]'), null)
