@@ -1071,6 +1071,9 @@ await checkAsync('DSH titles reach open and background rows through metadata, ev
   assert.equal(events.length, 2)
   rows = [{ sessionId: 'open', title: 'Stale list label', projections: { asOfSeq: 12 } }]
   assert.deepEqual(await read(), ['Native generated title'])
+  // Independent DSH writers can advance just the persisted title, leaving the live list cursor behind.
+  rows = [{ sessionId: 'open', projections: { asOfSeq: 9, values: { xwTitleAsOfSeq: 14, title: 'External title' } } }]
+  assert.deepEqual(await read(), ['External title'])
   rows = [{ sessionId: 'open', title: 'Untitled session', projections: { asOfSeq: 15, values: { title: { title: 'New via catalog' } } } }]
   assert.deepEqual(await read(), ['New via catalog'])
   // Legacy Hosts omit the revision; a response started before the rename cannot undo it.

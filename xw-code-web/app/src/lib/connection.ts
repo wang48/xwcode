@@ -560,7 +560,9 @@ export class RemoteConnection {
           workspaceId = workspace.workspaceId
         }
         const cached = this.harnessTitles.get(row.sessionId)
-        const seq = row.projections?.asOfSeq
+        const titleSeq = row.projections?.values?.xwTitleAsOfSeq
+        const seq = typeof titleSeq === 'number' && Number.isSafeInteger(titleSeq) && titleSeq >= 0
+          ? titleSeq : row.projections?.asOfSeq
         let title = catalogHarnessTitle(row)
         // A native title record at the same cursor is authoritative over a stale list label.
         const newerLiveTitle = cached && (cached.seq !== undefined && seq !== undefined
