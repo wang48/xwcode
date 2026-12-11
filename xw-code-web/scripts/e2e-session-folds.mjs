@@ -2340,6 +2340,8 @@ try {
     await page.evaluate(() => {
       const client = window.__dshClient
       const options = Array.from({ length: 18 }, (_, i) => ({ id: 'm' + i, name: 'Model ' + (i + 1) }))
+      options[17].reasoning = { defaultEffort:'low', efforts:[{id:'low',name:'low'}, {id:'high',name:'high'}] }
+      options[17].serviceTiers = [{id:'priority', name:'Fast', description:'1.5x speed'}]
       client.history = async () => []
       let current = { provider: 'codex', model: options[0].id }
       const ready = new Promise(resolve => { window.releaseModelCatalog = resolve })
@@ -2351,7 +2353,11 @@ try {
         await ready
         return { current, groups: [{ id: 'codex', name: 'Codex', models: options }], routable: true }
       }
-      client.selectModel = async (_session, selection) => (current = selection)
+      window.modelSelections = []
+      client.selectModel = async (sessionId, selection) => {
+        window.modelSelections.push({sessionId, ...selection})
+        return current = selection
+      }
     })
     await page.tap(row(root, 'Codex', 'codex:review-1'))
     const trigger = '[data-testid="composer-model"]'
@@ -2381,6 +2387,33 @@ try {
     await page.tap(last)
     await page.waitForFunction(selector => document.querySelector(selector)?.textContent.includes('Model 18'), {}, trigger)
     await page.waitForSelector('.chat-empty [data-testid="chat-usage-trigger"]', { visible: true })
+  })
+  await check('Mobile / tapping Fast at 1.5× and Standard preserves the selected model and reasoning effort', async () => {
+    const { page } = modelPhone
+    const trigger = '[data-testid="composer-model"]'
+    const menu = '.composer-pop[data-kind="models"]'
+    async function openOption(name) {
+      await page.tap(trigger)
+      return page.waitForSelector(menu + ' ::-p-text(' + name + ')', {visible:true})
+    }
+    const high = await openOption('high')
+    await high.tap()
+    await page.waitForSelector(menu, {hidden:true})
+    const fast = await openOption('快速')
+    assert.equal(await fast.evaluate(el => el.closest('button').querySelector('.pop-item-sub').textContent), '1.5× 速度')
+    await fast.tap()
+    await page.waitForFunction(selector => document.querySelector(selector)?.textContent.includes('快速'), {}, trigger)
+    const standard = await openOption('标准')
+    const selectedFast = await page.waitForSelector(menu + ' ::-p-text(快速)')
+    assert.equal(await selectedFast.evaluate(el => el.closest('button').getAttribute('aria-checked')), 'true')
+    await standard.tap()
+    await page.waitForFunction(selector => !document.querySelector(selector)?.textContent.includes('快速'), {}, trigger)
+    const choice = {sessionId:'codex:review-1', provider:'codex', model:'m17', reasoningEffort:'high'}
+    assert.deepEqual(await page.evaluate(() => window.modelSelections.slice(-2)), [
+      {...choice, serviceTier:'priority'}, {...choice, serviceTier:null},
+    ])
+    const selectedStandard = await openOption('标准')
+    assert.equal(await selectedStandard.evaluate(el => el.closest('button').getAttribute('aria-checked')), 'true')
   })
   await modelPhone.ctx.close()
 

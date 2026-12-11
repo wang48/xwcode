@@ -1029,7 +1029,9 @@ await checkAsync('Codex model catalog follows every page for new mobile sessions
     { data: [
       { id: 'gpt-second', displayName: 'Second', description: 'Second page', supportedReasoningEfforts: [
         { reasoningEffort: 'low', description: 'Fast' }, { reasoningEffort: 'high' },
-      ], defaultReasoningEffort: 'high' },
+      ], defaultReasoningEffort: 'high', serviceTiers: [
+        {id:'priority', name:'Fast', description:'1.5x speed, increased usage'}, null, {id:''},
+      ] },
       { model: 'gpt-first', displayName: 'Duplicate' },
       { model: 'gpt-hidden', hidden: true },
     ], nextCursor: null },
@@ -1043,15 +1045,44 @@ await checkAsync('Codex model catalog follows every page for new mobile sessions
   const result = await codex.models()
   assert.deepEqual(toCodexModelOptions(result), [
     { id: 'gpt-first', name: 'First' },
-    { id: 'gpt-second', name: 'Second', description: 'Second page', reasoning: {
+    { id: 'gpt-second', name: 'Second', description: 'Second page',
+      serviceTiers: [{id:'priority', name:'Fast', description:'1.5x speed, increased usage'}], reasoning: {
       efforts: [{ id: 'low', name: 'low', description: 'Fast' }, { id: 'high', name: 'high' }],
       defaultEffort: 'high',
     } },
   ])
+  assert.equal(toCodexModelOptions(result, false)[1].serviceTiers, undefined)
   assert.deepEqual(calls, [
     ['codex.app.call', { method: 'model/list', params: { limit: 100, includeHidden: false } }],
     ['codex.app.call', { method: 'model/list', params: { limit: 100, includeHidden: false, cursor: 'page-2' } }],
   ])
+})
+
+await checkAsync('Codex standard speed clears the previous tier on a direct turn and inherits observed settings until selected', async () => {
+  const connection = makeConnection()
+  connection.state = 'connected'
+  connection.features = {capabilities:['xw.codex.service-tier.v1']}
+  connection.currentSessionId = 'codex:speed'
+  connection.codexStream = {}
+  connection.core = { async rpc(_rpc, {method, params}) {
+    switch (method) {
+      case 'model/list': return {data:[{model:'native-model', serviceTiers:[{id:'priority',name:'Fast'}]}]}
+      case 'thread/read': return {thread:{id:'speed', model:'native-model', reasoningEffort:'high', serviceTier:'priority'}}
+      case 'thread/resume': return {}
+      case 'turn/start':
+        assert.equal(params.serviceTier, null)
+        assert.equal(params.model, 'native-model')
+        assert.equal(params.effort, 'high')
+        return {turn:{id:'standard-turn'}}
+      default: throw new Error(method)
+    }
+  } }
+  const picker = await connection.sessionModels('codex:speed')
+  assert.equal(picker.current.serviceTier, 'priority')
+  assert.equal(connection.codexTurnModel('speed').serviceTier, undefined)
+  await connection.selectModel('codex:speed', {...picker.current, serviceTier:null})
+  connection.newCodexThreads.add('speed')
+  await connection.prompt('codex:speed', 'hello')
 })
 
 await checkAsync('DSH titles reach open and background rows through metadata, even when a directory read overlaps a rename', async () => {
@@ -2115,12 +2146,12 @@ await checkAsync('Host extensions come from the connected Host description and n
   connection.features = await probeRemoteHostFeatures(connection.core, '0.1.0-rc.1')
   connection.state = 'connected'
   assert.deepEqual(connection.hostRuntimeCapabilities(), {
-    hostDeviceId: 'host-1', codexSubmit: 'unknown', codexNativeQueue: 'unknown', codexQueueManagement: 'unknown', codexQuota: 'unknown', dshQuota: 'unknown', claudeInput: 'unknown',
+    hostDeviceId: 'host-1', codexSubmit: 'unknown', codexNativeQueue: 'unknown', codexQueueManagement: 'unknown', codexServiceTier: 'unknown', codexQuota: 'unknown', dshQuota: 'unknown', claudeInput: 'unknown',
   })
   flags = ['codex.appserver.v1', 'xw.host-capabilities.v1', 'xw.codex.submit-input.v1', 'xw.codex.account-quota.v1']
   connection.features = await probeRemoteHostFeatures(connection.core, '0.1.0-rc.1')
   assert.deepEqual(connection.hostRuntimeCapabilities(), {
-    hostDeviceId: 'host-1', codexSubmit: 'supported', codexNativeQueue: 'unsupported', codexQueueManagement: 'unsupported', codexQuota: 'supported', dshQuota: 'unsupported', claudeInput: 'unsupported',
+    hostDeviceId: 'host-1', codexSubmit: 'supported', codexNativeQueue: 'unsupported', codexQueueManagement: 'unsupported', codexServiceTier: 'unsupported', codexQuota: 'supported', dshQuota: 'unsupported', claudeInput: 'unsupported',
   })
   assert.deepEqual(await connection.accountQuota('harness-session'), { status: 'unavailable', reason: 'unsupported-host' })
   assert.deepEqual(queried, ['harness.transport.describe', 'harness.transport.describe'])
@@ -3675,13 +3706,16 @@ await checkAsync('automatic Codex submit keeps its ID on an ambiguous receipt an
   const session = 'codex:t1'
   connection.currentSessionId = session
   connection.codexStream = {}
-  connection.codexModels.set('t1', {model:'test-model', reasoningEffort:'high'})
+  connection.state = 'connected'
+  connection.features = {capabilities:['xw.codex.submit-input.v1','xw.codex.service-tier.v1']}
+  connection.codexModels.set('t1', {model:'test-model', reasoningEffort:'high', serviceTier:'priority'})
   const calls = []
   connection.core = { rpc: async (_method, {method, params}) => {
     assert.equal(method, 'dsh/submitInput')
     assert.deepEqual(params.input, [{type:'text', text:'same draft'}])
     assert.equal(params.model, 'test-model')
     assert.equal(params.effort, 'high')
+    assert.equal(params.serviceTier, 'priority')
     calls.push(params.clientUserMessageId)
     if (calls.length === 1) throw Object.assign(new Error('lost'), {code:'RPC_TIMEOUT'})
     return {clientUserMessageId:calls.length === 2 ? 'mismatched' : params.clientUserMessageId, status:'queued'}

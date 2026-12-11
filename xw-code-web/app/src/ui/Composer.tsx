@@ -137,12 +137,22 @@ const AUTO_REVIEW = { id: 'auto-review', label: '帮我批准', description: '�
 const MAX_HEIGHT = 200
 const TOAST_MS = 5000
 
+function tierName(tier: {name: string}): string {
+  return tier.name.toLowerCase() === 'fast' ? '快速' : tier.name
+}
+
+function tierDescription(description?: string): string | undefined {
+  const speed = description?.match(/^(\d+(?:\.\d+)?)x speed(, increased usage)?$/i)
+  return speed ? speed[1] + '× 速度' + (speed[2] ? '，用量较高' : '') : description
+}
+
 function modelLabelOf(models: SessionModels | undefined): { name: string; detail?: string; description?: string } {
   if (!models?.current.model) return { name: '模型' }
   const current = models.current
   const group = models.groups.find(group => group.id === current.provider)
   const option = group?.models.find(option => option.id === current.model)
-  const name = option?.name || current.model
+  const tier = option?.serviceTiers?.find(tier => tier.id === current.serviceTier)
+  const name = (option?.name || current.model) + (tier ? ' · ' + tierName(tier) : '')
   const reasoning = option?.reasoning
   if (current.reasoningEffort) {
     const effort = reasoning?.efforts.find(effort => effort.id === current.reasoningEffort)
@@ -565,7 +575,7 @@ export function Composer({
     }
   }
 
-  const handleSelectModel = async (group: ModelGroup, option: ModelOption, requestedEffort?: string): Promise<void> => {
+  const handleSelectModel = async (group: ModelGroup, option: ModelOption, requestedEffort?: string, requestedTier?: string | null): Promise<void> => {
     if (busy || !hasSession) return
     setBusy(true)
     setActionError(undefined)
@@ -575,6 +585,10 @@ export function Composer({
       const effort = option.reasoning?.efforts.find(value => value.id === preferred)?.id ?? option.reasoning?.defaultEffort
       if (option.reasoning !== undefined && effort !== undefined) {
         selection.reasoningEffort = effort
+      }
+      if (backend === 'codex') {
+        const tier = requestedTier === undefined ? models?.current.serviceTier : requestedTier
+        if (tier !== undefined) selection.serviceTier = option.serviceTiers?.some(value => value.id === tier) ? tier : null
       }
       await onSelectModel(selection)
       closeMenu()
@@ -1517,6 +1531,27 @@ export function Composer({
                 <div className="pop-empty">该主机没有可用的模型目录。</div>
               ) : (
                 <div className="pop-scroll">
+                  {models.groups.flatMap(group => group.models.filter(option =>
+                    group.id === models.current.provider && option.id === models.current.model && option.serviceTiers?.length
+                  ).map(option => (
+                    <div className="pop-section" key={group.id + ':speed'}>
+                      <div className="pop-section-label">速度{models.current.serviceTier === undefined && ' · 沿用会话设置'}</div>
+                      {[{id: null, name: '标准', description: undefined}, ...(option.serviceTiers ?? [])].map(tier => {
+                        const active = models.current.serviceTier === tier.id
+                        return (
+                          <button key={tier.id ?? ''} className={active ? 'pop-item active' : 'pop-item'}
+                            role="menuitemradio" aria-checked={active} type="button" disabled={busy}
+                            onClick={() => void handleSelectModel(group, option, undefined, tier.id)}>
+                            <span className="pop-item-body">
+                              <span className="pop-item-title">{tierName(tier)}</span>
+                              {tier.description && <span className="pop-item-sub">{tierDescription(tier.description)}</span>}
+                            </span>
+                            {active && <span className="pop-check" aria-hidden="true">✓</span>}
+                          </button>
+                        )
+                      })}
+                    </div>
+                  )))}
                   {models.groups.flatMap(group => group.models.filter(option =>
                     group.id === models.current.provider && option.id === models.current.model && option.reasoning?.efforts.length
                   ).map(option => (

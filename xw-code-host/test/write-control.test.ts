@@ -121,9 +121,10 @@ test('Codex writer recovery respects the precise turn, authenticated device and 
     }
     instance.appServer = {
       isReady: () => true,
-      async call(method: string, params: {threadId:string}) {
+      async call(method: string, params: {threadId:string; serviceTier?: string | null}) {
         writes.push(method + ':' + params.threadId)
         if (method === 'turn/start') {
+          assert.equal(params.serviceTier, null)
           signalStart()
           await proceed
           return {turn:{id:'pending'}}
@@ -144,7 +145,10 @@ test('Codex writer recovery respects the precise turn, authenticated device and 
     await archive('unloaded-old')
     status = 'idle'
     await archive('idle')
-    const turn = peer.call({method:'turn/start', params:{threadId:'race', input:[{type:'text', text:'test'}]}})
+    const start = {method:'turn/start', params:{threadId:'race', input:[{type:'text', text:'test'}], serviceTier:null}}
+    await assert.rejects(peer.call({...start, params:{...start.params, serviceTier:{}}}), {code:'INVALID_MESSAGE'})
+    await assert.rejects(peer.call({...start, params:{...start.params, unknown:true}}), {code:'INVALID_MESSAGE'})
+    const turn = peer.call(start)
     await starting
     const concurrent = archive('race')
     allowStart()
@@ -203,15 +207,19 @@ test('Codex writer recovery respects the precise turn, authenticated device and 
     }
     instance.appServer = {
       isReady: () => true,
-      async call(method: string, params: {expectedTurnId?: string}) {
+      async call(method: string, params: {expectedTurnId?: string; serviceTier?: string; model?: string; effort?: string}) {
         if (method === 'thread/resume') return {thread:thread(), model:'test'}
         if (method === 'config/read') return {config:{desktop:{}}}
         writes.push(method)
         if (method === 'turn/start') {
+          assert.equal(params.serviceTier, 'priority')
+          assert.equal(params.model, 'test-model')
+          assert.equal(params.effort, 'high')
           state = 'active'
           return {turn:{id:'live'}}
         }
         assert.equal(method, 'turn/steer')
+        assert.equal(Object.hasOwn(params, 'serviceTier'), false)
         assert.equal(params.expectedTurnId, 'live')
         if (failSteer) throw new Error('response lost')
         return {turnId:'live'}
@@ -220,13 +228,16 @@ test('Codex writer recovery respects the precise turn, authenticated device and 
     const phone = instance.createPeer({connectionId:'phone',peerDeviceId:'phone'}, async () => {})
     const desktop = instance.createPeer({connectionId:'desktop',peerDeviceId:'desktop'}, async () => {})
     const input = (text: string) => ({method:'dsh/submitInput', params:{threadId, clientUserMessageId:randomUUID(), input:[{type:'text',text}]}})
-    const a = input('first')
+    const firstInput = input('first')
+    const a = {...firstInput, params:{...firstInput.params, model:'test-model', effort:'high', serviceTier:'priority'}}
     const b = input('second')
     const [first, second, retry] = await Promise.all([desktop.call(a), phone.call(b), desktop.call(a)])
     assert.deepEqual([first.status, second.status], ['started','steered'])
     assert.deepEqual(first, retry)
     assert.equal(first.turnId, second.turnId)
     const control = (peer: typeof phone) => peer.call({method:'thread/read', params:{threadId}})
+    await instance.handleInbound({kind:'notification', method:'thread/settings/updated', params:{threadId, threadSettings:{serviceTier:'priority'}}})
+    assert.equal((await control(phone)).thread.serviceTier, 'priority')
     assert.equal((await control(phone)).writeControl.canSteer, true)
     assert.equal((await control(desktop)).writeControl.canTakeOver, true)
     waiting = true

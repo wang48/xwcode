@@ -24,6 +24,7 @@ export interface DisplaySession {
   /** Model reported by the CodeX Thread or its most recent Turn. */
   model?: string
   reasoningEffort?: string
+  serviceTier?: string | null
   createdAt: number
   updatedAt: number
   status: 'idle' | 'running' | 'waiting' | 'failed'
@@ -447,6 +448,7 @@ export function projectCodexThread(value: unknown, items?: DisplayHistoryItem[])
     ...(typeof value.cwd === 'string' ? { cwd: value.cwd } : {}),
     ...(model.model === undefined ? {} : { model: model.model }),
     ...(model.reasoningEffort === undefined ? {} : { reasoningEffort: model.reasoningEffort }),
+    ...(model.serviceTier === undefined ? {} : { serviceTier: model.serviceTier }),
     createdAt,
     updatedAt,
     status: projectThreadStatus(value.status),
@@ -460,7 +462,7 @@ export function projectCodexThread(value: unknown, items?: DisplayHistoryItem[])
  * Thread shape. Newer servers put it on the Thread, while older responses
  * expose it only on the most recent Turn.
  */
-export function projectCodexModel(value: unknown): { model?: string; reasoningEffort?: string } {
+export function projectCodexModel(value: unknown): { model?: string; reasoningEffort?: string; serviceTier?: string | null } {
   if (!isRecord(value)) return {}
   const candidates: unknown[] = []
   if (Array.isArray(value.turns)) {
@@ -480,7 +482,9 @@ export function projectCodexModel(value: unknown): { model?: string; reasoningEf
       : typeof candidate.effort === 'string' && candidate.effort.length > 0
         ? candidate.effort
         : undefined
-    return { model, ...(reasoningEffort === undefined ? {} : { reasoningEffort }) }
+    const tier = candidate.serviceTier === undefined ? value.serviceTier : candidate.serviceTier
+    return { model, ...(reasoningEffort === undefined ? {} : { reasoningEffort }),
+      ...(typeof tier === 'string' || tier === null ? {serviceTier: tier === 'default' ? null : tier} : {}) }
   }
   return {}
 }

@@ -187,7 +187,7 @@ export class RemoteConnection {
   private readonly newCodexThreads = new Set<string>()
   private selectionGeneration = 0
   private historyController?: AbortController
-  private historyModel?: { sessionId: string; model?: string; reasoningEffort?: string }
+  private historyModel?: { sessionId: string; model?: string; reasoningEffort?: string; serviceTier?: string | null }
   private codexPermission?: { sessionId: string; preset: string | undefined }
   private permissionNotification = 0
   private currentSessionId?: string
@@ -782,8 +782,8 @@ export class RemoteConnection {
     try {
       const view = await codex.history(nativeId, signal)
       if (!signal?.aborted && view.session && sessionId === this.currentSessionId) {
-        const { model, reasoningEffort } = view.session
-        this.historyModel = { sessionId, model, reasoningEffort }
+        const { model, reasoningEffort, serviceTier } = view.session
+        this.historyModel = { sessionId, model, reasoningEffort, serviceTier }
         if ('permissionPreset' in view && this.codexPermission === permissionAtStart) this.publishCodexPermission(sessionId, view.permissionPreset)
       }
       // Older app-servers can omit a turn's separate error notification from
@@ -1476,6 +1476,14 @@ export class RemoteConnection {
     await new CodexRemoteClient(this.requireCore()).request('turn/steer', { threadId: nativeId, expectedTurnId, input })
   }
 
+  private codexTurnModel(nativeId: string): { model?: string; effort?: string; serviceTier?: string | null } {
+    const selection = this.codexModels.get(nativeId)
+    if (!selection) return {}
+    return { model: selection.model, effort: selection.reasoningEffort,
+      ...(this.hostRuntimeCapabilities()?.codexServiceTier === 'supported' && selection.serviceTier !== undefined
+        ? {serviceTier: selection.serviceTier} : {}) }
+  }
+
   async submitCodexInput(sessionId: string, text: string, images: PromptImage[] = [], followUpBehavior?: CodexFollowUpBehavior): Promise<CodexInputResult> {
     text = text.trim()
     const {nativeId, backend} = splitAgentSessionId(sessionId)
@@ -1490,7 +1498,7 @@ export class RemoteConnection {
     const input = codexPromptInput(text, images)
     if (!input.length) throw new Error('请添加文字或图片。')
     const generation = this.selectionGeneration
-    const selected = this.codexModels.get(nativeId)
+    const turnModel = this.codexTurnModel(nativeId)
     const receipt = this.inputReceipt('xwCode.submit.v1', nativeId, text, images)
     const unconfirmed = '尚未确认消息是否送达，请核对会话记录。草稿已保留。'
     if (receipt.route === 'legacy') throw new Error('旧版主机尚未确认上次发送的结果。请先核对原会话记录，避免重复发送。')
@@ -1532,7 +1540,7 @@ export class RemoteConnection {
       result = await new CodexRemoteClient(core).request('dsh/submitInput', {
         threadId: nativeId, clientUserMessageId: receipt.id, input,
         ...(followUpBehavior ? {followUpBehavior} : {}),
-        ...(selected ? {model:selected.model, effort:selected.reasoningEffort} : {}),
+        ...turnModel,
       })
     } catch (error) {
       if (this.core !== core || this.closedByUser) throw error
@@ -1620,15 +1628,15 @@ export class RemoteConnection {
       }
       const core = this.requireCore()
       const codex = new CodexRemoteClient(core)
-      const selected = this.codexModels.get(nativeId)
+      const turnModel = this.codexTurnModel(nativeId)
       let turn: Record<string, unknown> | undefined
       try {
         if (!this.newCodexThreads.has(nativeId)) {
-          await codex.request('thread/resume', {threadId:nativeId, ...(selected ? {model:selected.model} : {})})
+          await codex.request('thread/resume', {threadId:nativeId, ...(turnModel.model ? {model:turnModel.model} : {})})
         }
         const result = await codex.request('turn/start', {
           threadId:nativeId, input:codexPromptInput(text, images),
-          ...(selected ? {model:selected.model, effort:selected.reasoningEffort} : {}),
+          ...turnModel,
         })
         this.newCodexThreads.delete(nativeId)
         turn = isRecord(result) && isRecord(result.turn) ? result.turn : undefined
@@ -1784,7 +1792,10 @@ export class RemoteConnection {
         current = {provider:'codex',model:thread.model,...(thread.reasoningEffort ? {reasoningEffort:thread.reasoningEffort} : {})}
         this.codexModels.set(nativeId,current)
       }
-      const models = toCodexModelOptions(catalog)
+      if (current && current.serviceTier === undefined && thread?.model === current.model && thread.serviceTier !== undefined) {
+        current = {...current, serviceTier: thread.serviceTier}
+      }
+      const models = toCodexModelOptions(catalog, this.hostRuntimeCapabilities()?.codexServiceTier === 'supported')
       const permissionPreset = this.codexPermission?.sessionId === sessionId ? this.codexPermission.preset : thread?.permissionPreset
       return {permissionPreset,current:current ?? {provider:'codex',model:''},routable:models.length > 0,groups:[{id:'codex',name:'Codex',models}]}
     }

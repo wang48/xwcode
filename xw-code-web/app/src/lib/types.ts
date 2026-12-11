@@ -34,6 +34,7 @@ export interface HostRuntimeCapabilities {
   codexSubmit: HostCapabilitySupport
   codexNativeQueue: HostCapabilitySupport
   codexQueueManagement: HostCapabilitySupport
+  codexServiceTier: HostCapabilitySupport
   codexQuota: HostCapabilitySupport
   dshQuota: HostCapabilitySupport
   claudeInput?: HostCapabilitySupport
@@ -97,6 +98,8 @@ export interface ModelSelection {
   provider: string
   model: string
   reasoningEffort?: string
+  /** Native Codex tier. Omit to inherit the thread setting, null to clear it. */
+  serviceTier?: string | null
 }
 
 export interface ModelOption {
@@ -104,6 +107,7 @@ export interface ModelOption {
   name: string
   description?: string
   reasoning?: { defaultEffort?: string; efforts: Array<{ id: string; name: string; description?: string }> }
+  serviceTiers?: Array<{ id: string; name: string; description?: string }>
 }
 
 export interface ModelGroup {

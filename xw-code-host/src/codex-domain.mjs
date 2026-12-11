@@ -30,6 +30,19 @@ import {
 const clipboardName = /^codex-clipboard-[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}\.png$/i
 const pngHeader = Buffer.from([137, 80, 78, 71, 13, 10, 26, 10])
 const id = z.string().min(1).max(256)
+const serviceTier = z.string().trim().min(1).max(128).nullable()
+const tieredStartEnvelope = z.object({method: z.literal('turn/start'), params: z.unknown()}).strict()
+
+// The pinned Remote plugin predates service tiers. Keep its input, model,
+// permission and attachment checks for both submit and direct turn starts.
+function parseTurnStart(params) {
+  if (!params || !Object.hasOwn(params, 'serviceTier')) return parseCodexCall('turn/start', params)
+  const {serviceTier: tier, ...rest} = params
+  const parsed = serviceTier.safeParse(tier)
+  if (!parsed.success) throw new RpcError('INVALID_MESSAGE', '无效的 Codex 服务层级。')
+  const call = parseCodexCall('turn/start', rest)
+  return {method: call.method, params: {...call.params, serviceTier: parsed.data}}
+}
 const threadControlRequest = z.discriminatedUnion('method', [
   z.object({method:z.literal('thread/goal/get'), params:z.object({threadId:id}).strict()}).strict(),
   z.object({method:z.literal('thread/goal/set'), params:z.object({threadId:id, objective:z.string().trim().min(1).max(32000)}).strict()}).strict(),
@@ -221,6 +234,8 @@ export class CodexRemoteDomain extends UpstreamDomain {
   #rejectedStarts = new WeakMap()
   #usageCache = new Map()
   #turnPermissions = new Map()
+  #serviceTiers = new Map()
+  #serviceTierServer
   #pendingPermissions = new Map()
   #writeQueue = new Map()
   #verifiedIdleTurns = new Map()
@@ -306,8 +321,10 @@ export class CodexRemoteDomain extends UpstreamDomain {
       return
     }
     if (message.kind === 'notification' && message.method === 'thread/settings/updated') {
+      this.#rememberServiceTier(threadId, message.params.threadSettings?.serviceTier)
       this.#pendingPermissions.get(threadId)?.(codexPermissionMode(message.params))
     }
+    if (message.method === 'thread/closed' || status?.type === 'notLoaded') this.#serviceTiers.delete(threadId)
     let questionNotice
     if (threadId && message.kind === 'notification') {
       const changed = this.#questions.clear(this.appServer, q => q.threadId === threadId && (
@@ -636,6 +653,23 @@ export class CodexRemoteDomain extends UpstreamDomain {
     await Promise.all([detach, ...releases])
   }
 
+  #rememberServiceTier(threadId, tier) {
+    if (!threadId || (typeof tier !== 'string' && tier !== null)) return
+    if (this.#serviceTierServer !== this.appServer) {
+      this.#serviceTiers.clear()
+      this.#serviceTierServer = this.appServer
+    }
+    this.#serviceTiers.delete(threadId)
+    this.#serviceTiers.set(threadId, tier)
+    if (this.#serviceTiers.size > 256) this.#serviceTiers.delete(this.#serviceTiers.keys().next().value)
+  }
+
+  #threadTier(thread) {
+    const tier = this.#serviceTiers.get(thread.id)
+    if (thread.serviceTier !== undefined || thread.status?.type === 'notLoaded' || tier === undefined || this.#serviceTierServer !== this.appServer) return {}
+    return {serviceTier: tier}
+  }
+
   async callUpstream(method, params) {
     const id = params?.threadId
     // Explicitly switching back to the manual presets must also reset the reviewer.
@@ -656,6 +690,7 @@ export class CodexRemoteDomain extends UpstreamDomain {
     }
     try {
       const result = await super.callUpstream(method, params)
+      if (['thread/start','thread/resume','thread/fork'].includes(method)) this.#rememberServiceTier(result?.thread?.id, result?.serviceTier)
       if (method === 'thread/resume' && result?.thread?.id === id && result.approvalsReviewer) this.rememberPermission(id, result)
       if (active && result?.turn?.id) {
         this.#clearIdleClaim(id)
@@ -1134,7 +1169,7 @@ export class CodexRemoteDomain extends UpstreamDomain {
     if (!z.string().uuid().safeParse(clientUserMessageId).success) {
       throw new RpcError('INVALID_MESSAGE', '发送消息需要有效的请求标识。')
     }
-    const start = parseCodexCall('turn/start', input)
+    const start = parseTurnStart(input)
     const {threadId} = start.params
     const directory = this.#queueReceiptDirectory
     if (!directory) throw new RpcError('METHOD_NOT_ALLOWED', '此 Host 尚未配置自动发送。')
@@ -1251,6 +1286,14 @@ export class CodexRemoteDomain extends UpstreamDomain {
   }
 
   async call(connectionId, input) {
+    if (input?.method === 'turn/start' && input.params && Object.hasOwn(input.params, 'serviceTier')) {
+      if (!tieredStartEnvelope.safeParse(input).success) throw new RpcError('INVALID_MESSAGE', '无效的 Codex 轮次请求。')
+      const assertCurrent = this.captureCallScope(connectionId)
+      assertCurrent()
+      const result = await this.callInternal(connectionId, parseTurnStart(input.params), assertCurrent)
+      assertCurrent()
+      return result
+    }
     if (input?.method === 'dsh/threadHistoryTail') return this.#historyTail(connectionId, input)
     if (input?.method === 'dsh/question/answer') {
       const threadId = input.params?.threadId
@@ -1534,7 +1577,7 @@ export class CodexRemoteDomain extends UpstreamDomain {
         } catch { /* A transient probe failure must not block reading history. */ }
         assertCurrent()
       }
-      return { thread: { ...thread, turns: [] }, observedState: observedState(thread, recorded), observedTurnId: recorded?.id,
+      return { thread: { ...thread, ...this.#threadTier(thread), turns: [] }, observedState: observedState(thread, recorded), observedTurnId: recorded?.id,
         permissionPreset, writeControl: control, ...(snapshot && { historyRevision: snapshot.revision }),
         ...(desktop?.revision !== undefined && { desktopHistoryRevision: desktop.revision }),
         ...(snapshot?.usage && { tokenUsage: snapshot.usage }) }
@@ -1604,6 +1647,7 @@ export class CodexRemoteDomain extends UpstreamDomain {
         assertCurrent()
       }
       if (call.method === 'thread/read' && call.params.includeTurns && result.thread?.id === threadId) {
+        result.thread = {...result.thread, ...this.#threadTier(result.thread)}
         if (result.thread.turns?.length) await readCodexIndex(db => restoreDesktopQuestions(db, result.thread))
         const last = result.thread.turns?.at(-1)
         const recorded = result.thread.status?.type === 'notLoaded' ? this.#checkedRecord(threadId, await readCodexIndex(db => latestTurnStatement(db).get(threadId))) : undefined

@@ -52,7 +52,7 @@ export function toSessionModels(raw: HarnessSessionModels): SessionModels {
 }
 
 /** Normalize the paged Codex App Server `model/list` result for the picker. */
-export function toCodexModelOptions(raw: unknown): ModelOption[] {
+export function toCodexModelOptions(raw: unknown, supportsServiceTier = true): ModelOption[] {
   if (!isRecord(raw) || !Array.isArray(raw.data)) return []
   const seen = new Set<string>()
   const models: ModelOption[] = []
@@ -67,6 +67,14 @@ export function toCodexModelOptions(raw: unknown): ModelOption[] {
       id,
       name: typeof value.displayName === 'string' && value.displayName.length > 0 ? value.displayName : id,
       ...(typeof value.description === 'string' && value.description.length > 0 ? { description: value.description } : {}),
+    }
+    if (supportsServiceTier && Array.isArray(value.serviceTiers)) {
+      const tiers = value.serviceTiers.flatMap(tier => {
+        if (!isRecord(tier) || typeof tier.id !== 'string' || !tier.id.trim()) return []
+        return [{ id: tier.id, name: typeof tier.name === 'string' && tier.name.trim() ? tier.name : tier.id,
+          ...(typeof tier.description === 'string' && tier.description.trim() ? { description: tier.description } : {}) }]
+      })
+      if (tiers.length) model.serviceTiers = tiers
     }
     if (Array.isArray(value.supportedReasoningEfforts)) {
       const efforts = value.supportedReasoningEfforts.flatMap(effort => {

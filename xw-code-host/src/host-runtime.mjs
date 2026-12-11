@@ -40,7 +40,7 @@ export class HostPluginRuntime extends UpstreamRuntime {
     // Describe the installed bridges. Login, the native queue and a particular
     // thread's write state still determine what a request can actually do.
     if (this.codex.status().enabled) {
-      capabilities.push(hostExtension.codexSubmit, hostExtension.codexNativeQueue, hostExtension.codexQueueManagement, hostExtension.codexQuota)
+      capabilities.push(hostExtension.codexSubmit, hostExtension.codexNativeQueue, hostExtension.codexQueueManagement, hostExtension.codexQuota, hostExtension.codexServiceTier)
     }
     if (this.localGateway?.supportsCarrier === true) capabilities.push(hostExtension.dshQuota)
     if (capabilities.includes('agent.acp.claude.v1')) capabilities.push(hostExtension.claudeInput)
