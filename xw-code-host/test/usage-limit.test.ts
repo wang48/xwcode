@@ -40,6 +40,8 @@ export { RpcError } from '../safe-error.js'`,
   }
   const message = 'Codex subscription usage limit reached.'
   const privateDetail = 'private diagnostic'
+  await assert.rejects(rpcError({code:-32600, message:'goals feature is disabled'}), {code:'CODEX_GOALS_DISABLED'})
+  await assert.rejects(rpcError({code:-32600, message:"unknown variant 'thread/goal/set', expected ..."}), {code:'METHOD_NOT_FOUND'})
   await assert.rejects(rpcError({ code: -1, data: { codexErrorInfo: 'usageLimitExceeded' }, message: privateDetail }),
     { code: 'CODEX_USAGE_LIMIT_EXCEEDED', message })
   await assert.rejects(rpcError({ code: -1, message: 'You’ve hit your usage limit. ' + privateDetail }),

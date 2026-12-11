@@ -1858,14 +1858,29 @@ export class RemoteConnection {
   }
 
   private async codexGoal(nativeId: string, objective?: string): Promise<CommandResult> {
-    const result = await new CodexRemoteClient(this.requireCore()).request(
-      objective === undefined ? 'thread/goal/get' : 'thread/goal/set',
-      { threadId: nativeId, ...(objective !== undefined && { objective }) },
-    )
+    const settings = objective && this.hostRuntimeCapabilities()?.codexServiceTier === 'supported'
+      ? this.codexTurnModel(nativeId) : {}
+    let result: unknown
+    try {
+      result = await new CodexRemoteClient(this.requireCore()).request(
+        objective === undefined ? 'thread/goal/get' : 'thread/goal/set',
+        { threadId: nativeId, ...(objective !== undefined && { objective, ...settings }) },
+      )
+    } catch (error) {
+      if (isRecord(error) && ['METHOD_NOT_ALLOWED','METHOD_NOT_FOUND'].includes(String(error.code))) {
+        throw new Error('当前主机缺少 Codex 目标接口。请更新 XW Code Host 和主机上的 Codex 后重试。')
+      }
+      throw error
+    }
     if (isRecord(result) && result.goal === null && objective === undefined) return {kind:'success', text:'当前会话尚未设置目标。'}
     const goal = isRecord(result) ? result.goal : undefined
-    if (!isRecord(goal) || goal.threadId !== nativeId || typeof goal.objective !== 'string' || typeof goal.status !== 'string') {
+    if (!isRecord(goal) || goal.threadId !== nativeId || typeof goal.objective !== 'string' || typeof goal.status !== 'string' ||
+        (objective !== undefined && goal.objective !== objective)) {
       throw new Error('未收到 Codex 对当前会话目标的确认。')
+    }
+    const sessionId = 'codex:' + nativeId
+    if (objective !== undefined && this.newCodexThreads.delete(nativeId) && this.historyCache.get(sessionId)?.messages.length === 0) {
+      this.historyCache.delete(sessionId)
     }
     const labels: Record<string, string> = {
       active:'进行中', paused:'已暂停', blocked:'受阻', usageLimited:'用量受限', budgetLimited:'预算受限', complete:'已完成',

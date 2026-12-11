@@ -1065,7 +1065,23 @@ try {
           await page.tap('[data-testid="command-goal"]')
           const input = '[data-testid="composer-input"]'
           assert.equal(await page.$eval(input, el => el.value), '/goal ')
+          await page.$eval(input, el => { el.select() })
           await page.type(input, 'Verify release')
+          await page.$eval(input, el => el.setSelectionRange(2, 5))
+          await page.tap('[data-testid="composer-plus"]')
+          await page.tap('[data-testid="command-goal"]')
+          assert.equal(await page.$eval(input, el => el.value), '/goal Verify release')
+          await page.evaluate(() => {
+            const client = window.__dshClient
+            const execute = client.executeCommand
+            client.executeCommand = async () => {
+              client.executeCommand = execute
+              throw new Error('请关闭原会话后重试。草稿已保留。')
+            }
+          })
+          await page.tap('[data-testid="composer-send"]')
+          await page.waitForSelector('[data-testid="composer-toast"][data-state="error"]')
+          assert.equal(await page.$eval(input, el => el.value), '/goal Verify release')
           await page.tap('[data-testid="composer-send"]')
           await page.waitForFunction(() => document.querySelector('[data-testid="composer-toast"]')?.textContent.includes('目标（进行中）：Verify release'))
           assert.equal(await page.$eval(input, el => el.value), '')

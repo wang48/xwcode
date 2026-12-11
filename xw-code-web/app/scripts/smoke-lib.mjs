@@ -716,15 +716,25 @@ await checkAsync('Codex goal commands read and update the native goal without se
   const connection = makeConnection()
   const calls = []
   let goal = null
+  connection.newCodexThreads.add('session')
+  connection.historyCache.set('codex:session', {messages: [], limit: 200})
+  connection.codexModels.set('session', {provider:'codex', model:'fixture', reasoningEffort:'high', serviceTier:'fast'})
+  connection.hostRuntimeCapabilities = () => ({codexServiceTier:'supported'})
   connection.core = {rpc: async (method, request) => {
     assert.equal(method, 'codex.app.call')
     calls.push(request.method)
     assert.equal(request.params.threadId, 'session')
-    if (request.method === 'thread/goal/set') goal = {...request.params, status:'active'}
+    if (request.method === 'thread/goal/set') {
+      assert.deepEqual(request.params,{threadId:'session', objective:'检查构建', model:'fixture', effort:'high', serviceTier:'fast'})
+      goal = {threadId:'session', objective:request.params.objective, status:'active'}
+    } else assert.deepEqual(request.params,{threadId:'session'})
     return {goal}
   }}
   assert.match((await connection.executeCommand('codex:session', '/goal')).text, /尚未设置目标/)
+  assert.equal(connection.newCodexThreads.has('session'), true)
   assert.match((await connection.executeCommand('codex:session', '/goal  检查构建')).text, /进行中.*检查构建/)
+  assert.equal(connection.newCodexThreads.has('session'), false)
+  assert.equal(connection.historyCache.has('codex:session'), false)
   assert.match((await connection.executeCommand('codex:session', '/goal')).text, /检查构建/)
   assert.deepEqual(calls, ['thread/goal/get', 'thread/goal/set', 'thread/goal/get'])
   goal.threadId = 'other'

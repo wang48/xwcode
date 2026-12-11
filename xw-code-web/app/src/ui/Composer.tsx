@@ -404,15 +404,16 @@ export function Composer({
   }, [])
 
   const harnessQueue = backend === 'harness'
-  const canSubmit = canSend && !busy && (automaticInput || (blockedInput !== 'acquire' && (!running || harnessQueue || !!onSteer)))
-  const followUpDraft = Boolean((automaticInput || harnessQueue || onSteer) && (value.trim() || images.length))
+  const goalDraft = (backend === 'codex' || harnessQueue) && /^\/goal(?:\s|$)/.test(value.trimStart())
+  const canSubmit = canSend && !busy && (goalDraft || automaticInput || (blockedInput !== 'acquire' && (!running || harnessQueue || !!onSteer)))
+  const followUpDraft = Boolean((goalDraft || automaticInput || harnessQueue || onSteer) && (value.trim() || images.length))
   const stopUnavailable = observingTurn && !(writeControl?.canTakeOver && writeControl.turnId)
   const stopReason = writeControl?.canQueue
     ? '此轮由独立的 Codex 窗口运行，请在该窗口停止。'
     : '当前主机尚未确认此轮可以停止。'
   const alternateKey = /Mac|iPhone|iPad/.test(navigator.platform) ? '⌘' : 'Ctrl'
   const supportsQueue = client.hostRuntimeCapabilities?.()?.codexQueueManagement === 'supported'
-  const canQueueDraft = automaticInput && running && supportsQueue
+  const canQueueDraft = !goalDraft && automaticInput && running && supportsQueue
     && canSubmit && !sending && !reading && Boolean(value.trim() || images.length)
   const submit = useCallback(async (behavior?: CodexFollowUpBehavior) => {
     const current = draft.snapshot()
@@ -472,7 +473,7 @@ export function Composer({
     if (event.key !== 'Enter' || event.shiftKey || event.altKey) return
     if (event.nativeEvent.isComposing || event.nativeEvent.keyCode === 229) return
     event.preventDefault()
-    if (running && automaticInput && (alternateKey === '⌘' ? event.metaKey : event.ctrlKey)) {
+    if (!goalDraft && running && automaticInput && (alternateKey === '⌘' ? event.metaKey : event.ctrlKey)) {
       if (canQueueDraft) void submit('alternate')
       else if (!supportsQueue && (value.trim() || images.length)) setActionError('当前主机不支持临时切换排队和引导。')
       return
@@ -514,12 +515,17 @@ export function Composer({
     </div>
   )
 
-  /** Insert a slash command at the caret and focus the input. */
+  /** A goal applies to the entire draft even when the caret is inside it. */
   const insertCommand = (command: string): void => {
     const textarea = textareaRef.current
     const start = textarea?.selectionStart ?? value.length
     const end = textarea?.selectionEnd ?? value.length
-    const next = `${value.slice(0, start)}${command}${value.slice(end)}`
+    let next = `${value.slice(0, start)}${command}${value.slice(end)}`
+    let caret = start + command.length
+    if (command === '/goal ') {
+      next = /^\/goal\s/.test(value.trimStart()) ? value : command + (value.trim() === '/goal' ? '' : value)
+      caret = next.length
+    }
     flushSync(() => {
       setValue(next)
       closeMenu()
@@ -527,7 +533,7 @@ export function Composer({
     // Keep focus inside the originating tap on iOS. Moving the caret on the
     // next frame can insert new keystrokes in the middle of the objective.
     textarea?.focus()
-    textarea?.setSelectionRange(start + command.length, start + command.length)
+    textarea?.setSelectionRange(caret, caret)
     resize()
   }
 
@@ -968,7 +974,7 @@ export function Composer({
       harnessWriterHeld={harnessQueue && retrySend}
       automaticInput={automaticInput}
       hasDraft={Boolean(value.trim() || images.length)} connected={connected} observed={observedState}
-      onQueue={!automaticInput && onQueueExternal ? async () => {
+      onQueue={!goalDraft && !automaticInput && onQueueExternal ? async () => {
         const current = draft.snapshot()
         if (current.sending || current.reading || (!current.text.trim() && !current.images.length)) return
         draft.update({ sending: true })

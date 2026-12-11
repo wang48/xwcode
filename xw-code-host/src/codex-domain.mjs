@@ -45,7 +45,12 @@ function parseTurnStart(params) {
 }
 const threadControlRequest = z.discriminatedUnion('method', [
   z.object({method:z.literal('thread/goal/get'), params:z.object({threadId:id}).strict()}).strict(),
-  z.object({method:z.literal('thread/goal/set'), params:z.object({threadId:id, objective:z.string().trim().min(1).max(32000)}).strict()}).strict(),
+  z.object({method:z.literal('thread/goal/set'), params:z.object({
+    threadId:id, objective:z.string().trim().min(1).max(32000),
+    model:z.string().min(1).max(128).optional(),
+    effort:z.enum(['none','minimal','low','medium','high','xhigh','max','ultra']).optional(),
+    serviceTier:serviceTier.optional(),
+  }).strict()}).strict(),
   z.object({method:z.literal('thread/resume'), params:z.object({threadId:id, permissionPreset:z.literal('auto-review')}).strict()}).strict(),
 ])
 const historyTailRequest = z.object({
@@ -231,6 +236,7 @@ export class CodexRemoteDomain extends UpstreamDomain {
   #releases = new Map()
   #resumedBy = new Map()
   #idleClaims = new Map()
+  #goalWriters = new Map()
   #rejectedStarts = new WeakMap()
   #usageCache = new Map()
   #turnPermissions = new Map()
@@ -316,6 +322,9 @@ export class CodexRemoteDomain extends UpstreamDomain {
 
   async handleInbound(message) {
     const { threadId, turn, status } = message.params ?? {}
+    const goalEnded = threadId && message.kind === 'notification' && (message.method === 'thread/goal/cleared' ||
+      (message.method === 'thread/goal/updated' && message.params.goal?.threadId === threadId && message.params.goal.status !== 'active'))
+      && this.#goalWriters.delete(threadId)
     if (message.kind === 'notification' && ['account/rateLimits/updated', 'account/updated'].includes(message.method)) {
       this.onAccountQuotaChanged?.()
       return
@@ -358,6 +367,7 @@ export class CodexRemoteDomain extends UpstreamDomain {
     if (threadId && (['thread/closed','turn/started','turn/completed'].includes(message.method) ||
         (message.method === 'thread/status/changed' && status?.type !== 'active'))) this.#joiningThreads.delete(threadId)
     if (threadId && message.method === 'thread/closed') {
+      this.#goalWriters.delete(threadId)
       this.#forgetOwnedQueue(threadId)
       this.#releases.get(threadId)?.closed(true)
       this.#clearIdleClaim(threadId)
@@ -369,10 +379,10 @@ export class CodexRemoteDomain extends UpstreamDomain {
       const queued = this.#ownedQueues.get(threadId)
       if (queued && queued.fromTurn !== turn.id) queued.started?.()
       this.#externalQueues.delete(threadId)
-      const claim = this.#idleClaims.get(threadId)
-      if (claim?.goal && !this.sharedAppServer && this.peers.has(claim.connectionId)) {
-        this.#runningTurns.set(threadId, {id:turn.id, peerDeviceId:claim.peerDeviceId})
-        this.turnOwners.set(threadId, {connectionId:claim.connectionId, peerDeviceId:claim.peerDeviceId, turnId:turn.id})
+      const writer = this.#goalWriters.get(threadId)
+      if (writer && !this.sharedAppServer && !queued && !this.#runningTurns.has(threadId) && !this.turnOwners.has(threadId)) {
+        this.#runningTurns.set(threadId, {id:turn.id, peerDeviceId:writer.peerDeviceId})
+        if (this.peerDeviceIds.get(writer.connectionId) === writer.peerDeviceId) this.turnOwners.set(threadId, {...writer, turnId:turn.id})
       }
       this.#clearIdleClaim(threadId)
       this.#emptyThreads.delete(threadId)
@@ -406,6 +416,7 @@ export class CodexRemoteDomain extends UpstreamDomain {
       if (quotaEnded && owner && (!owner.turnId || owner.turnId === activeId)) this.turnOwners.delete(threadId)
       await this.releaseNativeWriter(threadId)
     }
+    if (goalEnded && !terminal) await this.releaseNativeWriter(threadId)
     await publish
     await questionNotice
     if (threadId && (terminal || message.method === 'turn/started' || message.method === 'thread/closed')) {
@@ -521,8 +532,11 @@ export class CodexRemoteDomain extends UpstreamDomain {
     return Promise.allSettled([...this.peers.values()].map(peer => this.publishQuestion(threadId, peer, true)))
   }
 
-  async releaseNativeWriter(threadId) {
+  async releaseNativeWriter(threadId, explicit = false) {
     if (this.#runningTurns.has(threadId) || this.turnOwners.has(threadId) || this.#emptyThreads.has(threadId)) return false
+    // Codex schedules another goal turn after reporting the previous turn
+    // complete. Unsubscribing here stops the scheduler with the goal still active.
+    if (!explicit && this.#goalWriters.has(threadId)) return false
     const queued = this.#ownedQueues.get(threadId)
     if (queued) {
       if (queued.checking) return false
@@ -592,6 +606,7 @@ export class CodexRemoteDomain extends UpstreamDomain {
       this.#questions.clear(server, () => true)
       for (const id of this.#idleClaims.keys()) this.#clearIdleClaim(id)
       this.#runningTurns.clear()
+      this.#goalWriters.clear()
       for (const release of this.#releases.values()) release.closed()
       this.#releases.clear()
       this.#resumedBy.clear()
@@ -1088,6 +1103,7 @@ export class CodexRemoteDomain extends UpstreamDomain {
       if (current?.id && (current.peerDeviceId || current.hostQueued || this.sharedAppServer)) {
         const moved = this.#moveApprovals(threadId, current.id, connectionId)
         current.peerDeviceId = device
+        if (this.#goalWriters.has(threadId)) this.#goalWriters.set(threadId, {connectionId, peerDeviceId:device})
         this.turnOwners.set(threadId, {connectionId, peerDeviceId:device, turnId:current.id})
         await moved
         return {status:'busy', ...this.#control(connectionId, threadId, thread)}
@@ -1111,7 +1127,8 @@ export class CodexRemoteDomain extends UpstreamDomain {
       if (this.#emptyThreads.has(threadId)) throw new RpcError('CODEX_THREAD_UNMATERIALIZED', '请先发送第一条消息，再将会话交还给 Codex。')
       if (thread.status?.type === 'notLoaded') return { status: 'released', canRelease: false }
       if (!control.canRelease) return { status: 'busy', canRelease: false }
-      if (!await this.releaseNativeWriter(threadId)) throw new RpcError('CODEX_THREAD_BUSY', 'Codex has not confirmed release of the idle thread.')
+      if (!await this.releaseNativeWriter(threadId, true)) throw new RpcError('CODEX_THREAD_BUSY', 'Codex has not confirmed release of the idle thread.')
+      this.#goalWriters.delete(threadId)
       return { status: 'released', canRelease: false }
     }
     if (idleClaim && thread.status?.type === 'idle') {
@@ -1242,25 +1259,47 @@ export class CodexRemoteDomain extends UpstreamDomain {
     return this.#withWriter(threadId, async () => {
       const control = await this.#changeWriter(connectionId, {threadId, action:'acquire'}, assertCurrent, true)
       assertCurrent()
-      if (control.status !== 'ready' && !control.canSteer) {
+      if (method === 'thread/goal/set' && control.status === 'external') {
+        throw new RpcError('CODEX_THREAD_BUSY', '请在占用会话的 Codex 窗口发送目标，或关闭该会话后在这里重试。草稿已保留。')
+      }
+      // A goal is a thread setting. A subscribed native turn on the same
+      // daemon can accept it while keeping its original approval/input owner.
+      const running = this.#runningTurns.get(threadId)
+      const sharedNativeGoal = method === 'thread/goal/set' && this.sharedAppServer && control.canTakeOver &&
+        control.turnId && running?.id === control.turnId && !running.peerDeviceId && !running.hostQueued && !this.turnOwners.has(threadId)
+      if (control.status !== 'ready' && !control.canSteer && !sharedNativeGoal) {
         throw new RpcError('CODEX_THREAD_BUSY', '当前会话由其他客户端控制，请先在原窗口完成本轮或接管输入。')
       }
       if (method === 'thread/goal/set') {
         // Codex starts the goal turn itself. A shared daemon also serves other native
         // clients, so its next turn/started alone cannot establish remote ownership.
+        const writer = {connectionId, peerDeviceId:this.peerDeviceIds.get(connectionId)}
+        const previous = this.#goalWriters.get(threadId)
         let claim
         if (control.status === 'ready' && !this.sharedAppServer) {
-          this.#reserveIdleWriter(threadId, connectionId, this.peerDeviceIds.get(connectionId))
+          this.#reserveIdleWriter(threadId, connectionId, writer.peerDeviceId)
           claim = this.#idleClaims.get(threadId)
-          claim.goal = true
         }
         try {
-          return await this.callUpstream(method, {threadId, objective:params.objective, origin:'user', status:'active'})
-        } catch (error) {
-          if (claim) {
-            delete claim.goal
-            if (this.#emptyThreads.has(threadId) && this.#idleClaims.get(threadId) === claim) this.#clearIdleClaim(threadId)
+          // Native goal/set schedules its own turn and has no model fields.
+          // Configure that thread before asking the scheduler to start it.
+          const {threadId, objective, ...settings} = params
+          if (Object.keys(settings).length) {
+            await this.callUpstream('thread/settings/update', {threadId, ...settings})
+            assertCurrent()
           }
+          this.#goalWriters.set(threadId, writer)
+          const result = await this.callUpstream(method, {threadId, objective, origin:'user', status:'active'})
+          if (result?.goal?.threadId !== threadId || result.goal.objective !== objective || result.goal.status !== 'active') {
+            throw new RpcError('CODEX_INVALID_RESPONSE', 'Codex 未确认已启用这个目标。')
+          }
+          return result
+        } catch (error) {
+          if (this.#goalWriters.get(threadId) === writer) {
+            if (previous) this.#goalWriters.set(threadId, previous)
+            else this.#goalWriters.delete(threadId)
+          }
+          if (claim && this.#emptyThreads.has(threadId) && this.#idleClaims.get(threadId) === claim) this.#clearIdleClaim(threadId)
           throw error
         }
       }

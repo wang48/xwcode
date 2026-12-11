@@ -14,7 +14,8 @@ export const codexUsageLimitPlugin = {
       if (!original.includes(match)) throw new Error('Recheck Codex usage-limit handling for the new Host version')
       const replacement = rpc
         ? match + "\n    if (isRpcUsageLimit(value)) return new CodexAppServerError('CODEX_USAGE_LIMIT_EXCEEDED', usageLimitMessage);" +
-          "\n    if (value?.code === -32601 || /unknown variant [`']thread\\/queue\\//i.test(value?.message ?? '')) return new CodexAppServerError('METHOD_NOT_FOUND', 'Codex method is unavailable.');"
+          "\n    if (value?.message === 'goals feature is disabled') return new CodexAppServerError('CODEX_GOALS_DISABLED', '请在主机 Codex 配置的 [features] 中启用 goals，重启主机后重试。');" +
+          "\n    if (value?.code === -32601 || /unknown variant [`']thread\\/(?:(?:queue|goal)\\/|settings\\/update)/i.test(value?.message ?? '')) return new CodexAppServerError('METHOD_NOT_FOUND', 'Codex method is unavailable.');"
         : "return usageLimitEndReason(turn) ?? " + match.slice('return '.length)
       const imports = rpc ? 'isRpcUsageLimit, usageLimitMessage' : 'usageLimitEndReason'
       let contents = original.replace(match, replacement)

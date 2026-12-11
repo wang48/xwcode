@@ -58,6 +58,11 @@ test('Codex writer recovery respects the precise turn, authenticated device and 
             goal = {threadId, objective:params.objective!, status:'active'}
             return {goal}
           case 'thread/settings/update':
+            if (params.model) {
+              assert.deepEqual(params, {threadId, model:'chosen', effort:'high', serviceTier:'fast'})
+              writes.push(method)
+              return {}
+            }
             assert.deepEqual(params, {threadId, approvalPolicy:'on-request', approvalsReviewer:'auto_review', permissions:':workspace'})
             await domain.handleInbound({kind:'notification', method:'thread/settings/updated', params:{
               threadId, threadSettings:{approvalPolicy:'on-request', approvalsReviewer:supportsReviewer ? 'auto_review' : 'user', sandboxPolicy:{type:'workspaceWrite'}},
@@ -79,14 +84,19 @@ test('Codex writer recovery respects the precise turn, authenticated device and 
     assert.equal(await domain.reportedPermission(threadId, thread), 'auto-review')
     supportsReviewer = false
     await assert.rejects(phone.call(review), {code:'CODEX_PERMISSION_UNCONFIRMED'})
-    const result = await phone.call(set)
+    const result = await phone.call({...set, params:{...set.params, model:'chosen', effort:'high', serviceTier:'fast'}})
     assert.equal(result.goal.objective, set.params.objective)
     assert.deepEqual(await other.call(get), result)
     await assert.rejects(other.call(set), {code:'CODEX_THREAD_BUSY'})
     await assert.rejects(other.call(review), {code:'CODEX_THREAD_BUSY'})
     await domain.handleInbound({kind:'notification', method:'turn/started', params:{threadId, turn:{id:'goal-turn'}}})
     assert.equal(domain.turnOwners.get(threadId)?.connectionId, 'phone-goal')
-    assert.deepEqual(writes, ['thread/goal/set'])
+    await domain.handleInbound({kind:'notification', method:'turn/completed', params:{threadId, turn:{id:'goal-turn', status:'completed'}}})
+    assert.equal(await domain.releaseNativeWriter(threadId), false)
+    await domain.handleInbound({kind:'notification', method:'turn/started', params:{threadId, turn:{id:'goal-continuation'}}})
+    assert.equal(domain.turnOwners.get(threadId)?.connectionId, 'phone-goal')
+    assert.equal(domain.turnOwners.get(threadId)?.turnId, 'goal-continuation')
+    assert.deepEqual(writes, ['thread/settings/update', 'thread/goal/set'])
   })
   await t.test('a successful Codex turn can notify without a phone stream, subject to Host workspace access', async () => {
     const instance = new CodexRemoteDomain({ enabled: true }, { warn() {} })
@@ -369,6 +379,7 @@ test('Codex writer recovery respects the precise turn, authenticated device and 
       isReady: () => true,
       async call(method: string) {
         calls.push(method)
+        if (method === 'thread/goal/set') return {goal:{threadId, objective:'Shared goal', status:'active'}}
         if (method === 'thread/turns/list') return {data: [{id: turnId, status: 'inProgress'}]}
         if (method === 'thread/queue/list') return {data:[{id:'pending',clientUserMessageId:'native',input:[{type:'text',text:'guide me'}]}]}
         if (method === 'thread/resume') return {thread: thread(), model:'test'}
@@ -395,14 +406,20 @@ test('Codex writer recovery respects the precise turn, authenticated device and 
     assert.equal(recovered.canSteer, true)
     assert.equal(recovered.turnId, turnId)
     assert.equal(calls.filter(method => method === 'thread/resume').length, 1)
+    const setGoal = {method:'thread/goal/set', params:{threadId, objective:'Shared goal'}}
+    assert.equal((await phone.call(setGoal)).goal.objective, 'Shared goal')
+    assert.equal(shared.turnOwners.has(threadId), false)
     await shared.handleInbound({kind:'notification', method:'item/agentMessage/delta', params:{threadId, turnId, delta:'native output'}})
     assert.deepEqual(frames.filter(frame => frame.method === 'item/agentMessage/delta').map(frame => frame.device).sort(), ['desktop', 'phone'])
     await shared.handleInbound({kind:'request', id:1, method:'item/commandExecution/requestApproval', params:{threadId, turnId}})
     assert.deepEqual(decisions, [])
     await phone.call({method:'dsh/threadWriteControl', params:{threadId, expectedTurnId:turnId, action:'takeover'}})
+    await assert.rejects(desktop.call(setGoal), {code:'CODEX_THREAD_BUSY'})
     const steer = {method:'turn/steer', params:{threadId, expectedTurnId:turnId, input:[{type:'text', text:'change direction'}]}}
     await assert.rejects(desktop.call(steer), {code:'CODEX_TURN_OWNED'})
     await phone.call(steer)
+    await shared.handleInbound({kind:'notification', method:'thread/goal/updated',
+      params:{threadId, goal:{threadId, objective:'Shared goal', status:'complete'}}})
     state = 'idle'
     await shared.handleInbound({kind:'notification', method:'turn/completed', params:{threadId, turn:{id:turnId}}})
     await phone.closeStream({streamId:'p'})
@@ -541,6 +558,10 @@ test('Codex writer recovery respects the precise turn, authenticated device and 
     const acquire = {method:'dsh/threadWriteControl', params:{threadId, action:'acquire'}}
     const submit = {method:'dsh/queueExternalTurn', params:{threadId, clientUserMessageId:randomUUID(), input:[{type:'text', text:'queued'}]}}
     await assert.rejects(phone.call(submit), {code:'CODEX_QUEUE_UNAVAILABLE'})
+    await assert.rejects(phone.call({method:'thread/goal/set', params:{threadId, objective:'Remote goal'}}), {
+      code:'CODEX_THREAD_BUSY', message:/Codex 窗口发送目标.*草稿已保留/,
+    })
+    assert.equal(dispatched, 0)
     queueSupported = false
     assert.deepEqual(await phone.call(acquire), {status:'external', canRelease:false})
     queueSupported = true
