@@ -348,6 +348,7 @@ export type CodexFollowUpBehavior = 'steer' | 'queue' | 'alternate'
 
 export interface CodexQueueItem {
   id: string
+  questionIds?: string[]
   turnId?: string
   text: string
   imageCount: number

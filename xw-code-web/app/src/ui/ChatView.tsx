@@ -303,6 +303,7 @@ export function ChatView({
   return (
     <FileContextProvider value={fileContext}>
       <FilePreviewProvider>
+        <AsyncQuestionContext.Provider value={questions}>
         <main className="chat-area" data-testid="chat-view">
       <div className="chat-scroll" ref={scrollRef} onScroll={handleScroll} data-testid="chat-scroll"
         onTouchMove={event => {
@@ -334,7 +335,6 @@ export function ChatView({
             </div>
           </div>
         ) : (
-          <AsyncQuestionContext.Provider value={questions}>
           <HistoryList viewport={scrollRef} following={atBottomRef} sessionId={session?.sessionId}
             messages={messages} refreshing={historyLoading || Boolean(cachedPreview)}>
             {displayGroups.map((group, index) =>
@@ -366,7 +366,6 @@ export function ChatView({
             ) : null}
             {!usageTurn && usageSlot}
           </HistoryList>
-          </AsyncQuestionContext.Provider>
         )}
       </div>
 
@@ -395,6 +394,7 @@ export function ChatView({
         )}
       </div>}
     </main>
+        </AsyncQuestionContext.Provider>
       </FilePreviewProvider>
     </FileContextProvider>
   )

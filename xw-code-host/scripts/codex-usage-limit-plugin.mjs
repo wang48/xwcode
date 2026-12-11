@@ -21,8 +21,10 @@ export const codexUsageLimitPlugin = {
       if (path.endsWith('virtual-history.js')) {
         // itemEvents is also used for settled messages in the live Harness projection.
         const originalText = 'const text = itemText(item);'
-        if (!contents.includes(originalText)) throw new Error('Recheck native Codex question projection for the new Host version')
-        contents = "import { codexAgentMessageText } from '@dsh-remote/client-core';\n" + contents.replace(originalText,
+        const userMessage = "if (type === 'userMessage')"
+        if (!contents.includes(originalText) || !contents.includes(userMessage)) throw new Error('Recheck native Codex question projection for the new Host version')
+        contents = "import { codexAgentMessageText, isAcceptedCodexSteer } from '@dsh-remote/client-core';\n" +
+          contents.replace(userMessage, "if (type === 'userMessage' || isAcceptedCodexSteer(item))").replace(originalText,
           "const text = type === 'agentMessage' ? codexAgentMessageText(itemText(item) ?? '', item.questions) : itemText(item);")
       }
       if (path.endsWith('virtual-live.js')) {

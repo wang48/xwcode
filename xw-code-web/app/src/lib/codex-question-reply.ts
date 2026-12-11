@@ -1,17 +1,12 @@
 import type { ChatMessage } from './types.js'
 import { codexAgentMessageText } from '@dsh-remote/client-core'
 import { parse, postprocess, preprocess } from 'micromark'
+import { parseReplies, replyStart, replyEnd } from './codex-question-envelope.js'
 
 interface QuestionReply {
   question: string
   answer: string
 }
-
-const start = '<send_user_message_question_reply>'
-const end = '</send_user_message_question_reply>'
-
-const nonemptyId = (value: unknown): string | undefined =>
-  typeof value === 'string' && value.trim() ? value : undefined
 
 /** Keep surrounding Markdown verbatim. A question or option is redundant only as a complete line. */
 function questionIntro(rawText: string, questions: NonNullable<ChatMessage['codexAsyncQuestions']>): string | undefined {
@@ -45,9 +40,8 @@ export function codexAssistantContent(rawText: string, value: unknown, itemId?: 
   const codexAsyncQuestions = value.flatMap((question, index) => {
     if (!question || typeof question.title !== 'string' || !question.title.trim()) return []
     // The original array index and native item id stay the same across live events and history.
-    const id = nonemptyId(question.questionItemId) ?? nonemptyId(question.id)
-      ?? (nonemptyId(itemId) ? JSON.stringify(['request_user_input_async', itemId, index]) : undefined)
-    if (!id) return []
+    if (!itemId?.trim()) return []
+    const id = JSON.stringify(['request_user_input_async', itemId, index])
     const options: string[] = Array.isArray(question.options)
       ? question.options.filter((option: unknown) => typeof option === 'string' && option.trim()) : []
     return [{ id, title: question.title, options }]
@@ -59,33 +53,7 @@ export function codexAssistantContent(rawText: string, value: unknown, itemId?: 
 
 export function encodeCodexQuestionReplies(entries: { id: string; title: string; answer: string }[]): string {
   const answers = entries.map(({ id, title, answer }) => ({ questionItemId: id, question: title, answer }))
-  return [start, JSON.stringify(answers), end].join('\n')
-}
-
-function parseReplies(text: string): (QuestionReply & { questionItemId: string })[] | undefined {
-  let envelope = text.trim()
-  if (envelope.startsWith('# Context from my IDE setup:\n')) {
-    const delimiter = '\n## My request for Codex:\n'
-    const prefixEnd = envelope.lastIndexOf(delimiter)
-    if (prefixEnd === -1) return
-    envelope = envelope.slice(prefixEnd + delimiter.length).trim()
-  }
-  if (!envelope.startsWith(start) || !envelope.endsWith(end)) return
-  try {
-    const value: unknown = JSON.parse(envelope.slice(start.length, -end.length))
-    const items = Array.isArray(value) ? value : [value]
-    if (!items.length) return
-    const replies: (QuestionReply & { questionItemId: string })[] = []
-    for (const item of items) {
-      if (!item || typeof item.questionItemId !== 'string' || !item.questionItemId.trim() || typeof item.question !== 'string' ||
-          !item.question.trim() || typeof item.answer !== 'string') return
-      replies.push({ questionItemId: item.questionItemId, question: item.question, answer: item.answer })
-    }
-    return replies
-  } catch {
-    // Quoted examples and incomplete envelopes stay visible as the original message.
-    return
-  }
+  return [replyStart, JSON.stringify(answers), replyEnd].join('\n')
 }
 
 /** Native Codex stores completed questions as a user message, including in old history caches. */
@@ -97,7 +65,7 @@ export function codexQuestionReplies(sessionId: string | undefined, text: string
 export function answeredCodexQuestionIds(messages: readonly ChatMessage[]): Set<string> {
   const ids = new Set<string>()
   for (const message of messages) {
-    if (message.role !== 'user') continue
+    if (message.role !== 'user' || message.id?.startsWith('local-user-')) continue
     for (const reply of parseReplies(message.text) ?? []) ids.add(reply.questionItemId)
   }
   return ids

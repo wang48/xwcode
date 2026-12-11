@@ -577,9 +577,18 @@ check('Codex question replies render from native history, live data and old plai
   assert.deepEqual(codexQuestionReplies(sessionId, encoded), replies)
   const ideReply = '# Context from my IDE setup:\nactive file: a.txt\n## My request for Codex:\n' + wrap(items[1])
   const single = wrap(items[0])
+  const steer = {id:'steer', type:'steeringUserMessage', input:[{type:'text', text:single}]}
+  const project = item => codexItemsToMessages(projectCodexHistory({
+    id:'q', turns:[{id:'t', items:[item]}],
+  }), sessionId)
+  for (const item of [{...steer, status:'accepted'}, {...steer, steerAcknowledged:true}]) {
+    assert.deepEqual([...answeredCodexQuestionIds(project(item))], [items[0].questionItemId])
+  }
+  assert.equal(answeredCodexQuestionIds(project({...steer, status:'pending'})).size, 0)
   assert.deepEqual([...answeredCodexQuestionIds([
     { role: 'user', text: single }, { role: 'user', text: ideReply }, { role: 'user', text: single },
     { role: 'assistant', text: wrap({ ...items[0], questionItemId: 'assistant-quote' }) },
+    { id:'local-user-42-1', role:'user', text:wrap({ ...items[0], questionItemId:'optimistic' }) },
     { role: 'user', text: 'Quoted:\n' + wrap({ ...items[0], questionItemId: 'user-quote' }) },
   ])], items.map(item => item.questionItemId))
 })
@@ -613,7 +622,7 @@ check('native and virtual question ids match on replay, and old plain-text items
   const message = native(nativeItem)
   assert.deepEqual(message.codexAsyncQuestions, [
     { id: '["request_user_input_async","call_1",1]', title: 'Choice?', options: ['A', 'B'] },
-    { id: 'explicit', title: 'Other?', options: [] },
+    { id: '["request_user_input_async","call_1",2]', title: 'Other?', options: [] },
   ])
   const [virtual] = codexHistoryMessages(page, sessionId)
   assert.deepEqual(virtual.codexAsyncQuestions, message.codexAsyncQuestions)
@@ -624,7 +633,7 @@ check('native and virtual question ids match on replay, and old plain-text items
   assert.equal(codexHistoryMessages(oldPage, sessionId)[0].codexAsyncQuestions, undefined)
   assert.deepEqual(native({ ...nativeItem, delivery: 'other' }).text, message.text)
   assert.equal(native({ ...nativeItem, delivery: 'other' }).codexAsyncQuestions, undefined)
-  assert.deepEqual(native({ ...nativeItem, id: undefined }).codexAsyncQuestions, [message.codexAsyncQuestions[1]])
+  assert.equal(native({ ...nativeItem, id: undefined }).codexAsyncQuestions, undefined)
   const intro = '部署前请确认，Choice? 需要你决定。\r\n\r\n    A\r\n\r\n~~~text\r\n- B\r\nChoice?\r\n~~~\r\n\r\n请看上面的代码。'
   const body = intro + '\r\n1. Choice?\r\n- A\r\n• B\r\nOther?'
   const withIntro = native({ ...nativeItem, text: body })

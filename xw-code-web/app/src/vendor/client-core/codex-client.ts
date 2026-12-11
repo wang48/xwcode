@@ -827,9 +827,10 @@ export function projectCodexItem(
     nativeRef: { threadId, turnId, ...(typeof item.id === 'string' ? { itemId: item.id } : {}) },
     ...(normalizeTimestamp(item.createdAt) > 0 ? { createdAt: normalizeTimestamp(item.createdAt) } : {}),
   }
-  if (type === 'userMessage') {
+  if (type === 'userMessage' || isAcceptedCodexSteer(item)) {
+    const content = type === 'userMessage' ? item.content : item.input
     const images = itemImages(item)
-    const clipboardFiles = Array.isArray(item.content) ? item.content.flatMap(block => {
+    const clipboardFiles = Array.isArray(content) ? content.flatMap(block => {
       if (!isRecord(block) || block.type !== 'localImage' || typeof block.path !== 'string') return []
       const name = block.path.split(/[\\/]/).pop() ?? ''
       return /^codex-clipboard-[0-9a-f-]{36}\.png$/i.test(name) ? [name] : []
@@ -1243,6 +1244,10 @@ function boundedText(value: string): string {
   return value.length <= MAX_DISPLAY_ITEM_TEXT
     ? value
     : `${value.slice(0, MAX_DISPLAY_ITEM_TEXT)}\n…`
+}
+
+export function isAcceptedCodexSteer(item: Record<string, unknown>): boolean {
+  return item.type === 'steeringUserMessage' && (item.status === 'accepted' || item.steerAcknowledged === true)
 }
 
 /** Project native question titles and options as plain, read-only Markdown list items. */

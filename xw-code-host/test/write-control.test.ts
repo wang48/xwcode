@@ -554,6 +554,12 @@ test('Codex writer recovery respects the precise turn, authenticated device and 
     const external = (await phone.call({method:'dsh/threadQueue/list', params:{threadId}})).items[0]
     assert.equal(external.canSteer, false)
     assert.equal(external.steerUnavailableReason, 'external')
+    const answers = ['q1', 'q2'].map(questionItemId => ({ questionItemId, question:'选哪一个？', answer:'甲'.repeat(600) }))
+    lastNativeInput = [{type:'text', text:['<send_user_message_question_reply>', JSON.stringify(answers), '</send_user_message_question_reply>'].join('\n')}]
+    const reply = (await phone.call({method:'dsh/threadQueue/list', params:{threadId}})).items[0]
+    assert.deepEqual(reply.questionIds, ['q1', 'q2'])
+    assert.ok(reply.text.startsWith('选哪一个？\n甲'))
+    assert.equal(reply.text.length, 512)
     recoveredMessageId = undefined
     assert.equal(dispatched, 3)
     loseResponse = false

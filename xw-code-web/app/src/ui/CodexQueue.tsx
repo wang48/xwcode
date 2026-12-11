@@ -1,8 +1,10 @@
-import { useEffect, useRef, useState } from 'react'
+import { useContext, useEffect, useRef, useState } from 'react'
+import { parseReplies, replyPreview } from '../lib/codex-question-envelope'
 import { splitAgentSessionId } from '../lib/agent-backends'
 import type { CodexQueueSnapshot, RemoteClient } from '../lib/types'
 import { errorMessage } from './errors'
 import { IconQueuedMessage, IconSteer, IconTrash, IconX } from './icons'
+import { AsyncQuestionContext } from './CodexAsyncQuestions'
 
 interface Props {
   client: RemoteClient
@@ -21,6 +23,7 @@ function unavailableDescription(item: CodexQueueSnapshot['items'][number]) {
 }
 
 export function CodexQueue({ client, sessionId, receipt }: Props) {
+  const receiveQueue = useContext(AsyncQuestionContext)?.receiveQueue
   const [items, setItems] = useState<CodexQueueSnapshot['items']>([])
   const [readError, setReadError] = useState(false)
   const [actionError, setActionError] = useState('')
@@ -78,6 +81,7 @@ export function CodexQueue({ client, sessionId, receipt }: Props) {
         const snapshot = await client.codexQueue?.(sessionId)
         if (stopped) return
         const rows = snapshot?.supported ? snapshot.items : []
+        receiveQueue?.(snapshot ?? { supported:false, items:[] })
         hasPending = rows.length > 0
         setItems(rows)
         setReadError(false)
@@ -89,7 +93,10 @@ export function CodexQueue({ client, sessionId, receipt }: Props) {
         acknowledged.current = receipt
         if (rows.length) delay = 2000
       } catch {
-        if (!stopped) setReadError(true)
+        if (!stopped) {
+          setReadError(true)
+          receiveQueue?.(undefined)
+        }
       } finally {
         reading = false
         if (!stopped && !document.hidden && client.codexQueue) timer = setTimeout(read, changedDuringRead ? 0 : delay)
@@ -107,7 +114,7 @@ export function CodexQueue({ client, sessionId, receipt }: Props) {
       unsubscribe()
       document.removeEventListener('visibilitychange', read)
     }
-  }, [client, sessionId, receipt, revision, busyId])
+  }, [client, sessionId, receipt, revision, busyId, receiveQueue])
 
   async function manage(id: string, action: 'steer' | 'remove', expectedTurnId?: string) {
     if (actionInFlight.current || !client.manageCodexQueue) return
@@ -151,11 +158,13 @@ export function CodexQueue({ client, sessionId, receipt }: Props) {
         {items.map(item => {
           const steerAvailable = Boolean(!readError && client.manageCodexQueue && item.canSteer && item.turnId)
           const reason = unavailableDescription(item)
+          const legacyReplies = item.questionIds ? undefined : parseReplies(item.text)
+          const preview = legacyReplies ? replyPreview(legacyReplies) : item.text
           return (
             <li className="codex-queue-item" key={item.id}>
               <IconQueuedMessage className="codex-queue-symbol" size={15} />
-              <span className="codex-queue-preview" title={item.text}>
-                {(item.text || item.imageCount === 0) && <span className="codex-queue-text">{item.text || '排队消息'}</span>}
+              <span className="codex-queue-preview" title={preview}>
+                {(preview || item.imageCount === 0) && <span className="codex-queue-text">{preview || '排队消息'}</span>}
                 {item.imageCount > 0 && <span className="codex-queue-images">{item.imageCount} 张图片</span>}
               </span>
               <span className="codex-queue-actions" aria-busy={busyId === item.id}>

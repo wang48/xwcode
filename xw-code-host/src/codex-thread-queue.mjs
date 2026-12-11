@@ -2,6 +2,7 @@ import { z } from 'zod'
 import { RpcError } from '../vendor/ds-harness-remote/dist/safe-error.js'
 import { parseCodexCall } from '../vendor/ds-harness-remote/dist/codex/method-policy.js'
 import { submissionHash, withQueueReceipts } from './codex-queue-receipts.mjs'
+import { parseReplies, replyPreview } from '../../xw-code-web/app/src/lib/codex-question-envelope.ts'
 
 const id = z.string().min(1).max(256)
 const thread = z.object({threadId:id}).strict()
@@ -71,7 +72,15 @@ export function queuePreview(entry, checkInput) {
     }
     if (block?.type === 'image' || block?.type === 'localImage') imageCount++
   }
-  return {id:entry.id, text, imageCount, canRemove:true, canSteer:Boolean(checkInput && steerableInput(entry))}
+  // Project the IDs before shortening the preview. A long answer or a batch of
+  // answers still belongs to the same questions when another client reopens it.
+  const block = entry.input.length === 1 && entry.input[0]
+  const replies = block?.type === 'text' && typeof block.text === 'string' && block.text.length <= 256 * 1024 && parseReplies(block.text)
+  const questionIds = replies && replies.length <= 16 && replies.every(reply => reply.questionItemId.length <= 512)
+    ? replies.map(reply => reply.questionItemId) : undefined
+  if (questionIds) text = replyPreview(replies).slice(0, 512)
+  return {id:entry.id, text, imageCount, canRemove:true, canSteer:Boolean(checkInput && steerableInput(entry)),
+    ...(questionIds && {questionIds})}
 }
 
 export const queueItemDigest = entry => submissionHash([entry.clientUserMessageId, entry.input, entry.responsesapiClientMetadata])

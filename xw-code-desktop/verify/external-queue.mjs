@@ -10,7 +10,11 @@ import { SharedCodexAppServerClient } from '../../xw-code-host/src/codex-shared-
 import { withNativeCodex } from './external-catalog.mjs'
 import { modelReceivedPhoto, photoBase64 } from './mobile-image.mjs'
 
-const idlePrompt = 'Queue a message in the idle native window'
+// The owner must persist the answer envelope intact for its question card to resolve.
+const idlePrompt = ['<send_user_message_question_reply>', JSON.stringify([{
+  questionItemId: JSON.stringify(['request_user_input_async', 'call_fixture', 0]),
+  question: 'Which option should be used?', answer: 'Option B',
+}]), '</send_user_message_question_reply>'].join('\n')
 const activePrompt = 'Keep the native turn running until the queue has been checked'
 const photoPrompt = 'Send the queued photo after the native turn'
 const hostPrompt = 'Hold the XW-owned turn until the queue has been checked'
@@ -182,7 +186,7 @@ export function createExternalQueueFixture() {
       assert.deepEqual(requests.filter(request => request.prompt === photoPrompt), [{prompt:photoPrompt, photo:true}])
       assert.equal((await list()).data.length, 0)
       await assert.rejects(observer(7, 'thread/resume', {threadId, excludeTurns:true}), /active writer/i)
-      console.log('PASS  An independent native writer processed the idle message and queued photo on its original thread')
+      console.log('PASS  An independent native writer persisted the question reply and processed the queued photo on its original thread')
     }, {env})
     const hostRoot = resolve(import.meta.dirname, '../../xw-code-host')
     const vendor = resolve(import.meta.dirname, '../../xw-code-web/app/src/vendor')

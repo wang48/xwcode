@@ -60,6 +60,14 @@ export { RpcError } from '../safe-error.js'`,
   const questionPage = paginateCodexNativeHistory(projectCodexNativeHistory(questionThread, 'codex:thread'), {})
   const projected = questionPage.records.find((row: {event:{type:string}}) => row.event.type === 'assistant/message')
   assert.equal(projected.event.data.message.content[0].text, '选择方式\n- 甲\n- 乙')
+  const reply = '<send_user_message_question_reply>\n' + JSON.stringify([{questionItemId:'["request_user_input_async","ask",0]',question:'选择方式',answer:'乙'}]) + '\n</send_user_message_question_reply>'
+  const steer = {type:'steeringUserMessage', input:[{type:'text', text:reply}]}
+  const steers = projectCodexNativeHistory({id:'thread', turns:[{id:'q', status:'completed', items:[
+    {...steer, id:'draft', status:'pending'}, {...steer, id:'confirmed', steerAcknowledged:true},
+  ]}]}, 'codex:thread')
+  const users = paginateCodexNativeHistory(steers, {}).records.filter((row: {event:{type:string}}) => row.event.type === 'user/message')
+  assert.equal(users.length, 1)
+  assert.equal(users[0].event.data.content[0].text, reply)
   const timed = { ...turn, error: { ...turn.error, message: 'You’ve hit your usage limit. ' + privateDetail + '. Try again at Nov 26th, 2026 9:32 PM.' } }
   const history = projectCodexNativeHistory({ ...thread, turns: [timed] }, 'codex:thread')
   const timedReason = paginateCodexNativeHistory(history, {}).records.at(-1).event.data.reason

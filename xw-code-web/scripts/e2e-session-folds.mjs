@@ -2250,30 +2250,50 @@ try {
       id:messageId, role:'assistant', text:title, createdAt:at, codexAsyncQuestions:[{id:key, title, options:[]}],
     })
     try {
-      await page.evaluate(history => {
+      await page.evaluate((history, questionId) => {
         const client = window.__dshClient
         client.history = async () => history
         window.asyncReplies = []
+        // Already waiting in the native queue before this page opened.
+        let queue = [{id:'prior-reply', questionIds:[questionId], text:'此前提交的回答', imageCount:0, canRemove:true, canSteer:false}]
+        client.codexQueue = async () => ({supported:true, items:[...queue]})
+        client.manageCodexQueue = async (sessionId, itemId) => {
+          queue = queue.filter(item => item.id !== itemId)
+          client.emit({type:'session/queueChanged', sessionId})
+        }
         client.submitCodexInput = async (sessionId, text) => {
           window.asyncReplies.push({sessionId, text})
+          // Legacy hosts only supply the bounded text preview for short replies.
+          queue.push({id:'current-reply', text, imageCount:0, canRemove:true, canSteer:false})
           return 'queued'
         }
       }, [question('old-question', oldId, 1), {id:'old-answer',role:'user',text:envelope(oldId, '第一行'),createdAt:2},
-        question('new-question', id, 3)])
+        question('new-question', id, 3)], id)
       await page.tap(row(root, 'Codex', sessionId))
       const card = '[data-message-id="new-question"] form[aria-label="Codex 异步提问"]'
       const status = id => '[data-message-id="' + id + '"] .codex-question-summary [role=status]'
+      const queued = () => page.waitForFunction(selector => document.querySelector(selector)?.textContent === '回答已排队，等待原 Codex 窗口接收', {}, status('new-question'))
+      const remove = '.codex-queue-actions button[aria-label="删除排队消息"]'
+      await queued()
+      assert.equal(await page.$(card), null, 'reopening a queued question must not offer to send it again')
+      await page.tap(remove)
       await page.waitForSelector(card, {visible:true})
-      assert.equal(await page.$eval(status('old-question'), el => el.textContent), '已发送回答')
+      assert.equal(await page.$eval(status('old-question'), el => el.textContent), 'Codex 已收到回答')
       const composer = '[data-testid=composer-input]'
       await page.type(composer, '稍后发送的草稿')
       await page.type(card + ' textarea', answer)
       await page.tap(card + ' button[type=submit]')
-      await page.waitForFunction(selector => document.querySelector(selector)?.textContent === '回答已排队', {}, status('new-question'))
+      await queued()
       assert.deepEqual(await page.evaluate(() => window.asyncReplies), [{sessionId, text:envelope(id, answer)}])
+      await page.waitForFunction(() => document.querySelector('.codex-queue-text')?.textContent === '看到模糊的是哪一行？\n会话标题')
+      await page.tap(remove)
+      await page.waitForSelector(card, {visible:true})
+      assert.equal(await page.$eval(card + ' textarea', el => el.value), answer)
+      await page.tap(card + ' button[type=submit]')
+      await queued()
       await page.evaluate((sessionId, text) => window.__dshClient.emit({type:'message/added',sessionId,
         message:{id:'native-answer',role:'user',text,createdAt:4}}), sessionId, envelope(id, answer))
-      await page.waitForFunction(selector => document.querySelector(selector)?.textContent === '已发送回答', {}, status('new-question'))
+      await page.waitForFunction(selector => document.querySelector(selector)?.textContent === 'Codex 已收到回答', {}, status('new-question'))
       assert.equal(await page.$eval(composer, el => el.value), '稍后发送的草稿')
       assert.equal(await page.$('form[aria-label="Codex 异步提问"]'), null)
     } finally { await ctx.close() }

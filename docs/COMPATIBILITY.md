@@ -47,6 +47,8 @@ XW Code 自带的 DSH Host 和原生桌面可以共享会话目录，但各自�
 
 **独立原生 Codex 窗口持有会话时**，普通发送通过原窗口的原生队列提交。原窗口空闲时会开始下一轮，忙碌时会在当前轮结束后处理。该进程负责执行、审批以及轮内引导。此路径需要原生进程支持队列接口。
 
+在手机或桌面回答 Codex 的异步提问时，如果主机可以引导正在运行的轮次，回答会追加到这一轮。独立窗口持有会话时，回答进入该窗口的队列。客户端显示「回答已排队」，原会话记录出现对应回答后切换为「Codex 已收到回答」。
+
 **需要直接控制同一轮的本机终端**可以与 XW Code 共用一个 Codex App Server。在桌面设置的「网络与访问」开启「与 Codex 终端共享会话」，保存后复制连接命令，在这台电脑的终端运行并选择会话。该命令使用当前服务的本机地址和令牌文件，服务重启后需要重新复制。独立部署的 Host 也可以使用 `XW_CODE_CODEX_ENDPOINT` 和 `XW_CODE_CODEX_TOKEN_FILE` 连接已启动的回环服务。该功能需要支持带认证 WebSocket 的 Codex App Server 和支持 `--remote` 的 Codex CLI。
 
 如需手动交接，可在输入框的「＋ → 输入权与分支」中操作。要从独立原生窗口接回完整写入权，在手机点「接回输入」，再在电脑关闭这条会话。最后一个订阅者退出后，Codex 默认还会等待约 60 秒才卸载空闲会话。保持手机网页在前台，最多等待两分钟，草稿和附件会保留。使用较早的 Codex 版本时，也可以通过「带草稿创建分支」继续处理，或使用已配对的 ChatGPT 手机 App 操作电脑上的会话。[Codex 会话释放说明](https://developers.openai.com/codex/app-server/#unsubscribe-from-a-loaded-thread) · [官方远程连接说明](https://learn.chatgpt.com/docs/remote-connections)

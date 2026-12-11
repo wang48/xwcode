@@ -1430,6 +1430,8 @@ export class RemoteConnection {
       const steerUnavailableReason = reason === 'external' || reason === 'idle' || reason === 'waiting' ||
         reason === 'unsupportedInput' || reason === 'unavailable' ? reason : undefined
       return { id: item.id, text: item.text, imageCount: item.imageCount,
+        ...(Array.isArray(item.questionIds) && item.questionIds.length <= 16 &&
+          item.questionIds.every(id => typeof id === 'string' && id.length > 0 && id.length <= 512) && {questionIds: item.questionIds}),
         canSteer: item.canSteer && !!turnId, canRemove: item.canRemove, ...(turnId && { turnId }),
         ...(steerUnavailableReason && { steerUnavailableReason }) }
     })
