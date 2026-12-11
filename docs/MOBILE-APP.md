@@ -37,7 +37,7 @@ macOS 或 Linux 使用 `sh gradlew assembleDebug`。将 `app/build/outputs/apk/d
 
 在 Mac 上用 Xcode 打开 `xw-code-ios/XWCode.xcodeproj`，选择 `XWCode` scheme 和一台 iPhone 模拟器，点 Run 即可启动。安装到自己的 iPhone 时，在 Target 的 **Signing & Capabilities** 选择开发团队，再选择已连接的 iPhone 运行。若 Xcode 提示标识符已被占用，将 Bundle Identifier 改为开发团队自己的唯一标识符。
 
-在 Xcode 27 的 Device Hub 里，如果点输入框后只看到底部工具条，选中这台 iPhone，打开 **Device → Keyboard**，取消勾选 **Simulate Hardware Keyboard**，再点一次输入框。也可以在输入框有焦点时用 **Toggle Software Keyboard** 切换屏幕键盘。[Apple 的 Device Hub 操作说明](https://developer.apple.com/documentation/xcode/interacting-with-your-app-in-device-hub)
+在 Xcode 27 的 Device Hub 里，如果点输入框后只看到底部工具条，保持输入框有焦点，从 **Device → Keyboard → Toggle Software Keyboard** 调出屏幕键盘。若菜单还提供 **Simulate Hardware Keyboard**，可取消勾选后再点输入框。[Apple 的 Device Hub 操作说明](https://developer.apple.com/documentation/xcode/interacting-with-your-app-in-device-hub)
 
 在仓库根目录也可以构建模拟器版本。
 
