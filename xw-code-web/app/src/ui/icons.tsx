@@ -1,4 +1,5 @@
 import type { SVGProps } from 'react'
+import brandMarkUrl from '/favicon.svg?inline'
 
 export interface IconProps extends SVGProps<SVGSVGElement> {
   size?: number
@@ -638,5 +639,5 @@ export function IconUsers(props: IconProps) {
 }
 
 export function BrandMark({ size = 28, className }: { size?: number; className?: string }) {
-  return <img src="/favicon.svg?v=xw-code" alt="" width={size} height={size} className={className} />
+  return <img src={brandMarkUrl} alt="" width={size} height={size} className={className} />
 }

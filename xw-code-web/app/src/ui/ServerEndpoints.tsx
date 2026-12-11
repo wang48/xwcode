@@ -1,6 +1,7 @@
 import { useEffect, useId, useState } from 'react'
 import { IconArrowUpRight, IconServer, IconTrash } from './icons'
 import { changeBookmark, readBookmarks, serverOrigin, subscribeLoginHistory } from './login-history'
+import { nativeMobileShell } from './pwa'
 
 // Each Web installation owns its bookmarks. Opening another origin separately
 // preserves the active chat and lets the destination use its own login.
@@ -54,14 +55,16 @@ export function ServerEndpoints({ current }: { current?: string }) {
   const [failed, setFailed] = useState(false)
   const editor = useId()
   const settings = window.desktopSettings
+  const native = nativeMobileShell()
   return <section className="endpoint-picker" aria-label="服务器连接">
     <div className="endpoint-current">
       {current && <><IconServer size={16} /><span>
         <small>当前服务器</small><strong title={current}>{current}</strong>
       </span></>}
-      <button type="button" className="link-btn" aria-expanded={settings ? undefined : expanded}
-        aria-controls={settings || !expanded ? undefined : editor}
+      <button type="button" className="link-btn" aria-expanded={settings || native ? undefined : expanded}
+        aria-controls={settings || native || !expanded ? undefined : editor}
         onClick={async () => {
+          if (native) { location.assign('xwcode://servers'); return }
           if (!settings) { setExpanded(!expanded); return }
           try { setFailed(false); await settings.open('endpoints') } catch { setFailed(true) }
         }}>{current ? '切换服务器' : '管理服务器'}</button>

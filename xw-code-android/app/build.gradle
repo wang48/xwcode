@@ -2,9 +2,18 @@ plugins {
     id 'com.android.application' version '8.5.2'
 }
 
+tasks.named('preBuild') {
+    doFirst {
+        if (!file('../../xw-code-mobile-web/connect.html').isFile()) {
+            throw new GradleException('Build the connection page in xw-code-web/app with npm run build:mobile-connect before packaging Android.')
+        }
+    }
+}
+
 android {
     namespace 'io.xwcode.mobile'
     compileSdk 34
+    sourceSets.main.assets.srcDir '../../xw-code-mobile-web'
 
     defaultConfig {
         applicationId 'io.xwcode.mobile'

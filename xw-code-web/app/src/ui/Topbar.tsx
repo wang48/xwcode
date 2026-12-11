@@ -16,7 +16,7 @@ import type {
   SessionInfo,
   WorkspaceInfo,
 } from '../lib/types.js'
-import type { Theme } from './theme.js'
+import type { ThemeController } from './theme.js'
 import { IconChevronLeft, IconMenu } from './icons'
 
 export interface TopbarProps {
@@ -32,7 +32,7 @@ export interface TopbarProps {
   syncStatus: string
   workspace: WorkspaceInfo | undefined
   account: AccountInfo | undefined
-  theme: Theme
+  theme: ThemeController
   isMock: boolean
   switchingHostId: string | undefined
   searchOpen: boolean
@@ -44,7 +44,6 @@ export interface TopbarProps {
   scopeLabel: string | undefined
   onOpenHostPicker: (mode?: 'session-scope') => void
   onShowArchive: () => void
-  onToggleTheme: () => void
   onDisconnect: () => void
   onLogout: () => void
 }
@@ -74,7 +73,6 @@ export function Topbar({
   scopeLabel,
   onOpenHostPicker,
   onShowArchive,
-  onToggleTheme,
   onDisconnect,
   onLogout,
 }: TopbarProps) {
@@ -138,10 +136,10 @@ export function Topbar({
         open={pickerOpen} busy={switchingHostId !== undefined} onClick={() => onOpenHostPicker()} />}
 
       {isMobile && !isChatScreen && <div className="topbar-right">
-        {window.desktopSettings && <ThemeToggle theme={theme} onToggleTheme={onToggleTheme} />}
+        {window.desktopSettings && <ThemeToggle theme={theme} />}
         {!window.desktopSettings && <AccountMenu client={client} account={account} theme={theme} host={host} isMock={isMock}
           onShowArchive={connection === 'connected' && !switchingHostId ? onShowArchive : undefined}
-          onToggleTheme={onToggleTheme} onOpenHostPicker={onOpenHostPicker} onDisconnect={onDisconnect} onLogout={onLogout} />}
+          onOpenHostPicker={onOpenHostPicker} onDisconnect={onDisconnect} onLogout={onLogout} />}
       </div>}
       {isMobile && !isChatScreen && <div className="mobile-session-search">
         {searchOpen ? <SessionSearch query={query} onQueryChange={onQueryChange} onClose={() => {
