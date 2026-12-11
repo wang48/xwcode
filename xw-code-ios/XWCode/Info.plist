@@ -36,6 +36,12 @@
         </dict>
     </dict>
     <key>UILaunchScreen</key><dict/>
+    <key>UIApplicationShortcutItems</key>
+    <array><dict>
+        <key>UIApplicationShortcutItemType</key><string>servers</string>
+        <key>UIApplicationShortcutItemTitle</key><string>切换服务器</string>
+        <key>UIApplicationShortcutItemIconSymbolName</key><string>network</string>
+    </dict></array>
     <key>UISupportedInterfaceOrientations</key>
     <array>
         <string>UIInterfaceOrientationPortrait</string>

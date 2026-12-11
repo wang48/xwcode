@@ -4,10 +4,15 @@ import android.app.Activity;
 import android.content.ActivityNotFoundException;
 import android.content.ClipData;
 import android.content.Intent;
+import android.content.res.Configuration;
+import android.graphics.Color;
+import android.graphics.drawable.ColorDrawable;
 import android.net.Uri;
+import android.os.Build;
 import android.os.Bundle;
-import android.view.inputmethod.EditorInfo;
+import android.view.View;
 import android.view.inputmethod.InputMethodManager;
+import android.webkit.JavascriptInterface;
 import android.webkit.ValueCallback;
 import android.webkit.WebChromeClient;
 import android.webkit.WebResourceError;
@@ -16,70 +21,169 @@ import android.webkit.WebResourceResponse;
 import android.webkit.WebSettings;
 import android.webkit.WebView;
 import android.webkit.WebViewClient;
-import android.widget.EditText;
-import android.widget.TextView;
 import android.widget.Toast;
 
+import java.io.BufferedReader;
+import java.io.IOException;
+import java.io.InputStreamReader;
+import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 
 public final class MainActivity extends Activity {
     private static final int PICK_IMAGES = 1;
+    private static final String PICKER = "file:///android_asset/connect.html";
     private WebView page;
     private ServerAddress server;
     private ValueCallback<Uri[]> pendingFiles;
 
+    private String barsScript;
+    private String remoteScript;
+
     @Override protected void onCreate(Bundle state) {
         super.onCreate(state);
+        barsScript = asset("android-bars.js");
+        remoteScript = asset("shell.js") + "\n" + barsScript;
         ServerAddress saved = ServerAddress.parse(getPreferences(MODE_PRIVATE).getString("origin", null));
-        if (saved == null) showAddresses("", null);
+        if (saved == null) showAddresses("", null, null);
         else open(saved);
     }
 
-    private void showAddresses(String initial, String failure) {
-        WebView previous = page;
-        page = null;
-        setContentView(R.layout.server_picker);
-        if (previous != null) {
-            previous.stopLoading();
-            previous.destroy();
+    private String asset(String name) {
+        try (BufferedReader reader = new BufferedReader(new InputStreamReader(
+                getAssets().open(name), StandardCharsets.UTF_8))) {
+            StringBuilder script = new StringBuilder();
+            String line;
+            while ((line = reader.readLine()) != null) script.append(line).append('\n');
+            return script.toString();
+        } catch (IOException missingAsset) {
+            throw new IllegalStateException("Missing app asset " + name, missingAsset);
         }
-        finishFiles(null);
-        EditText address = findViewById(R.id.address);
-        address.setText(initial);
-        if (failure != null) {
-            TextView hint = findViewById(R.id.hint);
-            hint.setText(failure);
-        }
-        Runnable connect = () -> {
-            ServerAddress next = ServerAddress.parse(address.getText().toString());
-            if (next == null) {
-                address.setError("请填写完整的 HTTP 或 HTTPS 地址和端口");
-                return;
-            }
-            getSystemService(InputMethodManager.class).hideSoftInputFromWindow(address.getWindowToken(), 0);
-            open(next);
-        };
-        findViewById(R.id.connect).setOnClickListener(v -> connect.run());
-        address.setOnEditorActionListener((v, action, key) -> {
-            if (action != EditorInfo.IME_ACTION_GO) return false;
-            connect.run();
-            return true;
-        });
     }
 
-    private void open(ServerAddress target) {
+    private static boolean validPreference(String value) {
+        return "system".equals(value) || "light".equals(value) || "dark".equals(value);
+    }
+
+    private boolean saveAppearance(Uri command) {
+        if (!"xwcode".equals(command.getScheme()) || !"appearance".equals(command.getHost())) return false;
+        String choice = command.getQueryParameter("value");
+        if (validPreference(choice)) getPreferences(MODE_PRIVATE).edit().putString("theme", choice).apply();
+        return true;
+    }
+
+    private void configureDocument(WebView view, String script) {
+        String choice = getPreferences(MODE_PRIVATE).getString("theme", null);
+        if (validPreference(choice)) {
+            script = "window.xwNativeThemePreference='" + choice + "';"
+                    + "window.dispatchEvent(new Event('xw-native-preference'));\n" + script;
+        }
+        view.evaluateJavascript(script, null);
+    }
+
+    private void applySurface(WebView view, int color) {
+        view.setBackgroundColor(color);
+        getWindow().setBackgroundDrawable(new ColorDrawable(color));
+        getWindow().setStatusBarColor(color);
+        boolean light = Color.luminance(color) > 0.45;
+        View decor = getWindow().getDecorView();
+        int flags = decor.getSystemUiVisibility() & ~View.SYSTEM_UI_FLAG_LIGHT_STATUS_BAR;
+        if (light) flags |= View.SYSTEM_UI_FLAG_LIGHT_STATUS_BAR;
+        if (Build.VERSION.SDK_INT >= 26) {
+            flags &= ~View.SYSTEM_UI_FLAG_LIGHT_NAVIGATION_BAR;
+            if (light) flags |= View.SYSTEM_UI_FLAG_LIGHT_NAVIGATION_BAR;
+        }
+        getWindow().setNavigationBarColor(light && Build.VERSION.SDK_INT < 26 ? Color.BLACK : color);
+        decor.setSystemUiVisibility(flags);
+    }
+
+    private WebView replacePage(ServerAddress target) {
+        WebView previous = page;
         server = target;
-        page = new WebView(this);
-        WebSettings settings = page.getSettings();
+        WebView view = new WebView(this);
+        page = view;
+        WebSettings settings = view.getSettings();
         settings.setJavaScriptEnabled(true);
         settings.setDomStorageEnabled(true);
         settings.setAllowFileAccess(false);
         settings.setAllowContentAccess(false);
+        settings.setBlockNetworkLoads(target == null);
         settings.setUserAgentString(settings.getUserAgentString() + " XWCodeMobile/1.0");
+        // This bridge can only paint the system bars; navigation is handled by the main-frame client.
+        view.addJavascriptInterface(new Object() {
+            @JavascriptInterface public void color(String css) {
+                if (css == null || !css.matches("#[0-9a-fA-F]{6}")) return;
+                runOnUiThread(() -> { if (view == page) applySurface(view, Color.parseColor(css)); });
+            }
+        }, "XWSystemBars");
+        boolean night = (getResources().getConfiguration().uiMode & Configuration.UI_MODE_NIGHT_MASK)
+                == Configuration.UI_MODE_NIGHT_YES;
+        applySurface(view, night ? 0xff1b1c1d : 0xfff5f5f4);
+        if (previous != null) {
+            getSystemService(InputMethodManager.class).hideSoftInputFromWindow(previous.getWindowToken(), 0);
+        }
+        setContentView(view);
+        if (previous != null) {
+            finishFiles(null);
+            previous.stopLoading();
+            previous.destroy();
+        }
+        return view;
+    }
+
+    private void showAddresses(String initial, String failure, ServerAddress retry) {
+        WebView picker = replacePage(null);
+        picker.setWebViewClient(new WebViewClient() {
+            @Override public boolean shouldOverrideUrlLoading(WebView view, WebResourceRequest request) {
+                if (view != page || !request.isForMainFrame()) return true;
+                String loaded = view.getUrl();
+                if (loaded == null || !PICKER.equals(Uri.parse(loaded).buildUpon().fragment(null).build().toString())) return true;
+                Uri command = request.getUrl();
+                if (saveAppearance(command)) return true;
+                if ("xwcode".equals(command.getScheme())) {
+                    ServerAddress next = null;
+                    if ("connect".equals(command.getHost())) {
+                        next = ServerAddress.parse(command.getQueryParameter("url"));
+                        if (next == null) {
+                            Toast.makeText(MainActivity.this, "请填写完整的 HTTP 或 HTTPS 地址", Toast.LENGTH_SHORT).show();
+                        }
+                    } else if ("retry".equals(command.getHost())) next = retry;
+                    if (next != null) {
+                        ServerAddress destination = next;
+                        view.post(() -> { if (view == page) open(destination); });
+                    }
+                }
+                return true;
+            }
+
+            @Override public void onPageCommitVisible(WebView view, String url) {
+                if (view == page) configureDocument(view, barsScript);
+            }
+
+            @Override public void onPageFinished(WebView view, String url) {
+                if (view == page) configureDocument(view, barsScript);
+            }
+        });
+        String fragment = "address=" + Uri.encode(initial);
+        if (failure != null) fragment += "&error=" + Uri.encode(failure);
+        picker.loadUrl(PICKER + "#" + fragment);
+    }
+
+    private void open(ServerAddress target) {
+        replacePage(target);
         page.setWebViewClient(new WebViewClient() {
             @Override public boolean shouldOverrideUrlLoading(WebView view, WebResourceRequest request) {
                 if (!request.isForMainFrame()) return false;
-                ServerAddress destination = ServerAddress.parse(request.getUrl().toString());
+                if (view != page) return true;
+                Uri link = request.getUrl();
+                if ("xwcode".equals(link.getScheme()) && !sameOrigin(view.getUrl())) return true;
+                if (saveAppearance(link)) return true;
+                if ("xwcode".equals(link.getScheme()) && "servers".equals(link.getHost())) {
+                    ServerAddress proposed = ServerAddress.parse(link.getQueryParameter("address"));
+                    String initial = proposed != null ? proposed.url : target.origin;
+                    view.post(() -> { if (view == page) showAddresses(initial, null, null); });
+                    return true;
+                }
+                ServerAddress destination = ServerAddress.parse(link.toString());
                 if (destination == null) return true;
                 if (target.origin.equals(destination.origin)) return false;
                 if (request.hasGesture()) {
@@ -102,10 +206,19 @@ public final class MainActivity extends Activity {
                 if (request.isForMainFrame()) failed(view, "服务返回 HTTP " + response.getStatusCode() + "，请核对地址后重新连接。");
             }
 
-            @Override public void onPageFinished(WebView view, String url) {
+            @Override public void onPageCommitVisible(WebView view, String url) {
+                if (view == page && sameOrigin(url)) configureDocument(view, remoteScript);
+            }
+
+            private boolean sameOrigin(String url) {
                 ServerAddress loaded = ServerAddress.parse(url);
-                if (view == page && loaded != null && target.origin.equals(loaded.origin)) {
+                return loaded != null && target.origin.equals(loaded.origin);
+            }
+
+            @Override public void onPageFinished(WebView view, String url) {
+                if (view == page && sameOrigin(url)) {
                     getPreferences(MODE_PRIVATE).edit().putString("origin", target.origin).apply();
+                    configureDocument(view, remoteScript);
                 }
             }
         });
@@ -123,13 +236,13 @@ public final class MainActivity extends Activity {
                 return true;
             }
         });
-        setContentView(page);
+
         page.loadUrl(target.url);
     }
 
     private void failed(WebView view, String message) {
         view.post(() -> {
-            if (view == page) showAddresses(server.url, message);
+            if (view == page) showAddresses(server.url, message, server);
         });
     }
 
@@ -157,9 +270,9 @@ public final class MainActivity extends Activity {
     }
 
     @Override public void onBackPressed() {
-        if (page == null) super.onBackPressed();
+        if (server == null) super.onBackPressed();
         else if (page.canGoBack()) page.goBack();
-        else showAddresses(server.origin, null);
+        else showAddresses(server.origin, null, null);
     }
 
     @Override protected void onDestroy() {

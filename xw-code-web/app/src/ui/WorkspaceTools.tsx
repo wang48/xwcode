@@ -1,21 +1,23 @@
 import { useId, useRef, useState, type Ref } from 'react'
 import { createPortal } from 'react-dom'
 import type { AccountInfo, RemoteClient, RemoteHostInfo } from '../lib/types'
-import type { Theme } from './theme'
+import { themeLabels, type ThemeController, type ThemePreference } from './theme'
+import { nativeMobileShell } from './pwa'
 import { AboutDialog } from './AboutDialog'
 import { PwaDialog } from './PwaDialog'
 import { PwaInstallAction } from './PwaInstallAction'
 import { IconSmartphone } from './icons'
-import { IconArchive, IconInfo, IconLogOut, IconMonitor, IconMoon, IconMore, IconSearch, IconSettings, IconSun, IconWifiOff } from './icons'
+import { IconArchive, IconCheck, IconInfo, IconLogOut, IconMonitor, IconMoon, IconMore, IconSearch, IconSettings, IconSun, IconWifiOff } from './icons'
 import { useToolPopup } from './useToolPopup'
 
-export function ThemeToggle({ theme, onToggleTheme, placement = 'toolbar' }: {
-  theme: Theme; onToggleTheme: () => void; placement?: 'rail' | 'toolbar'
+export function ThemeToggle({ theme, placement = 'toolbar' }: {
+  theme: ThemeController; placement?: 'rail' | 'toolbar'
 }) {
-  const next = theme === 'dark' ? '浅色' : '深色'
+  const next = theme.theme === 'dark' ? 'light' : 'dark'
+  const label = '切换到' + themeLabels[next] + '主题'
   return <button type="button" className={placement === 'rail' ? 'rail-button theme-btn' : 'icon-btn theme-btn'} data-testid="theme-toggle"
-    title={'切换到' + next + '主题'} aria-label={'切换到' + next + '主题'} onClick={onToggleTheme}>
-    {theme === 'dark' ? <IconSun size={17} /> : <IconMoon size={17} />}
+    title={label} aria-label={label} onClick={() => theme.setPreference(next)}>
+    {next === 'light' ? <IconSun size={17} /> : <IconMoon size={17} />}
   </button>
 }
 
@@ -34,18 +36,17 @@ interface AccountMenuProps {
   placement?: 'toolbar' | 'rail'
   account: AccountInfo | undefined
   host: RemoteHostInfo | undefined
-  theme: Theme
+  theme: ThemeController
   isMock: boolean
   settingsSelected?: boolean
   beforeOpen?: () => Promise<boolean | void> | boolean | void
-  onToggleTheme: () => void
   onOpenHostPicker: () => void
   onShowArchive?: (() => void) | undefined
   onDisconnect: () => void
   onLogout: () => void
 }
 
-export function AccountMenu({ client, placement, account, theme, host, isMock, settingsSelected, beforeOpen, onToggleTheme, onOpenHostPicker, onShowArchive, onDisconnect, onLogout }: AccountMenuProps) {
+export function AccountMenu({ client, placement, account, theme, host, isMock, settingsSelected, beforeOpen, onOpenHostPicker, onShowArchive, onDisconnect, onLogout }: AccountMenuProps) {
   const settings = window.desktopSettings
   const [open, setOpen] = useState(false)
   const [aboutOpen, setAboutOpen] = useState(false)
@@ -60,7 +61,7 @@ export function AccountMenu({ client, placement, account, theme, host, isMock, s
     <div className={rail ? 'menu-panel rail-menu-panel' : 'menu-panel'} role="menu" id={menuId} aria-label="账号菜单" ref={panelRef}
       onKeyDown={event => {
         if (!['ArrowDown', 'ArrowUp', 'Home', 'End'].includes(event.key)) return
-        const items = Array.from(event.currentTarget.querySelectorAll<HTMLButtonElement>('[role="menuitem"]:enabled'))
+        const items = Array.from(event.currentTarget.querySelectorAll<HTMLButtonElement>('button[role^="menuitem"]:enabled'))
         const index = items.indexOf(document.activeElement as HTMLButtonElement)
         const next = event.key === 'Home' ? 0 : event.key === 'End' ? items.length - 1 :
           (index + (event.key === 'ArrowDown' ? 1 : -1) + items.length) % items.length
@@ -78,7 +79,7 @@ export function AccountMenu({ client, placement, account, theme, host, isMock, s
         </span>
       </div>
       <div className="menu-sep" />
-      {!settings && !isMock && !('desktopClient' in window) && <button type="button" className="menu-item" role="menuitem" data-testid="pwa-settings" aria-haspopup="dialog"
+      {!nativeMobileShell() && !settings && !isMock && !('desktopClient' in window) && <button type="button" className="menu-item" role="menuitem" data-testid="pwa-settings" aria-haspopup="dialog"
         onClick={() => { setOpen(false); setPwaOpen(true) }}><IconSmartphone size={16}/>安装与通知</button>}
       {onShowArchive && <button type="button" className="menu-item" role="menuitem"
         data-testid="mobile-show-archived-sessions" aria-haspopup="dialog"
@@ -92,19 +93,22 @@ export function AccountMenu({ client, placement, account, theme, host, isMock, s
         onClick={() => { setOpen(false); setAboutOpen(true) }}>
         <IconInfo size={15} />关于 XW Code
       </button>}
-      <button
-        type="button"
-        className="menu-item"
-        role="menuitem"
-        onClick={() => {
-          setOpen(false)
-          buttonRef.current?.focus()
-          onToggleTheme()
-        }}
-      >
-        {theme === 'dark' ? <IconSun size={15} /> : <IconMoon size={15} />}
-        切换到{theme === 'dark' ? '浅色' : '深色'}主题
-      </button>
+      <div className="menu-label">外观</div>
+      <div role="group" aria-label="外观">
+        {(Object.keys(themeLabels) as ThemePreference[]).map(choice => (
+          <button key={choice} type="button" className="menu-item" role="menuitemradio"
+            data-testid={'theme-' + choice} aria-checked={choice === theme.preference}
+            onClick={() => {
+              theme.setPreference(choice)
+              setOpen(false)
+              buttonRef.current?.focus()
+            }}>
+            {themeLabels[choice]}
+            {choice === theme.preference && <IconCheck className="menu-check" size={15} />}
+          </button>
+        ))}
+      </div>
+      <div className="menu-sep" />
       <button
         type="button"
         className="menu-item"

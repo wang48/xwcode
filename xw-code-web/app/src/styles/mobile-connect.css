@@ -1,0 +1,29 @@
+.mobile-connect {
+  --login-gutter: 0px;
+  box-sizing: border-box;
+  position: fixed;
+  inset-inline: 0;
+  top: var(--mobile-viewport-top, 0px);
+  height: var(--mobile-viewport-height, 100dvh);
+  overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  padding: max(24px, env(safe-area-inset-top)) max(20px, env(safe-area-inset-right))
+           max(24px, env(safe-area-inset-bottom)) max(20px, env(safe-area-inset-left));
+  background: var(--workspace-canvas);
+  color: var(--text);
+}
+.mobile-connect .auth-card {
+  flex: none;
+  margin: auto 0;
+  width: min(100%, 420px);
+  padding: 4px;
+  border: none;
+  box-shadow: none;
+  background: transparent;
+}
+.mobile-connect .input-wrap input { font-size: 16px; }
+.mobile-connect .input-wrap, .mobile-connect .btn-primary { min-height: 46px; }
+.mobile-connect .login-theme-choice { align-self: flex-end; }
+.mobile-connect .login-theme-choice select { background: var(--workspace-canvas); }

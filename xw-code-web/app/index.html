@@ -10,16 +10,22 @@
     <meta name="theme-color" content="#1b1c1d" />
     <script>
       (() => {
-        let theme = new URLSearchParams(location.search).get('theme')
-        if (theme !== 'dark' && theme !== 'light') theme = window.desktopAppearance?.theme
-        if (theme !== 'dark' && theme !== 'light') {
-          try { theme = localStorage.getItem('dsh.theme') } catch {}
+        const valid = value => ['dark', 'light', 'system'].includes(value)
+        const shell = /(?:^|\s)XWCodeMobile\/\d+(?:\.\d+)*(?:\s|$)/.test(navigator.userAgent)
+        let choice = shell ? window.xwNativeThemePreference : undefined
+        if (!valid(choice)) choice = new URLSearchParams(location.search).get('theme')
+        if (!valid(choice)) {
+          try { choice = localStorage.getItem('dsh.theme') } catch {}
         }
-        const light = theme === 'light'
+        if (!valid(choice)) choice = window.desktopAppearance?.theme ?? 'system'
+        const light = choice === 'system' ? !matchMedia('(prefers-color-scheme: dark)').matches : choice === 'light'
         const root = document.documentElement
+        root.dataset.xwThemePreference = choice
         root.dataset.theme = light ? 'light' : 'dark'
-        root.toggleAttribute('data-ios-standalone', navigator.standalone === true)
-        document.querySelector('meta[name="theme-color"]').content = navigator.standalone === true
+        const ios = /iPad|iPhone|iPod/.test(navigator.userAgent) || (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1)
+        const iosStandalone = navigator.standalone === true || (ios && shell)
+        root.toggleAttribute('data-ios-standalone', iosStandalone)
+        document.querySelector('meta[name="theme-color"]').content = iosStandalone
           ? (light ? '#ffffff' : '#181818') : (light ? '#f5f5f4' : '#1b1c1d')
       })()
     </script>

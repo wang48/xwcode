@@ -7,18 +7,22 @@
 
 /* Begin PBXBuildFile section */
         100000000000000000000001 /* AppDelegate.swift in Sources */ = {isa = PBXBuildFile; fileRef = 200000000000000000000001; };
-        100000000000000000000002 /* ServerViewController.swift in Sources */ = {isa = PBXBuildFile; fileRef = 200000000000000000000002; };
+        100000000000000000000002 /* ServerAddress.swift in Sources */ = {isa = PBXBuildFile; fileRef = 200000000000000000000002; };
         100000000000000000000003 /* BrowserViewController.swift in Sources */ = {isa = PBXBuildFile; fileRef = 200000000000000000000003; };
         100000000000000000000004 /* Assets.xcassets in Resources */ = {isa = PBXBuildFile; fileRef = 200000000000000000000004; };
+        100000000000000000000007 /* connect.html in Resources */ = {isa = PBXBuildFile; fileRef = 200000000000000000000007; };
+        100000000000000000000008 /* shell.js in Resources */ = {isa = PBXBuildFile; fileRef = 200000000000000000000008; };
 /* End PBXBuildFile section */
 
 /* Begin PBXFileReference section */
         200000000000000000000001 = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AppDelegate.swift; sourceTree = "<group>"; };
-        200000000000000000000002 = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ServerViewController.swift; sourceTree = "<group>"; };
+        200000000000000000000002 = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ServerAddress.swift; sourceTree = "<group>"; };
         200000000000000000000003 = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = BrowserViewController.swift; sourceTree = "<group>"; };
         200000000000000000000004 = {isa = PBXFileReference; lastKnownFileType = folder.assetcatalog; path = Assets.xcassets; sourceTree = "<group>"; };
         200000000000000000000005 = {isa = PBXFileReference; lastKnownFileType = text.plist.xml; path = Info.plist; sourceTree = "<group>"; };
         200000000000000000000006 = {isa = PBXFileReference; explicitFileType = wrapper.application; path = XWCode.app; sourceTree = BUILT_PRODUCTS_DIR; };
+        200000000000000000000007 /* connect.html */ = {isa = PBXFileReference; lastKnownFileType = text.html; name = connect.html; path = "../xw-code-mobile-web/connect.html"; sourceTree = SOURCE_ROOT; };
+        200000000000000000000008 /* shell.js */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.javascript; name = shell.js; path = "../xw-code-mobile-web/shell.js"; sourceTree = SOURCE_ROOT; };
 /* End PBXFileReference section */
 
 /* Begin PBXGroup section */
@@ -31,8 +35,10 @@
             isa = PBXGroup;
             children = (
                 200000000000000000000001 /* AppDelegate.swift */,
-                200000000000000000000002 /* ServerViewController.swift */,
+                200000000000000000000002 /* ServerAddress.swift */,
                 200000000000000000000003 /* BrowserViewController.swift */,
+                200000000000000000000007 /* connect.html */,
+                200000000000000000000008 /* shell.js */,
                 200000000000000000000005 /* Info.plist */,
                 200000000000000000000004 /* Assets.xcassets */,
             );
@@ -77,7 +83,7 @@
         500000000000000000000003 /* Resources */ = {
             isa = PBXResourcesBuildPhase;
             buildActionMask = 2147483647;
-            files = (100000000000000000000004);
+            files = (100000000000000000000004, 100000000000000000000007, 100000000000000000000008);
             runOnlyForDeploymentPostprocessing = 0;
         };
 /* End Build Phases */

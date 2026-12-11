@@ -9,14 +9,21 @@ final class SceneDelegate: UIResponder, UIWindowSceneDelegate {
     func scene(_ scene: UIScene, willConnectTo session: UISceneSession,
                options connectionOptions: UIScene.ConnectionOptions) {
         guard let scene = scene as? UIWindowScene else { return }
-        let setup = ServerViewController()
-        let navigation = UINavigationController(rootViewController: setup)
-        if let address = setup.savedAddress, let server = ServerAddress(address) {
-            navigation.setViewControllers([setup, BrowserViewController(server: server)], animated: false)
-        }
         let window = UIWindow(windowScene: scene)
-        window.rootViewController = navigation
+        let browser = BrowserViewController()
+        browser.startWithPicker = connectionOptions.shortcutItem?.type == "servers"
+        window.rootViewController = browser
         self.window = window
         window.makeKeyAndVisible()
+    }
+
+    func windowScene(_ windowScene: UIWindowScene, performActionFor shortcutItem: UIApplicationShortcutItem,
+                     completionHandler: @escaping (Bool) -> Void) {
+        guard shortcutItem.type == "servers", let browser = window?.rootViewController as? BrowserViewController else {
+            completionHandler(false)
+            return
+        }
+        browser.showServers()
+        completionHandler(true)
     }
 }

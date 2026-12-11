@@ -3,6 +3,7 @@ import { ServerEndpoints } from './ServerEndpoints'
 import { LoginSuggestionField } from './LoginSuggestionField'
 import { readBookmarks, readLoginAccounts, serverOrigin, subscribeLoginHistory } from './login-history'
 import { PwaInstallAction } from './PwaInstallAction'
+import { nativeMobileShell } from './pwa'
 import { previewInstance } from './instance'
 import { hostMenuButton, useHostPopoverPosition } from './useHostPopoverPosition'
 import { useMediaQuery } from './useMediaQuery'
@@ -10,7 +11,7 @@ import { isDialogBackdrop } from './dialog-backdrop'
 import { useEffect, useLayoutEffect, useMemo, useRef, useState, type FormEvent } from 'react'
 import type { AccountInfo, LoginInput } from '../lib/types.js'
 import { requiresServerPage } from '../lib/server-api'
-import type { Theme } from './theme'
+import { themeLabels, type ThemeController, type ThemePreference } from './theme'
 import {
   BrandMark,
   IconAlertCircle,
@@ -24,17 +25,20 @@ import {
   IconX,
 } from './icons'
 
-export interface LoginScreenProps {
+interface LoginViewProps {
   previousAccount?: AccountInfo
   suspended?: boolean
   loading: boolean
   error?: string
   isMock: boolean
-  theme: Theme
-  onToggleTheme: () => void
+  theme: ThemeController
   onDismiss?: () => void
-  onLogin: (input: LoginInput) => void
 }
+
+export type LoginScreenProps = LoginViewProps & (
+  | { mobileConnect: { address: string; open: (url: string) => void; retry: () => void }; onLogin?: never }
+  | { mobileConnect?: undefined; onLogin: (input: LoginInput) => void }
+)
 
 function initialServer(): string {
   try {
@@ -47,20 +51,21 @@ function initialServer(): string {
 }
 
 export function LoginScreen({
+  mobileConnect,
   previousAccount,
   suspended = false,
   loading,
   error,
   isMock,
   theme,
-  onToggleTheme,
   onLogin,
   onDismiss,
 }: LoginScreenProps) {
   const client = (window as Window & { desktopClient?: { connect(address: string): Promise<void>; settings(): Promise<void>; status(): Promise<{ defaultAddress: string }> } }).desktopClient
   const desktopServers = window.desktopLoginServers
   const guideOpen = location.hash === '#setup'
-  const modal = !(client && guideOpen)
+  const addressOnly = Boolean(client || mobileConnect)
+  const modal = !mobileConnect && !(client && guideOpen)
   const mobile = useMediaQuery('(max-width: 719px)')
   const dialog = useRef<HTMLDialogElement>(null)
   useHostPopoverPosition(dialog, Boolean(client && modal && !mobile))
@@ -88,7 +93,7 @@ export function LoginScreen({
     else emailInput.current?.focus()
     return () => element.close()
   }, [modal, client, suspended, mobile])
-  const [server, setServer] = useState(() => client ? '' : previousAccount?.serverUrl ?? initialServer())
+  const [server, setServer] = useState(() => mobileConnect?.address ?? (client ? '' : previousAccount?.serverUrl ?? initialServer()))
   useEffect(() => {
     if (!client) return
     let active = true
@@ -166,9 +171,9 @@ export function LoginScreen({
   }, [client, modal, mobile, connecting, onDismiss])
 
   let serverUrl: URL | undefined
-  try { serverUrl = new URL(server.trim() || (client ? '' : location.origin)) } catch { /* Validate incomplete input on submit. */ }
-  const destination = !client && !isMock && serverUrl && !serverUrl.username && !serverUrl.password &&
-    (desktopServers ? serverUrl.origin !== location.origin : requiresServerPage(serverUrl))
+  try { serverUrl = new URL(server.trim() || (addressOnly ? '' : location.origin)) } catch { /* Validate incomplete input on submit. */ }
+  const destination = !addressOnly && !isMock && serverUrl && !serverUrl.username && !serverUrl.password &&
+    (desktopServers || nativeMobileShell() ? serverUrl.origin !== location.origin : requiresServerPage(serverUrl))
     ? serverUrl.origin : undefined
   const message = localError ?? (destination ? undefined : error)
 
@@ -183,7 +188,11 @@ export function LoginScreen({
       return
     }
     if (destination && !desktopServers) {
-      window.location.assign(destination)
+      window.location.assign(nativeMobileShell() ? 'xwcode://servers?address=' + encodeURIComponent(destination) : destination)
+      return
+    }
+    if (mobileConnect) {
+      mobileConnect.open(serverUrl.href)
       return
     }
     if (client || (destination && desktopServers)) {
@@ -219,27 +228,35 @@ export function LoginScreen({
     })
   }
 
+  const themeChoice = (
+    <label className="login-theme-choice">
+      外观
+      <select aria-label="外观" value={theme.preference} onChange={event => theme.setPreference(event.target.value as ThemePreference)}>
+        {Object.entries(themeLabels).map(([value, label]) => <option key={value} value={value}>{label}</option>)}
+      </select>
+    </label>
+  )
   const form = (
     <form className="auth-card" onSubmit={handleSubmit} onChange={() => setLocalError(undefined)} noValidate>
         <header className="login-header">
           <div className="login-title-row">
             <BrandMark size={30} />
-            <h1 id="login-title" tabIndex={mobile ? -1 : undefined}>{client ? '连接已有服务器' : previewInstance ? '登录预览实例' : '登录服务器'}</h1>
+            <h1 id="login-title" tabIndex={mobile ? -1 : undefined}>{addressOnly ? '连接已有服务器' : previewInstance ? '登录预览实例' : '登录服务器'}</h1>
             {onDismiss && <button type="button" className="icon-btn" aria-label="关闭登录" disabled={connecting || loading}
               onClick={onDismiss}><IconX size={18}/></button>}
           </div>
-          <p id="login-description">{client ? '服务地址可在那台电脑的「设置 → 本机服务」中查看。' : destination
+          <p id="login-description">{addressOnly ? '粘贴桌面端「设备配对」里的网址，或输入自己的服务地址。' : destination
             ? '请在目标服务器的网页上登录。' : '使用服务器账号登录。账号和密码可在桌面版的「设置 → 本机服务」中查看。'}</p>
         </header>
 
-        {!isMock && !client && <PwaInstallAction placement="login" />}
+        {!isMock && !addressOnly && <PwaInstallAction placement="login" />}
         <LoginSuggestionField id="login-server" label="服务器地址" icon={<IconServer size={15} />}
           inputRef={serverInput} type="url" placeholder="http://192.168.1.10:8080"
           disabled={connecting || loading} value={server} suggestions={servers}
           onChange={changeServer} onSelect={selectServer} openNativePicker={desktopServers?.pick ? pickDesktopServer : undefined} />
 
-        {!client && !isMock && !destination && <ConnectionCheck server={server} />}
-        {!client && !destination && <>
+        {!addressOnly && !isMock && !destination && <ConnectionCheck server={server} />}
+        {!addressOnly && !destination && <>
         <LoginSuggestionField id="login-email" label="邮箱" icon={<IconMail size={15} />}
           inputRef={emailInput} type="email" placeholder="you@example.com"
           disabled={loading} value={email} suggestions={accounts} onChange={changeEmail} onSelect={changeEmail} />
@@ -288,10 +305,11 @@ export function LoginScreen({
               {connecting ? '正在连接…' : '登录中…'}
             </>
           ) : (
-            client ? '连接服务器' : destination ? '打开服务器登录页' : '登录'
+            addressOnly ? '连接服务器' : destination ? '打开服务器登录页' : '登录'
           )}
         </button>
 
+        {mobileConnect && themeChoice}
         {isMock ? (
           <div className="demo-hint">
             演示模式：任意邮箱 + 非空密码即可登录；密码填 <strong>wrong</strong> 可预览错误状态。
@@ -299,6 +317,12 @@ export function LoginScreen({
         ) : null}
 
       </form>
+  )
+  if (mobileConnect) return (
+    <main className="mobile-connect" data-testid="login-screen">
+      {form}
+      {error && <button type="button" className="link-btn" onClick={mobileConnect.retry}>重试</button>}
+    </main>
   )
   if (modal) return (
     <dialog data-testid="login-screen" ref={dialog} className={client && !mobile ? 'server-login server-connect-dropdown' : 'server-login server-connect-dialog'} aria-labelledby="login-title" aria-describedby="login-description" onCancel={event => {
@@ -310,6 +334,7 @@ export function LoginScreen({
       {form}
       <footer className="login-footer">
         <ServerEndpoints />
+        {themeChoice}
       </footer>
     </dialog>
   )
@@ -325,11 +350,11 @@ export function LoginScreen({
         <button
           type="button"
           className="icon-btn"
-          title={theme === 'dark' ? '切换到浅色' : '切换到深色'}
-          aria-label={theme === 'dark' ? '切换到浅色主题' : '切换到深色主题'}
-          onClick={onToggleTheme}
+          title={theme.theme === 'dark' ? '切换到浅色' : '切换到深色'}
+          aria-label={theme.theme === 'dark' ? '切换到浅色主题' : '切换到深色主题'}
+          onClick={() => theme.setPreference(theme.theme === 'dark' ? 'light' : 'dark')}
         >
-          {theme === 'dark' ? <IconSun size={17} /> : <IconMoon size={17} />}
+          {theme.theme === 'dark' ? <IconSun size={17} /> : <IconMoon size={17} />}
         </button>
       </div>
 
