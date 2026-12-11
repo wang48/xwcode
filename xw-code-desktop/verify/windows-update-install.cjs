@@ -1,6 +1,6 @@
 // Runs real installers and their uninstallers. Only use a fresh hosted CI VM.
 const assert = require('node:assert/strict')
-const { execFile } = require('node:child_process')
+const { execFile, spawn } = require('node:child_process')
 const { createHash } = require('node:crypto')
 const { createReadStream } = require('node:fs')
 const fs = require('node:fs/promises')
@@ -73,10 +73,19 @@ async function testPackage(root, kind, file) {
       await fs.copyFile(file, executable)
       await fs.utimes(executable, new Date('2000-01-01'), new Date('2000-01-01'))
     }
-    const plan = { kind, executable, file, version, sha256, userData }
-    await run(executable, [owner], { windowsHide: true, timeout: 240_000, env: {
-      ...env, ELECTRON_RUN_AS_NODE: '1', XW_TEST_UPDATE: JSON.stringify(plan),
-    } }).catch(async error => { throw new Error(await fs.readFile(path.join(userData, 'owner-error'), 'utf8').catch(() => error.message)) })
+    const plan = { kind, executable, file, version, sha256, userData, packaged: true }
+    // Descendants can survive this process by design. Wait for the old
+    // launcher to exit, independent of handles inherited by the new app.
+    await new Promise((resolve, reject) => {
+      const launcher = spawn(executable, [owner], { windowsHide: true, stdio: 'ignore', timeout: 240_000, env: {
+        ...env, ELECTRON_RUN_AS_NODE: '1', XW_TEST_UPDATE: JSON.stringify(plan),
+      } })
+      launcher.once('error', reject)
+      launcher.once('exit', (code, signal) => {
+        if (code === 0) resolve()
+        else reject(new Error('Update launcher exited: ' + (signal || code)))
+      })
+    }).catch(async error => { throw new Error(await fs.readFile(path.join(userData, 'owner-error'), 'utf8').catch(() => error.message)) })
     assert.equal(await fs.readFile(path.join(userData, 'armed'), 'utf8'), 'ready')
     const deadline = Date.now() + 180_000
     let status, observed
