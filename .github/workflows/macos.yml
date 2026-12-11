@@ -121,6 +121,7 @@ jobs:
             test "$actual" = "$PACKAGE_ARCH"
             node verify/mac-startup.mjs "$app"
           done
+          node verify/macos-update.mjs "$zip_dir/XW Code.app" "$artifact.zip"
       - uses: actions/upload-artifact@v4
         with:
           name: XW-Code-mac-${{ matrix.arch }}
@@ -154,6 +155,11 @@ jobs:
       - run: node scripts/install-electron.mjs
       - run: npm run pack:all -- --x64
       - run: node scripts/audit-distribution.mjs --unpacked release/win-unpacked
+      - name: Verify installed and portable updates
+        run: |
+          $setup = (Get-Item release/XW-Code-Setup-*-x64.exe).FullName
+          $portable = (Get-Item release/XW-Code-*-win-x64-portable.exe).FullName
+          node verify/windows-update-install.cjs "$setup" "$portable"
       - uses: actions/upload-artifact@v4
         with:
           name: XW-Code-windows-x64

@@ -4,8 +4,21 @@ import assert from 'node:assert/strict'
 // A transformed containing block reproduces those rects and real hit tests in Chrome.
 async function verifyRootKeyboardPan(page, resize, input) {
   await page.$eval(input, el => el.blur())
+  await page.waitForFunction(() => !document.documentElement.hasAttribute('data-keyboard-open'))
+  // Reopen before the resize frame has observed the full, unfocused layout.
+  await page.evaluate(selector => {
+    const reopen = () => {
+      if (innerHeight !== 793) return
+      window.removeEventListener('resize', reopen)
+      const history = document.querySelector('.chat-scroll')
+      history.scrollTop = history.scrollHeight
+      document.querySelector(selector).focus()
+    }
+    window.addEventListener('resize', reopen)
+  }, input)
   await resize(793)
-  await page.waitForFunction(() => innerHeight === 793 && !document.documentElement.hasAttribute('data-keyboard-open'))
+  await page.waitForFunction(selector => innerHeight === 793 && document.activeElement === document.querySelector(selector) &&
+    !document.documentElement.hasAttribute('data-keyboard-open'), {}, input)
   const nativeScrollTo = await page.evaluateHandle(() => window.scrollTo)
   const originalStyle = await page.evaluate(() => {
     const style = document.body.getAttribute('style')
@@ -33,7 +46,6 @@ async function verifyRootKeyboardPan(page, resize, input) {
   }, input)
   const paint = () => page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))))
   try {
-    await page.$eval('.chat-scroll', el => { el.scrollTop = el.scrollHeight })
     for (const readingHistory of [false, true]) {
       if (readingHistory) await page.$eval('.chat-scroll', el => { el.scrollTop = 60 })
       await page.focus(input)

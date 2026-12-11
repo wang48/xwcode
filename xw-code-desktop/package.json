@@ -1,7 +1,7 @@
 {
   "name": "xw-code-desktop",
   "productName": "XW Code",
-  "version": "0.1.0-rc.8",
+  "version": "0.1.0-rc.10",
   "description": "Desktop workspace for managing local and remote coding agent sessions.",
   "private": true,
   "license": "MIT",
@@ -35,6 +35,7 @@
   },
   "build": {
     "beforePack": "./scripts/audit-distribution.mjs",
+    "afterPack": "./scripts/macos-update-helper.mjs",
     "appId": "com.deepseek.dsh.remote.desktop",
     "productName": "XW Code",
     "copyright": "Copyright © 2026 XW Code contributors and upstream contributors",

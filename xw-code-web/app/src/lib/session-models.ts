@@ -12,6 +12,12 @@ import type { ModelGroup, ModelOption, ModelSelection, SessionInfo, SessionModel
 /** Default title shown for a freshly created (blank) session. */
 export const NEW_SESSION_TITLE = '新会话'
 
+/** DSH returns a string projection or a session/title record with a title field. */
+export function harnessTitle(value: unknown): string | undefined {
+  const text = typeof value === 'object' && value !== null && 'title' in value ? value.title : value
+  return typeof text === 'string' && text.trim().length > 0 ? text.trim() : undefined
+}
+
 /**
  * Turn a `HarnessAlphaClient.sessionModels()` result into the UI contract.
  *

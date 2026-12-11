@@ -13,6 +13,7 @@
  * Node (`scripts/smoke-lib.mjs`).
  */
 import { PROMPT_IMAGE_TYPES, type ChatMessage, type MessageUsage } from './types.js'
+import { isDshSystemReminderSource, stripDshSystemReminders } from './dsh-system-reminders.js'
 
 /** A history/mux `view` wrapper (`{ for: 'call' | 'result', view }`). */
 export interface ToolView {
@@ -50,6 +51,15 @@ export function messageContentText(data: unknown): string {
   if (typeof content === 'string') return content
   if (!Array.isArray(content)) return ''
   return content.flatMap(block => (isRecord(block) && block.type === 'text' && typeof block.text === 'string' ? [block.text] : [])).join('\n')
+}
+
+/** Source attribution wins over wording, including when a user pastes an exact copy of a reminder. */
+export function dshUserMessageText(data: unknown, preview = false): string {
+  const root = record(data)
+  const source = record(record(root?.message)?.source) ?? record(root?.source)
+  if (isDshSystemReminderSource(source)) return ''
+  const text = messageContentText(data)
+  return typeof source?.kind === 'string' ? text : stripDshSystemReminders(text, preview && text.endsWith('…'))
 }
 
 export function messageAttachments(data: unknown): NonNullable<ChatMessage['attachments']> {

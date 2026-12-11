@@ -21,6 +21,7 @@ test('DSH background history is a bounded peer-scoped text read', async t => {
   const {foldHistory} = await import(pathToFileURL(join(directory,'fold.cjs')).href)
   const row = (type: string, seq: number, data: unknown) => ({type:'event',event:{type,seq,time:1000 + seq,data}})
   const blob = 'do-not-transfer'.repeat(80000)
+  const frame = '<system-reminder>\nThe following information describes your current session:\n' + 'private-context '.repeat(400) + '\n</system-reminder>'
   const page = {records:[
     row('user/message', 1, {message:{id:'user-id',content:[{type:'text',text:'Question'}, {type:'image',data:blob}]}}),
     row('user/message', 2, {source:{kind:'subagent-settled'}, message:{content:'private notice'}}),
@@ -63,6 +64,21 @@ test('DSH background history is a bounded peer-scoped text read', async t => {
   assert.equal(rows[1].turn, 2)
   assert.equal(rows[1].assistantPhase, 'final_answer')
   assert.doesNotMatch(JSON.stringify(entries), /do-not-transfer|private notice|pendingApproval/)
+  page.records.push(
+    row('user/message', 5, {source:{kind:'skill-catalog'}, message:{content:'generated skills'}}),
+    row('user/message', 6, {message:{source:{kind:'plugin', plugin:'time-context'},content:'generated clock'}}),
+    row('user/message', 7, {content:frame}),
+    row('user/message', 8, {content:[{type:'text',text:frame},{type:'text',text:'@sample Review this file'}]}),
+    row('user/message', 9, {message:{source:{kind:'user'},content:frame}}),
+    row('assistant/message', 10, {content:frame}),
+  )
+  const preview = await bridge.call({endpoint:'xw/sessionTextPreview',payload:{args:{sessionId:'target',maxMessages:16}}})
+  const extra = preview.value.records.filter((row: any) => row.event.seq >= 5)
+  assert.deepEqual(extra.map((row: any) => row.event.seq), [8,9,10])
+  assert.equal(extra[0].event.data.content, '@sample Review this file')
+  assert.deepEqual(extra[1].event.data.source, {kind:'user'})
+  assert.ok(extra.slice(1).every((row: any) => row.event.data.content.startsWith('<system-reminder>')))
+  assert.doesNotMatch(JSON.stringify(preview), /generated skills|generated clock/)
   const full = await bridge.call({endpoint:'session/page',payload:{args:{request:{address:{kind:'session',sessionId:'target'},maxMessages:16}}}})
   assert.deepEqual(full.value, page)
   t.diagnostic(`DSH mixed native page: ${Buffer.byteLength(JSON.stringify(full))} bytes; text preview ${responseBytes[0]} bytes in one RPC`)

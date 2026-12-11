@@ -39,11 +39,19 @@ export function sessionWorkspace(session: SessionInfo, candidates: readonly Work
     ?? candidates.find(item => item.workspaceId === session.workspaceId && item.backend === undefined && item.sessionIds.includes(session.sessionId))
 }
 
-/** Older catalogs omit blank. Preserve known activity across full and per-source reads. */
-export function reconcileSessionActivity(previous: SessionInfo[], incoming: SessionInfo[]): SessionInfo[] {
+export type LiveCatalogChanges = Map<string, { title?: string; activity?: boolean }>
+
+/** Merge directory metadata with the fields that changed while the read was in flight. */
+export function reconcileSessionActivity(previous: SessionInfo[], incoming: SessionInfo[], changes?: LiveCatalogChanges): SessionInfo[] {
   const known = new Map(previous.map(row => [row.sessionId, row]))
   return incoming.map(row => {
     const prior = known.get(row.sessionId)
+    const live = changes?.get(row.sessionId)
+    if (live?.title !== undefined) row = { ...row, title: live.title }
+    if (prior && live?.activity) {
+      const updatedAt = (prior.updatedAt ?? 0) > (row.updatedAt ?? 0) ? prior.updatedAt : row.updatedAt
+      row = { ...row, running: prior.running, blank: prior.blank, updatedAt }
+    }
     // Once a real turn has been observed, an older snapshot cannot make it blank again.
     const blank = row.running || prior?.blank === false ? false : row.blank ?? prior?.blank
     if (blank === row.blank) return row

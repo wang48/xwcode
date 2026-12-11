@@ -1,0 +1,120 @@
+const fs = require('node:fs')
+const path = require('node:path')
+const { execFile, spawn } = require('node:child_process')
+const { promisify } = require('node:util')
+
+const run = promisify(execFile)
+const powershell = () => path.join(process.env.SystemRoot, 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe')
+// Encode literal multiline scripts without applying another layer of Windows
+// command-line quoting. All paths and other arguments are supplied as data.
+const argumentsFor = script => ['-NoLogo', '-NoProfile', '-NonInteractive', '-EncodedCommand',
+  Buffer.from(script, 'utf16le').toString('base64')]
+const sameFile = (a, b) => typeof a === 'string' && path.win32.isAbsolute(a) && typeof b === 'string' && path.win32.isAbsolute(b) &&
+  path.win32.resolve(a).toLowerCase() === path.win32.resolve(b).toLowerCase()
+
+// Windows PowerShell cannot run with libuv's detached console flags. A child
+// started normally by libuv belongs to its kill-on-parent-exit job instead.
+// Let this short-lived broker launch the actual worker with CreateNoWindow
+// and wait for its acknowledgement, leaving it independent of Electron.
+const startWorker = `
+$ErrorActionPreference = 'Stop'
+$start = New-Object Diagnostics.ProcessStartInfo
+$start.FileName = (Get-Process -Id $PID).Path
+$start.Arguments = '-NoLogo -NoProfile -NonInteractive -Command "& ([ScriptBlock]::Create($env:XW_UPDATE_WORKER))"'
+$start.UseShellExecute = $false
+$start.CreateNoWindow = $true
+$start.RedirectStandardInput = $true
+$start.RedirectStandardOutput = $true
+$start.RedirectStandardError = $true
+$worker = [Diagnostics.Process]::Start($start)
+try {
+  $clock = [Diagnostics.Stopwatch]::StartNew()
+  $ack = ($env:XW_UPDATE_PLAN | ConvertFrom-Json).ack
+  while (![IO.File]::Exists($ack)) {
+    if ($worker.WaitForExit(50)) {
+      if (![IO.File]::Exists($ack)) {
+        $reason = $worker.StandardError.ReadToEnd() + $worker.StandardOutput.ReadToEnd()
+        [IO.File]::WriteAllText($ack, ('Update helper exited (' + $worker.ExitCode + '). ' + $reason))
+      }
+      break
+    }
+    if ($clock.ElapsedMilliseconds -ge 120000) { $worker.Kill(); exit 1 }
+  }
+} finally {
+  $worker.Dispose()
+}
+`
+
+// electron-builder UUID.v5(build.appId, ELECTRON_BUILDER_NS_UUID). Query the
+// same 64-bit registry view NSIS uses, including custom installation folders.
+const probe = `
+[Console]::OutputEncoding = New-Object System.Text.UTF8Encoding($false)
+$key = 'Software\\93c23918-ae16-52d5-a76a-4ce2e081ad5c'
+$parentPath = $null
+if ($env:PORTABLE_EXECUTABLE_FILE) {
+  try { $parentPath = [Diagnostics.Process]::GetProcessById([int]$env:XW_UPDATE_PARENT).MainModule.FileName } catch {}
+}
+function Read-InstallLocation([string]$root) {
+  try { [Microsoft.Win32.Registry]::GetValue(($root + '\\' + $key), 'InstallLocation', $null) }
+  catch { 'unreadable' }
+}
+@{
+  launcher = $parentPath
+  currentuser = Read-InstallLocation 'HKEY_CURRENT_USER'
+  allusers = Read-InstallLocation 'HKEY_LOCAL_MACHINE'
+} | ConvertTo-Json -Compress
+`
+
+async function getWindowsUpdateTarget({ execPath, env, arch }) {
+  if (process.platform !== 'win32' || arch !== 'x64') return null
+  const { stdout } = await run(powershell(), argumentsFor(probe), {
+    windowsHide: true, timeout: 15000, env: { ...env, XW_UPDATE_PARENT: String(process.ppid) },
+  })
+  const installed = JSON.parse(stdout)
+  if (env.PORTABLE_EXECUTABLE_FILE && sameFile(installed.launcher, env.PORTABLE_EXECUTABLE_FILE)) {
+    return { kind: 'portable', executable: installed.launcher, launcherPid: process.ppid }
+  }
+  if (path.basename(execPath).toLowerCase() !== 'xw code.exe') return null
+  for (const scope of ['currentuser', 'allusers']) {
+    if (!sameFile(installed[scope], path.dirname(execPath))) continue
+    // The NSIS all-users installer also uninstalls a parallel per-user copy.
+    if (scope === 'allusers' && installed.currentuser) return null
+    return { kind: 'nsis', executable: execPath, scope }
+  }
+  return null
+}
+
+async function applyWindowsUpdate({ target, file, version, sha256, userData }) {
+  if (!['nsis', 'portable'].includes(target?.kind) || !path.isAbsolute(file) || !path.isAbsolute(userData) ||
+      !path.isAbsolute(target.executable) || !/^[a-f0-9]{64}$/i.test(sha256)) {
+    throw new Error('更新文件或安装位置无效。')
+  }
+  const script = await fs.promises.readFile(path.join(__dirname, 'windows-update.ps1'), 'utf8')
+  const session = await fs.promises.mkdtemp(path.join(userData, '.update-handshake-'))
+  const ack = path.join(session, 'result')
+  const plan = { ...target, file, version, sha256, userData, ownerPid: process.pid, ack }
+  try {
+    await new Promise((resolve, reject) => {
+      const broker = spawn(powershell(), argumentsFor(startWorker), {
+        windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'], cwd: userData,
+        env: { ...process.env, XW_UPDATE_PLAN: JSON.stringify(plan), XW_UPDATE_WORKER: script },
+      })
+      broker.once('error', reject)
+      // The worker may inherit a pipe on Windows. Waiting for the broker's
+      // pipe closure would deadlock with the worker waiting for app shutdown.
+      broker.stdout.resume()
+      broker.stderr.resume()
+      broker.once('exit', code => {
+        broker.stdout.destroy()
+        broker.stderr.destroy()
+        code === 0 ? resolve() : reject(new Error('准备更新失败。'))
+      })
+    })
+    const result = await fs.promises.readFile(ack, 'utf8').catch(() => '')
+    if (result !== 'ready') throw new Error(result || '更新程序未能启动。')
+  } finally {
+    await fs.promises.rm(session, { recursive: true, force: true }).catch(() => {})
+  }
+}
+
+module.exports = { getWindowsUpdateTarget, applyWindowsUpdate }

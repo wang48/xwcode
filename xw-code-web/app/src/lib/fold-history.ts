@@ -36,6 +36,7 @@ import { projectedLimitNotice } from './codex-usage-limit.js'
 import { codexAssistantContent } from './codex-question-reply.js'
 import type { HarnessHistoryEntry, HarnessSessionEvent } from '@dsh-remote/client-core'
 import {
+  dshUserMessageText,
   hostMessageId,
   messageContentReasoning,
   messageContentText,
@@ -53,7 +54,8 @@ import type { ChatMessage } from './types.js'
  * @param entries history entries as returned by `HarnessAlphaClient.sessionHistory`
  * @param sessionId used as the message id namespace (ids must only be unique per session)
  */
-export function foldHistory(entries: HarnessHistoryEntry[], sessionId = '', codexQuestionItems?: Record<string, unknown>): ChatMessage[] {
+export function foldHistory(entries: HarnessHistoryEntry[], sessionId = '', codexQuestionItems?: Record<string, unknown>,
+  userText = dshUserMessageText): ChatMessage[] {
   const messages: ChatMessage[] = []
   const toolRows = new Map<string, number>()
   const idPrefix = sessionId.length > 0 ? `${sessionId}:` : ''
@@ -116,11 +118,11 @@ export function foldHistory(entries: HarnessHistoryEntry[], sessionId = '', code
       continue
     }
     if (event.type === 'user/message') {
-      flushStream()
       // Subagent settle notifications are stored as `user/message` with a
       // `source.kind: 'subagent-*'`; they are Host notices, not user turns.
       const notice = noticeFields(data)
       if (notice !== undefined) {
+        flushStream()
         messages.push({
           id: `${idPrefix}n${event.seq}`,
           role: 'notice',
@@ -132,9 +134,10 @@ export function foldHistory(entries: HarnessHistoryEntry[], sessionId = '', code
         })
         continue
       }
-      const text = messageContentText(data)
+      const text = userText(data)
       const attachments = messageAttachments(data)
       if (text.length > 0 || attachments.length > 0) {
+        flushStream()
         messages.push({
           id: hostMessageId(data) ?? `${idPrefix}e${event.seq}`,
           role: 'user',

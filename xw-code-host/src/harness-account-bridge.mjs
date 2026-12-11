@@ -2,6 +2,8 @@ import { z } from 'zod'
 import { HarnessRemoteBridge as UpstreamBridge } from '../vendor/ds-harness-remote/dist/harness-remote-bridge.js'
 import { RpcError } from '../vendor/ds-harness-remote/dist/safe-error.js'
 import { dshBalance, readDshApiWallet } from './account-quota.mjs'
+import { isDshSystemReminderSource, stripDshSystemReminders } from '../../xw-code-web/app/src/lib/dsh-system-reminders.ts'
+import { withDshCatalogTitles } from './dsh-catalog-titles.mjs'
 
 const client = z.object({
   version: z.string().min(1).max(128),
@@ -33,22 +35,28 @@ function textRecord(row) {
   const data = event.data
   const message = data?.message ?? data
   if (!message) return
-  const source = message.source?.kind ?? data.source?.kind
-  if (typeof source === 'string' && /^(?:subagent|agent-message$)/i.test(source.trim())) return
+  const source = message.source?.kind ? message.source : data.source
+  if (typeof source?.kind === 'string' && /^(?:subagent|agent-message$)/i.test(source.kind.trim())) return
+  const user = event.type === 'user/message'
+  if (user && isDshSystemReminderSource(source)) return
   const content = message.content
+  const blocks = typeof content === 'string' ? [content] : Array.isArray(content)
+    ? content.slice(0, 256).filter(block => block?.type === 'text' && typeof block.text === 'string').map(block => block.text)
+    : []
+  // Remove legacy frames before clipping, including catalogs much longer than the preview.
+  const legacy = user && !source?.kind
+  const containsFrame = legacy && blocks.some(text => text.includes('<system-reminder>') || text.includes('Time sampled while preparing turn '))
   let text = ''
-  if (typeof content === 'string') text = content.slice(0, 4097)
-  else if (Array.isArray(content)) {
-    for (const block of content.slice(0, 256)) {
-      if (block?.type !== 'text' || typeof block.text !== 'string') continue
-      text += (text ? '\n' : '') + block.text.slice(0, 4097 - text.length)
-      if (text.length >= 4097) break
-    }
+  if (containsFrame) text = stripDshSystemReminders(blocks.join('\n'))
+  else for (const block of blocks) {
+    text += (text ? '\n' : '') + block.slice(0, 4097 - text.length)
+    if (text.length >= 4097) break
   }
   if (!text) return
   const id = message.id ?? data.id
   return {type:'event', event:{type:event.type, seq:event.seq, time:event.time, data:{
     content: text.slice(0, 4096).replace(/data:[^\s)<>]+/gi, '[内嵌数据]') + (text.length > 4096 ? '…' : ''),
+    ...(user && typeof source?.kind === 'string' && source.kind.length <= 64 && {source:{kind:source.kind}}),
     ...(typeof id === 'string' && id.length && id.length <= 400 && {id}),
     ...(Number.isSafeInteger(data.turn) && {turn:data.turn}), ...(Number.isSafeInteger(data.step) && {step:data.step}),
     ...(['commentary','final_answer'].includes(message.phase) && {phase:message.phase}),
@@ -57,6 +65,7 @@ function textRecord(row) {
 
 export class HarnessRemoteBridge extends UpstreamBridge {
   async call(input) {
+    if (input?.endpoint === 'session/list') return withDshCatalogTitles(await super.call(input), this.gateway)
     if (input?.endpoint === 'xw/sessionTextPreview') {
       const parsed = previewRequest.safeParse(input)
       if (!parsed.success) throw new RpcError('INVALID_MESSAGE', 'Invalid DSH history preview request.')
