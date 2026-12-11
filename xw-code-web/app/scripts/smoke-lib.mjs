@@ -239,6 +239,31 @@ check('history previews survive reopening, exclude payloads, expire and invalida
   otherTab.write('hostA', 'codex:main', messages, clock + 16)
   assert.deepEqual(new SessionHistoryCache(account, false, storage).read('hostA', 'codex:main'), [])
 })
+check('legacy DSH previews reopen without runtime context and keep the real file question and answer', () => {
+  const rows = [
+    { id: 'question', role: 'user', text: '@example.csv\n\nSummarize the rows.' },
+    { id: 'context', role: 'user', text: '<system-reminder>\nThe following information describes your current session:\n\nCurrent working directory: "/example".\n</system-reminder>' },
+    { id: 'truncated', role: 'user', text: '<system-reminder>\nThe following information describes your current session:\n…' },
+    { id: 'answer', role: 'assistant', text: 'Here are the totals.' },
+  ]
+  const legacy = Date.now() + '\n' + JSON.stringify(rows)
+  let value = legacy
+  const storage = { getItem: key => key.startsWith('remote.history.') ? value : null,
+    setItem: (_key, next) => { value = next }, removeItem: () => { value = null } }
+  const cache = new SessionHistoryCache({ account: 'test', serverUrl: 'https://test.invalid' }, false, storage)
+  assert.deepEqual(cache.read('host', 'codex:test'), rows)
+  assert.equal(value, legacy)
+  const expected = [rows[0], rows[3]]
+  assert.deepEqual(cache.read('host', 'dsh-session'), expected)
+  assert.ok(!value.includes('system-reminder'))
+  assert.deepEqual(cache.read('host', 'dsh-session'), expected)
+  // A current Host can identify a literal quotation as human input. Reading a
+  // fresh cache must preserve that distinction even when the Host is offline.
+  const quotation = { ...rows[1], id: 'user-quotation' }
+  cache.write('host', 'dsh-session', [quotation], Date.now() + 1)
+  const reopened = new SessionHistoryCache({ account: 'test', serverUrl: 'https://test.invalid' }, false, storage)
+  assert.deepEqual(reopened.read('host', 'dsh-session'), [quotation])
+})
 check('passive pages preserve matching full history and cannot overwrite a newer foreground response', () => {
   const cache = new SessionHistoryCache({serverUrl:'https://test.invalid', account:'preview-test'}, true, undefined)
   const now = Date.now()
@@ -1020,6 +1045,50 @@ await checkAsync('Codex model catalog follows every page for new mobile sessions
   ])
 })
 
+await checkAsync('DSH titles reach open and background rows through metadata, even when a directory read overlaps a rename', async () => {
+  const connection = makeConnection()
+  const events = []
+  connection.options.onEvent = event => events.push(event)
+  connection.core = {}
+  let rows = []
+  connection.alpha = {
+    workspaceList: async () => ({ items: [], archivedSessionIds: [] }),
+    sessionList: async () => rows,
+  }
+  const read = async () => (await connection.listBackendCatalog('harness')).sessions.map(row => row.title)
+  const frame = (id, title, seq) => connection.handleFrame({ rpcId: '', payload: {
+    type: 'session/event', sessionId: id, event: { type: 'session/title', data: { title }, seq },
+  } })
+  // The global control baseline and live follow can arrive before the first directory read.
+  frame('open', 'Native generated title', 12)
+  connection.handleFrame({ rpcId: '', payload: {
+    type: 'session/projection', sessionId: 'background', key: 'sessionTitle', value: { title: 'Background title' }, seq: 8,
+  } })
+  rows = [{ sessionId: 'open', title: 'Untitled session' }, { sessionId: 'background', projections: { asOfSeq: 6, values: { title: 'Old' } } }]
+  assert.deepEqual(await read(), ['Native generated title', 'Background title'])
+  assert.deepEqual(events.map(e => [e.sessionId, e.title]), [['open', 'Native generated title'], ['background', 'Background title']])
+  frame('open', 'Stale replay', 10)
+  assert.equal(events.length, 2)
+  rows = [{ sessionId: 'open', title: 'Stale list label', projections: { asOfSeq: 12 } }]
+  assert.deepEqual(await read(), ['Native generated title'])
+  rows = [{ sessionId: 'open', title: 'Untitled session', projections: { asOfSeq: 15, values: { title: { title: 'New via catalog' } } } }]
+  assert.deepEqual(await read(), ['New via catalog'])
+  // Legacy Hosts omit the revision; a response started before the rename cannot undo it.
+  let release
+  connection.alpha.sessionList = () => new Promise(resolve => { release = resolve })
+  const pending = read()
+  frame('open', 'Edited during read', 16)
+  release([{ sessionId: 'open', title: 'Old catalog title' }])
+  assert.deepEqual(await pending, ['Edited during read'])
+  // A simultaneous turn event changes activity while the directory carries a new title and pin.
+  const prior = [{ sessionId: 'open', title: 'Old', running: true }]
+  const incoming = [{ sessionId: 'open', title: 'New', running: false, pinned: true }]
+  const merged = reconcileSessionActivity(prior, incoming, new Map([['open', { activity: true }]]))
+  assert.equal(merged[0].title, 'New')
+  assert.equal(merged[0].running, true)
+  assert.equal(merged[0].pinned, true)
+})
+
 await checkAsync('DSH reopens cwd-only sessions in their directory and never sends a display workspace ID to the Host', async () => {
   const connection = makeConnection()
   const calls = []
@@ -1599,6 +1668,50 @@ check('noticeFields ignores ordinary user messages and malformed sources', () =>
     noticeKind: 'subagent-settled',
     text: 'body',
   })
+})
+
+check('DSH hides generated context on live and history paths, retaining human text, attachments and quoted examples', () => {
+  const runtime = '<system-reminder>\nThe following information describes your current session:\nplatform: test\n</system-reminder>'
+  const skills = '<system-reminder>\nA skill is a reusable set of task-specific instructions. The following skills are available in this session:\n<available_skills></available_skills>\n</system-reminder>'
+  const clock = 'Time sampled while preparing turn 1, step 1: 2026-01-05T14:22:00+08:00[Asia/Shanghai]\n' +
+    'Browser time zone for this request: Asia/Shanghai. Interpret otherwise-unqualified dates and times in this zone.\n' +
+    'Elapsed since the preceding model-visible message: unavailable.'
+  const injected = runtime + skills + '\n' + clock
+  const quote = 'Example:\n```xml\n' + injected + '\n```'
+  const mapper = new MuxFrameMapper()
+  const image = {type:'image', attachment:{ attachmentId:'pic', name:'test.png', mediaType:'image/png' }}
+  for (const [data, expected] of [
+    [{ content: injected }, undefined],
+    [{ content: clock }, undefined],
+    [{ content: '我的问题\n\n' + injected }, '我的问题'],
+    [{ content: quote }, quote],
+    [{ message: {content: injected, source: {kind:'user'}} }, injected],
+    [{ content: 'runtime facts', source: {kind:'plugin', plugin:'@deepseek-ai/dsh-system-prompt'} }, undefined],
+    [{ content: 'clock reading', source: {kind:'plugin', plugin:'time-context'} }, undefined],
+    [{ message: {content:'catalog update', source:{kind:'skill-catalog'}} }, undefined],
+    [{ content: [{ type:'text', text:injected }, image] }, ''],
+  ]) {
+    const event = {type:'user/message', seq:12, time:101, data}
+    const history = foldHistory([{event}], 'session')
+    const live = mapper.map({ payload: {type:'session/event', sessionId:'session', event} })
+    assert.equal(history.length, expected === undefined ? 0 : 1)
+    assert.equal(history[0]?.text, expected)
+    assert.deepEqual(live.map(e => e.message), history)
+    if (expected === '') assert.equal(history[0].attachments[0].reference.attachmentId, 'pic')
+  }
+  const raw = {type:'user/message', seq:13, time:102, data:{content:injected}}
+  assert.equal(foldAgentHistory([{event:raw}], 'claude:session')[0].text, injected)
+  assert.equal(mapper.map({payload:{type:'session/event', sessionId:'codex:session', event:raw}})[0].message.text, injected)
+})
+
+await checkAsync('only preview recovery removes a cut-off generated reminder outside fenced code', async () => {
+  const { stripDshSystemReminders } = await import(new URL('dsh-system-reminders.ts', lib))
+  const clipped = '<system-reminder>\nA skill is a reusable set of task-specific instructions. more…'
+  assert.equal(stripDshSystemReminders('保留正文\n' + clipped, true), '保留正文')
+  for (const text of ['```\n' + clipped, '<system-reminder>这里是一段引用…']) {
+    assert.equal(stripDshSystemReminders(text, true), text)
+  }
+  assert.equal(stripDshSystemReminders(clipped), clipped)
 })
 
 check('foldHistory emits a notice row and ignores agent/inbox/spliced duplicates', () => {

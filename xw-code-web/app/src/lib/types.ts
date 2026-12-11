@@ -377,7 +377,7 @@ export type ChatEvent =
   | { type: 'session/transcript'; sessionId: string; messages: ChatMessage[]; awaitingSync: false | 'pending' | 'active'; openingHistory?: true }
   | { type: 'message/added'; sessionId: string; message: ChatMessage }
   | { type: 'message/updated'; sessionId: string; message: ChatMessage }
-  | { type: 'session/updated'; sessionId: string; title?: string; running?: boolean; updatedAt?: number; observedState?: import('@dsh-remote/client-core').CodexObservedState }
+  | { type: 'session/updated'; sessionId: string; title?: string; titleSeq?: number; running?: boolean; updatedAt?: number; observedState?: import('@dsh-remote/client-core').CodexObservedState }
   | { type: 'usage/updated'; sessionId: string; usage: RemoteUsage }
   | { type: 'state'; state: ConnectionState; detail?: string }
   | { type: 'error'; message: string }

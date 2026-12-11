@@ -21,6 +21,7 @@ import type { HarnessHistoryEntry } from '@dsh-remote/client-core'
 import { usageLimitMessage } from './codex-usage-limit.js'
 import { codexAssistantContent } from './codex-question-reply.js'
 import { foldHistory } from './fold-history.js'
+import { messageContentText } from './message-fields.js'
 import type {
   AgentBackend,
   AgentBackendStatus,
@@ -307,7 +308,7 @@ export function codexHistoryEntries(page: unknown): HarnessHistoryEntry[] {
 
 export function codexHistoryMessages(page: unknown, sessionId: string): ChatMessage[] {
   const questionItems = isRecord(page) && isRecord(page.questionItems) ? page.questionItems : undefined
-  return foldHistory(codexHistoryEntries(page), sessionId, questionItems).map(message =>
+  return foldHistory(codexHistoryEntries(page), sessionId, questionItems, messageContentText).map(message =>
     message.role === 'user' ? { ...message, ...codexUserContent(message.text) } : message)
 }
 
@@ -338,7 +339,7 @@ function historyEntries(inputs: Array<{ event?: unknown; view?: unknown; fallbac
 
 /** Fold mapped Codex/ACP history entries into our chat transcript. */
 export function foldAgentHistory(entries: HarnessHistoryEntry[], sessionId: string): ChatMessage[] {
-  return foldHistory(entries, sessionId)
+  return foldHistory(entries, sessionId, undefined, messageContentText)
 }
 
 /**

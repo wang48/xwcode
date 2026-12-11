@@ -60,6 +60,7 @@ import { composeContextBreakdown, foldSurfaceEstimate } from './context-estimate
 import { MuxFrameMapper } from './events.js'
 import { isSessionUnavailable, sessionWriteConflict, toReadableError } from './errors.js'
 import { foldHistory } from './fold-history.js'
+import { dshUserMessageText } from './message-fields.js'
 import { executeHostFileRead, executeHostListDir } from './host-files.js'
 import { foldHistoryStats, mergeSessionStats } from './history-stats.js'
 import { randomUuid, type DeviceIdentity } from './identity.js'
@@ -67,7 +68,7 @@ import { SessionPreferences } from './session-preferences.js'
 import { sha256 } from '@noble/hashes/sha256'
 import { bytesToHex } from '@noble/hashes/utils'
 import { SecureTransport } from './secure-transport.js'
-import { createdSessionInfo, toCodexModelOptions, toModelSelection, toSessionModels } from './session-models.js'
+import { createdSessionInfo, harnessTitle, toCodexModelOptions, toModelSelection, toSessionModels } from './session-models.js'
 import { FRAME_TRANSFER_CAPABILITIES, withFrameTransfers } from './transfer-core.js'
 import {
   codexSessionUsage,
@@ -217,6 +218,8 @@ export class RemoteConnection {
   private codexTailUnsupported = false
   private refreshCodexSelection?: () => void
   private readonly lastCatalogs = new Map<AgentBackend, SessionCatalog>()
+  private readonly harnessTitles = new Map<string, { title: string; seq?: number; arrival: number }>()
+  private titleArrival = 0
   private codexCatalogCache?: {
     head: string
     membership: string
@@ -356,6 +359,7 @@ export class RemoteConnection {
     this.historyStatsCache.clear()
     this.contextBreakdownCache.clear()
     this.lastCatalogs.clear()
+    this.harnessTitles.clear()
     this.catalogRequests.clear()
     this.codexCatalogCache = undefined
     this.newCodexThreads.clear()
@@ -516,7 +520,9 @@ export class RemoteConnection {
 
   private async readHarnessCatalog(): Promise<SessionCatalog> {
     const alpha = this.requireAlpha()
+    const started = this.titleArrival
     const [list, rows] = await Promise.all([alpha.workspaceList(), alpha.sessionList()])
+    if (this.alpha !== alpha) throw new Error('连接的主机已发生变化。')
     const workspaces: WorkspaceInfo[] = []
     const sessions: SessionInfo[] = []
     const workspaceBySession = new Map<string, string>()
@@ -553,7 +559,18 @@ export class RemoteConnection {
           workspace.sessionIds.push(row.sessionId)
           workspaceId = workspace.workspaceId
         }
-        const info = toSessionInfo(row, workspaceId)
+        const cached = this.harnessTitles.get(row.sessionId)
+        const seq = row.projections?.asOfSeq
+        let title = catalogHarnessTitle(row)
+        // A native title record at the same cursor is authoritative over a stale list label.
+        const newerLiveTitle = cached && (cached.seq !== undefined && seq !== undefined
+          ? cached.seq > seq || (cached.seq === seq && cached.arrival > 0) : cached.arrival > started)
+        if (cached && (title === undefined || newerLiveTitle)) {
+          title = cached.title
+        } else if (title !== undefined) {
+          this.harnessTitles.set(row.sessionId, { title, seq, arrival: 0 })
+        }
+        const info = toSessionInfo(row, workspaceId, title)
         if (pinnedIds.has(row.sessionId)) info.pinned = true
         sessions.push(info)
       }
@@ -743,7 +760,7 @@ export class RemoteConnection {
       const alpha = this.requireAlpha()
       const entries = await alpha.sessionPreview(sessionId, 16, signal)
       if (alpha !== this.alpha) return []
-      return foldHistory(entries, sessionId)
+      return foldHistory(entries, sessionId, undefined, data => dshUserMessageText(data, true))
     }
     return []
   }
@@ -2310,6 +2327,12 @@ export class RemoteConnection {
       return
     }
     for (const event of events) {
+      if (event.type === 'session/updated' && event.title !== undefined) {
+        const cached = this.harnessTitles.get(event.sessionId)
+        if (event.titleSeq !== undefined && cached?.seq !== undefined && event.titleSeq < cached.seq) continue
+        this.harnessTitles.set(event.sessionId, { title: event.title, seq: event.titleSeq, arrival: ++this.titleArrival })
+        if (cached?.title === event.title) continue
+      }
       if (event.type === 'session/permission' && event.sessionId === this.currentSessionId) ++this.permissionNotification
       if (event.type === 'quota-invalidated') this.accountQuotas.delete(event.backend)
       // Cache the live context size (usage chunk / projection) so later
@@ -2351,6 +2374,7 @@ export class RemoteConnection {
     this.historyStatsCache.clear()
     this.contextBreakdownCache.clear()
     this.lastCatalogs.clear()
+    this.harnessTitles.clear()
     this.catalogRequests.clear()
     this.codexCatalogCache = undefined
     this.newCodexThreads.clear()
@@ -2383,18 +2407,18 @@ function harnessPathKey(path: string): string {
   return path.replace(/\/+$/, '') || '/'
 }
 
-function toSessionInfo(session: HarnessRemoteSession, workspaceId: string | undefined): SessionInfo {
-  const projectionTitle = session.projections?.values?.title
-  const title = typeof session.title === 'string' && session.title.length > 0
-    ? session.title
-    : typeof projectionTitle === 'string' && projectionTitle.length > 0
-      ? projectionTitle
-      : 'Untitled session'
+function catalogHarnessTitle(session: HarnessRemoteSession): string | undefined {
+  const values = session.projections?.values
+  return harnessTitle(values?.title) ?? harnessTitle(values?.sessionTitle) ??
+    (session.title === 'Untitled session' ? undefined : harnessTitle(session.title))
+}
+
+function toSessionInfo(session: HarnessRemoteSession, workspaceId: string | undefined, title = catalogHarnessTitle(session)): SessionInfo {
   return {
     sessionId: session.sessionId,
     ...(workspaceId === undefined ? {} : { workspaceId }),
     ...(typeof session.cwd === 'string' && session.cwd.length > 0 ? { cwd: session.cwd } : {}),
-    title,
+    title: title ?? '未命名会话',
     ...(typeof session.updatedAt === 'number' ? { updatedAt: session.updatedAt } : {}),
     ...(Number.isSafeInteger(session.projections?.asOfSeq) ? { historyRevision: String(session.projections!.asOfSeq) } : {}),
     running: session.running === true,

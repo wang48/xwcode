@@ -41,7 +41,7 @@ import { errorMessage } from './errors'
 import { buildSessionMarkdown, downloadMarkdown } from './export-logs.js'
 import { IconAlertCircle, IconX } from './icons'
 import { SessionsScreen } from './SessionsScreen'
-import { buildSessionGroups, reconcileSessionActivity, sessionWorkspace, type CatalogSnapshot, type HostFilter, type SessionGroup } from './session-groups.js'
+import { buildSessionGroups, reconcileSessionActivity, sessionWorkspace, type CatalogSnapshot, type HostFilter, type LiveCatalogChanges, type SessionGroup } from './session-groups.js'
 import { useProjectPins } from './project-pins'
 import { Sidebar } from './Sidebar'
 import { ArchivedSessionsDialog } from './ArchivedSessionsDialog'
@@ -328,7 +328,7 @@ export function Shell({
   const requestRef = useRef(0)
   const catalogTokenRef = useRef(0)
   const readingCatalog = useRef(false)
-  const catalogLiveUpdates = useRef(new Map<AgentBackend, Set<string>>())
+  const catalogLiveUpdates = useRef(new Map<AgentBackend | 'all', LiveCatalogChanges>())
   const usageCacheRef = useRef(new Map<string, RemoteUsage>())
   const usageTokenRef = useRef(0)
 
@@ -337,6 +337,8 @@ export function Shell({
     const token = catalogTokenRef.current + 1
     catalogTokenRef.current = token
     readingCatalog.current = true
+    const liveUpdates: LiveCatalogChanges = new Map()
+    catalogLiveUpdates.current.set('all', liveUpdates)
     try {
       const [nextWorkspaces, nextSessions] = await Promise.all([
         client.listWorkspaces(),
@@ -348,7 +350,7 @@ export function Shell({
       // reconnecting. Keep the open conversation while its history is restored.
       setSessions(previous => {
         const open = previous.find(item => item.sessionId === selectedRef.current)
-        const incoming = reconcileSessionActivity(previous, nextSessions)
+        const incoming = reconcileSessionActivity(previous, nextSessions, liveUpdates)
         return open && !incoming.some(item => item.sessionId === open.sessionId) ? [open, ...incoming] : incoming
       })
       setWorkspaces(nextWorkspaces)
@@ -358,6 +360,7 @@ export function Shell({
       if (catalogTokenRef.current === token) setShellError(errorMessage(error))
       return undefined
     } finally {
+      if (catalogLiveUpdates.current.get('all') === liveUpdates) catalogLiveUpdates.current.delete('all')
       if (catalogTokenRef.current === token) {
         readingCatalog.current = false
         setCatalogLoading(false)
@@ -415,7 +418,7 @@ export function Shell({
       pending.delete(source)
       inFlight.add(source)
       const version = catalogTokenRef.current
-      const liveUpdates = new Set<string>()
+      const liveUpdates: LiveCatalogChanges = new Map()
       catalogLiveUpdates.current.set(source, liveUpdates)
       const slow = window.setTimeout(() => { if (!status.has(source)) { status.set(source, 'slow'); publish() } }, 650)
       try {
@@ -429,12 +432,7 @@ export function Shell({
         setWorkspaces(previous => replaceCatalogSource(previous, source, catalog.workspaces))
         setSessions(previous => {
           const current = previous.find(item => item.sessionId === selectedRef.current && backendOf(item) === source)
-          let incoming = reconcileSessionActivity(previous, catalog.sessions)
-          if (liveUpdates.size) {
-            // Keep rows updated by the live stream while this snapshot was in flight.
-            const newer = new Map(previous.filter(item => liveUpdates.has(item.sessionId)).map(item => [item.sessionId, item]))
-            incoming = incoming.map(item => newer.get(item.sessionId) ?? item)
-          }
+          let incoming = reconcileSessionActivity(previous, catalog.sessions, liveUpdates)
           // New threads may be absent from the index until their first turn.
           if (current && !incoming.some(item => item.sessionId === current.sessionId)) incoming = [...incoming, current]
           return replaceCatalogSource(previous, source, incoming)
@@ -894,7 +892,12 @@ export function Shell({
           }
           const source = sessionBackendFromId(event.sessionId)
           const observedAt = Date.now()
-          catalogLiveUpdates.current.get(source)?.add(event.sessionId)
+          for (const updates of [catalogLiveUpdates.current.get('all'), catalogLiveUpdates.current.get(source)]) {
+            if (updates) updates.set(event.sessionId, { ...updates.get(event.sessionId),
+              ...(event.title !== undefined && { title: event.title }),
+              ...((event.running !== undefined || event.updatedAt !== undefined || unconfirmed) && { activity: true }),
+            })
+          }
           setSessions(previous =>
             previous.map(session =>
               session.sessionId === event.sessionId
