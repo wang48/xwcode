@@ -19,6 +19,26 @@ self.addEventListener('activate', event => {
   })())
 })
 
+async function shellNavigation(request, hasQuery) {
+  const cached = await caches.match('/index.html', { cacheName }).catch(() => undefined)
+  if (!cached) return fetch(request)
+  // A query may carry pairing or login parameters. Keep its normal navigation
+  // lifetime and never put its response in the offline cache.
+  if (hasQuery) return fetch(request).catch(() => cached)
+
+  // A LAN address can remain reachable while the server stops responding.
+  // Bound the wait for response headers when an installed shell can take over.
+  const controller = new AbortController()
+  const timer = setTimeout(() => controller.abort(), 2500)
+  try {
+    return await fetch(request, { signal: controller.signal })
+  } catch {
+    return cached
+  } finally {
+    clearTimeout(timer)
+  }
+}
+
 self.addEventListener('fetch', event => {
   const { request } = event
   const url = new URL(request.url)
@@ -27,11 +47,7 @@ self.addEventListener('fetch', event => {
   // Fetch current HTML online. A clean, previously installed shell can be
   // opened offline. Never write the response to a private navigation to cache.
   if (request.mode === 'navigate' && (url.pathname === '/' || url.pathname === '/index.html')) {
-    event.respondWith(fetch(request).catch(async error => {
-      const cached = await (await caches.open(cacheName)).match('/index.html')
-      if (cached) return cached
-      throw error
-    }))
+    event.respondWith(shellNavigation(request, !!url.search))
   } else if (!url.search && shell.has(url.pathname)) {
     event.respondWith((async () => {
       const cache = await caches.open(cacheName)

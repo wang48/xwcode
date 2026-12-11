@@ -2,10 +2,12 @@
 import assert from 'node:assert/strict'
 import { spawn } from 'node:child_process'
 import { once } from 'node:events'
+import { createServer } from 'node:http'
 import fs from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
 import { createInterface } from 'node:readline'
+import { setTimeout as delay } from 'node:timers/promises'
 import puppeteer from 'puppeteer-core'
 
 const notice = '[data-testid="pwa-install-notice"]'
@@ -160,6 +162,80 @@ async function checkNotificationClick(worker, page, target) {
   assert.deepEqual(await click(), [new URL('/#conversation?' + query, page.url()).href])
 }
 
+async function checkPushNotifications(browser, page, origin, target) {
+  // The install tests opened other contexts with the same scope. Select the
+  // activated worker controlling this page, after all those contexts have closed.
+  await page.bringToFront()
+  const scope = await page.evaluate(async () => (await navigator.serviceWorker.ready).scope)
+  assert.equal(scope, origin + '/')
+  assert.equal(await page.evaluate(() => Notification.permission), 'granted')
+  const cdp = await page.createCDPSession()
+  try {
+    const { targetInfo } = await cdp.send('Target.getTargetInfo')
+    const versions = new Map()
+    cdp.on('ServiceWorker.workerVersionUpdated', update => {
+      for (const version of update.versions) versions.set(version.versionId, version)
+    })
+    await cdp.send('ServiceWorker.enable')
+    await cdp.send('ServiceWorker.startWorker', { scopeURL: scope })
+    let active
+    const deadline = Date.now() + 15000
+    do {
+      active = [...versions.values()].find(v => v.scriptURL === origin + '/sw.js' &&
+        v.controlledClients?.includes(targetInfo.targetId) && v.status === 'activated' && v.runningStatus === 'running')
+      if (!active) await delay(50)
+    } while (!active && Date.now() < deadline)
+    assert.ok(active, 'Missing activated worker for test tab: ' + JSON.stringify([...versions.values()]))
+    const workerTarget = await browser.waitForTarget(t => t.browserContext() === page.browserContext() &&
+      t.type() === 'service_worker' && t.url() === active.scriptURL)
+    const worker = await workerTarget.worker()
+    for (const kind of ['approval', 'completed']) {
+      await cdp.send('ServiceWorker.deliverPushMessage', { origin, registrationId: active.registrationId,
+        data: JSON.stringify({ ...target, kind }) })
+      const body = kind === 'approval' ? '会话正在等待你的批准' : '本轮任务已完成'
+      const tag = JSON.stringify([target.deviceId, target.hostId, target.sessionId, kind])
+      // Notification delivery doesn't paint the document. Poll the persistent
+      // notifications from Node, independently of headless tab animation frames.
+      const until = Date.now() + 15000
+      let notification
+      do {
+        notification = await page.evaluate(async tag => {
+          const [item] = await (await navigator.serviceWorker.ready).getNotifications({ tag })
+          return item && { title: item.title, body: item.body, data: item.data }
+        }, tag)
+        if (!notification) await delay(100)
+      } while (!notification && Date.now() < until)
+      assert.deepEqual(notification, { title: 'XW Code', body, data: target }, kind + ' push must display its notification')
+    }
+    await checkNotificationClick(worker, page, target)
+  } finally { await cdp.detach() }
+}
+
+// Reuse the stopped origin. Keep the navigation socket open without sending
+// headers, as can happen when a reachable LAN server stops answering.
+async function checkStalledNavigation(browser, origin) {
+  let received = false
+  const stalled = createServer((req, res) => {
+    if (req.url === '/') received = true
+    else res.writeHead(503).end()
+  })
+  stalled.listen(Number(new URL(origin).port), '127.0.0.1')
+  await once(stalled, 'listening')
+  const page = await browser.newPage()
+  try {
+    const response = await page.goto(origin + '/#conversation?host=host-A&session=session-B&device=device-C',
+      { waitUntil: 'domcontentloaded', timeout: 12000 })
+    assert.ok(received, 'the worker should try the current online shell')
+    assert.ok(response.fromServiceWorker())
+    await page.waitForFunction(() => !!window.__dshClient)
+  } finally {
+    const closed = new Promise(resolve => stalled.close(resolve))
+    stalled.closeAllConnections()
+    await page.close()
+    await closed
+  }
+}
+
 const app = path.resolve(import.meta.dirname, '../app')
 const copyPrefix = path.join(os.tmpdir(), 'xw-pwa-shell-')
 const dist = await fs.mkdtemp(copyPrefix)
@@ -182,11 +258,6 @@ try {
   await browser.defaultBrowserContext().overridePermissions(origin, ['notifications'])
   let page = await browser.newPage()
   const devtools = await page.createCDPSession()
-  let registrationId
-  devtools.on('ServiceWorker.workerRegistrationUpdated', ({ registrations }) => {
-    registrationId = registrations.find(item => item.scopeURL === origin + '/')?.registrationId ?? registrationId
-  })
-  await devtools.send('ServiceWorker.enable')
   await page.goto(origin)
   await page.waitForFunction(() => !!navigator.serviceWorker.controller)
   const { errors, data } = await devtools.send('Page.getAppManifest')
@@ -208,17 +279,8 @@ try {
   assert.ok(cacheEntries.every(path => !path.includes('?') && !path.startsWith('/api/') && !path.endsWith('.map')))
 
   // DevTools delivers the payload to the real worker; no live push account is required.
-  assert.ok(registrationId)
   const target = { hostId: 'host-A', sessionId: 'session-B', deviceId: 'device-C' }
-  for (const kind of ['approval', 'completed']) {
-    await devtools.send('ServiceWorker.deliverPushMessage', { origin, registrationId, data: JSON.stringify({ ...target, kind }) })
-    const body = kind === 'approval' ? '会话正在等待你的批准' : '本轮任务已完成'
-    await page.waitForFunction(async (body, sessionId) =>
-      (await (await navigator.serviceWorker.ready).getNotifications()).some(n => n.body === body && n.data.sessionId === sessionId),
-    {}, body, target.sessionId)
-  }
-  const worker = await (await browser.waitForTarget(item => item.type() === 'service_worker' && item.url() === origin + '/sw.js')).worker()
-  await checkNotificationClick(worker, page, target)
+  await checkPushNotifications(browser, page, origin, target)
 
   // Simulate a deployment removing the previous hashed bundle. A live tab
   // must still read it, while the replacement worker waits with its own shell.
@@ -255,7 +317,9 @@ try {
   assert.equal(await page.evaluate(async () => {
     try { await fetch('/api/v1/account/devices'); return true } catch { return false }
   }), false)
-  console.log('PWA shell passed: install notices and guides, browser installability, notifications, shell upgrade, offline cold start and private-request isolation.')
+  await page.close()
+  await checkStalledNavigation(browser, origin)
+  console.log('PWA shell passed: install notices and guides, browser installability, notifications, shell upgrade, offline and stalled-origin cold starts, and private-request isolation.')
 } finally {
   lines.close()
   if (!server.killed) server.kill()
