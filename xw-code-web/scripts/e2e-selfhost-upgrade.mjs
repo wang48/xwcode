@@ -31,7 +31,7 @@ for (const key of Object.keys(env)) if (/^(?:DSH_|CODEX_|ANTHROPIC_|OPENAI_|DEEP
 const children = new Set()
 function run(name, file, extra) {
   const child = spawn(process.execPath, [file], {
-    cwd: dir, windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'], env: { ...env, ...extra },
+    cwd: dir, windowsHide: true, stdio: ['ignore', 'pipe', 'pipe', ...(name === 'Host' ? ['ipc'] : [])], env: { ...env, ...extra },
   })
   children.add(child)
   child.once('exit', () => children.delete(child))
@@ -101,6 +101,13 @@ async function openHistory(page) {
   const row = await page.waitForSelector(sessionSelector, { visible: true })
   await row.click()
   await checkMessage(page, 'Saved before maintenance')
+}
+async function fixtureCommand(host, command) {
+  const reply = once(host, 'message', { signal: AbortSignal.timeout(5000) })
+  host.send(command)
+  const [response] = await reply
+  assert.equal(response.command, command)
+  return response
 }
 async function checkMessage(page, text) {
   await page.waitForFunction(expected => [...document.querySelectorAll('[data-role=assistant]')].some(
@@ -180,7 +187,14 @@ try {
   // A cached transcript can appear before the browser reconnects. A new
   // acknowledgement proves this browser has finished the authenticated handshake.
   await send(page, 'after upgrade')
+  const userMessages = await page.$$eval('[data-role=user]', rows => rows.map(row => row.textContent))
+  assert.ok(userMessages.some(text => text.includes('sample.csv') && text.includes('Summarize these rows.')))
+  assert.ok(userMessages.some(text => text.includes('after upgrade')))
+  assert.ok(!userMessages.some(text => /<system-reminder>|Clock sample for the upgrade fixture/.test(text)),
+    'DSH runtime context must stay out of both restored and live messages')
   if (!process.env.XW_BASELINE_HOST_ENTRY) {
+    await page.waitForFunction(() => document.querySelector('[data-testid=chat-title]')?.textContent.includes('Sample CSV totals'),
+      { timeout: 5000 })
     // This fixture has a DSH carrier and explicitly disables Codex. Exercise
     // the production Host bundle and the browser's authenticated describe RPC.
     const features = await page.evaluate(() => window.__dshClient.hostRuntimeCapabilities())
@@ -190,9 +204,24 @@ try {
     })
   }
   await page.goto('about:blank')
+  // Exercise a data-saving mobile client where passive previews cannot supply a title.
+  await page.evaluateOnNewDocument(() => {
+    Object.defineProperty(navigator.connection, 'saveData', { configurable: true, value: true })
+  })
+  await fixtureCommand(host, 'seed-background')
   await page.goto(origin)
   await openHistory(page)
   await checkMessage(page, 'Acknowledged after upgrade')
+  await page.click('[data-testid=back-button]')
+  const background = '[data-testid=sessions-screen] [data-session-id="unopened-dsh-session"]'
+  await page.waitForSelector(background, { visible: true })
+  assert.ok(!(await page.$eval(background, row => row.textContent)).includes('Nightly import review'))
+  await fixtureCommand(host, 'rename-background')
+  await page.waitForFunction(selector => document.querySelector(selector)?.textContent.includes('Nightly import review'),
+    { timeout: 15000 }, background)
+  assert.equal((await fixtureCommand(host, 'background-reads')).backgroundReads, 0, 'An unopened title must come from metadata alone')
+  console.log('PASS: external DSH rename reached the mobile session list with zero transcript reads')
+  await openHistory(page)
   assert.deepEqual(await enrollments(), devices, 'device IDs and public keys must survive maintenance')
   assert.deepEqual(registration, [], 'the returning browser must not log in or pair again')
   if (!process.env.XW_BASELINE_HOST_ENTRY?.includes('upstream-plugin-host')) {

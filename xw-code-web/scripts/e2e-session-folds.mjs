@@ -907,7 +907,7 @@ async function checkCodexLimitNotice(page) {
   await page.waitForSelector(stopHint, { hidden: true })
 }
 
-async function verifyRailPopover(page, selector) {
+async function verifyRailPopover(page, selector, beforeDismiss) {
   const trigger = '[data-testid="host-menu"]'
   await page.waitForSelector(trigger, { visible: true })
   for (const delayAnchor of [false, true]) {
@@ -943,6 +943,7 @@ async function verifyRailPopover(page, selector) {
     }, selector, trigger, delayAnchor)
     assert.ok(frames.length >= 6)
     assert.ok(frames.every(f => f.anchorWidth > 0 && Math.abs(f.dx) <= 1 && Math.abs(f.dy) <= 1), JSON.stringify(frames))
+    await beforeDismiss?.()
     await page.keyboard.press('Escape')
     await page.waitForSelector(selector, { hidden: true })
   }
@@ -1079,7 +1080,20 @@ try {
           await page.tap(trigger)
           await page.waitForSelector('[data-testid="permission-option"]', { visible: true })
           assert.equal(await page.$(active), null)
-          await page.tap('.composer-pop[data-kind="permissions"] [aria-label="关闭"]')
+          const close = '.composer-pop[data-kind="permissions"] [aria-label="关闭"]'
+          const point = await page.$eval(close, button => {
+            const rect = button.getBoundingClientRect()
+            return { x: rect.left + rect.width / 2, y: rect.top + rect.height / 2 }
+          })
+          // A host can report the current permission between touchstart and touchend.
+          const touch = await page.touchscreen.touchStart(point.x, point.y)
+          await page.evaluate(sessionId => window.__dshClient.emit({
+            type: 'session/permission', sessionId, preset: 'workspace-write',
+          }), id)
+          await page.waitForSelector(active + '[data-preset="workspace-write"]', { visible: true })
+          assert.ok(await page.$eval(close, (button, point) => button.contains(document.elementFromPoint(point.x, point.y)), point))
+          await touch.end()
+          await page.waitForSelector(close, { hidden: true })
         }
         await page.tap('[data-testid="back-button"]')
         await page.waitForSelector(root, { visible: true })
@@ -1265,9 +1279,18 @@ try {
       await home.setViewport({ width: 1200, height: 780 })
       await home.evaluateOnNewDocument(() => {
         window.desktopClient = { status: async () => ({ defaultAddress: 'http://localhost' }) }
+        window.desktopLoginServers = { list: async () => ['http://localhost', 'https://workspace.example.test'] }
       })
       await home.goto(url)
-      await verifyRailPopover(home, '.server-connect-dropdown')
+      const panel = '.server-connect-dropdown'
+      await verifyRailPopover(home, panel, async () => {
+        await home.click('#login-server')
+        const suggestions = panel + ' [role="listbox"]'
+        await home.waitForSelector(suggestions, { visible: true })
+        await home.keyboard.press('Escape')
+        await home.waitForSelector(suggestions, { hidden: true })
+        await home.waitForSelector(panel, { visible: true })
+      })
     } finally { await ctx.close() }
   })
   await check('Desktop / compact source indent and aligned session titles', () => checkIndentation(page, root))

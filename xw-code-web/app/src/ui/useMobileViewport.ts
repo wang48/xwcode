@@ -109,6 +109,12 @@ export function useMobileViewport() {
     }
     const startEditing = (event: FocusEvent) => {
       if (!editing(event.target)) return
+      // A second tap can arrive after the keyboard retracts but before the
+      // resize frame records the restored layout. Capture it while it is visible.
+      if (viewport.scale === 1 && root.hasAttribute('data-ios-standalone')) {
+        restingHeight = innerWidth === restingWidth ? Math.max(restingHeight, innerHeight) : innerHeight
+        restingWidth = innerWidth
+      }
       sync()
       // WebKit can publish its final keyboard geometry after the resize event.
       clearTimeout(settleTimer)

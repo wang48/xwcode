@@ -38,9 +38,11 @@
  */
 import { projectedLimitNotice } from './codex-usage-limit.js'
 import { isDshQuotaFailure } from './account-quota.js'
+import { harnessTitle } from './session-models.js'
 import { sessionBackendFromId } from './agent-backends.js'
 import type { HarnessClientFrame, HarnessHistoryEntry, HarnessSessionEvent } from '@dsh-remote/client-core'
 import {
+  dshUserMessageText,
   hostMessageId,
   messageContentReasoning,
   messageContentText,
@@ -124,6 +126,10 @@ export class MuxFrameMapper {
       ...(view === undefined ? {} : { view }),
     }
     switch (event.type) {
+      case 'session/title': {
+        const title = harnessTitle(data)
+        return title ? [{ type: 'session/updated', sessionId, title, titleSeq: event.seq }] : []
+      }
       case 'user/message':
         return this.userMessage(sessionId, event, entry)
       case 'assistant/message':
@@ -215,15 +221,11 @@ export class MuxFrameMapper {
       }
       return [{ type: 'message/added', sessionId, message }]
     }
-    return this.messageAdded(sessionId, entry, 'user')
-  }
-
-  private messageAdded(sessionId: string, entry: HarnessHistoryEntry, role: 'user' | 'assistant'): ChatEvent[] {
-    const text = messageContentText(entry.event.data)
-    const reasoning = role === 'assistant' ? messageContentReasoning(entry.event.data) : ''
-    const attachments = role === 'user' ? messageAttachments(entry.event.data) : []
-    if (text.length === 0 && reasoning.length === 0 && attachments.length === 0) return []
-    const message = historyMessage(sessionId, entry, role, text, reasoning)
+    const text = sessionBackendFromId(sessionId) === 'harness'
+      ? dshUserMessageText(event.data) : messageContentText(event.data)
+    const attachments = messageAttachments(event.data)
+    if (!text.length && !attachments.length) return []
+    const message = historyMessage(sessionId, entry, 'user', text, '')
     if (attachments.length) message.attachments = attachments
     return [{ type: 'message/added', sessionId, message }]
   }
@@ -325,9 +327,8 @@ export class MuxFrameMapper {
       return [{ type: 'session/permission', sessionId, preset: typeof preset === 'string' ? preset : undefined }]
     }
     if (key === 'title' || key === 'sessionTitle') {
-      const value = payload.value
-      const title = typeof value === 'string' ? value : isRecord(value) && typeof value.title === 'string' ? value.title : undefined
-      if (title !== undefined && title.length > 0) return [{ type: 'session/updated', sessionId, title }]
+      const title = harnessTitle(payload.value)
+      if (title) return [{ type: 'session/updated', sessionId, title, ...(typeof payload.seq === 'number' && { titleSeq: payload.seq }) }]
     }
     if (key === 'tokenUsage' || key === 'sessionStats' || key === 'contextPressure') {
       // Newer Hosts publish footer statistics as projections. Merge the three

@@ -38,7 +38,9 @@ export function apply(ctx) {
     const makePeer = host.createOwnerPeerFactory(context, Peer, context.get('connection'))
     const owner = makePeer()
     if (!owner) throw new Error('Installed DSH cannot create a local session peer')
-    const local = peer => ({ ...carrier.local(peer), apiWalletConnection: () => apiWalletConnection(context) })
+    const externalTitles = new Map()
+    const local = peer => ({ ...carrier.local(peer), apiWalletConnection: () => apiWalletConnection(context),
+      externalTitles, sessionHeader: async id => (await context.get('sessionPersistence')?.stat(id, {signal:peer.signal}))?.header })
     const gateway = local(owner)
     gateway.onSessionEvent = (listener) => context.on('session/event', listener, { global: true })
     gateway.createPeer = () => {

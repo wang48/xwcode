@@ -1,4 +1,6 @@
 import type { AccountInfo, ChatMessage } from '../lib/types.js'
+import { sessionBackendFromId } from '../lib/agent-backends.js'
+import { stripDshSystemReminders } from '../lib/dsh-system-reminders.js'
 
 const prefix = 'remote.history.v1:'
 const maxEntries = 12
@@ -111,8 +113,23 @@ export class SessionHistoryCache {
         return recent
       }
       if (tail && tail.observedAt >= time) return recent
-      const messages: ChatMessage[] = JSON.parse(entry.slice(newline + 1))
+      const stored = JSON.parse(entry.slice(newline + 1))
+      const harness = sessionBackendFromId(session) === 'harness'
+      const messages: ChatMessage[] = harness && !Array.isArray(stored) ? stored?.messages : stored
       if (!Array.isArray(messages) || messages.some(m => !m || typeof m.id !== 'string' || typeof m.text !== 'string')) return []
+      if (harness && Array.isArray(stored)) {
+        // Old previews flattened user input and model context into plain text.
+        const rows = historyPreview(messages.flatMap(m => {
+          if (m.role !== 'user') return [m]
+          const text = stripDshSystemReminders(m.text, m.text.endsWith('…'))
+          return text ? [{ ...m, text }] : []
+        }))
+        try {
+          if (rows.length) this.store?.setItem(key, time + '\n' + JSON.stringify({ messages: rows }))
+          else this.store?.removeItem(key)
+        } catch { /* The cleaned preview is still usable if storage is full. */ }
+        return rows
+      }
       return historyPreview(messages)
     } catch { return recent }
   }
@@ -159,7 +176,7 @@ export class SessionHistoryCache {
       if (!store) return
       const rows = partial ? messages : historyPreview(messages)
       if (!rows.length) { store.removeItem(key); return }
-      const data = JSON.stringify(rows)
+      const data = JSON.stringify(sessionBackendFromId(session) === 'harness' ? { messages: rows } : rows)
       if (previous?.slice(previous.indexOf('\n') + 1) === data &&
           observedAt - Number(previous.split('\n', 1)[0]) < 60_000) return
       if (!previous) {
