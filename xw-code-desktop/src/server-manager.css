@@ -154,6 +154,8 @@ h3 { font-size: 16px; font-weight: 600; color: var(--ink); margin-bottom: 7px; }
 .setting-row p { margin-top: 3px; overflow-wrap: anywhere; }
 .setting-row > span { min-width: 0; text-align: end; color: var(--muted); overflow-wrap: anywhere; }
 .setting-row button { flex-shrink: 0; }
+#update-transfer { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; margin-top: 6px; color: var(--muted); font-size: 12px; font-variant-numeric: tabular-nums; }
+#update-progress { width: 120px; max-width: 100%; height: 6px; accent-color: var(--ink); }
 .endpoint-row strong { overflow-wrap: anywhere; }
 .endpoint-row .actions { flex-shrink: 0; }
 #endpoint-form .controls { flex: 1; justify-content: flex-end; }

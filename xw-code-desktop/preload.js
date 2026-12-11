@@ -270,7 +270,14 @@ if (location.protocol === 'file:' || (!location.pathname.startsWith('/__dsh_cons
     removeManagedHost: target => ipcRenderer.invoke('desktop:remove-managed-host', target),
     getServerEndpoints: () => ipcRenderer.invoke('desktop:list-endpoints'),
     forgetServerEndpoint: origin => ipcRenderer.invoke('desktop:forget-endpoint', origin),
+    getUpdateState: () => ipcRenderer.invoke('desktop:update-state'),
+    onUpdateState: callback => {
+      const listener = (_event, state) => callback(state)
+      ipcRenderer.on('desktop:update-state', listener)
+      return () => ipcRenderer.removeListener('desktop:update-state', listener)
+    },
     checkForUpdates: () => ipcRenderer.invoke('desktop:check-for-updates'),
+    installUpdate: () => ipcRenderer.invoke('desktop:install-update'),
     openUpdateRelease: () => ipcRenderer.invoke('desktop:open-update-release'),
   } : {}),
   getServerPassword: () => ipcRenderer.invoke('desktop:server-password'),

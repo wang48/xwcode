@@ -24,7 +24,10 @@ const { attachUnreadBadge } = require('./src/unread-badge.cjs')
 const { probePort, checkWebPort, networkConfigReader, webOrigin, networkServiceUrls } = require('./src/web-port.cjs')
 const { serverOrigin, restoreWorkspace } = require('./src/server-endpoints.cjs')
 const { trackHostFiles } = require('./src/host-update.cjs')
-const { checkForUpdates, requestRelease, RELEASES_PAGE } = require('./src/release-updates.cjs')
+const { checkForUpdates, requestRelease } = require('./src/release-updates.cjs')
+const { createDesktopUpdater } = require('./src/desktop-updater.cjs')
+const { getMacUpdateTarget, applyMacUpdate } = require('./src/macos-update.cjs')
+const { getWindowsUpdateTarget, applyWindowsUpdate } = require('./src/windows-update.cjs')
 const os = require('node:os')
 const path = require('node:path')
 const { resolveWindowsDshRuntime, resolveMacDshRuntime } = require('./src/dsh-runtime.cjs')
@@ -1038,6 +1041,7 @@ function settingsItems() {
       { label: '打开日志目录', click: () => shell.openPath(path.join(state.userData, 'logs')) },
       { label: '打开数据目录', click: () => shell.openPath(state.userData) },
       { type: 'separator' },
+      updateMenuItem(),
       { label: '退出', click: () => app.quit() },
   ]
 }
@@ -1093,6 +1097,7 @@ function workspaceMenu(name, win) {
     case 'help':
       return [
         { label: '启动引导…', click: () => { clientUrl = homeUrl; loadWorkspacePage(homeUrl + '#setup') } },
+        updateMenuItem(),
         { label: '关于 ' + APP_TITLE, click: () => openServerManager('about') },
       ]
   }
@@ -1157,6 +1162,7 @@ async function restartServices() {
 async function shutdownAndExit(exitCode = 0) {
   if (shuttingDown) return
   shuttingDown = true
+  updater.stop()
   appLog('shutting down')
   writeStatus({ phase: 'stopping' })
   try {
@@ -1710,24 +1716,72 @@ ipcMain.handle('desktop:about', async event => {
   const licensePath = IS_PACKAGED ? path.join(process.resourcesPath, 'licenses', 'LICENSE') : path.join(ROOT, 'LICENSE')
   return { version: app.getVersion(), license: await fs.promises.readFile(licensePath, 'utf8') }
 })
-let updateCheck
-let updateReleaseUrl = RELEASES_PAGE
+const updateCache = path.join(state.userData, 'desktop-updates')
+const canAutoUpdate = IS_PACKAGED && !isPreview && ['win32', 'darwin'].includes(process.platform)
+let lastReadyVersion
+let menuWasReady = false
+const updater = createDesktopUpdater({
+  currentVersion: app.getVersion(),
+  cacheDir: updateCache,
+  getTarget() {
+    if (!canAutoUpdate) return null
+    const options = { execPath: process.execPath, env: process.env, arch: process.arch }
+    return process.platform === 'darwin' ? getMacUpdateTarget(options) : getWindowsUpdateTarget(options)
+  },
+  checkRelease: version => checkForUpdates(version, (url, options) => requestRelease(net, url, options)),
+  request: (url, options) => net.fetch(url, options),
+  applyUpdate: options => (process.platform === 'darwin' ? applyMacUpdate : applyWindowsUpdate)({ ...options, userData: state.userData }),
+  onChange(next) {
+    if (shuttingDown) return
+    for (const contents of [settingsView?.webContents, mainWindow?.webContents]) {
+      if (contents && !contents.isDestroyed() && contents.getURL() === settingsUrl) contents.send('desktop:update-state', next)
+    }
+    const ready = next.phase === 'ready'
+    if (ready !== menuWasReady && tray) buildTrayMenu()
+    menuWasReady = ready
+    if (ready) notifyUpdateReady()
+  },
+})
+function notifyUpdateReady() {
+  const { phase, latestVersion } = updater.snapshot()
+  if (phase !== 'ready' || !mainWindow?.isFocused() || settingsAttached || mainWindow.webContents.getURL() === settingsUrl ||
+      lastReadyVersion === latestVersion) return
+  lastReadyVersion = latestVersion
+  dialog.showMessageBox(mainWindow, { type: 'info', message: 'XW Code ' + latestVersion + ' 已下载',
+    detail: '可继续工作，下次启动时安装更新。', buttons: ['稍后', '重启并更新'], defaultId: 0, cancelId: 0,
+  }).then(({ response }) => { if (response === 1) return restartForUpdate() }).catch(error => appLog(error.message))
+}
+function updateMenuItem() {
+  return updater.snapshot().phase === 'ready'
+    ? { label: '重启并更新…', click: () => restartForUpdate().catch(error => appLog(error.message)) }
+    : { label: '检查更新…', click: () => openServerManager('about') }
+}
+async function restartForUpdate() {
+  if (workspaceHasDrafts && mainWindow && !mainWindow.isDestroyed()) {
+    const { response } = await dialog.showMessageBox(mainWindow, { type: 'question', message: '工作区有尚未发送的草稿，现在重启？',
+      buttons: ['继续编辑', '重启并更新'], defaultId: 0, cancelId: 0 })
+    if (response === 0) return updater.snapshot()
+  }
+  const result = await updater.install()
+  if (result.phase === 'installing') await shutdownAndExit(0)
+  else if (!settingsAttached && mainWindow?.webContents.getURL() !== settingsUrl) openServerManager('about')
+  return result
+}
+ipcMain.handle('desktop:update-state', event => {
+  requireManager(event)
+  return updater.snapshot()
+})
 ipcMain.handle('desktop:check-for-updates', event => {
   requireManager(event)
-  if (!updateCheck) {
-    updateReleaseUrl = RELEASES_PAGE
-    updateCheck = checkForUpdates(app.getVersion(), (url, options) => requestRelease(net, url, options))
-      .then(result => {
-        if (result.updateAvailable) updateReleaseUrl = result.releaseUrl
-        return result
-      })
-      .finally(() => { updateCheck = undefined })
-  }
-  return updateCheck
+  return updater.check()
+})
+ipcMain.handle('desktop:install-update', event => {
+  requireManager(event)
+  return restartForUpdate()
 })
 ipcMain.handle('desktop:open-update-release', event => {
   requireManager(event)
-  return shell.openExternal(updateReleaseUrl)
+  return shell.openExternal(updater.releasePage())
 })
 ipcMain.handle('desktop:local-login', async event => {
   if (!isReadyWorkspace(event) || event.senderFrame.url !== state.url + '/') throw new Error('仅限本机控制台登录')
@@ -1898,11 +1952,12 @@ if (!gotLock) {
   app.exit(0)
 } else {
   app.on('second-instance', () => showWindow())
+  app.on('browser-window-focus', notifyUpdateReady)
 
   app.on('before-quit', event => {
     if (!shuttingDown) {
       event.preventDefault()
-      shutdownAndExit(0)
+      if (updater.snapshot().phase !== 'installing') shutdownAndExit(0)
     }
   })
 
@@ -1923,6 +1978,10 @@ if (!gotLock) {
     credentials = loadOrCreateCredentials()
     writeStatus({ credentialsFile: state.credentialsFile, logsDir: path.join(state.userData, 'logs') })
     try {
+      if (canAutoUpdate && fs.existsSync(path.join(updateCache, 'pending.json'))) {
+        const saved = await updater.initialize().catch(() => updater.snapshot())
+        if (saved.phase === 'ready' && (await updater.install()).phase === 'installing') return shutdownAndExit(0)
+      }
       writeStatus({ phase: 'stopped', url: '', hostStatus: 'stopped' })
       const resumeFile = path.join(state.userData, 'resume.json')
       const hasResume = fs.existsSync(resumeFile)
@@ -1939,6 +1998,19 @@ if (!gotLock) {
       nativeTheme.themeSource = desktopTheme
       showWindow()
       createTray()
+      if (canAutoUpdate) {
+        const failureLog = path.join(state.userData, 'update-install-error.txt')
+        try {
+          const detail = await fs.promises.readFile(failureLog, 'utf8')
+          await fs.promises.unlink(failureLog)
+          dialog.showErrorBox('更新未完成', detail.slice(0, 1200))
+        } catch (error) { if (error.code !== 'ENOENT') appLog('Could not read update result: ' + error.message) }
+        const check = () => {
+          if (!shuttingDown) void updater.check({ background: true })
+        }
+        setTimeout(check, 30000).unref()
+        setInterval(check, 6 * 60 * 60 * 1000).unref()
+      }
       if (hasResume) {
         try {
           if (resumeState.running) {

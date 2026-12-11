@@ -896,6 +896,10 @@ async function main() {
     await manager.evaluate("document.querySelector('[data-page=about]').click()")
     const version = JSON.parse(fs.readFileSync(path.join(ROOT, 'package.json'), 'utf8')).version
     await manager.waitFor(`document.getElementById('about-version').textContent === ${JSON.stringify('v' + version)}`, 5000, 'current application version')
+    const updateState = await manager.evaluate('window.desktopShell.getUpdateState()')
+    record('only the local settings page can restart for an update',
+      updateState.currentVersion === version && typeof updateState.phase === 'string' &&
+      await setup.evaluate('typeof window.desktopShell.installUpdate === "undefined"'))
     await manager.evaluate("document.querySelector('.about-license summary').click()")
     record('About shows the installed version, application icon and MIT license', await manager.evaluate(
       "document.querySelector('[data-panel=about]').checkVisibility() && document.querySelector('.about-product img').naturalWidth > 0 && document.getElementById('about-license-text').checkVisibility() && document.getElementById('about-license-text').textContent.includes('Permission is hereby granted')"
