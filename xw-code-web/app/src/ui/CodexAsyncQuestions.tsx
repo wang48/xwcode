@@ -3,6 +3,7 @@ import { codexQuestionHistory, encodeCodexQuestionReplies } from '../lib/codex-q
 import { parseReplies } from '../lib/codex-question-envelope'
 import type { ChatMessage, CodexQueueSnapshot, RemoteClient } from '../lib/types'
 import type { ComposerProps } from './Composer'
+import { useQuestionAnswers } from './useQuestionAnswers'
 import './codex-questions.css'
 
 type Questions = NonNullable<ChatMessage['codexAsyncQuestions']>
@@ -148,19 +149,19 @@ export function useAsyncQuestions(messages: ChatMessage[], sessionId: string | u
 
 export function CodexAsyncQuestions({ questions }: { questions: Questions }) {
   const context = useContext(AsyncQuestionContext)!
-  const [values, setValues] = useState(() => new Map<string, string>())
+  const answers = useQuestionAnswers()
   const [collapsed, setCollapsed] = useState(false)
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState('')
   const sending = useRef(false)
-  const write = (id: string, value: string) => setValues(previous => new Map(previous).set(id, value))
   const pending = questions.filter(q => !context.answered.has(q.id) && !context.receipt(q.id))
   const submitted = questions.filter(q => !context.answered.has(q.id) && context.receipt(q.id) === 'submitted')
   const reopen = submitted.length > 0 && <button type="button" className="btn-ghost" disabled={busy || !!context.unavailable}
     onClick={() => context.reopenSubmitted(submitted.map(q => q.id))}>核对原会话后重新填写</button>
-  const entries = pending.map(({ id, title }) => ({ id, title, answer: values.get(id)?.trim() ?? '' })).filter(q => q.answer)
+  const entries = pending.map(({ id, title }) => ({ id, title, answer: answers.value(id).trim() })).filter(q => q.answer)
+  const ready = !answers.composing && entries.length > 0 && !context.unavailable
   async function submit() {
-    if (sending.current || !entries.length || context.unavailable) return
+    if (sending.current || !ready) return
     sending.current = true
     setBusy(true)
     setError('')
@@ -183,20 +184,19 @@ export function CodexAsyncQuestions({ questions }: { questions: Questions }) {
       {context.legacyAnswers.has(q.id) && <div>
         <small>旧版回答尚未获 Codex 确认</small>
         <p style={{ whiteSpace: 'pre-wrap' }}>{context.legacyAnswers.get(q.id)}</p>
-        <button type="button" className="btn-ghost" onClick={() => write(q.id, context.legacyAnswers.get(q.id)!)}>填入旧回答</button>
+        <button type="button" className="btn-ghost" onClick={() => answers.custom(q.id, context.legacyAnswers.get(q.id)!)}>填入旧回答</button>
       </div>}
       {q.options.map(option => <label key={option} className="codex-question-choice">
-        <input type="radio" name={q.id} checked={values.get(q.id) === option} onChange={() => write(q.id, option)} />
+        <input type="radio" {...answers.choice(q.id, option)} />
         <span>{option}</span>
       </label>)}
       <textarea aria-label={q.title} rows={2} placeholder={q.options.length ? '也可以输入其他回答…' : '输入回答…'}
-        value={q.options.includes(values.get(q.id) ?? '') ? '' : values.get(q.id) ?? ''}
-        onChange={event => write(q.id, event.target.value)} />
+        {...answers.input(q.id)} />
     </fieldset>)}
     <footer>
       {reopen}
       <button type="button" className="btn-ghost" disabled={busy} onClick={() => setCollapsed(true)}>收起</button>
-      <button type="submit" className="btn-primary" disabled={busy || !entries.length || !!context.unavailable}>{busy ? '发送中…' : '发送回答'}</button>
+      <button type="submit" className="btn-primary" disabled={busy || !ready}>{busy ? '发送中…' : '发送回答'}</button>
     </footer>
     {context.unavailable && <p role="status">{context.unavailable}</p>}
     {error && <p role="alert">{error}</p>}
