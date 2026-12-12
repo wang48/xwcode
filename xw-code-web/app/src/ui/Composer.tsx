@@ -321,7 +321,6 @@ export function Composer({
   const statsRowRef = useRef<HTMLDivElement>(null)
   const statsPopoverRef = useRef<HTMLDivElement>(null)
   const statsPopoverId = useId()
-  const statsTriggerRef = useRef<HTMLElement | null>(null)
   const mobileUsageButton = useRef<HTMLButtonElement>(null)
   const toastTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
   const [detailKind, setDetailKind] = useState<StatsPanelKind | null>(null)
@@ -498,6 +497,9 @@ export function Composer({
       return
     }
     setMenu(null)
+    // Restore the send button's focus now. A delayed receipt must not interrupt
+    // typing in search, a question, or another session.
+    if (!window.matchMedia('(pointer: coarse)').matches) textareaRef.current?.focus({ preventScroll: true })
     draft.update({ sending: true })
     const request = harnessQueue ? new AbortController() : null
     harnessRequest.current = request
@@ -540,11 +542,7 @@ export function Composer({
       }
       draft.update({ sending: false })
     }
-    requestAnimationFrame(() => {
-      resize()
-      if (!window.matchMedia('(pointer: coarse)').matches) textareaRef.current?.focus()
-    })
-  }, [automaticInput, backend, canSubmit, hasSession, handleNewSession, harnessQueue, onExecuteCommand, onSend, onSteer, resize, running, draft, refreshQueue, showToast])
+  }, [automaticInput, backend, canSubmit, hasSession, handleNewSession, harnessQueue, onExecuteCommand, onSend, onSteer, running, draft, refreshQueue, showToast])
 
   const handleKeyDown = (event: ReactKeyboardEvent<HTMLTextAreaElement>): void => {
     if (!connected) return
@@ -717,7 +715,8 @@ export function Composer({
   const hasControlOptions = Boolean(blockedInput || onForkLockedSession || writeControl?.canRelease || writeControl?.canTakeOver || writeControl?.canQueue || onQueueExternal || observingTurn)
   const inlineControl = backend !== 'codex' && hasControlOptions
   const controlMenuAvailable = backend === 'codex' && hasSession && Boolean(onControlSession || onForkLockedSession || onQueueExternal)
-  const stats = menu && statsAtMenuOpen ? statsAtMenuOpen : buildComposerStats(usage, turnCount, stepCount)
+  const latestStats = useMemo(() => buildComposerStats(usage, turnCount, stepCount), [usage, turnCount, stepCount])
+  const stats = menu && statsAtMenuOpen ? statsAtMenuOpen : latestStats
   const { detail: tokenDetail, sessionDetail, contextDetail } = stats
   const hasStats = hasSession && Boolean(sessionDetail || tokenDetail || contextDetail)
   const usageItems: { testId: string; className: string; text: string; title?: string }[] = []
@@ -744,20 +743,25 @@ export function Composer({
     {stats.tps !== undefined && <span className="composer-stat stat-tps" data-testid="stat-tps" title="输出解码速度">{stats.tps}</span>}
   </>
 
+  // The trigger can move from the status to the reply or desktop footer while open.
+  const currentTrigger = useCallback(() => mobileUsageButton.current
+    ?? statsRowRef.current?.querySelector<HTMLButtonElement>('button[aria-expanded="true"]'), [])
+
   const closeDetail = useCallback(() => {
     if (detailKind === null) return
     setPopoverOpen(false)
     if (closeTimerRef.current !== null) clearTimeout(closeTimerRef.current)
     closeTimerRef.current = setTimeout(() => {
       closeTimerRef.current = null
+      if (document.activeElement === document.body || statsPopoverRef.current?.contains(document.activeElement)) {
+        currentTrigger()?.focus({ preventScroll: true })
+      }
       setDetailKind(null)
-      const trigger = mobileUsageButton.current ?? statsTriggerRef.current
-      trigger?.focus({ preventScroll: true })
     }, 120)
-  }, [detailKind])
+  }, [currentTrigger, detailKind])
 
   const updateDetailPosition = useCallback((anchor?: HTMLElement | null) => {
-    const trigger = anchor ?? statsTriggerRef.current ?? statsRowRef.current
+    const trigger = anchor ?? currentTrigger() ?? statsRowRef.current
     const triggerRect = trigger?.getBoundingClientRect()
     if (triggerRect === undefined) return
     const viewport = window.visualViewport
@@ -791,7 +795,7 @@ export function Composer({
     const fitsAbove = above >= visibleTop + inset
     const top = Math.max(visibleTop + inset, Math.min(fitsAbove ? above : triggerRect.bottom + inset, visibleTop + visibleHeight - height - inset))
     setDetailPosition({ left, top, width, maxHeight, placement: fitsAbove ? 'top' : 'bottom' })
-  }, [])
+  }, [currentTrigger])
 
   const openDetail = useCallback(
     (kind: StatsPanelKind, trigger?: HTMLElement | null) => {
@@ -811,8 +815,8 @@ export function Composer({
         clearTimeout(closeTimerRef.current)
         closeTimerRef.current = null
       }
-      statsTriggerRef.current = trigger ?? null
-      setPopoverOpen(false)
+      if (detailKind === null) setPopoverOpen(false)
+      else statsPopoverRef.current?.scrollTo({ top: 0 })
       setDetailKind(kind)
       updateDetailPosition(trigger)
       if (kind === 'context') {
@@ -888,11 +892,12 @@ export function Composer({
     }
   }, [])
 
-  useEffect(() => {
+  const compactDetail = mobileUsageAnchor !== undefined
+  useLayoutEffect(() => {
     if (detailKind !== null && !statsPopoverRef.current?.contains(document.activeElement)) {
       statsPopoverRef.current?.focus({ preventScroll: true })
     }
-  }, [detailKind])
+  }, [detailKind, compactDetail])
 
   useEffect(() => {
     if (
@@ -939,24 +944,9 @@ export function Composer({
   const detailPopoverLabel =
     detailKind === 'session' ? '会话统计' : detailKind === 'context' ? '上下文明细' : '本会话 Token 用量'
 
-  const estimatedMessagesTokens = useMemo(
-    () =>
-      Math.ceil(
-        messages.reduce(
-          (sum, message) =>
-            sum +
-            (message.text?.length ?? 0) +
-            (message.reasoning?.length ?? 0) +
-            (message.toolOutput?.length ?? 0),
-          0,
-        ) / 4,
-      ),
-    [messages],
-  )
-
   const resolvedContextDetail = useMemo<ResolvedContextDetail | undefined>(() => {
-    if (contextDetail === undefined) return undefined
-    if (contextDetailStateIsLoading()) {
+    if (detailKind !== 'context' || contextDetail === undefined) return undefined
+    if (contextBreakdownState === 'idle' || contextBreakdownState === 'loading') {
       return { ...contextDetail, loading: true, rows: [], segments: [], estimated: false }
     }
     const breakdown = contextBreakdown ?? usage?.historyStats?.breakdown
@@ -970,8 +960,15 @@ export function Composer({
         estimated: false,
       }
     }
-    const messagesTokens =
-      breakdown.messagesTokens ?? (estimatedMessagesTokens > 0 ? estimatedMessagesTokens : undefined)
+    // Avoid walking the transcript on every streaming delta for a closed panel.
+    let messagesTokens = breakdown.messagesTokens
+    if (messagesTokens === undefined) {
+      let chars = 0
+      for (const message of messages) {
+        chars += (message.text?.length ?? 0) + (message.reasoning?.length ?? 0) + (message.toolOutput?.length ?? 0)
+      }
+      if (chars) messagesTokens = Math.ceil(chars / 4)
+    }
     const toolsTokens = breakdown.toolsTokens
     const systemTokens = breakdown.systemTokens
     const items: { key: 'system' | 'tools' | 'messages'; label: string; tokens?: number }[] = [
@@ -1013,11 +1010,7 @@ export function Composer({
             }))
           : [],
     }
-  }, [contextBreakdown, contextBreakdownState, contextDetail, estimatedMessagesTokens, usage])
-
-  function contextDetailStateIsLoading(): boolean {
-    return contextBreakdownState === 'idle' || contextBreakdownState === 'loading'
-  }
+  }, [detailKind, contextBreakdown, contextBreakdownState, contextDetail, messages, usage])
 
   const contextPercent = contextDetail?.percent
   const contextRingDash =
@@ -1245,7 +1238,7 @@ export function Composer({
                   maxHeight: detailPosition.maxHeight,
                 }}
               >
-                {mobileUsageAnchor && <div className="chat-usage-options" role="group" aria-label="会话用量明细">
+                {compactDetail && <div className="chat-usage-options" role="group" aria-label="会话用量明细">
                   {(['session', 'token', 'context'] as const).map(kind => {
                     const available = kind === 'session' ? sessionDetail : kind === 'token' ? tokenDetail : contextDetail
                     return <button key={kind} type="button" disabled={!available} aria-pressed={detailKind === kind}
@@ -1726,9 +1719,9 @@ export function Composer({
           aria-label="查看本会话用量" title="查看本会话用量" data-testid="chat-usage-trigger"
           aria-haspopup="dialog" aria-expanded={detailKind !== null} aria-controls={detailKind ? statsPopoverId : undefined}
           onClick={event => openDetail(sessionDetail ? 'session' : tokenDetail ? 'token' : 'context', event.currentTarget)}>
-          <IconGauge size={16} />
+          <IconGauge size={16} /><span className="chat-usage-label">用量</span>
         </button>, mobileUsageAnchor)}
-      {hasStats && mobileUsageAnchor === undefined && (
+      {hasStats && !compactDetail && (
         <div className="composer-stats" data-testid="composer-stats" ref={statsRowRef}>
           {sessionDetail && <button
             type="button"

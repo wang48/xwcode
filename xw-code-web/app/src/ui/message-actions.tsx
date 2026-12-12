@@ -32,7 +32,7 @@ export function CompletionTime({ at }: { at?: number }) {
     hour12: false,
   })
   return <time className="message-time" data-testid="message-time" dateTime={date.toISOString()}
-    title={date.toLocaleString('zh-CN')}>{clock} 完成</time>
+    title={date.toLocaleString('zh-CN')} aria-label={`${clock} 完成`}>{clock}<span> 完成</span></time>
 }
 
 /** DSH-style copy / feedback / share bar under one completed assistant reply. */

@@ -200,8 +200,8 @@ export class RemoteConnection {
   }>()
   /** Model selection/context window per session (avoids a catalog RPC per usage poll). */
   private readonly modelWindowCache = new Map<string, ModelWindowCacheEntry>()
-  /** Latest usage-chunk context size per session (avoids repeated history reads). */
-  private readonly usageContextCache = new Map<string, number>()
+  /** Entry identity tracks live updates during a history read, even if the count repeats. */
+  private readonly usageContextCache = new Map<string, { tokens: number }>()
   private readonly codexUsage = new Map<string, RemoteUsage>()
   private lastWriteControl?: CodexWriteControl
   private readonly pendingInputIds = new Map<string, string>()
@@ -2125,7 +2125,9 @@ export class RemoteConnection {
     // request supersedes/cancels it (regression: blank transcript on large
     // sessions). Only consume values already observed by `loadHistory()` or by
     // live `usage/updated` frames; without a cache `contextTokens` is omitted.
-    const contextTokens = this.historyCache.get(sessionId)?.contextTokens ?? this.usageContextCache.get(sessionId)
+    // History seeds this cache; live observations can then replace it in either
+    // direction (e.g. context compaction). The history snapshot stays unchanged.
+    const contextTokens = this.usageContextCache.get(sessionId)?.tokens
 
     // Host 0.6.4 projects no sessionStats: fold turns/steps/model+tool time and
     // TTFT from the loaded history window (already cached — no new stream/RPC).
@@ -2227,11 +2229,14 @@ export class RemoteConnection {
   private async loadHistory(sessionId: string, limit: number): Promise<ChatMessage[]> {
     const alpha = this.requireAlpha()
     const generation = this.selectionGeneration
+    const previousContext = this.usageContextCache.get(sessionId)
     const page = await alpha.sessionHistory(sessionId, undefined, limit)
     if (generation !== this.selectionGeneration || alpha !== this.alpha) throw new DOMException('Session changed', 'AbortError')
     const messages = foldHistory(page.events, sessionId)
     const contextTokens = latestUsageContextTokens(page.events)
-    if (contextTokens !== undefined) this.usageContextCache.set(sessionId, contextTokens)
+    if (contextTokens !== undefined && this.usageContextCache.get(sessionId) === previousContext) {
+      this.usageContextCache.set(sessionId, { tokens: contextTokens })
+    }
     const throughSeq = page.throughSeq ?? maxEventSeq(page.events)
     const earliestSeq = earliestEventSeq(page.events)
     this.rememberHistory(sessionId, {
@@ -2388,7 +2393,7 @@ export class RemoteConnection {
       // Cache the live context size (usage chunk / projection) so later
       // `sessionUsage()` calls need no history read of their own.
       if (event.type === 'usage/updated' && event.usage.contextTokens !== undefined) {
-        this.usageContextCache.set(event.sessionId, event.usage.contextTokens)
+        this.usageContextCache.set(event.sessionId, { tokens: event.usage.contextTokens })
       }
       try {
         this.options.onEvent(event)

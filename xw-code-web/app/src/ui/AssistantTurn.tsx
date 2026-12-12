@@ -152,7 +152,7 @@ function formatDuration(ms: number): string {
   const totalSeconds = Math.max(0, Math.floor(ms / 1000))
   const minutes = Math.floor(totalSeconds / 60)
   const seconds = totalSeconds % 60
-  if (minutes > 0) return `${minutes} 分 ${seconds} 秒`
+  if (minutes > 0) return seconds ? `${minutes} 分 ${seconds} 秒` : `${minutes} 分钟`
   return `${seconds} 秒`
 }
 
@@ -198,6 +198,11 @@ export function WaitingLabel({ label, kind = 'wait', waitingForUser }: {
     <span className="turn-progress-icon" data-animated={!waitingForUser} aria-hidden="true"><ActivityIcon kind={kind} /></span>
     <span className={waitingForUser ? undefined : 'working-text'}>{label}</span>
   </>
+}
+
+// The status may itself be a disclosure button. Keep usage independently tappable.
+export function TurnStatusRow({ children, usageSlot }: { children: ReactNode; usageSlot?: ReactNode }) {
+  return usageSlot ? <div className="turn-status-row">{children}{usageSlot}</div> : children
 }
 
 function TurnStatus({
@@ -362,9 +367,14 @@ export const AssistantTurn = memo(function AssistantTurn({
     return result
   }, [messages, answers])
   const activity = active && !statusLabel ? currentTurnActivity(messages, streamingId) : undefined
-  const status = <TurnStatus key="status" awaitingSync={awaitingSync} statusLabel={active ? statusLabel ?? activity?.label : undefined} waitingForUser={waitingForUser}
-    running={running} phase={activity?.kind} hasProcess={blocks.length > 0}
-    collapsed={collapsed} timing={timing} controls={processId} onToggle={() => setShowProcess(collapsed)} />
+  const processOnly = !active && answers.length === 0
+  const status = (
+    <TurnStatusRow key="status" usageSlot={active || (processOnly && timing.end === undefined) ? usageSlot : undefined}>
+      <TurnStatus awaitingSync={awaitingSync} statusLabel={active ? statusLabel ?? activity?.label : undefined} waitingForUser={waitingForUser}
+        running={running} phase={activity?.kind} hasProcess={blocks.length > 0}
+        collapsed={collapsed} timing={timing} controls={processId} onToggle={() => setShowProcess(collapsed)} />
+    </TurnStatusRow>
+  )
   const content = (
     <Fragment key="content">
       {blocks.length > 0 && <div className="turn-content" data-testid="turn-process" id={processId} hidden={collapsed}>
@@ -394,14 +404,13 @@ export const AssistantTurn = memo(function AssistantTurn({
         {!active && <MessageActions client={client} sessionId={sessionId} messages={messages} completedAt={timing.end} usageSlot={usageSlot}
           replyId={answers.at(-1)?.id} text={answers.map(message => message.text).join('\n\n')} />}
       </div>}
-      {!active && answers.length === 0 && timing.end !== undefined &&
-        <div className="message-actions"><CompletionTime at={timing.end} /></div>}
+      {processOnly && timing.end !== undefined &&
+        <div className="message-actions">{usageSlot}<CompletionTime at={timing.end} /></div>}
     </Fragment>
   )
   return <div className="msg-group" role="group" aria-label="助手回复" data-testid="assistant-turn" data-collapsed={collapsed}>
     <div className="msg-group-body">
       {active ? [content, status] : [status, content]}
-      {(active || answers.length === 0) && usageSlot}
     </div>
   </div>
 }, (previous, next) => {

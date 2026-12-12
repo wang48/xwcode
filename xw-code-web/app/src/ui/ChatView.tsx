@@ -8,7 +8,7 @@ import type {
   WorkspaceInfo,
 } from '../lib/types.js'
 import { backendLabel } from './backend.js'
-import { AssistantTurn, WaitingLabel } from './AssistantTurn'
+import { AssistantTurn, TurnStatusRow, WaitingLabel } from './AssistantTurn'
 import { Composer, type ComposerProps } from './Composer'
 import { CodexQuestions } from './CodexQuestions'
 import { AsyncQuestionContext, useAsyncQuestions } from './CodexAsyncQuestions'
@@ -229,16 +229,9 @@ export function ChatView({
   const questions = useAsyncQuestions(messages, session?.sessionId, composer, client)
   const compactUsage = useMediaQuery('(max-width: 719px), (pointer: coarse) and (max-height: 540px)')
   const [usageAnchor, setUsageAnchor] = useState<HTMLSpanElement | null>(null)
-  const usageSlot = compactUsage && session && !composer.readOnly
-    ? <span className="chat-usage-slot" ref={setUsageAnchor} /> : undefined
-  let usageTurn: DisplayGroup | undefined
-  if (usageSlot) {
-    for (let i = displayGroups.length - 1; i >= 0; i--) {
-      const group = displayGroups[i]
-      if (group.kind === 'turn') { usageTurn = group; break }
-      if (group.message.role === 'user') break
-    }
-  }
+  const showUsage = compactUsage && !!session && !composer.readOnly
+  const usageSlot = useMemo(() => showUsage
+    ? <span className="chat-usage-slot" ref={setUsageAnchor} /> : undefined, [showUsage])
 
   // Notices can trail a running turn; keep streaming state attached to the last
   // assistant turn rather than the last array item.
@@ -283,6 +276,16 @@ export function ChatView({
       ? '正在发送…' : `等待 ${backendLabel(backend)} 回复…`)
   }
 
+  // Before the first delta the pending status owns the single usage action.
+  // A user message alone is not proof of an active turn (e.g. interrupted sends).
+  const unconfirmed = awaitingSync === 'pending' && !running && connection === 'connected'
+  let usageTurn: DisplayGroup | undefined
+  if (usageSlot && !pendingLabel && !unconfirmed) {
+    for (let i = displayGroups.length - 1; i >= 0; i--) {
+      if (displayGroups[i].kind === 'turn') { usageTurn = displayGroups[i]; break }
+    }
+  }
+
   const scrollToBottom = useCallback((behavior: ScrollBehavior = 'auto') => {
     const element = scrollRef.current
     if (element === null) return
@@ -295,17 +298,19 @@ export function ChatView({
     setAtBottom(true)
   }, [setAtBottom])
 
-  // Opening a phone keyboard shrinks the history pane without adding a
-  // message. Keep the last reply in view only for readers following the end.
+  // Rotation, a keyboard and a changing composer can resize the pane without a
+  // message. Only follow the latest reply for readers already at the end.
   useLayoutEffect(() => {
     const element = scrollRef.current
     if (!compactUsage || !element) return
     let height = element.clientHeight
+    let width = element.clientWidth
     const observer = new ResizeObserver(() => {
-      const previousHeight = height
+      if (height === element.clientHeight && width === element.clientWidth) return
       height = element.clientHeight
-      if (height === previousHeight || !followKeyboard.current || window.visualViewport?.scale !== 1) return
-      if (document.activeElement?.closest('.composer-dock')) scrollToBottom()
+      width = element.clientWidth
+      if (window.visualViewport && window.visualViewport.scale !== 1) return
+      if (atBottomRef.current || (followKeyboard.current && document.activeElement?.closest('.composer-dock'))) scrollToBottom()
     })
     observer.observe(element)
     return () => observer.disconnect()
@@ -314,7 +319,7 @@ export function ChatView({
   // Follow new content while the reader is parked at the bottom.
   useLayoutEffect(() => {
     if (atBottomRef.current) scrollToBottom()
-  }, [messages, pendingLabel, historyError, scrollToBottom])
+  }, [messages, pendingLabel, historyError, usageAnchor, scrollToBottom])
   const outgoingId = outgoing?.user.id
   useEffect(() => {
     if (outgoingId) scrollToBottom()
@@ -439,14 +444,17 @@ export function ChatView({
                 />
               )}>
             {historyStatus}
-            {awaitingSync === 'pending' && !running && connection === 'connected' &&
-              <div className="turn-status" role="status">历史已载入，暂时无法确认本轮状态。</div>}
             {pendingLabel ? (
-              <div className="turn-status" data-testid="turn-status" role="status" data-state={waitingForUser ? 'waiting' : awaitingSync ? 'syncing' : 'running'}>
-                <span className="turn-status-label"><WaitingLabel label={pendingLabel} waitingForUser={waitingForUser} /></span>
-              </div>
-            ) : null}
-            {!usageTurn && usageSlot}
+              <TurnStatusRow usageSlot={usageSlot}>
+                <div className="turn-status" data-testid="turn-status" role="status" data-state={waitingForUser ? 'waiting' : awaitingSync ? 'syncing' : 'running'}>
+                  <span className="turn-status-label"><WaitingLabel label={pendingLabel} waitingForUser={waitingForUser} /></span>
+                </div>
+              </TurnStatusRow>
+            ) : unconfirmed ? (
+              <TurnStatusRow usageSlot={usageSlot}>
+                <div className="turn-status" role="status">历史已载入，暂时无法确认本轮状态。</div>
+              </TurnStatusRow>
+            ) : !usageTurn && usageSlot && <div className="message-actions">{usageSlot}</div>}
           </HistoryList>
         )}
       </div>

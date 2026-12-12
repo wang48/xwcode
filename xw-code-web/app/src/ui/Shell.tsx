@@ -22,6 +22,7 @@ import type {
 } from '../lib/types.js'
 import { backendLabel, backendOf, isHarnessBackend } from './backend.js'
 import { sessionBackendFromId } from '../lib/agent-backends.js'
+import { mergeHarnessUsage } from '../lib/usage.js'
 import { isBackgroundBrowserTab } from '../lib/page-visibility.js'
 import { isSessionUnavailable, sessionWriteConflict } from '../lib/errors.js'
 import { ChatView } from './ChatView'
@@ -349,7 +350,7 @@ export function Shell({
   const refreshCatalog = useRef<(source: AgentBackend) => Promise<void>>(undefined)
   const catalogLiveUpdates = useRef(new Map<AgentBackend, LiveCatalogChanges>())
   const usageCacheRef = useRef(new Map<string, RemoteUsage>())
-  const usageTokenRef = useRef(0)
+  const usageRequest = useRef<{ live?: RemoteUsage } | undefined>(undefined)
 
   useEffect(() => {
     if (host && (!catalogLoading || allSessions.length > 0)) onCatalogLoaded({host, workspaces:allWorkspaces, sessions:allSessions})
@@ -517,7 +518,11 @@ export function Shell({
       setOutgoing(outgoingBySession.current.get(sessionId))
       setObservedState(undefined)
       setSelectedId(sessionId)
-      if (!same) setMessages(initial)
+      if (!same) {
+        usageRequest.current = undefined
+        setUsage(usageCacheRef.current.get(sessionId))
+        setMessages(initial)
+      }
       setCachedPreview(previous => hasSnapshot || (same && previous))
       loadedHistory.current = undefined
       setAwaitingSync(false)
@@ -641,6 +646,8 @@ export function Shell({
     setSubscribedInputSession(undefined)
     setWriteControl(undefined)
     setSelectedId(undefined)
+    usageRequest.current = undefined
+    setUsage(undefined)
     setMessages([])
     setOutgoing(undefined)
     setObservedState(undefined)
@@ -752,39 +759,40 @@ export function Shell({
     }
   }, [client, connection, selectedSession?.sessionId, supportsComposer, modelReload, waitingForCodexHistory])
 
-  // Footer usage: load on session open, keep a per-session cache, poll as a
-  // fallback and let usage/updated events arrive live.
+  // Polling is a fallback for hosts without live usage. Never let a stale
+  // timer supersede an in-flight request for the newly selected session.
   const loadUsage = useCallback(
     async (sessionId: string): Promise<void> => {
-      if (client.getState() !== 'connected') return
-      const token = usageTokenRef.current + 1
-      usageTokenRef.current = token
+      if (selectedRef.current !== sessionId || client.getState() !== 'connected' || isBackgroundBrowserTab()) return
+      if (typeof client.sessionUsage !== 'function') return
+      const request: { live?: RemoteUsage } = {}
+      usageRequest.current = request
       try {
-        if (typeof client.sessionUsage !== 'function') return
-        const next = await client.sessionUsage(sessionId)
-        if (selectedRef.current !== sessionId || usageTokenRef.current !== token) return
+        const snapshot = await client.sessionUsage(sessionId)
+        if (selectedRef.current !== sessionId || usageRequest.current !== request) return
+        const next = request.live ? mergeHarnessUsage(snapshot, request.live) : snapshot
         usageCacheRef.current.set(sessionId, next)
         setUsage(next)
       } catch {
         // Host/lib may not provide usage yet — keep the cached value or hide stats.
+      } finally {
+        if (usageRequest.current === request) usageRequest.current = undefined
       }
     },
     [client],
   )
 
   useEffect(() => {
-    if (selectedId === undefined) {
-      setUsage(undefined)
-      return undefined
-    }
-    setUsage(usageCacheRef.current.get(selectedId))
-    if (connection !== 'connected') return
-    void loadUsage(selectedId)
-    const timer = window.setInterval(() => {
-      void loadUsage(selectedId)
-    }, 20_000)
+    if (selectedId === undefined || connection !== 'connected') return
+    const refresh = () => { void loadUsage(selectedId) }
+    const onVisible = () => { if (!document.hidden) refresh() }
+    refresh()
+    const timer = window.setInterval(refresh, 20_000)
+    document.addEventListener('visibilitychange', onVisible)
     return () => {
+      usageRequest.current = undefined
       window.clearInterval(timer)
+      document.removeEventListener('visibilitychange', onVisible)
     }
   }, [connection, loadUsage, selectedId])
 
@@ -929,11 +937,18 @@ export function Shell({
           break
         }
         case 'usage/updated': {
-          usageCacheRef.current.set(event.sessionId, event.usage)
+          const partial = sessionBackendFromId(event.sessionId) === 'harness'
+          const next = partial
+            ? mergeHarnessUsage(usageCacheRef.current.get(event.sessionId), event.usage)
+            : event.usage
+          usageCacheRef.current.set(event.sessionId, next)
           if (event.sessionId === selectedRef.current) {
-            // A snapshot requested before this event may still be in flight.
-            usageTokenRef.current++
-            setUsage(event.usage)
+            // DSH can send just the context count immediately after assistant/done.
+            // Keep that delta over the pending totals. Codex replaces the whole snapshot.
+            const request = usageRequest.current
+            if (request && partial) request.live = mergeHarnessUsage(request.live, event.usage)
+            else usageRequest.current = undefined
+            setUsage(next)
           }
           break
         }
@@ -1008,6 +1023,14 @@ export function Shell({
   const liveSession: LiveSessionStatus | undefined = host && selectedId && (running || observedState !== undefined)
     ? { hostId: host.deviceId, sessionId: selectedId, state: liveState } : undefined
   const visibleMessages = useMemo(() => withOutgoingUser(messages, outgoing), [messages, outgoing])
+  const messageCounts = useMemo(() => {
+    let turnCount = 0, stepCount = 0
+    for (const message of messages) {
+      if (message.role === 'user') turnCount++
+      else if (message.role === 'tool') stepCount++
+    }
+    return { turnCount, stepCount }
+  }, [messages])
   const busyCatalog = (catalogLoading && !allSessions.length) || switchingHostId !== undefined
 
   const { pinned: pinnedProjects, toggle: toggleProjectPin } = useProjectPins(account)
@@ -1461,8 +1484,7 @@ export function Shell({
     newSessionBusy: creatingSession,
     onExecuteCommand: handleExecuteCommand,
     onDownloadLogs: handleDownloadLogs,
-    turnCount: messages.filter(message => message.role === 'user').length,
-    stepCount: messages.filter(message => message.role === 'tool').length,
+    ...messageCounts,
     usage,
     client,
     sessionId: selectedSession?.sessionId,

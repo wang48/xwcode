@@ -198,6 +198,24 @@ export function usageFromParts(parts: UsageParts): RemoteUsage {
   return usage
 }
 
+/** A Harness live frame can contain just one projection or a context count.
+ * Merge into the same session's snapshot, retiring any derived fields that
+ * the replacement projection could no longer supply. Codex sends full snapshots. */
+export function mergeHarnessUsage(previous: RemoteUsage | undefined, update: RemoteUsage): RemoteUsage {
+  if (!previous) return update
+  const next = { ...previous, ...update }
+  if (update.tokenUsage !== undefined || update.totalTokens !== undefined) {
+    if (update.tokenUsage === undefined) delete next.tokenUsage
+    if (update.totalTokens === undefined) delete next.totalTokens
+    if (update.cacheHitPercent === undefined) delete next.cacheHitPercent
+  }
+  if (update.sessionStats !== undefined && update.decodeTokensPerSecond === undefined) {
+    delete next.decodeTokensPerSecond
+  }
+  if (update.contextTokens !== undefined && update.contextPressure === undefined) delete next.contextPressure
+  return next
+}
+
 /**
  * Context size carried by one `assistant/chunk` usage chunk:
  * `chunk.usage.totalTokens`, or input + cacheRead + output when absent.
