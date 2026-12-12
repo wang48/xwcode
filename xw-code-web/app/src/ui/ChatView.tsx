@@ -1,4 +1,4 @@
-import { Component, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode, type RefObject } from 'react'
+import { Component, startTransition, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode, type RefObject } from 'react'
 import type {
   AgentBackend,
   ChatMessage,
@@ -72,6 +72,8 @@ function groupMessages(messages: ChatMessage[]): DisplayGroup[] {
 
 interface HistoryListProps {
   children: ReactNode
+  groups: DisplayGroup[]
+  renderGroup: (group: DisplayGroup, index: number) => ReactNode
   viewport: RefObject<HTMLDivElement | null>
   following: RefObject<boolean>
   sessionId?: string
@@ -80,15 +82,63 @@ interface HistoryListProps {
 }
 
 type ReadingAnchor = { id: string; offset: number }
+type ReadingPosition = ReadingAnchor[] | { distanceFromEnd: number }
 
-class HistoryList extends Component<HistoryListProps> {
+// Start with the newest complete groups, then fill in the entire scrollback.
+// A group keeps the answer, its tool calls and all its actions together.
+const firstHistoryBatch = 8
+const historyBatch = 16
+const eagerHistoryLimit = 24
+function historyStart(groups: DisplayGroup[]) {
+  if (groups.length <= eagerHistoryLimit || !groups.some(group => group.kind === 'turn')) return 0
+  return groups.length - firstHistoryBatch
+}
+
+type HistoryWindow = { groups: DisplayGroup[]; start: number }
+
+class HistoryList extends Component<HistoryListProps, HistoryWindow> {
+  state = { groups: this.props.groups, start: historyStart(this.props.groups) }
+  private frame?: number
+
+  static getDerivedStateFromProps({ groups }: HistoryListProps, previous: HistoryWindow) {
+    if (groups === previous.groups) return null
+    // New output must never push an already mounted question or a reader's
+    // position out of the window. A cold preview can also grow at both ends.
+    const first = previous.groups[previous.start]
+    const index = first ? groups.findIndex(group => group.id === first.id) : -1
+    const start = index < 0 ? historyStart(groups) : Math.min(index, historyStart(groups))
+    return { groups, start }
+  }
+
+  private scheduleHistory() {
+    if (!this.state.start || this.frame !== undefined) return
+    this.frame = requestAnimationFrame(() => {
+      this.frame = undefined
+      startTransition(() => this.setState(({ start }) => ({ start: Math.max(0, start - historyBatch) })))
+    })
+  }
+
+  componentDidMount() {
+    this.scheduleHistory()
+  }
+
+  componentWillUnmount() {
+    if (this.frame !== undefined) cancelAnimationFrame(this.frame)
+  }
+
   // An older tool or assistant message can change a turn's React key. Capture
   // visible message IDs before React replaces that turn's DOM.
-  getSnapshotBeforeUpdate(previous: HistoryListProps): ReadingAnchor[] | null {
+  getSnapshotBeforeUpdate(previous: HistoryListProps, prior: HistoryWindow): ReadingPosition | null {
     const { viewport, following, sessionId, messages } = this.props
     const element = viewport.current
-    if (!element || following.current || previous.sessionId !== sessionId || previous.messages === messages) return null
-    if (!previous.refreshing && previous.messages[0]?.id === messages[0]?.id) return null
+    if (!element || following.current || previous.sessionId !== sessionId) return null
+    // A render-only batch prepends entire groups. No need to measure every
+    // message, and even a viewport filled with tool details stays anchored.
+    if (previous === this.props && prior.start > this.state.start) {
+      return { distanceFromEnd: element.scrollHeight - element.scrollTop }
+    }
+    if (prior.start === this.state.start && (previous.messages === messages ||
+        (!previous.refreshing && previous.messages[0]?.id === messages[0]?.id))) return null
     const bounds = element.getBoundingClientRect()
     const visible: ReadingAnchor[] = []
     for (const row of element.querySelectorAll<HTMLElement>('[data-message-id]')) {
@@ -101,9 +151,19 @@ class HistoryList extends Component<HistoryListProps> {
     return visible
   }
 
-  componentDidUpdate(_previous: HistoryListProps, _state: unknown, visible?: ReadingAnchor[] | null) {
+  componentDidUpdate(_previous: HistoryListProps, prior: HistoryWindow, visible?: ReadingPosition | null) {
+    this.scheduleHistory()
     const element = this.props.viewport.current
-    if (!element || !visible?.length) return
+    if (element && this.props.following.current && prior.start !== this.state.start) {
+      element.scrollTop = element.scrollHeight
+      return
+    }
+    if (!element || !visible) return
+    if ('distanceFromEnd' in visible) {
+      element.scrollTop = element.scrollHeight - visible.distanceFromEnd
+      return
+    }
+    if (!visible.length) return
     const top = element.getBoundingClientRect().top
     for (const anchor of visible) {
       const row = element.querySelector<HTMLElement>(`[data-message-id="${CSS.escape(anchor.id)}"]`)
@@ -115,7 +175,12 @@ class HistoryList extends Component<HistoryListProps> {
   }
 
   render() {
-    return <div className="chat-inner" data-testid="message-list">{this.props.children}</div>
+    const { groups, renderGroup, children } = this.props
+    const { start } = this.state
+    return <div className="chat-inner" data-testid="message-list" data-long-history={groups.length > eagerHistoryLimit || undefined}>
+      {groups.slice(start).map((group, index) => renderGroup(group, start + index))}
+      {children}
+    </div>
   }
 }
 
@@ -293,12 +358,12 @@ export function ChatView({
     </div>
   )
 
-  const fileContext = {
+  const fileContext = useMemo(() => ({
     client,
     sessionId: session?.sessionId,
     workspacePath: workspace?.path,
     cwd: session?.cwd ?? workspace?.path,
-  }
+  }), [client, session?.sessionId, workspace?.path, session?.cwd])
 
   return (
     <FileContextProvider value={fileContext}>
@@ -335,9 +400,9 @@ export function ChatView({
             </div>
           </div>
         ) : (
-          <HistoryList viewport={scrollRef} following={atBottomRef} sessionId={session?.sessionId}
-            messages={messages} refreshing={historyLoading || Boolean(cachedPreview)}>
-            {displayGroups.map((group, index) =>
+          <HistoryList key={session?.sessionId} viewport={scrollRef} following={atBottomRef} sessionId={session?.sessionId}
+            messages={messages} refreshing={historyLoading || Boolean(cachedPreview)} groups={displayGroups}
+            renderGroup={(group, index) =>
               group.kind === 'single' ? (
                 <Message key={group.id} message={group.message} />
               ) : (
@@ -352,10 +417,9 @@ export function ChatView({
                   waitingForUser={index === lastTurnIndex && waitingForUser}
                   awaitingSync={index === lastTurnIndex && awaitingSync === 'active'}
                   running={running && index === lastTurnIndex}
-                  streamingId={streamingId}
+                  streamingId={index === lastTurnIndex ? streamingId : undefined}
                 />
-              ),
-            )}
+              )}>
             {historyStatus}
             {awaitingSync === 'pending' && !running && connection === 'connected' &&
               <div className="turn-status" role="status">历史已载入，暂时无法确认本轮状态。</div>}

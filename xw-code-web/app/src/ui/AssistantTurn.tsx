@@ -1,4 +1,4 @@
-import { Fragment, useEffect, useId, useMemo, useReducer, useState, type ReactNode } from 'react'
+import { Fragment, memo, useEffect, useId, useMemo, useReducer, useState, type ReactNode } from 'react'
 import { turnAnswers, turnTiming } from '../lib/turn-presentation.js'
 import { classifyTool, currentTurnActivity, type ActivityKind, type ProgressKind } from '../lib/turn-activity.js'
 import type { ChatMessage, RemoteClient } from '../lib/types.js'
@@ -336,7 +336,7 @@ function AnswerSegment({ message, streaming }: { message: ChatMessage; streaming
   </div>
 }
 
-export function AssistantTurn({
+export const AssistantTurn = memo(function AssistantTurn({
   awaitingSync, statusLabel, waitingForUser = false, startedAt, client, sessionId, messages, running, streamingId, usageSlot,
 }: AssistantTurnProps) {
   const [expanded, setExpanded] = useState<Record<string, boolean>>({})
@@ -404,4 +404,12 @@ export function AssistantTurn({
       {(active || answers.length === 0) && usageSlot}
     </div>
   </div>
-}
+}, (previous, next) => {
+  // Grouping recreates the arrays for every delta, but untouched rows are immutable.
+  return previous.client === next.client && previous.sessionId === next.sessionId &&
+    previous.running === next.running && previous.streamingId === next.streamingId &&
+    previous.statusLabel === next.statusLabel && previous.waitingForUser === next.waitingForUser &&
+    previous.awaitingSync === next.awaitingSync && previous.startedAt === next.startedAt &&
+    previous.usageSlot === next.usageSlot && previous.messages.length === next.messages.length &&
+    previous.messages.every((message, index) => message === next.messages[index])
+})

@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from 'react'
+import { memo, useEffect, useRef, useState } from 'react'
 import { useFileContext } from './file-context'
 import { AttachmentPreview } from './file-preview'
 import type { ChatMessage, ImageReference } from '../lib/types.js'
@@ -240,7 +240,7 @@ function ClaudePermission({ message }: { message: ChatMessage }) {
   </section>
 }
 
-export function Message({ message, streaming = false }: MessageProps) {
+export const Message = memo(function Message({ message, streaming = false }: MessageProps) {
   const { sessionId } = useFileContext()
   if (message.role === 'tool') {
     return <ToolMessage message={message} />
@@ -354,6 +354,6 @@ export function Message({ message, streaming = false }: MessageProps) {
       </div>
     </div>
   )
-}
+})
 
 export { IconAlertCircle, IconCheck }

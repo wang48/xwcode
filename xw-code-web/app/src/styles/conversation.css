@@ -9,6 +9,12 @@
   animation: msg-in 0.2s var(--ease);
 }
 
+/* Replaying the entrance animation on hundreds of past messages moves
+   the reading anchor while older groups are being added above it. */
+.chat-inner[data-long-history] > :is(.msg, .msg-group, .msg-notice) {
+  animation: none;
+}
+
 .msg-group-body {
   display: flex;
   flex: 1;

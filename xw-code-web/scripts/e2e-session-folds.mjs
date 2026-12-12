@@ -2009,6 +2009,47 @@ try {
       assert.equal(await page.$('[data-message-id="line--2"]'), null)
     } finally { await ctx.close() }
   })
+  await check('Mobile / long histories paint the latest turn first and keep a reader anchored while filling in', async () => {
+    const { ctx, page, root } = await prepare(browser, true)
+    try {
+      const id = 'codex:review-1'
+      await page.evaluate(() => {
+        const messages = Array.from({ length: 100 }, (_, i) => [
+          { id: 'u' + i, role: 'user', text: 'Question ' + i },
+          { id: 'a' + i, role: 'assistant', text: '### Answer ' + i + '\n\n' + 'A paragraph.\n\n'.repeat(6), completedAt: Date.now() },
+        ]).flat()
+        window.__dshClient.openSession = async () => {}
+        window.__dshClient.history = async () => messages
+        const firstPaint = new MutationObserver(() => {
+          if (!document.querySelector('[data-message-id="a99"] h3')) return
+          firstPaint.disconnect()
+          const scroll = document.querySelector('.chat-scroll')
+          window.firstRows = scroll.querySelectorAll('[data-message-id]').length
+          window.firstGap = scroll.scrollHeight - scroll.scrollTop - scroll.clientHeight
+          const anchor = scroll.querySelector('[data-message-id="a97"]')
+          anchor.scrollIntoView({ block: 'center' })
+          scroll.dispatchEvent(new Event('scroll'))
+          window.firstTop = anchor.getBoundingClientRect().top
+        })
+        firstPaint.observe(document.body, { childList: true, subtree: true })
+      })
+      await page.tap(row(root, 'Codex', id))
+      await page.waitForSelector('[data-message-id="u0"]')
+      const result = await page.evaluate(() => ({
+        rows: document.querySelectorAll('.chat-scroll [data-message-id]').length,
+        firstRows: window.firstRows, firstGap: window.firstGap,
+        shift: document.querySelector('[data-message-id="a97"]').getBoundingClientRect().top - window.firstTop,
+      }))
+      assert.equal(result.rows, 200)
+      assert.ok(result.firstRows > 0 && result.firstRows < 30, JSON.stringify(result))
+      assert.ok(Math.abs(result.firstGap) < 2 && Math.abs(result.shift) < 2, JSON.stringify(result))
+      await page.tap('[aria-label="回到最新消息"]')
+      await page.waitForFunction(() => {
+        const el = document.querySelector('.chat-scroll')
+        return el.scrollHeight - el.scrollTop - el.clientHeight < 2
+      })
+    } finally { await ctx.close() }
+  })
   await check('Mobile / reopening shows previous text before delayed history and reconciles live messages', async () => {
     const id = 'codex:review-1'
     await page.evaluate(sessionId => {
