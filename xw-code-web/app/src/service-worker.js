@@ -7,7 +7,11 @@ const cacheName = prefix + '__XW_SHELL_REVISION__'
 self.addEventListener('install', event => {
   event.waitUntil((async () => {
     const cache = await caches.open(cacheName)
-    await cache.addAll([...shell].map(path => new Request(path, { cache: 'reload', credentials: 'omit' })))
+    // The page has normally just downloaded the hashed JS and CSS. Reuse
+    // fresh HTTP cache entries while still refreshing unversioned shell files.
+    await cache.addAll([...shell].map(path => new Request(path, {
+      cache: path.startsWith('/assets/') ? 'default' : 'reload', credentials: 'omit',
+    })))
   })())
 })
 
@@ -31,7 +35,11 @@ async function shellNavigation(request, hasQuery) {
   const controller = new AbortController()
   const timer = setTimeout(() => controller.abort(), 2500)
   try {
-    return await fetch(request, { signal: controller.signal })
+    const response = await fetch(request, { signal: controller.signal })
+    // During a rolling restart, a reverse proxy may answer before the Web
+    // server is back. Preserve access challenges and non-transient errors.
+    if ([502, 503, 504].includes(response.status)) return cached
+    return response
   } catch {
     return cached
   } finally {

@@ -6,6 +6,7 @@ const fs = require('node:fs/promises')
 const os = require('node:os')
 const path = require('node:path')
 const { createInterface } = require('node:readline')
+const { gzipSync } = require('node:zlib')
 
 test('two Web instances sharing a build identify only the preview origin, including SPA links', { timeout: 15000 }, async t => {
   const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'xw-web-instance-'))
@@ -14,6 +15,11 @@ test('two Web instances sharing a build identify only the preview origin, includ
   await fs.mkdir(path.join(dir, 'assets'))
   await fs.writeFile(path.join(dir, 'index.html'), html)
   await fs.writeFile(path.join(dir, 'assets', asset), '/* shared */')
+  const style = 'body { color: black; }\n'.repeat(100)
+  const compressed = gzipSync(style)
+  const css = '/assets/page-8A2b_ccD.css'
+  await fs.writeFile(path.join(dir, css), style)
+  await fs.writeFile(path.join(dir, css + '.gz'), compressed)
   const children = []
   t.after(async () => {
     for (const { child, closed } of children) {
@@ -38,6 +44,7 @@ test('two Web instances sharing a build identify only the preview origin, includ
   const daily = await start('daily')
   assert.notEqual(preview, daily)
   for (const url of [daily, preview]) {
+    assert.equal((await fetch(url + '/%zz')).status, 400)
     for (const route of ['/', '/index.html', '/chat/current']) {
       const result = await fetch(url + route)
       const entry = await result.text()
@@ -48,7 +55,19 @@ test('two Web instances sharing a build identify only the preview origin, includ
     }
     const script = await fetch(url + '/assets/' + asset)
     assert.match(script.headers.get('cache-control'), /immutable/)
+    assert.equal(script.headers.get('content-encoding'), null)
     assert.equal(await script.text(), '/* shared */')
+    for (const [accept, gzip] of [['br, GZip;q=0.8', true], ['identity', false], ['gzip;q=0, *;q=1', false]]) {
+      const response = await fetch(url + css, { headers: { 'accept-encoding': accept } })
+      assert.equal(response.headers.get('vary'), 'Accept-Encoding')
+      assert.match(response.headers.get('content-type'), /^text\/css/)
+      assert.equal(response.headers.get('content-encoding'), gzip ? 'gzip' : null)
+      assert.equal(Number(response.headers.get('content-length')), gzip ? compressed.length : Buffer.byteLength(style))
+      assert.equal(await response.text(), style)
+    }
+    const head = await fetch(url + css, { method: 'HEAD', headers: { 'accept-encoding': 'gzip' } })
+    assert.equal(Number(head.headers.get('content-length')), compressed.length)
+    assert.equal(await head.text(), '')
   }
   assert.equal(await fs.readFile(path.join(dir, 'index.html'), 'utf8'), html)
 })

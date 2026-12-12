@@ -20,7 +20,7 @@
 //   XW_CODE_INSTANCE_KIND  "preview" identifies this instance to its own Web clients
 import http from 'node:http'
 import net from 'node:net'
-import fs from 'node:fs'
+import { serveStatic } from './static.mjs'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 import webPort from './web-port.cjs'
@@ -33,28 +33,6 @@ const STATIC_ROOT = path.resolve(process.env.STATIC_ROOT ?? path.join(HERE, 'web
 const BACKEND_HOST = BACKEND.hostname
 const BACKEND_PORT = Number(BACKEND.port || 80)
 const RELAY_ORIGIN = process.env.XW_CODE_RELAY_ORIGIN
-
-const MIME = {
-  '.html': 'text/html; charset=utf-8',
-  '.js': 'text/javascript; charset=utf-8',
-  '.mjs': 'text/javascript; charset=utf-8',
-  '.css': 'text/css; charset=utf-8',
-  '.json': 'application/json; charset=utf-8',
-  '.webmanifest': 'application/manifest+json',
-  '.png': 'image/png',
-  '.webp': 'image/webp',
-  '.jpg': 'image/jpeg',
-  '.jpeg': 'image/jpeg',
-  '.gif': 'image/gif',
-  '.svg': 'image/svg+xml',
-  '.txt': 'text/plain; charset=utf-8',
-  '.md': 'text/plain; charset=utf-8',
-  '.ico': 'image/x-icon',
-  '.woff': 'font/woff',
-  '.woff2': 'font/woff2',
-  '.ttf': 'font/ttf',
-  '.map': 'application/json; charset=utf-8',
-}
 
 const proxyAgent = new http.Agent({ keepAlive: true, maxSockets: 64 })
 
@@ -96,69 +74,22 @@ function proxyHttp(req, res, origin, pathname) {
   req.pipe(upstream)
 }
 
-function serveStatic(req, res) {
-  const pathname = decodeURIComponent(new URL(req.url, 'http://app.local').pathname)
-  const candidate = path.resolve(STATIC_ROOT, '.' + pathname)
-  if (candidate !== STATIC_ROOT && !candidate.startsWith(STATIC_ROOT + path.sep)) {
-    res.writeHead(403)
-    res.end('forbidden')
-    return
-  }
-  const resolve = p => {
-    try {
-      const st = fs.statSync(p)
-      if (st.isFile()) return { file: p, size: st.size }
-      const idx = path.join(p, 'index.html')
-      const ist = fs.statSync(idx)
-      return { file: idx, size: ist.size }
-    } catch {
-      return undefined
-    }
-  }
-  let hit = resolve(candidate)
-  if (hit === undefined && !path.extname(pathname) && !pathname.startsWith('/assets/')) {
-    hit = resolve(path.join(STATIC_ROOT, 'index.html'))
-  }
-  if (hit === undefined) {
-    res.writeHead(404, { 'content-type': 'text/plain; charset=utf-8' })
-    res.end('not found')
-    return
-  }
-  if (process.env.XW_CODE_INSTANCE_KIND === 'preview' && hit.file === path.join(STATIC_ROOT, 'index.html')) {
-    fs.readFile(hit.file, 'utf8', (error, html) => {
-      if (error) {
-        res.writeHead(500).end()
-        return
-      }
-      // Profiles may serve exactly the same build. Mark the uncached SPA entry
-      // from this process while leaving the immutable assets shared.
-      const body = html.replace(/<html\b/i, '<html data-xw-instance="preview"')
-      res.writeHead(200, { 'content-type': MIME['.html'], 'cache-control': 'no-store', 'content-length': Buffer.byteLength(body) })
-      res.end(body)
-    })
-    return
-  }
-  res.writeHead(200, {
-    'content-type': MIME[path.extname(hit.file).toLowerCase()] ?? 'application/octet-stream',
-    'content-length': hit.size,
-    'cache-control': hit.file.endsWith('index.html') ? 'no-store'
-      : /^\/assets\/.+-[\w-]{8,}\.[\w.]+$/.test(pathname) ? 'public, max-age=31536000, immutable' : 'no-cache',
-  })
-  fs.createReadStream(hit.file).on('error', () => res.destroy()).pipe(res)
-}
-
 const server = http.createServer((req, res) => {
-  const pathname = new URL(req.url, 'http://app.local').pathname
+  let pathname
+  try { pathname = decodeURIComponent(new URL(req.url, 'http://app.local').pathname) }
+  catch { res.writeHead(400).end(); return }
   const api = isApiPath(pathname)
   const origin = webPort.requestOrigin(req, RELAY_ORIGIN, !api && !pathname.startsWith('/ws/'))
   if (origin === null) { res.writeHead(403).end(); return }
   if (api) proxyHttp(req, res, origin, pathname)
-  else serveStatic(req, res)
+  else serveStatic(req, res, STATIC_ROOT, pathname, process.env.XW_CODE_INSTANCE_KIND === 'preview')
 })
 
 server.on('upgrade', (req, socket, head) => {
   const origin = webPort.requestOrigin(req, RELAY_ORIGIN)
-  const pathname = new URL(req.url, 'http://app.local').pathname
+  let pathname
+  try { pathname = new URL(req.url, 'http://app.local').pathname }
+  catch { socket.destroy(); return }
   if (origin === null || !pathname.startsWith('/ws/')) {
     socket.destroy()
     return

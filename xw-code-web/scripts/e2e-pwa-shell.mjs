@@ -215,8 +215,10 @@ async function checkPushNotifications(browser, page, origin, target) {
 // headers, as can happen when a reachable LAN server stops answering.
 async function checkStalledNavigation(browser, origin) {
   let received = false
+  let restarting = false
   const stalled = createServer((req, res) => {
-    if (req.url === '/') received = true
+    if (req.url === '/' && !restarting) received = true
+    else if (req.url === '/index.html') res.writeHead(403).end('Access denied')
     else res.writeHead(503).end()
   })
   stalled.listen(Number(new URL(origin).port), '127.0.0.1')
@@ -228,6 +230,12 @@ async function checkStalledNavigation(browser, origin) {
     assert.ok(received, 'the worker should try the current online shell')
     assert.ok(response.fromServiceWorker())
     await page.waitForFunction(() => !!window.__dshClient)
+    restarting = true
+    const fallback = await page.goto(origin, { waitUntil: 'domcontentloaded' })
+    assert.equal(fallback.status(), 200)
+    await page.waitForFunction(() => !!window.__dshClient)
+    assert.equal((await page.goto(origin + '/index.html')).status(), 403)
+    assert.equal((await page.goto(origin + '/?pair=test-only')).status(), 503)
   } finally {
     const closed = new Promise(resolve => stalled.close(resolve))
     stalled.closeAllConnections()
@@ -276,7 +284,19 @@ try {
     return (await (await caches.open(key)).keys()).map(req => new URL(req.url).pathname + new URL(req.url).search)
   })
   assert.ok(cacheEntries.includes('/index.html') && cacheEntries.some(path => /^\/assets\/.+\.js$/.test(path)))
-  assert.ok(cacheEntries.every(path => !path.includes('?') && !path.startsWith('/api/') && !path.endsWith('.map')))
+  assert.ok(cacheEntries.every(path => !path.includes('?') && !path.startsWith('/api/') && !/\.(map|gz)$/.test(path)))
+  let wire = 0
+  let raw = 0
+  for (const asset of cacheEntries.filter(file => /^\/assets\/.+\.(js|css)$/.test(file))) {
+    const original = await fs.readFile(path.join(dist, asset))
+    const response = await fetch(origin + asset, { headers: { 'accept-encoding': 'gzip' } })
+    if (original.length >= 1024) assert.equal(response.headers.get('content-encoding'), 'gzip', asset)
+    assert.deepEqual(Buffer.from(await response.arrayBuffer()), original, asset)
+    raw += original.length
+    wire += Number(response.headers.get('content-length'))
+  }
+  assert.ok(wire > 0 && wire < raw)
+  console.log('Web shell JS/CSS transfer (bytes)', { raw, wire })
 
   // DevTools delivers the payload to the real worker; no live push account is required.
   const target = { hostId: 'host-A', sessionId: 'session-B', deviceId: 'device-C' }

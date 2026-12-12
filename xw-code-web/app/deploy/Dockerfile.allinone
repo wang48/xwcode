@@ -36,7 +36,7 @@ COPY --from=relay /tmp/xw-relay/ /app/
 COPY THIRD-PARTY-LICENSES/ds-harness-remote-MIT.txt /app/LICENSE.relay
 RUN mkdir -p /data && chown node:node /data
 COPY --chown=node:node dist/ /app/web-dist/
-COPY --chown=node:node server/serve.mjs /app/web-server/serve.mjs
+COPY --chown=node:node server/ /app/web-server/
 COPY --chown=node:node deploy/entrypoint.allinone.sh /app/web-server/entrypoint.allinone.sh
 RUN chmod 0755 /app/web-server/entrypoint.allinone.sh
 

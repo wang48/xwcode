@@ -10,7 +10,7 @@
 //   STATIC_ROOT   built SPA directory (default ./dist)
 import http from 'node:http'
 import net from 'node:net'
-import fs from 'node:fs'
+import { serveStatic } from './static.mjs'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 
@@ -21,28 +21,6 @@ const BACKEND = new URL(process.env.BACKEND ?? 'http://127.0.0.1:18080')
 const STATIC_ROOT = path.resolve(process.env.STATIC_ROOT ?? path.join(HERE, '..', 'dist'))
 const BACKEND_HOST = BACKEND.hostname
 const BACKEND_PORT = Number(BACKEND.port || 80)
-
-const MIME = {
-  '.html': 'text/html; charset=utf-8',
-  '.js': 'text/javascript; charset=utf-8',
-  '.mjs': 'text/javascript; charset=utf-8',
-  '.css': 'text/css; charset=utf-8',
-  '.json': 'application/json; charset=utf-8',
-  '.webmanifest': 'application/manifest+json',
-  '.png': 'image/png',
-  '.webp': 'image/webp',
-  '.jpg': 'image/jpeg',
-  '.jpeg': 'image/jpeg',
-  '.gif': 'image/gif',
-  '.svg': 'image/svg+xml',
-  '.txt': 'text/plain; charset=utf-8',
-  '.md': 'text/plain; charset=utf-8',
-  '.ico': 'image/x-icon',
-  '.woff': 'font/woff',
-  '.woff2': 'font/woff2',
-  '.ttf': 'font/ttf',
-  '.map': 'application/json; charset=utf-8',
-}
 
 const proxyAgent = new http.Agent({ keepAlive: true, maxSockets: 64 })
 
@@ -67,47 +45,12 @@ function proxyHttp(req, res) {
   req.pipe(upstream)
 }
 
-function serveStatic(res, pathname) {
-  const candidate = path.resolve(STATIC_ROOT, '.' + pathname)
-  if (candidate !== STATIC_ROOT && !candidate.startsWith(STATIC_ROOT + path.sep)) {
-    res.writeHead(403)
-    res.end('forbidden')
-    return
-  }
-  const resolve = p => {
-    try {
-      const st = fs.statSync(p)
-      if (st.isFile()) return { file: p, size: st.size }
-      const idx = path.join(p, 'index.html')
-      const ist = fs.statSync(idx)
-      return { file: idx, size: ist.size }
-    } catch {
-      return undefined
-    }
-  }
-  let hit = resolve(candidate)
-  if (hit === undefined && !path.extname(pathname) && !pathname.startsWith('/assets/')) {
-    hit = resolve(path.join(STATIC_ROOT, 'index.html'))
-  }
-  if (hit === undefined) {
-    res.writeHead(404, { 'content-type': 'text/plain; charset=utf-8' })
-    res.end('not found')
-    return
-  }
-  res.writeHead(200, {
-    'content-type': MIME[path.extname(hit.file).toLowerCase()] ?? 'application/octet-stream',
-    'content-length': hit.size,
-    'cache-control': pathname.startsWith('/assets/') ? 'public, max-age=31536000, immutable' : 'no-cache',
-  })
-  fs.createReadStream(hit.file).on('error', () => res.destroy()).pipe(res)
-}
-
 const server = http.createServer((req, res) => {
   let pathname
   try { pathname = decodeURIComponent(new URL(req.url, 'http://app.local').pathname) }
   catch { res.writeHead(400).end(); return }
   if (isApiPath(pathname)) proxyHttp(req, res)
-  else serveStatic(res, pathname)
+  else serveStatic(req, res, STATIC_ROOT, pathname)
 })
 
 server.on('upgrade', (req, socket, head) => {

@@ -7,7 +7,8 @@
 //     server/node_modules/        <- docker cp <image>:/app/node_modules
 //     server/package.json         <- docker cp <image>:/app/package.json ("type":"module")
 //     web/                        <- ../xw-code-web/app/dist
-//     web-server.mjs              <- ../src/web-server.mjs (copy of serve.mjs logic)
+//     web-server.mjs              <- ../src/web-server.mjs
+//     static.mjs                  <- shared Web/desktop static asset handler
 //
 // Why Docker: the Server is distributed as a container (no npm package, no DB), and
 // the image already contains the exact production node_modules. This keeps the
@@ -310,6 +311,7 @@ function prepareWeb() {
   fs.mkdirSync(WEB_DIR, { recursive: true })
   fs.cpSync(WEB_DIST, WEB_DIR, { recursive: true })
   fs.copyFileSync(WEB_SERVER_SRC, WEB_SERVER_OUT)
+  fs.copyFileSync(path.join(ROOT, '..', 'xw-code-web', 'app', 'server', 'static.mjs'), path.join(RESOURCES, 'static.mjs'))
   fs.copyFileSync(path.join(ROOT, 'src', 'web-port.cjs'), path.join(RESOURCES, 'web-port.cjs'))
   const assets = fs.existsSync(path.join(WEB_DIR, 'assets')) ? fs.readdirSync(path.join(WEB_DIR, 'assets')).length : 0
   log(`Web console copied: ${mb(dirSize(WEB_DIR))} (${assets} asset files) + web-server.mjs`)

@@ -1,5 +1,6 @@
 import fs from 'node:fs'
 import { createHash } from 'node:crypto'
+import { gzipSync } from 'node:zlib'
 import path from 'node:path'
 import react from '@vitejs/plugin-react'
 import { defineConfig, type Plugin } from 'vite'
@@ -61,6 +62,22 @@ export default defineConfig({
           .replace('__XW_SHELL_FILES__', JSON.stringify(shell))
           .replace('__XW_SHELL_REVISION__', digest.digest('hex').slice(0, 20)) })
       },
+    },
+  }, {
+    name: 'precompress-web-assets',
+    apply: 'build',
+    // Compress final bytes (including source map references) outside the PWA
+    // file list. Browsers and the offline shell keep the original asset URLs.
+    async writeBundle({ dir }, bundle) {
+      if (!dir) return
+      for (const name of Object.keys(bundle)) {
+        if (!/^assets\/.+\.(js|css)$/.test(name)) continue
+        const file = path.join(dir, name)
+        const content = await fs.promises.readFile(file)
+        if (content.length < 1024) continue
+        const compressed = gzipSync(content, { level: 9 })
+        if (compressed.length < content.length) await fs.promises.writeFile(file + '.gz', compressed)
+      }
     },
   }, {
     name: 'project-licenses',
