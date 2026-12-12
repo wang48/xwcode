@@ -9,6 +9,8 @@ XW Code 的灵感来自 liguobao 维护的 DSH Remote 插件（`ds-harness-remot
 | Relay Server | 上游发布的 `ghcr.io/liguobao/ds-harness-remote/server` 镜像 | 桌面从镜像提取运行资源；容器方案使用相同的固定摘要 |
 | 界面、桌面集成与 Host 适配 | 本仓库 | React 移动和桌面布局、Electron 服务管理、本机会话接入和 Codex 写入权交接 |
 
+桌面和容器使用 [Web 锁文件](../xw-code-web/app/package-lock.json) 中的 `ws` 8.23.0 覆盖 Relay 镜像自带的旧版本，保留其 MIT 许可。[上游公告](https://github.com/advisories/GHSA-37g9-w4hg-h9qr)
+
 ## 如何核对
 
 - Host 输入包的 SHA256 为 `6055a0e45096062524b44a2c36f9bd8238f15eea724d234ceb4a666bbb21cb39`。[同步脚本](../xw-code-host/scripts/sync-plugin-runtime.mjs)

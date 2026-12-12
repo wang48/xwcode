@@ -28,7 +28,7 @@ function inspect(root, requireRuntime) {
   if (requireRuntime) {
     const required = ['server/dist/main.js', 'server/dist/xw-host-directory.mjs', 'server/dist/xw-web-push.mjs',
       'server/node_modules/@block65/webcrypto-web-push/LICENSE.md', 'server/node_modules/uint8array-extras/license',
-      'server/package.json', 'server/node_modules', 'web/index.html',
+      'server/package.json', 'server/node_modules/ws/LICENSE', 'server/node_modules/ws/package.json', 'web/index.html',
       'web/assets', 'web-server.mjs', 'static.mjs', 'web-port.cjs', 'host/host.json', 'host/dsh-host.mjs', 'host/standalone.cjs', 'host/standalone.mjs',
       'web/bundled-licenses.md', 'web/THIRD-PARTY-LICENSES.txt', 'host/THIRD-PARTY-LICENSES.txt', 'desktop-dependencies-LICENSES.txt']
     const missing = required.filter(file => !fs.existsSync(path.join(root, file)))
@@ -48,11 +48,17 @@ function inspect(root, requireRuntime) {
 
 function scanDirectories(root, checkPortableLinks = false) {
   const runtimeRoot = checkPortableLinks ? fs.realpathSync(root) : undefined
+  const modules = path.join(root, 'server', 'node_modules') + path.sep
+  const web = JSON.parse(fs.readFileSync(path.join(ROOT, '../xw-code-web/app/package.json'), 'utf8'))
   const directories = [root]
   while (directories.length) {
     const dir = directories.pop()
     for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
       const full = path.join(dir, entry.name)
+      if (entry.name === 'package.json' && dir.startsWith(modules) && dir.endsWith(path.join('node_modules', 'ws')) &&
+          JSON.parse(fs.readFileSync(full, 'utf8')).version !== web.dependencies.ws) {
+        throw new Error(`Relay ws does not match the pinned Web package: ${full}`)
+      }
       if (FORBIDDEN.some(suffix => full.endsWith(path.sep + suffix))) throw new Error(`Forbidden proprietary package: ${full}`)
       if (runtimeRoot && entry.isSymbolicLink()) {
         const target = fs.readlinkSync(full)

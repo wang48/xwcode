@@ -1,5 +1,5 @@
-import { copyFileSync, cpSync, readFileSync, writeFileSync } from 'node:fs'
-import { join, resolve } from 'node:path'
+import { copyFileSync, cpSync, existsSync, readFileSync, realpathSync, writeFileSync } from 'node:fs'
+import { join, resolve, sep } from 'node:path'
 import { fileURLToPath } from 'node:url'
 
 // The upstream Relay ships compiled ES modules and has no route registration
@@ -36,6 +36,17 @@ export function prepareHostDirectory(relayDist, packages = fileURLToPath(new URL
   copyFileSync(new URL('web-push.mjs', import.meta.url), join(relayDist, 'xw-web-push.mjs'))
   for (const name of ['@block65/webcrypto-web-push', 'uint8array-extras']) {
     cpSync(join(packages, name), join(relayDist, '../node_modules', name), { recursive: true, dereference: true })
+  }
+  // The pinned image still resolves ws 8.21.3. Update its local pnpm target
+  // as well as ordinary extracted directories, without following external links.
+  const modules = realpathSync(join(relayDist, '../node_modules'))
+  const targets = new Set([realpathSync(join(modules, 'ws'))])
+  // A dereferenced Windows archive contains two independent copies.
+  const stored = join(modules, '.pnpm/ws@8.21.3/node_modules/ws')
+  if (existsSync(stored)) targets.add(realpathSync(stored))
+  for (const ws of targets) {
+    if (!ws.startsWith(modules + sep)) throw new Error('Relay ws package is outside its runtime')
+    cpSync(join(packages, 'ws'), ws, { recursive: true, dereference: true })
   }
   if (!source.includes(directoryImport)) {
     source = directoryImport + '\n' + source.replace(anchor, () => handler + anchor)

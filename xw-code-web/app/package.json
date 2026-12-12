@@ -1,6 +1,6 @@
 {
   "name": "xw-code-web",
-  "version": "0.1.0-rc.11",
+  "version": "0.1.0",
   "description": "XW Code web client for self-hosted ds-harness-remote servers.",
   "license": "MIT",
   "type": "module",
@@ -24,6 +24,7 @@
     "react-markdown": "^10.1.0",
     "remark-cjk-friendly": "2.3.4",
     "remark-gfm": "^4.0.1",
+    "ws": "8.23.0",
     "zod": "4.6.7"
   },
   "devDependencies": {
