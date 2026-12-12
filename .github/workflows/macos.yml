@@ -237,13 +237,16 @@ jobs:
           for asset in "${assets[@]}"; do test -s "$asset"; done
           sha256sum "${assets[@]}" > SHA256SUMS.txt
           assets+=(SHA256SUMS.txt)
+          check_target() {
+            local refs
+            test "$(gh api "repos/$GITHUB_REPOSITORY/commits/main" --jq .sha)" = "$GITHUB_SHA"
+            refs=$(gh api "repos/$GITHUB_REPOSITORY/git/matching-refs/tags/$tag")
+            jq -e --arg ref "refs/tags/$tag" 'all(.[]; .ref != $ref)' <<< "$refs" >/dev/null
+          }
+          check_target
           if existing=$(gh release view "$tag" --json isDraft,isPrerelease,targetCommitish 2>/dev/null); then
             jq -e --arg sha "$GITHUB_SHA" --argjson rc "$PUBLISH_RC" '.isDraft and .targetCommitish == $sha and .isPrerelease == $rc' <<< "$existing"
           else
-            if gh api "repos/$GITHUB_REPOSITORY/git/ref/tags/$tag" --silent 2>/dev/null; then
-              echo "The tag already exists. Check its target before publishing." >&2
-              exit 1
-            fi
             gh release create "$tag" --draft --prerelease="$PUBLISH_RC" --target "$GITHUB_SHA" --title "XW Code $version" --notes-file "$notes"
           fi
           gh release upload "$tag" "${assets[@]}" --clobber
@@ -254,5 +257,5 @@ jobs:
             digest="sha256:$(sha256sum "$asset" | cut -d' ' -f1)"
             jq -e --arg name "$asset" --arg digest "$digest" 'any(.[]; .name == $name and .state == "uploaded" and .digest == $digest)' "$RUNNER_TEMP/assets.json"
           done
-          test "$(gh api "repos/$GITHUB_REPOSITORY/commits/main" --jq .sha)" = "$GITHUB_SHA"
+          check_target
           gh release edit "$tag" --draft=false "${publish_flags[@]}"

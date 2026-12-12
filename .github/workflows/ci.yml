@@ -118,6 +118,7 @@ jobs:
           grep -q 'Permission is hereby granted' "$RUNNER_TEMP/web-licenses.md"
           docker exec xw-code-ci test -s /app/LICENSE.relay
           docker exec xw-code-ci test ! -e /app/dist/public
+          test "$(docker exec xw-code-ci node -p "require('ws/package.json').version")" = "$(node -p "require('./package.json').dependencies.ws")"
 
   windows:
     name: Windows desktop checks
