@@ -116,6 +116,11 @@ html[data-workspace-settings-heading] .settings-sidebar h1 { display: none; }
 #categories > div { margin-top: 25px; }
 #categories h2 { color: var(--muted); font-size: 12px; font-weight: 550; padding-inline: 10px; margin-bottom: 6px; }
 #categories button { display: flex; align-items: center; gap: 10px; width: 100%; min-height: 37px; padding: 7px 10px; margin-bottom: 2px; font-size: 13px; text-align: start; }
+#categories button[data-match] { display: grid; grid-template-columns: 17px minmax(0, 1fr); row-gap: 2px; }
+#categories button[data-match]::after {
+  content: attr(data-match); grid-column: 2; font-size: 12px; color: var(--muted);
+  white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+}
 #categories button:enabled:hover { background: var(--selected); color: var(--ink); }
 #no-results { margin: 16px 10px; font-size: 13px; }
 main {
@@ -130,7 +135,7 @@ html[data-embedded][data-workspace-columns] main {
   border-block-start: 0;
   border-start-start-radius: 0;
 }
-.detail { width: min(100%, 850px); margin-inline: auto; padding: clamp(28px, 5vh, 58px) clamp(28px, 4vw, 60px) 64px; }
+.detail { width: min(100%, 850px); margin-inline: auto; padding: clamp(28px, 5vh, 58px) clamp(28px, 4vw, 60px) 64px; container-type: inline-size; }
 header { margin-bottom: 32px; }
 header h2, #managed-host-name { font-size: 20px; line-height: 1.4; font-weight: 630; letter-spacing: -.015em; }
 header p { margin-top: 6px; font-size: 14px; line-height: 1.6; }
@@ -208,14 +213,15 @@ button.danger:enabled:hover { background: var(--danger-bg); }
 [data-panel=clients] section > p { font-size: 13px; }
 .controls, .actions, .editor-actions { display: flex; align-items: center; flex-wrap: wrap; gap: 6px; }
 .controls { flex: 1; justify-content: flex-end; }
-.controls input { flex: 0 1 265px; }
+.controls input { flex: 1 1 160px; }
 input:not([type=checkbox], [type=search]), select {
   min-width: 0; max-width: 100%; min-height: 32px; width: min(100%, 204px); padding: 4px 9px;
   border-radius: 10px; border: 1px solid var(--control-line); background: var(--field); font-size: 13px;
 }
 input[readonly] { text-align: end; color: var(--muted); border-color: transparent; background: transparent; }
+.setting-row .controls input { max-width: min(100%, 355px); }
 input#port { width: 100px; font-variant-numeric: tabular-nums; }
-.editor-actions { flex: 0 1 285px; justify-content: flex-end; }
+.editor-actions { flex: 0 0 min(56%, 372px); justify-content: flex-end; }
 .editor-actions input { flex: 1 1 135px; }
 .controls button, .editor-actions button { padding-inline: 9px; }
 .toggle { position: relative; display: flex; align-items: center; justify-content: center; min-height: 32px; flex-shrink: 0; }
@@ -261,11 +267,12 @@ section > .actions { margin-top: 12px; }
 
 @media (max-width: 900px) {
   .detail { padding: 28px 26px 48px; }
+}
+@container (max-width: 490px) {
   .controls input { flex: 1 1 120px; }
-  .setting-row:has(.controls), #password-editor { flex-wrap: wrap; gap: 6px; }
-  .controls { flex-basis: 100%; justify-content: flex-start; }
+  .setting-row:has(.controls, .editor-actions) { flex-wrap: wrap; gap: 6px; }
+  .controls, .editor-actions, #endpoint-form .controls { flex-basis: 100%; justify-content: flex-start; }
   input[readonly] { text-align: start; padding-inline: 0; }
-  .editor-actions { justify-content: flex-start; }
 }
 @media (max-width: 690px) {
   /* An embedded view is narrower than its host by the navigation rail. Keep
@@ -282,6 +289,8 @@ section > .actions { margin-top: 12px; }
     #categories > div { display: contents; }
     #categories h2, #categories svg { display: none; }
     #categories button { justify-content: center; min-height: 34px; padding: 5px 2px; margin: 0; font-size: 13px; white-space: nowrap; }
+    #categories button[data-match] { display: flex; }
+    #categories button[data-match]::after { display: none; }
     #no-results { grid-column: 1 / -1; margin: 0; }
     main { grid-column: 2; border-inline-start: 0; border-start-start-radius: 0; }
   }
@@ -290,7 +299,6 @@ section > .actions { margin-top: 12px; }
   section + section { margin-top: 24px; }
   .setting-row { gap: 10px; }
   .setting-row > strong, .setting-row > label:not(.toggle) { flex-shrink: 0; }
-  .editor-actions { flex-basis: 100%; }
   .pair-share { gap: 14px; }
 }
 @media (max-width: 410px) {

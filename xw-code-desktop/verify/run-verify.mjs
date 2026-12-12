@@ -822,22 +822,45 @@ async function main() {
       input.value = ${JSON.stringify(query)}
       input.dispatchEvent(new Event('input', { bubbles: true }))
     })()`)
+    const pressSettingKey = async (key, windowsVirtualKeyCode) => {
+      for (const type of ['rawKeyDown', 'keyUp']) {
+        await manager.send('Input.dispatchKeyEvent', { type, key, code: key, windowsVirtualKeyCode })
+      }
+    }
     await clickSetting(manager, '#settings-search')
     await manager.send('Input.imeSetComposition', { text: '设备配对', selectionStart: 4, selectionEnd: 4 })
-    await manager.send('Input.dispatchKeyEvent', { type: 'rawKeyDown', key: 'Enter', code: 'Enter', windowsVirtualKeyCode: 13 })
-    await manager.send('Input.dispatchKeyEvent', { type: 'keyUp', key: 'Enter', code: 'Enter', windowsVirtualKeyCode: 13 })
+    await pressSettingKey('Enter', 13)
     record('confirming an IME candidate keeps the settings search and original page',
       await manager.evaluate("document.getElementById('settings-search').value === '设备配对' && !!document.querySelector('[data-page=overview][aria-current]')"))
     await manager.send('Input.insertText', { text: '设备配对' })
     record('settings search filters categories', await manager.evaluate(
       "document.querySelector('[data-page=pairing]').checkVisibility() && !document.querySelector('[data-page=tools]').checkVisibility()"
     ))
-    await manager.send('Input.dispatchKeyEvent', { type: 'rawKeyDown', key: 'Enter', code: 'Enter', windowsVirtualKeyCode: 13 })
-    await manager.send('Input.dispatchKeyEvent', { type: 'keyUp', key: 'Enter', code: 'Enter', windowsVirtualKeyCode: 13 })
+    await pressSettingKey('Enter', 13)
     record('Enter after composition opens the selected settings result', await manager.evaluate(
       "!!document.querySelector('[data-page=pairing][aria-current]')"))
     await searchSettings('无匹配分类123')
     record('empty settings search reports no matches', await manager.evaluate("document.getElementById('no-results').checkVisibility()"))
+    await clickSetting(manager, '#settings-search')
+    await searchSettings('固定端口')
+    await pressSettingKey('ArrowDown', 40)
+    record('arrow navigation skips hidden categories and shows the matching field', await manager.evaluate(
+      "document.activeElement.matches('[data-page=network][data-match=固定端口]')"))
+    await pressSettingKey('ArrowUp', 38)
+    await pressSettingKey('Enter', 13)
+    record('the selected setting receives focus within the visible page', await manager.evaluate(`(() => {
+      const port = document.getElementById('port')
+      const rect = port.getBoundingClientRect()
+      return document.activeElement === port && rect.top >= 0 && rect.bottom <= innerHeight
+    })()`))
+    const sharedBeforeSearch = await manager.evaluate("document.getElementById('shared-codex').checked")
+    await searchSettings('共享会话')
+    await clickSetting(manager, '[data-page=network]')
+    record('a match inside a collapsed section expands it without changing the switch', await manager.evaluate(`(() => {
+      const sharing = document.querySelector('.terminal-settings[open] #shared-codex')
+      return sharing?.checkVisibility() && sharing.checked === ${sharedBeforeSearch}
+    })()`))
+    await clickSetting(manager, '.terminal-settings summary')
     for (const [legacy, category, control] of [
       ['Web 与 Server', 'network', '#server-switch'],
       ['服务器端点', 'hosts', '#endpoint-url'],

@@ -37,7 +37,7 @@
 </nav>
 <aside class="settings-sidebar">
   <h1>设置</h1>
-  <label class="search-field"><svg aria-hidden="true"><use href="#i-search"/></svg><input id="settings-search" type="search" aria-label="搜索设置" placeholder="搜索设置"></label>
+  <label class="search-field"><svg aria-hidden="true"><use href="#i-search"/></svg><input id="settings-search" type="search" aria-label="搜索设置" aria-controls="categories" aria-keyshortcuts="Control+F Meta+F" placeholder="搜索设置"></label>
   <nav id="categories" aria-label="设置分类">
     <div><h2>工作区</h2>
       <button data-page="overview" aria-current="page"><svg aria-hidden="true"><use href="#i-status"/></svg>运行概览</button>
@@ -294,26 +294,51 @@ const searchField = el('settings-search')
 const searchIndex = new Map(panels.map(panel => {
   const page = panel.dataset.panel
   const button = categoryButtons.find(item => item.dataset.page === page)
-  const terms = [button?.textContent, button?.dataset.keywords, panel.dataset.title,
-    panel.dataset.keywords, panel.dataset.description, panel.textContent]
-  return [page, terms.filter(Boolean).join(' ').toLowerCase()]
+  const title = panel.dataset.title || button?.textContent.trim() || ''
+  const terms = [title, button?.dataset.keywords, panel.dataset.keywords, panel.dataset.description, panel.textContent]
+  const fields = [...panel.querySelectorAll('.setting-row, h3, summary, .section-heading button, .actions > button')]
+    .filter(node => !node.closest('[hidden]:not([data-panel])'))
+    .map(node => ({
+      node, label: (node.querySelector('strong, label[for]') || node).textContent.trim(),
+      text: node.textContent.toLowerCase(),
+    }))
+  return [page, { title, fields, text: terms.filter(Boolean).join(' ').toLowerCase() }]
 }))
+const searchTargets = new Map()
 function filterCategories() {
   const query = searchField.value.trim().toLowerCase()
+  searchTargets.clear()
   for (const button of categoryButtons) {
     const page = button.dataset.page
-    const child = query && panels.find(panel => panel.dataset.parent === page && searchIndex.get(panel.dataset.panel).includes(query))
-    const matchesPage = searchIndex.get(page).includes(query)
+    const child = query && panels.find(panel => panel.dataset.parent === page && searchIndex.get(panel.dataset.panel).text.includes(query))
+    const matchesPage = searchIndex.get(page).text.includes(query)
     button.hidden = !matchesPage && !child
     button.dataset.destination = child && (!matchesPage || child.dataset.title === query) ? child.dataset.panel : page
+    delete button.dataset.match
+    if (!query || button.hidden) continue
+    const { title, fields } = searchIndex.get(button.dataset.destination)
+    const field = !title.toLowerCase().includes(query) && (
+      fields.find(item => item.label.toLowerCase().includes(query)) || fields.find(item => item.text.includes(query)))
+    if (field) searchTargets.set(button, field.node)
+    if (field || button.dataset.destination !== page) button.dataset.match = field?.label || title
   }
   for (const group of el('categories').children) group.hidden = !group.querySelector('button:not([hidden])')
   el('no-results').hidden = categoryButtons.some(button => !button.hidden)
 }
 searchField.oninput = filterCategories
-searchField.onkeydown = event => {
-  if (event.key === 'Enter' && !event.isComposing && event.keyCode !== 229) categoryButtons.find(button => !button.hidden)?.click()
-}
+document.querySelector('.settings-sidebar').addEventListener('keydown', event => {
+  if (event.isComposing || event.keyCode === 229 || event.altKey || event.metaKey || event.ctrlKey || event.shiftKey) return
+  const results = categoryButtons.filter(button => !button.hidden)
+  if (event.target === searchField && event.key === 'Enter') {
+    event.preventDefault()
+    if (searchField.value.trim() && !event.repeat) results[0]?.click()
+  } else if (event.key === 'ArrowDown' || event.key === 'ArrowUp') {
+    event.preventDefault()
+    const items = [searchField, ...results]
+    const step = event.key === 'ArrowDown' ? 1 : -1
+    items[(items.indexOf(event.target) + step + items.length) % items.length].focus()
+  }
+})
 let pageSelected = false
 function selectPage(requested) {
   const section = requested
@@ -356,7 +381,19 @@ function navigatePage(page) {
   selectPage(page)
   settingsView?.selectSection(page)
 }
-categoryButtons.forEach(button => button.onclick = () => navigatePage(button.dataset.destination || button.dataset.page))
+categoryButtons.forEach(button => button.onclick = () => {
+  const target = searchTargets.get(button)
+  const searching = Boolean(searchField.value.trim())
+  navigatePage(button.dataset.destination || button.dataset.page)
+  if (!searching) return
+  const details = target?.closest('details')
+  if (details) details.open = true
+  const row = target?.checkVisibility() ? target : el('page-title')
+  const control = row.querySelector('input:enabled, select:enabled') || row
+  if (!control.matches('input, select, summary, button:enabled')) control.tabIndex = -1
+  control.focus({ preventScroll: true })
+  row.scrollIntoView({ block: 'center' })
+})
 el('manage-endpoints').onclick = () => { navigatePage('endpoints'); el('endpoints-back').focus() }
 el('endpoints-back').onclick = () => { navigatePage('hosts'); el('manage-endpoints').focus() }
 el('rail-network').onclick = () => navigatePage('network')
@@ -632,9 +669,28 @@ if (pendingSection) pendingSection.then(section => {
   if (!pageSelected && section) selectPage(section)
 })
 document.addEventListener('keydown', event => {
-  if (event.key !== 'Escape' || event.isComposing || event.defaultPrevented) return
+  if (event.isComposing || event.keyCode === 229 || event.defaultPrevented) return
   if (document.querySelector('dialog[open]')) return
-  if (document.activeElement === searchField && searchField.value) return
+  if ((event.ctrlKey || event.metaKey) && !event.altKey && !event.shiftKey && event.key.toLowerCase() === 'f') {
+    event.preventDefault()
+    searchField.focus()
+    searchField.select()
+    return
+  }
+  if (event.key !== 'Escape') return
+  if (searchField.value && document.activeElement.closest('.settings-sidebar')) {
+    event.preventDefault()
+    searchField.value = ''
+    filterCategories()
+    searchField.focus()
+    return
+  }
+  const cancelEdit = document.activeElement.closest('.editor-actions')?.querySelector('#cancel-account, #cancel-password')
+  if (cancelEdit) {
+    event.preventDefault()
+    cancelEdit.click()
+    return
+  }
   if (!hostsPanel.hidden && hostDetailsRoute) {
     event.preventDefault()
     navigatePage('hosts')
