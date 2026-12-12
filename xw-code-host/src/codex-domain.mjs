@@ -116,6 +116,17 @@ function latestTurnStatement(db, indexedOnly = false) {
   }
 }
 
+function indexedCatalog(db, rows) {
+  db.exec('BEGIN')
+  const cursor = desktopRevisionStatement(db)
+  const revisions = cursor && rows.map(([id]) => cursor.get(id)?.revision)
+  let latest
+  try { latest = latestTurnStatement(db, true) }
+  catch { /* Older databases may contain only the item cursor. */ }
+  const turns = latest && rows.map(([id, unloaded]) => unloaded ? latest.get(id) : undefined)
+  return {revisions, turns}
+}
+
 // Some desktop threads use indexed history. An older App Server may list the
 // thread yet reject both its turn pages and the legacy includeTurns request.
 // Read only the authorized thread and observe turns and items in one snapshot.
@@ -244,6 +255,7 @@ export class CodexRemoteDomain extends UpstreamDomain {
   #serviceTierServer
   #pendingPermissions = new Map()
   #writeQueue = new Map()
+  #pendingReads = new Map()
   #verifiedIdleTurns = new Map()
   #emptyThreads = new Set()
   #observedThreads = new Set()
@@ -685,7 +697,32 @@ export class CodexRemoteDomain extends UpstreamDomain {
     return {serviceTier: tier}
   }
 
+  // When no projects are registered, the fallback roots belong to this page.
+  // Reusing another list's roots can hide an entire archive or later page.
+  readWorkspaceAuthority(listedThreads) {
+    return listedThreads === undefined
+      ? super.readWorkspaceAuthority()
+      : super.readWorkspaceAuthorityUncached(listedThreads)
+  }
+
+  // Share only identical in-flight native reads. Keep each peer's access checks,
+  // projection and connection lifetime independent, and retain no settled data.
+  async #shareRead(key, read) {
+    const server = this.requireAppServer()
+    const active = this.#pendingReads.get(key)
+    if (active?.server === server) return active.promise
+    const promise = read()
+    this.#pendingReads.set(key, {server, promise})
+    try { return await promise }
+    finally {
+      if (this.#pendingReads.get(key)?.promise === promise) this.#pendingReads.delete(key)
+    }
+  }
+
   async callUpstream(method, params) {
+    if (method === 'thread/list' || method === 'project/list') {
+      return this.#shareRead(JSON.stringify([method, params]), () => super.callUpstream(method, params))
+    }
     const id = params?.threadId
     // Explicitly switching back to the manual presets must also reset the reviewer.
     if (['thread/settings/update','thread/resume'].includes(method) && params?.approvalPolicy &&
@@ -1410,8 +1447,10 @@ export class CodexRemoteDomain extends UpstreamDomain {
     await this.readKnownThread(threadId)
     assertCurrent()
     let tail
-    try { tail = await nativeHistoryTail(this, threadId, maxTurns) }
-    catch (error) {
+    try {
+      tail = await this.#shareRead(JSON.stringify(['preview', threadId, maxTurns]),
+        () => nativeHistoryTail(this, threadId, maxTurns))
+    } catch (error) {
       if (!['CODEX_UPSTREAM_ERROR', 'CODEX_INVALID_RESPONSE', 'METHOD_NOT_FOUND', 'METHOD_NOT_ALLOWED',
         'CODEX_USAGE_LIMIT_EXCEEDED', 'CODEX_THREAD_BUSY', 'CODEX_REQUEST_TIMEOUT'].includes(error.code)) throw error
     }
@@ -1420,15 +1459,22 @@ export class CodexRemoteDomain extends UpstreamDomain {
     // whether we are about to serve its response or the authorized index.
     const {thread} = await this.readKnownThread(threadId)
     assertCurrent()
+    let latest
     if (!tail) {
-      tail = await readCodexIndex(db => indexedHistoryTail(db, threadId, maxTurns))
+      tail = await this.#shareRead(JSON.stringify(['indexed-preview', threadId, maxTurns]),
+        () => readCodexIndex(db => indexedHistoryTail(db, threadId, maxTurns)))
+      // This preview already contains the latest turn from the same transaction.
+      latest = tail?.turns.at(-1)
+    } else if (thread.status?.type === 'notLoaded' && !hasTerminalTurn(tail.turns.at(-1))) {
+      latest = await this.#shareRead(JSON.stringify(['indexed-latest', threadId]),
+        () => readCodexIndex(db => latestTurnStatement(db, true)?.get(threadId)))
     }
     assertCurrent()
     if (!tail) throw new RpcError('CODEX_TAIL_UNAVAILABLE', 'No bounded Codex history preview is available.')
-    const bounded = { ...thread, preview: typeof thread.preview === 'string' ? thread.preview.slice(0, 160) : undefined, turns: tail.turns }
-    const recorded = thread.status?.type === 'notLoaded'
-      ? this.#checkedRecord(threadId, await readCodexIndex(db => latestTurnStatement(db, true)?.get(threadId))) : undefined
-    assertCurrent()
+    // Reconciliation below mutates turn status and timing, not the shared preview.
+    const bounded = { ...thread, preview: typeof thread.preview === 'string' ? thread.preview.slice(0, 160) : undefined,
+      turns: tail.turns.map(turn => ({...turn})) }
+    const recorded = thread.status?.type === 'notLoaded' ? this.#checkedRecord(threadId, latest) : undefined
     reconcileStoredTurn(bounded, recorded)
     const preview = { ...projectCodexHistoryView({thread: bounded, observedState: observedState(bounded, recorded)}),
       hasMoreTurns: tail.hasMoreTurns }
@@ -1564,28 +1610,24 @@ export class CodexRemoteDomain extends UpstreamDomain {
     }
     if (call.method === 'thread/list') {
       const result = await super.callInternal(connectionId, call, assertCurrent)
-      if (result.data.length) await readCodexIndex(db => {
-        db.exec('BEGIN')
-        const cursor = desktopRevisionStatement(db)
-        if (cursor) for (const thread of result.data) {
-          const revision = cursor.get(thread.id)?.revision
-          if (Number.isSafeInteger(revision)) thread.historyRevision = String(revision)
-        }
-        const latest = latestTurnStatement(db, true)
-        for (const thread of result.data) {
-          if (thread.status?.type !== 'notLoaded') continue
-          if (!latest) {
-            thread.observedState = 'unknown'
-            continue
-          }
-          const recorded = this.#checkedRecord(thread.id, latest.get(thread.id))
-          if (isOpenTurn(recorded?.status)) {
-            thread.observedState = observedState(thread, recorded)
-            if (thread.observedState === 'active') thread.status = { type: 'active', activeFlags: [] }
-          }
-        }
-      })
+      const rows = result.data.map(thread => [thread.id, thread.status?.type === 'notLoaded'])
+      const index = rows.length && await this.#shareRead(JSON.stringify(['indexed-catalog', rows]),
+        () => readCodexIndex(db => indexedCatalog(db, rows)))
       assertCurrent()
+      if (index) for (const [i, thread] of result.data.entries()) {
+        const revision = index.revisions?.[i]
+        if (Number.isSafeInteger(revision)) thread.historyRevision = String(revision)
+        if (thread.status?.type !== 'notLoaded') continue
+        if (!index.turns) {
+          thread.observedState = 'unknown'
+          continue
+        }
+        const recorded = this.#checkedRecord(thread.id, index.turns[i])
+        if (isOpenTurn(recorded?.status)) {
+          thread.observedState = observedState(thread, recorded)
+          if (thread.observedState === 'active') thread.status = { type: 'active', activeFlags: [] }
+        }
+      }
       return result
     }
     if (call.method === 'thread/read' && !call.params.includeTurns) {

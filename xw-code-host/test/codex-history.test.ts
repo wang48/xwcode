@@ -75,8 +75,99 @@ test('a listed Codex thread with unreadable native history uses its authorized l
   const peer = domain.createPeer({ connectionId: 'phone', peerDeviceId: 'device' }, async () => {})
   const history = (threadId: string) => peer.call({method: 'dsh/sessionHistory', params: {threadId}})
   const preview = (threadId: string, maxTurns = 2) => peer.call({method:'dsh/threadHistoryTail', params:{threadId, maxTurns}})
-  await t.test('background previews only read indexed items of authorized recent turns', async () => {
-    const data = await preview('stored')
+  await t.test('simultaneous devices share in-flight catalog and preview pages, then fetch fresh data', async t => {
+    const readers = Array.from({length: 10}, (_, i) =>
+      domain.createPeer({connectionId:'reader-' + i, peerDeviceId:'device-' + i}, async () => {}))
+    const upstream = domain.appServer.call
+    const reads = {catalog:0, turns:0, items:0}
+    const transactions = t.mock.method(DatabaseSync.prototype, 'exec')
+    let title = 'First'
+    domain.appServer.call = async (method: string, params: any) => {
+      if (method === 'thread/list') {
+        reads.catalog++
+        return {data:[{...metadata('external'), name:title}]}
+      }
+      if (method === 'thread/turns/list') {
+        reads.turns++
+        return {data:[{id:'recent', status:'completed', itemsView:'summary'}]}
+      }
+      if (method === 'thread/items/list') {
+        reads.items++
+        return {data:[{item:{id:'last', type:'agentMessage', text:title}}]}
+      }
+      return upstream(method, params)
+    }
+    try {
+      const list = {method:'thread/list', params:{limit:100}}
+      const tail = {method:'dsh/threadHistoryTail', params:{threadId:'external', maxTurns:2}}
+      const pages = await Promise.all(readers.map(reader => reader.call(list)))
+      const previews = await Promise.all(readers.map(reader => reader.call(tail)))
+      assert.ok(pages.every(page => page.data[0]?.name === title))
+      assert.ok(previews.every(result => result.items.at(-1)?.text === title))
+      const starts = transactions.mock.calls.filter(call => call.arguments[0] === 'BEGIN').length
+      t.diagnostic(`10 simultaneous readers: ${JSON.stringify(reads)}, catalog transactions: ${starts}`)
+      assert.equal(starts, 1)
+      assert.deepEqual(reads, {catalog:1, turns:1, items:1})
+      title = 'Updated'
+      assert.equal((await peer.call(list)).data[0].name, title)
+      assert.equal((await peer.call(tail)).items.at(-1).text, title)
+      assert.deepEqual(reads, {catalog:2, turns:2, items:2})
+    } finally {
+      domain.appServer.call = upstream
+      await Promise.all(readers.map(reader => reader.closeAll()))
+    }
+  })
+  await t.test('closing one reader leaves the other connected and failed reads are retried', async () => {
+    const detached = domain.createPeer({connectionId:'detached', peerDeviceId:'other'}, async () => {})
+    const upstream = domain.appServer.call
+    const list = {method:'thread/list', params:{}}
+    let release!: () => void
+    const gate = new Promise<void>(resolve => { release = resolve })
+    let reads = 0
+    domain.appServer.call = async (method: string, params: any) => {
+      if (method === 'thread/list') {
+        reads++
+        await gate
+        if (reads === 2) throw new Error('temporary failure')
+      }
+      return upstream(method, params)
+    }
+    try {
+      const closed = assert.rejects(detached.call(list), {code:'CODEX_CONNECTION_CLOSED'})
+      const remaining = peer.call(list)
+      await detached.closeAll()
+      release()
+      await closed
+      assert.equal((await remaining).data[0].id, 'external')
+      assert.equal(reads, 1)
+      await assert.rejects(peer.call(list), {code:'CODEX_UPSTREAM_ERROR'})
+      assert.equal((await peer.call(list)).data[0].id, 'external')
+      assert.equal(reads, 3)
+    } finally { release(); domain.appServer.call = upstream }
+  })
+  await t.test('concurrent archive and active lists derive fallback workspaces from their own pages', async () => {
+    const upstream = domain.appServer.call
+    let projects = 0
+    domain.appServer.call = async (method: string, params: any) => {
+      if (method === 'project/list') { projects++; return {data:[]} }
+      if (method === 'thread/list') {
+        const id = params.archived ? 'archived' : 'active'
+        return {data:[{...metadata(id), cwd:join(directory, id)}]}
+      }
+      return upstream(method, params)
+    }
+    try {
+      const results = await Promise.all([false, true].map(archived => peer.call({method:'thread/list', params:{archived}})))
+      assert.deepEqual(results.map(result => result.data[0]?.id), ['active', 'archived'])
+      assert.equal(projects, 1)
+    } finally { domain.appServer.call = upstream }
+  })
+  await t.test('background previews only read indexed items of authorized recent turns', async t => {
+    const transactions = t.mock.method(DatabaseSync.prototype, 'exec')
+    const results = await Promise.all(Array.from({length:10}, () => preview('stored')))
+    const [data] = results
+    assert.equal(transactions.mock.calls.filter(call => call.arguments[0] === 'BEGIN').length, 1)
+    for (const result of results) assert.deepEqual(result, data)
     assert.equal(data.hasMoreTurns, false)
     assert.deepEqual(data.items.filter((item: any) => item.kind === 'message').map((item: any) => item.text), ['question', 'hello'])
     assert.doesNotMatch(JSON.stringify(data), /another transcript|local diagnostic text/)
