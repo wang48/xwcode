@@ -80,6 +80,31 @@ test('an independent DSH writer updates only titles on authorized cold rows for 
   assert.equal((await withDshCatalogTitles(result, gateway)).value.items[0].projections.values.title, 'Renamed again')
 })
 
+test('cold title checks are bounded and use the latest checkpoints after concurrent edits', async t => {
+  const items = Array.from({length:12}, (_, n) => ({sessionId:String(n), cwd:'/demo'}))
+  const identity = {formatVersion:2, createdAt:4, cwd:'/demo'}
+  const titles = new Map(items.map(({sessionId:id}) => [id, {identity, seq:1, title:'Title ' + id}]))
+  let active = 0
+  let peak = 0
+  const gateway = { externalTitles:titles, sessionHeader:async (id: string) => {
+    peak = Math.max(peak, ++active)
+    await delay(5)
+    active--
+    if (id === '11') {
+      titles.set('0', {identity, seq:2, title:'Renamed'})
+      titles.delete('1')
+    }
+    if (id === '2') throw new Error('header unavailable')
+    return {id, createdAt:4, version:2, cwd:'/demo'}
+  }}
+  const start = performance.now()
+  const returned = await withDshCatalogTitles({ok:true, value:{items}}, gateway)
+  t.diagnostic(`12 cold titles: ${Math.round(performance.now()-start)} ms, peak checks: ${peak}`)
+  assert.deepEqual(returned.value.items.map((row: any) => row.projections?.values.title),
+    ['Renamed', undefined, undefined, ...items.slice(3).map(row => 'Title ' + row.sessionId)])
+  assert.equal(peak, 4)
+})
+
 test('first native checkpoint is discovered when the storage directory appears after Host startup', async t => {
   const home = await mkdtemp(join(tmpdir(), 'xw-dsh-new-profile-'))
   const directory = join(home, 'sessions')

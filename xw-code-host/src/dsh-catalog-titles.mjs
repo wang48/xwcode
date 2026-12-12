@@ -92,19 +92,39 @@ export function observeDshCatalogTitles(directory, titles, notify, retryDelay = 
   return () => { stopped = true; clearTimeout(retry); watcher?.close(); pending.clear(); titles.clear() }
 }
 
+const MAX_TITLE_READS = 4
+
+function pendingTitle(row, titles) {
+  const hint = titles.get(row?.sessionId)
+  const projections = row?.projections
+  if (!hint || projections?.kind === 'sequenced' || projections?.values?.title === hint.title ||
+      (projections?.asOfSeq ?? -1) > hint.seq || row.cwd !== hint.identity.cwd) return
+  return hint
+}
+
 export async function withDshCatalogTitles(result, gateway) {
   const rows = result?.value?.items
   if (!result?.ok || !Array.isArray(rows) || !gateway.externalTitles?.size) return result
+  // Share a cursor over the native-authorized page, limiting concurrent stat calls.
+  const pending = rows.entries()
+  const headers = new Map()
+  async function readHeaders() {
+    for (const [index, row] of pending) {
+      if (!pendingTitle(row, gateway.externalTitles)) continue
+      try { headers.set(index, await gateway.sessionHeader(row.sessionId)) }
+      catch { /* A missing log should not block the rest of the page. */ }
+    }
+  }
+  await Promise.all(Array.from({length:Math.min(rows.length, MAX_TITLE_READS)}, readHeaders))
+  if (!headers.size) return result
   const items = [...rows]
-  for (const [index, row] of rows.entries()) {
-    const hint = gateway.externalTitles.get(row?.sessionId)
-    const projections = row?.projections
-    if (!hint || projections?.kind === 'sequenced' || projections?.values?.title === hint.title ||
-        (projections?.asOfSeq ?? -1) > hint.seq || row.cwd !== hint.identity.cwd) continue
-    // Only native-authorized rows can reach here. DSH reuses ids across log
-    // lifetimes, so require the current persistence header as an identity witness.
-    let header
-    try { header = await gateway.sessionHeader(row.sessionId) } catch { continue }
+  for (const [index, header] of headers) {
+    // Checkpoints may change during I/O and DSH reuses ids across log lifetimes.
+    // Compare the latest hint against the persistence header before delivery.
+    const row = rows[index]
+    const hint = pendingTitle(row, gateway.externalTitles)
+    if (!hint) continue
+    const projections = row.projections
     const {identity} = hint
     if (!header || header.id !== row.sessionId || header.createdAt !== identity.createdAt ||
         header.cwd !== identity.cwd || header.version !== identity.formatVersion ||
