@@ -1,4 +1,4 @@
-import type { ReactNode } from 'react'
+import { useLayoutEffect, useRef, type ReactNode } from 'react'
 import type { ConnectionState, RemoteHostInfo, SessionInfo } from '../lib/types.js'
 import { CONNECTION_LABEL } from './host-connection'
 import { IconArchive, IconPlus, IconX } from './icons'
@@ -63,6 +63,10 @@ export function Sidebar({
 }: SidebarProps) {
   const totalSessions = groups.reduce((total, group) => total + group.sessions.length, 0)
   const order = useSessionSourceOrder(groups, harnessNotice)
+  const scroll = useRef<HTMLDivElement>(null)
+  useLayoutEffect(() => {
+    if (scroll.current) scroll.current.scrollTop = 0
+  }, [folds.query])
   const state = !host && !onReconnectHost && connection === 'disconnected' ? 'idle' : connection
   return (
     <aside id="workspace-sidebar" className="sidebar" data-testid="sidebar" aria-label={showSettingsHeading ? '设置' : '会话侧栏'} inert={inert}>
@@ -106,7 +110,7 @@ export function Sidebar({
           </div>
           {searchField}
         </div>
-        <div className="sidebar-scroll">
+        <div className="sidebar-scroll" ref={scroll}>
           {order.editing ? <SourceOrderEditor order={order} /> : <SessionList
             wide={wide}
             sources={order.sources}

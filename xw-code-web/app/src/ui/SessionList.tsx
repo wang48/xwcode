@@ -5,12 +5,16 @@ import { formatRelativeTime } from './format'
 import { isBackgroundBrowserTab } from '../lib/page-visibility.js'
 import { IconChevronRight } from './icons'
 import { WideSessionRow } from './WideSessionRow'
+import { SessionMatch } from './SessionMatch'
 import { ProjectRow } from './ProjectRow'
 import { sessionActivityKey } from './session-activity.js'
 import { SessionIndicator, type SessionIndicatorState } from './SessionIndicator'
 import type { SessionGroup } from './session-groups.js'
 
 export interface SessionListFolds {
+  query: string
+  expanded: Readonly<Record<string, boolean>>
+  toggleExpanded: (key: string) => void
   collapsed: Readonly<Record<string, boolean>>
   toggle: (key: string) => void
 }
@@ -62,7 +66,7 @@ export function SessionList({
   mobileHome,
   sources,
   harnessNotice,
-  folds: { collapsed, toggle },
+  folds: { collapsed, toggle, expanded: expandedProjects, toggleExpanded, query },
   groups,
   loading,
   selectedSessionId,
@@ -74,7 +78,6 @@ export function SessionList({
   onSelect,
 }: SessionListProps) {
   const [now, setNow] = useState(Date.now)
-  const [expandedProjects, setExpandedProjects] = useState<Record<string, boolean>>({})
   const hasRows = !loading && groups.length > 0
 
   useEffect(() => {
@@ -111,7 +114,7 @@ export function SessionList({
   if (groups.length === 0 && !harnessNotice) {
     return (
       <div className="session-list" data-testid="session-list">
-        <div className="session-empty-state">{emptyText}</div>
+        <div role="status" className="session-empty-state">{emptyText}</div>
       </div>
     )
   }
@@ -125,7 +128,7 @@ export function SessionList({
     const selected = session.sessionId === selectedSessionId && (!selectedHost || group.hostId === selectedHost)
     if (wide) {
       const editable = wide.connected && group.hostId === wide.selectedHostId
-      return <WideSessionRow key={JSON.stringify([group.key, session.sessionId])} group={group} session={session}
+      return <WideSessionRow key={JSON.stringify([group.key, session.sessionId])} group={group} session={session} query={query}
         selected={selected} state={state} now={now} pinned={!!session.pinned} disabled={wide.pending}
         onSelect={() => onSelect(group, session)}
         {...(editable ? { onTogglePin: () => wide.togglePin(session) } : {})}
@@ -147,9 +150,9 @@ export function SessionList({
         onClick={() => onSelect(group, session)}
       >
         {includeProject ? <span className="pinned-row-label">
-          <span className="session-row-title">{session.title}</span>
+          <span className="session-row-title"><SessionMatch text={session.title} query={query} /></span>
           <small>{[group.workspaceTitle, showHost && group.hostName, BACKEND_META[group.backend].label].filter(Boolean).join(' · ')}</small>
-        </span> : <span className="session-row-title">{session.title}</span>}
+        </span> : <span className="session-row-title"><SessionMatch text={session.title} query={query} /></span>}
         {state === 'idle' ? <span className="session-row-time">{formatRelativeTime(session.updatedAt, now)}</span>
           : <SessionIndicator state={state} />}
       </button>
@@ -191,15 +194,17 @@ export function SessionList({
             const open = collapsed[group.key] !== true
             return (
               <section className="session-group" key={group.key}>
-                <ProjectRow group={group} open={open} unread={!open && hasUnread(group, rows)} wide={!!wide} showHost={showHost}
+                <ProjectRow group={group} query={query} open={open} unread={!open && hasUnread(group, rows)} wide={!!wide} showHost={showHost}
                   onToggle={() => toggle(group.key)} actions={projectActions} />
 
                 {open ? (
                   <div className="session-rows">
                     {visible.map(session => renderSession(group, session))}
+                    {!rows.length && <span className="session-all-pinned">会话均已置顶</span>}
                     {canExpand && <button type="button" className="session-show-more" aria-expanded={expanded}
-                      onClick={() => setExpandedProjects(previous => ({ ...previous, [group.key]: !expanded }))}>
-                      {expanded ? '收起' : '展开显示'}
+                      onClick={() => toggleExpanded(group.key)}>
+                      {expanded ? '收起' : `展开其余 ${rows.length - collapsedRows.length} 条`}
+                      <IconChevronRight size={12} />
                       {!expanded && hasUnread(group, rows.filter(row => !visible.includes(row))) && <SessionIndicator state="unread" />}
                     </button>}
                   </div>

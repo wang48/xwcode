@@ -5,9 +5,11 @@ import { formatRelativeTime } from './format'
 import { IconArchive, IconFolder, IconMonitor, IconPin, IconRestore } from './icons'
 import type { SessionGroup } from './session-groups.js'
 import { SessionIndicator, sessionStatusText, type SessionIndicatorState } from './SessionIndicator'
+import { SessionMatch } from './SessionMatch'
 const updatedFormat = new Intl.DateTimeFormat('zh-CN', { dateStyle: 'medium', timeStyle: 'short' })
 
 interface WideSessionRowProps {
+  query?: string
   group: SessionGroup
   session: SessionInfo
   selected: boolean
@@ -22,7 +24,7 @@ interface WideSessionRowProps {
 }
 
 export function WideSessionRow({
-  group, session, selected, state, pinned, archived, disabled, now, onSelect, onTogglePin, onToggleArchive,
+  group, session, selected, state, pinned, archived, disabled, now, onSelect, onTogglePin, onToggleArchive, query = '',
 }: WideSessionRowProps) {
   const [open, setOpen] = useState(false)
   const row = useRef<HTMLDivElement>(null)
@@ -111,7 +113,7 @@ export function WideSessionRow({
         dismiss()
         onSelect()
       }}>
-      <span className="session-row-title">{title}</span>
+      <span className="session-row-title"><SessionMatch text={title} query={query} /></span>
       {state !== 'idle' && <SessionIndicator state={state} />}
     </button>
     {(onTogglePin || onToggleArchive) && <div className="wide-session-actions" onPointerEnter={dismiss}>

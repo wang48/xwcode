@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import { CodexPromptLimitError } from '../lib/codex-usage-limit.js'
 import type {
   AccountInfo,
@@ -30,7 +30,7 @@ import { saveResume, standalone } from './pwa'
 import { readCatalogPreview, saveCatalogPreview } from './catalog-preview'
 import { useHistoryPrefetch } from './useHistoryPrefetch'
 import type { LiveSessionStatus, ProjectActions } from './SessionList'
-import type { SessionActivity } from './session-activity.js'
+import { sessionActivityKey, type SessionActivity } from './session-activity.js'
 import { echoesPrompt, outgoingTurn, reconcileOutgoingSnapshot, withOutgoingUser, type OutgoingTurn } from './outgoing-turn'
 import { DesktopMenuBar } from './DesktopMenuBar'
 import { HostMenuButton } from './HostMenuButton'
@@ -229,6 +229,8 @@ export function Shell({
   const [query, setQuery] = useState('')
   const [searchOpen, setSearchOpen] = useState(false)
   const [searchFolds, setSearchFolds] = useState<Record<string, boolean>>({})
+  const [expandedProjects, setExpandedProjects] = useState<Record<string, boolean>>({})
+  const listPosition = useRef({ scope: '', top: 0 })
   const [drawerOpen, setDrawerOpen] = useState(false)
   const [collapsedGroups, setCollapsedGroups] = useState<Record<string, boolean>>({})
   const [sidebarCollapsed, setSidebarCollapsed] = useState(false)
@@ -297,6 +299,7 @@ export function Shell({
 
   const selectedRef = useRef<string | undefined>(undefined)
   const readingSession = useRef<string | undefined>(undefined)
+  const [followingLatest, setFollowingLatest] = useState(true)
   const outgoingBySession = useRef(new Map<string, OutgoingTurn>())
   const publishOutgoing = useCallback((id: string, turn: OutgoingTurn | undefined) => {
     if (turn) outgoingBySession.current.set(id, turn)
@@ -675,6 +678,12 @@ export function Shell({
     () => sessions.find(session => session.sessionId === selectedId),
     [selectedId, sessions],
   )
+  const recentSessions = useMemo(() => selectedId || isMobile ? [] : liveSessions
+    .filter(session => !session.blank && session.title.trim())
+    .sort((a, b) => (b.updatedAt ?? 0) - (a.updatedAt ?? 0))
+    .slice(0, 3)
+    .map(row => row.cwd ? row : { ...row, cwd: sessionWorkspace(row, allWorkspaces)?.path }),
+  [selectedId, isMobile, liveSessions, allWorkspaces])
   const selectedWorkspace = useMemo(
     () => selectedSession && sessionWorkspace(selectedSession, allWorkspaces),
     [selectedSession, allWorkspaces],
@@ -991,6 +1000,7 @@ export function Shell({
   )
   const showHostLabel = hostFilter === 'all' && cachedHosts > 1
   const searchTerm = query.trim()
+  const singleMatch = searchTerm && groups.length === 1 && groups[0]?.sessions.length === 1 ? groups[0] : undefined
   const searchEmptyText = searchTerm ? `没有与「${searchTerm}」匹配的会话` : undefined
   let harnessNotice: string | undefined
   if (host && connection === 'connected' && !searchTerm && (hostFilter === 'all' || hostFilter === host.deviceId)
@@ -1005,7 +1015,7 @@ export function Shell({
     isMobile && mobileScreen === 'chat' && selectedSession !== undefined ? 'chat' : 'sessions'
 
   const catalogStatusLabel = !host ? '' : connection !== 'connected' ? '等待连接' : catalogLoading ? '同步中' : catalogSync
-  const displayedSession = (!isMobile || screen === 'chat') && !drawerOpen && !pickerOpen &&
+  const displayedSession = followingLatest && (!isMobile || screen === 'chat') && !drawerOpen && !pickerOpen &&
     settingsSection === null && !historyLoading && !historyError && historySync === 'current' && connection === 'connected' &&
     loadedHistory.current === selectedId ? selectedId : undefined
   readingSession.current = displayedSession
@@ -1066,6 +1076,10 @@ export function Shell({
     try {
       const created = await client.createSession(options)
       if (generation !== hostGeneration.current || client.getState() !== 'connected') return
+      // Only a new conversation from the start screen inherits its unsent text.
+      if (!project && !isMobile && !selectedId && drafts.get(hostScope).snapshot().text.trim()) {
+        drafts.moveToSession(hostScope, undefined, created.sessionId)
+      }
       // Some Hosts omit a new thread from the catalog until its first turn.
       setSessions(previous => {
         const indexed = previous.find(item => item.sessionId === created.sessionId)
@@ -1253,13 +1267,9 @@ export function Shell({
   }, [])
 
   // Switching session / screen always restores the expanded chrome.
-  useEffect(() => {
+  useLayoutEffect(() => {
     setChromeHidden(false)
-  }, [selectedId])
-
-  useEffect(() => {
-    setChromeHidden(false)
-  }, [mobileScreen])
+  }, [selectedId, mobileScreen])
 
   async function closeSettings() {
     try {
@@ -1273,7 +1283,12 @@ export function Shell({
 
   function changeQuery(value: string) {
     setQuery(value)
-    if (!value.trim()) setSearchFolds({})
+    if (value.trim() !== searchTerm) setSearchFolds({})
+  }
+
+  function openMatch() {
+    const session = singleMatch?.sessions[0]
+    if (singleMatch && session) handleSelectGroupSession(singleMatch, session)
   }
 
   const mobileSearchOpen = searchOpen || query.length > 0
@@ -1323,7 +1338,8 @@ export function Shell({
     connected: connection === 'connected',
     hasSession: selectedSession !== undefined,
     canSend:
-      connection === 'connected' && selectedSession !== undefined && supportsComposer && inputReady,
+      connection === 'connected' && (selectedSession ? supportsComposer && inputReady
+        : !selectedId && !isMobile && !!host && !switchingHostId && !creatingSession),
     disabledReason: selectedReadOnly
       ? readOnlyReason
       : connection !== 'connected'
@@ -1401,7 +1417,7 @@ export function Shell({
         if (selectedSession) setSessions(previous => previous.some(item => item.sessionId === fork) ? previous : [
           { ...selectedSession, sessionId: fork, running: false, updatedAt: Date.now() }, ...previous,
         ])
-        drafts.moveToBranch(hostScope, source, fork)
+        drafts.moveToSession(hostScope, source, fork)
         await selectSession(fork)
       }
     } : undefined,
@@ -1472,6 +1488,9 @@ export function Shell({
     }
   }
   const listFolds = {
+    query: searchTerm,
+    expanded: expandedProjects,
+    toggleExpanded: (key: string) => setExpandedProjects(current => ({ ...current, [key]: !current[key] })),
     collapsed: searchTerm ? searchFolds : collapsedGroups,
     toggle: (key: string) => setFolds(current => ({ ...current, [key]: !current[key] })),
   }
@@ -1488,7 +1507,7 @@ export function Shell({
       showSettingsHeading={settingsVisible && !isMobile}
       showConnectionFooter={isMobile}
       searchField={!isMobile && !settingsVisible
-        ? <SessionSearch query={query} onQueryChange={changeQuery} /> : undefined}
+        ? <SessionSearch query={query} onQueryChange={changeQuery} onOpenMatch={singleMatch ? openMatch : undefined} /> : undefined}
       inert={isMobile ? settingsVisible || !drawerOpen : !settingsVisible && sidebarCollapsed}
       folds={listFolds}
       projectActions={projectActions}
@@ -1602,6 +1621,7 @@ export function Shell({
             isMock={isMock}
             switchingHostId={switchingHostId}
             searchOpen={mobileSearchOpen}
+            onOpenMatch={singleMatch ? openMatch : undefined}
             query={query}
             onToggleSidebar={toggleSidebar}
             onBack={() => setMobileScreen('sessions')}
@@ -1654,6 +1674,8 @@ export function Shell({
 
         {isMobile && screen === 'sessions' ? (
           <SessionsScreen
+            listPosition={listPosition}
+            scope={JSON.stringify([hostFilter, searchTerm])}
             syncStatus={catalogStatusLabel}
             selectedHostId={deviceId}
             searching={!!searchTerm}
@@ -1676,6 +1698,14 @@ export function Shell({
           <section className="chat-screen" data-testid="chat-screen">
             <ChatView
               key={deviceId}
+              atBottom={followingLatest}
+              setAtBottom={setFollowingLatest}
+              unread={!!deviceId && !!selectedId && unreadSessions.has(sessionActivityKey(deviceId, selectedId))}
+              recentSessions={recentSessions}
+              onOpenRecent={id => {
+                const session = recentSessions.find(row => row.sessionId === id)
+                if (deviceId && session) handleSelectGroupSession({ hostId: deviceId }, session)
+              }}
               client={client}
               session={selectedSession}
               backend={selectedBackend}

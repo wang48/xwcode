@@ -428,6 +428,17 @@ select:focus-visible {
 }
 
 .composer-dock .scroll-bottom-btn:hover { background: var(--workspace-selection); }
+.composer-dock .scroll-bottom-btn[data-unread] {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  width: auto;
+  padding: 0 13px;
+  border-radius: 999px;
+  font-size: .8125rem;
+  font-weight: 550;
+  color: var(--text);
+}
 
 .codex-queue {
   width: min(100%, var(--chat-max));
@@ -1952,12 +1963,27 @@ dialog.archived-sessions > article > :not(ul) { flex-shrink: 0; }
 .archived-sessions .input-action { min-width: 44px; }
 .pinned-sessions { margin-bottom: 12px; }
 .pinned-sessions h3 { margin: 4px 0 6px; }
-.session-show-more {
+.session-list mark {
+  color: inherit;
+  background: color-mix(in srgb, var(--apple-blue) 17%, transparent);
+  border-radius: 3px;
+}
+.session-empty-state { overflow-wrap: anywhere; }
+.search-open-hint {
+  flex: none;
+  font: 14px/1 var(--font-sans);
+  color: var(--text-secondary);
+}
+@media (max-width: 719px) { .search-open-hint { display: none; } }
+.session-all-pinned, .session-show-more {
   align-self: flex-start;
   padding: 5px 8px 5px 28px;
   font-size: .8125rem;
   color: var(--text-secondary);
 }
+.session-show-more { display: inline-flex; align-items: center; gap: 5px; }
+.session-show-more > svg { transform: rotate(90deg); }
+.session-show-more[aria-expanded="true"] > svg { transform: rotate(-90deg); }
 .session-show-more:hover, .session-show-more:focus-visible { color: var(--text); }
 .full-session-title {
   position: fixed;

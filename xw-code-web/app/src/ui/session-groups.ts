@@ -23,13 +23,13 @@ export interface SessionGroup {
 
 function matchesQuery(
   session: SessionInfo,
-  workspaceTitle: string,
+  workspace: WorkspaceInfo | undefined,
   hostName: string,
   query: string,
 ): boolean {
   if (query === '') return true
-  const haystack = `${session.title} ${workspaceTitle} ${hostName}`.toLowerCase()
-  return haystack.includes(query)
+  return [session.title, workspace?.title ?? '未分组', hostName, workspace?.path, session.cwd, session.sessionId]
+    .some(value => value?.toLowerCase().includes(query))
 }
 
 export function sessionWorkspace(session: SessionInfo, candidates: readonly WorkspaceInfo[]): WorkspaceInfo | undefined {
@@ -101,7 +101,7 @@ export function buildSessionGroups(
       const candidates = session.workspaceId === undefined ? undefined : workspaces.get(session.workspaceId)
       const workspace = candidates && sessionWorkspace(session, candidates)
       const title = workspace?.title ?? '未分组'
-      if (!matchesQuery(session, title, snapshot.host.name, normalizedQuery)) continue
+      if (!matchesQuery(session, workspace, snapshot.host.name, normalizedQuery)) continue
       const key = JSON.stringify([snapshot.host.deviceId, backend, workspace?.workspaceId ?? null])
       let group = groups.get(key)
       if (!group) {

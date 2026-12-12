@@ -45,7 +45,9 @@
   .mobile-session-search .topbar-search { padding-inline-end: 0; }
   .mobile-session-search .input-action { width: var(--mobile-target); height: var(--mobile-target); }
   .sessions-screen .sessions-head { padding: 12px var(--mobile-gutter) 2px; }
-  .sessions-head .source-order-heading { width: 100%; justify-content: space-between; }
+  .sessions-head .source-order-heading { width: 100%; gap: 10px; }
+  .sessions-head .session-sync-label { margin-inline-end: auto; font-size: .75rem; font-weight: 400; }
+  .sessions-screen .session-all-pinned { padding-inline-start: 39px; }
   .sessions-head h2 { font-weight: 600; font-size: 1.5rem; line-height: 1.3; }
   .sessions-scroll { padding-inline: calc(var(--mobile-gutter) - 8px); }
   .sessions-footer {

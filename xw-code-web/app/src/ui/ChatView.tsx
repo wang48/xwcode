@@ -15,6 +15,7 @@ import { AsyncQuestionContext, useAsyncQuestions } from './CodexAsyncQuestions'
 import { FileContextProvider } from './file-context'
 import { FilePreviewProvider } from './file-preview'
 import { Message } from './Message'
+import { SessionStart } from './SessionStart'
 import { IconArrowDown } from './icons'
 import { useChromeAutoHide } from './useChromeAutoHide'
 import { useMediaQuery } from './useMediaQuery.js'
@@ -23,6 +24,8 @@ import type { OutgoingTurn } from './outgoing-turn'
 export interface ChatViewProps {
   client: RemoteClient
   session: SessionInfo | undefined
+  recentSessions?: readonly SessionInfo[]
+  onOpenRecent?: (sessionId: string) => void
   workspace: WorkspaceInfo | undefined
   backend?: AgentBackend
   messages: ChatMessage[]
@@ -38,6 +41,9 @@ export interface ChatViewProps {
   sendError?: string
   composer: ComposerProps
   onChromeAutoHide: (hidden: boolean) => void
+  atBottom: boolean
+  setAtBottom: (following: boolean) => void
+  unread: boolean
   onSend: ComposerProps['onSend']
   onCancel: ComposerProps['onCancel']
 }
@@ -187,6 +193,8 @@ class HistoryList extends Component<HistoryListProps, HistoryWindow> {
 export function ChatView({
   client,
   session,
+  recentSessions,
+  onOpenRecent,
   workspace,
   backend = 'harness',
   messages,
@@ -202,13 +210,15 @@ export function ChatView({
   sendError,
   composer,
   onChromeAutoHide,
+  atBottom,
+  setAtBottom,
+  unread,
   onSend,
   onCancel,
 }: ChatViewProps) {
   const scrollRef = useRef<HTMLDivElement>(null)
   const atBottomRef = useRef(true)
   const followKeyboard = useRef(false)
-  const [atBottom, setAtBottom] = useState(true)
   // Scroll events also follow image layout and history updates. Only a recent
   // reader gesture should allow them to fold the navigation.
   const userScrollUntil = useRef(0)
@@ -278,9 +288,12 @@ export function ChatView({
     if (element === null) return
     userScrollUntil.current = 0
     element.scrollTo({ top: element.scrollHeight, behavior })
+    // A smooth jump can be interrupted. Let onScroll confirm arrival before
+    // consuming an unread reply.
+    if (behavior === 'smooth') return
     atBottomRef.current = true
     setAtBottom(true)
-  }, [])
+  }, [setAtBottom])
 
   // Opening a phone keyboard shrinks the history pane without adding a
   // message. Keep the last reply in view only for readers following the end.
@@ -315,7 +328,7 @@ export function ChatView({
     userScrollUntil.current = 0
     const element = scrollRef.current
     if (element !== null) element.scrollTop = element.scrollHeight
-  }, [session?.sessionId, resetChrome])
+  }, [session?.sessionId, resetChrome, setAtBottom])
 
   const handleScroll = (): void => {
     const element = scrollRef.current
@@ -324,8 +337,10 @@ export function ChatView({
     const next = distance < 96
     const userScroll = performance.now() < userScrollUntil.current
     if (userScroll) followKeyboard.current = next
-    atBottomRef.current = next
-    setAtBottom(next)
+    if (atBottomRef.current !== next) {
+      atBottomRef.current = next
+      setAtBottom(next)
+    }
     handleChromeScroll(element, userScroll)
   }
 
@@ -389,6 +404,9 @@ export function ChatView({
           <div className="chat-empty">
             <span className="spinner lg" aria-label="正在加载会话" />
           </div>
+        ) : empty && !session && connection === 'connected' && !compactUsage ? (
+          <SessionStart recentSessions={recentSessions} onOpenRecent={onOpenRecent}
+            onNewSession={composer.onNewSession} newSessionBusy={composer.newSessionBusy} />
         ) : empty ? (
           <div className="chat-empty">
             <div className="welcome">
@@ -441,10 +459,12 @@ export function ChatView({
           <button
             type="button"
             className="scroll-bottom-btn"
+            data-unread={unread || undefined}
             title="回到最新消息"
-            aria-label="回到最新消息"
-            onClick={() => scrollToBottom('smooth')}
+            aria-label={unread ? '有新消息，回到最新消息' : '回到最新消息'}
+            onClick={() => scrollToBottom(window.matchMedia('(prefers-reduced-motion: reduce)').matches ? 'instant' : 'smooth')}
           >
+            {unread && <span>有新消息</span>}
             <IconArrowDown size={16} />
           </button>
         ) : null}

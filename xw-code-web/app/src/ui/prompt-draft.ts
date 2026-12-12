@@ -104,7 +104,7 @@ export class PromptDrafts {
     }
     return draft
   }
-  moveToBranch(hostId: string | undefined, source: string, destination: string) {
+  moveToSession(hostId: string | undefined, source: string | undefined, destination: string) {
     const draft = this.get(hostId, source)
     this.drafts.set(JSON.stringify([hostId, destination]), draft)
     this.drafts.delete(JSON.stringify([hostId, source]))

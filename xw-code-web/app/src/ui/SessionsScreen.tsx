@@ -1,4 +1,4 @@
-import { useEffect, useRef } from 'react'
+import { useLayoutEffect, useRef, type RefObject } from 'react'
 import { IconPlus } from './icons'
 import { SessionList, type LiveSessionStatus, type ProjectActions, type SessionListFolds } from './SessionList'
 import { SourceOrderEditor, SourceOrderToggle, useSessionSourceOrder } from './SourceOrderControls'
@@ -7,6 +7,8 @@ import type { SessionInfo } from '../lib/types.js'
 import { useChromeAutoHide } from './useChromeAutoHide'
 
 export interface SessionsScreenProps {
+  scope: string
+  listPosition: RefObject<{ scope: string; top: number; anchor?: { selector: string; offset: number } }>
   syncStatus: string
   harnessNotice?: string | undefined
   folds: SessionListFolds
@@ -28,6 +30,8 @@ export interface SessionsScreenProps {
 
 /** Mobile-first full-screen session browser (Codex-style). */
 export function SessionsScreen({
+  scope,
+  listPosition,
   syncStatus,
   harnessNotice,
   folds,
@@ -50,10 +54,34 @@ export function SessionsScreen({
   const order = useSessionSourceOrder(groups, harnessNotice)
   const { handleChromeScroll, resetChrome } = useChromeAutoHide(onChromeAutoHide)
 
-  // Show the toolbar again when returning to the list.
-  useEffect(() => {
+  // Opening a chat unmounts this screen. Keep the row under the user's thumb
+  // even if the catalog has moved the session up while they were away.
+  useLayoutEffect(() => {
+    const list = scrollRef.current
+    if (!list) return
     resetChrome()
-  }, [resetChrome])
+    const saved = listPosition.current
+    if (saved.scope !== scope) {
+      listPosition.current = { scope, top: 0 }
+      list.scrollTop = 0
+    } else {
+      const anchor = saved.anchor
+      const row = anchor && list.querySelector(anchor.selector)
+      list.scrollTop = row ? list.scrollTop + row.getBoundingClientRect().top - list.getBoundingClientRect().top - anchor.offset : saved.top
+    }
+    handleChromeScroll(list, false)
+  }, [scope, listPosition, handleChromeScroll, resetChrome])
+
+  function openSession(group: SessionGroup, session: SessionInfo) {
+    const list = scrollRef.current
+    if (list) {
+      const selector = `[data-host-id="${CSS.escape(group.hostId)}"][data-session-id="${CSS.escape(session.sessionId)}"]`
+      const row = list.querySelector(selector)
+      const position = { scope, top: list.scrollTop }
+      listPosition.current = row ? { ...position, anchor: { selector, offset: row.getBoundingClientRect().top - list.getBoundingClientRect().top } } : position
+    }
+    onSelect(group, session)
+  }
 
   return (
     <section className="sessions-screen" data-testid="sessions-screen">
@@ -86,7 +114,7 @@ export function SessionsScreen({
           showHost={showHost}
           skeletonCount={8}
           emptyText={searchEmptyText ?? '还没有会话，点击「新建」开始一段新对话。'}
-          onSelect={onSelect}
+          onSelect={openSession}
         />}
       </div>
       <div className="sessions-footer">

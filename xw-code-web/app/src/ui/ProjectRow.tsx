@@ -6,8 +6,10 @@ import type { ProjectActions } from './SessionList'
 import type { SessionGroup } from './session-groups'
 import { SessionIndicator } from './SessionIndicator'
 import { useToolPopup } from './useToolPopup'
+import { SessionMatch } from './SessionMatch'
 
 interface ProjectRowProps {
+  query: string
   group: SessionGroup
   open: boolean
   unread: boolean
@@ -17,7 +19,7 @@ interface ProjectRowProps {
   actions: ProjectActions
 }
 
-export function ProjectRow({ group, open, unread, wide, showHost, onToggle, actions }: ProjectRowProps) {
+export function ProjectRow({ group, query, open, unread, wide, showHost, onToggle, actions }: ProjectRowProps) {
   const [menuOpen, setMenuOpen] = useState(false)
   const [feedback, setFeedback] = useState('')
   const trigger = useRef<HTMLButtonElement>(null)
@@ -45,7 +47,7 @@ export function ProjectRow({ group, open, unread, wide, showHost, onToggle, acti
       aria-expanded={open} title={group.workspacePath || group.workspaceTitle} onClick={onToggle}>
       {!wide && <IconChevronRight className="chev" size={13} />}
       <Folder size={wide ? 16 : 14} />
-      <span className="session-group-title">{group.workspaceTitle}</span>
+      <span className="session-group-title"><SessionMatch text={group.workspaceTitle} query={query} /></span>
       {unread && <SessionIndicator state="unread" />}
       {pinned && <span className="project-pin-indicator" role="img" aria-label="已置顶"><IconPin size={12} /></span>}
       {showHost && <span className="session-group-host" title={group.hostName}>{group.hostName}</span>}

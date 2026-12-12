@@ -2,7 +2,7 @@ import { SessionTitle } from './SessionTitle'
 import { previewInstance } from './instance'
 import type { ServerHealth } from './useServerHealth'
 import { HostMenuButton } from './HostMenuButton'
-import { useRef } from 'react'
+import { useLayoutEffect, useRef } from 'react'
 import { AccountMenu, SearchToggle, ThemeToggle } from './WorkspaceTools'
 import { PwaInstallAction } from './PwaInstallAction'
 import { SessionSearch } from './SessionSearch'
@@ -36,6 +36,7 @@ export interface TopbarProps {
   isMock: boolean
   switchingHostId: string | undefined
   searchOpen: boolean
+  onOpenMatch: (() => void) | undefined
   query: string
   onToggleSidebar: () => void
   onBack: () => void
@@ -66,6 +67,7 @@ export function Topbar({
   isMock,
   switchingHostId,
   searchOpen,
+  onOpenMatch,
   query,
   onToggleSidebar,
   onBack,
@@ -79,6 +81,11 @@ export function Topbar({
   onLogout,
 }: TopbarProps) {
   const searchButton = useRef<HTMLButtonElement>(null)
+  const searchInput = useRef<HTMLInputElement>(null)
+  // Only a request to open search should bring up the software keyboard.
+  useLayoutEffect(() => {
+    if (searchOpen) searchInput.current?.focus()
+  }, [searchOpen])
   const isChatScreen = isMobile && screen === 'chat'
   const showScope = isMobile && screen === 'sessions' && Boolean(host && account)
   const hostLabel = (showScope ? scopeLabel : host?.name) ?? (account ? '选择主机' : '连接服务器')
@@ -144,7 +151,7 @@ export function Topbar({
           onToggleTheme={onToggleTheme} onOpenHostPicker={onOpenHostPicker} onDisconnect={onDisconnect} onLogout={onLogout} />}
       </div>}
       {isMobile && !isChatScreen && <div className="mobile-session-search">
-        {searchOpen ? <SessionSearch query={query} onQueryChange={onQueryChange} onClose={() => {
+        {searchOpen ? <SessionSearch inputRef={searchInput} query={query} onQueryChange={onQueryChange} onOpenMatch={onOpenMatch} onClose={() => {
           onToggleSearch()
           requestAnimationFrame(() => searchButton.current?.focus())
         }} /> : <SearchToggle onToggleSearch={onToggleSearch} ref={searchButton} />}

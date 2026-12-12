@@ -12,6 +12,9 @@ import { verifyOfflineDraft } from './offline-draft.mjs'
 import { verifyBackgroundSync, verifyCatalogStatus, verifyColdCodexPreview, verifyIndependentCatalogs, verifyHostPairingIsolation } from './background-sync.mjs'
 import { verifyProjectActions } from './project-actions.mjs'
 import { verifyMobileKeyboard } from './mobile-keyboard.mjs'
+import { verifySessionStart } from './session-start.mjs'
+import { verifyComposerMenu } from './composer-menu.mjs'
+import { verifySessionNavigation, verifyStartDraft } from './session-navigation.mjs'
 
 const puppeteer = createRequire(import.meta.url)('puppeteer-core')
 const dist = path.resolve(process.env.APP_DIST ?? path.join(import.meta.dirname, '../app/dist'))
@@ -1038,6 +1041,10 @@ try {
       () => checkMobileControls(browser, width, theme))
   }
   await check('Web / first login opens the destination and discovers a new host', () => verifyFirstConnection(browser, url))
+  await check('Desktop / recent sessions and new chat on the start screen', () => verifySessionStart(browser, prepare))
+  await check('Desktop / unsent task follows creation only', () => verifyStartDraft(browser, prepare))
+  await check('Sessions / deep navigation, search and keyboard intent', () => verifySessionNavigation(browser, prepare))
+  await check('Composer / keyboard selection, late responses and compact touch menus', () => verifyComposerMenu(browser, prepare, row))
   await check('Web / saved server and account selection isolates login credentials', () => verifyLoginServerPicker(browser, url))
   await check('Mobile / permission label and selected option follow the current Codex conversation', async () => {
     const { ctx, page, root } = await prepare(browser, true)
@@ -2044,7 +2051,14 @@ try {
       assert.equal(result.rows, 200)
       assert.ok(result.firstRows > 0 && result.firstRows < 30, JSON.stringify(result))
       assert.ok(Math.abs(result.firstGap) < 2 && Math.abs(result.shift) < 2, JSON.stringify(result))
-      await page.tap('[aria-label="回到最新消息"]')
+      assert.equal(await page.$('.scroll-bottom-btn[data-unread]'), null)
+      await page.evaluate(sessionId => {
+        for (const running of [true, false]) window.__dshClient.emit({ type: 'session/updated', sessionId, running })
+      }, id)
+      await page.waitForSelector('.scroll-bottom-btn[data-unread]', { visible: true })
+      assert.ok(await page.$eval('[data-message-id="a97"]', el => Math.abs(el.getBoundingClientRect().top - window.firstTop) < 2))
+      await page.tap('.scroll-bottom-btn[data-unread]')
+      await page.waitForSelector('.scroll-bottom-btn', { hidden: true })
       await page.waitForFunction(() => {
         const el = document.querySelector('.chat-scroll')
         return el.scrollHeight - el.scrollTop - el.clientHeight < 2
