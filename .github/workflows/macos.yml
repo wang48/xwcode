@@ -7,6 +7,10 @@ on:
         description: Publish the tested RC from main to GitHub Releases
         type: boolean
         default: false
+      publish_stable_tag:
+        description: 'Stable release from main only: type the exact tag (e.g. v0.1.0). Leave blank for builds and RCs.'
+        type: string
+        default: ''
   push:
     tags: ['v*']
 
@@ -39,6 +43,14 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version-file: .nvmrc
+      - name: Check publication request before building
+        if: github.event_name == 'workflow_dispatch' && (inputs.publish_rc || inputs.publish_stable_tag != '')
+        env:
+          PUBLISH_RC: ${{ toJSON(inputs.publish_rc) }}
+          STABLE_TAG: ${{ inputs.publish_stable_tag }}
+        run: |
+          test "$GITHUB_REF" = refs/heads/main
+          node xw-code-desktop/scripts/release-plan.cjs --publish
       - working-directory: xw-code-web/app
         run: npm ci && npm run build
       - working-directory: xw-code-host
@@ -169,8 +181,8 @@ jobs:
           if-no-files-found: error
 
   publish:
-    name: Publish verified release candidate
-    if: github.event_name == 'workflow_dispatch' && inputs.publish_rc && github.ref == 'refs/heads/main'
+    name: Publish verified desktop release
+    if: github.event_name == 'workflow_dispatch' && (inputs.publish_rc || inputs.publish_stable_tag != '') && github.ref == 'refs/heads/main'
     needs: [ffmpeg-source, package, windows]
     runs-on: ubuntu-latest
     timeout-minutes: 45
@@ -202,11 +214,18 @@ jobs:
           test -n "$run"
           gh run watch "$run" --exit-status --interval 30 --compact
       - name: Publish the installers and SHA-256 checksums
+        env:
+          PUBLISH_RC: ${{ toJSON(inputs.publish_rc) }}
+          STABLE_TAG: ${{ inputs.publish_stable_tag }}
         run: |
           set -euo pipefail
-          version=$(node -p 'require("./xw-code-desktop/package.json").version')
-          [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+-rc\.[0-9]+$ ]]
+          version=$(node xw-code-desktop/scripts/release-plan.cjs --publish)
           tag="v$version"
+          if [[ "$PUBLISH_RC" == true ]]; then
+            publish_flags=(--prerelease)
+          else
+            publish_flags=(--prerelease=false --latest)
+          fi
           electron=$(node -p 'require("./xw-code-desktop/package.json").devDependencies.electron')
           notes="$GITHUB_WORKSPACE/docs/releases/$tag.md"
           test -s "$notes"
@@ -218,20 +237,22 @@ jobs:
           for asset in "${assets[@]}"; do test -s "$asset"; done
           sha256sum "${assets[@]}" > SHA256SUMS.txt
           assets+=(SHA256SUMS.txt)
-          if existing=$(gh release view "$tag" --json isDraft,targetCommitish 2>/dev/null); then
-            jq -e --arg sha "$GITHUB_SHA" '.isDraft and .targetCommitish == $sha' <<< "$existing"
+          if existing=$(gh release view "$tag" --json isDraft,isPrerelease,targetCommitish 2>/dev/null); then
+            jq -e --arg sha "$GITHUB_SHA" --argjson rc "$PUBLISH_RC" '.isDraft and .targetCommitish == $sha and .isPrerelease == $rc' <<< "$existing"
           else
             if gh api "repos/$GITHUB_REPOSITORY/git/ref/tags/$tag" --silent 2>/dev/null; then
               echo "The tag already exists. Check its target before publishing." >&2
               exit 1
             fi
-            gh release create "$tag" --draft --prerelease --target "$GITHUB_SHA" --title "XW Code $version" --notes-file "$notes"
+            gh release create "$tag" --draft --prerelease="$PUBLISH_RC" --target "$GITHUB_SHA" --title "XW Code $version" --notes-file "$notes"
           fi
           gh release upload "$tag" "${assets[@]}" --clobber
           release_id=$(gh release view "$tag" --json databaseId --jq .databaseId)
           gh api "repos/$GITHUB_REPOSITORY/releases/$release_id/assets" > "$RUNNER_TEMP/assets.json"
+          jq -e --argjson count "${#assets[@]}" 'length == $count' "$RUNNER_TEMP/assets.json"
           for asset in "${assets[@]}"; do
             digest="sha256:$(sha256sum "$asset" | cut -d' ' -f1)"
             jq -e --arg name "$asset" --arg digest "$digest" 'any(.[]; .name == $name and .state == "uploaded" and .digest == $digest)' "$RUNNER_TEMP/assets.json"
           done
-          gh release edit "$tag" --draft=false --prerelease
+          test "$(gh api "repos/$GITHUB_REPOSITORY/commits/main" --jq .sha)" = "$GITHUB_SHA"
+          gh release edit "$tag" --draft=false "${publish_flags[@]}"

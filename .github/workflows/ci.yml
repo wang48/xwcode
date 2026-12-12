@@ -24,7 +24,9 @@ jobs:
             xw-code-host/package-lock.json
             xw-code-desktop/package-lock.json
       - name: Check Git publication candidates
-        run: node xw-code-web/scripts/check-secrets.mjs
+        run: |
+          node xw-code-web/scripts/check-secrets.mjs
+          node xw-code-desktop/scripts/release-plan.cjs
       - name: Build and test the Web client
         working-directory: xw-code-web/app
         run: |
@@ -93,6 +95,8 @@ jobs:
           CHROME_PATH: /usr/bin/google-chrome
           XW_BASELINE_HOST_ENTRY: ${{ github.workspace }}/xw-code-web/scripts/fixtures/upstream-plugin-host.cjs
         run: node xw-code-web/scripts/e2e-selfhost-upgrade.mjs
+      - name: Verify Docker Compose login and pairing across container replacement
+        run: node xw-code-web/scripts/e2e-compose.mjs
       - name: Boot the all-in-one image and check Web and Relay through its public port
         working-directory: xw-code-web/app
         env:
