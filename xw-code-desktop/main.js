@@ -32,6 +32,7 @@ const { getWindowsUpdateTarget, applyWindowsUpdate } = require('./src/windows-up
 const os = require('node:os')
 const path = require('node:path')
 const { resolveWindowsDshRuntime, resolveMacDshRuntime } = require('./src/dsh-runtime.cjs')
+const { resolveClaudeExecutable, resolveNodeExecutable } = require('./src/claude-runtime.cjs')
 
 if (process.platform === 'darwin') {
   // Finder starts apps without the user's shell PATH. Include the standard
@@ -461,57 +462,6 @@ function resolveHostEntry() {
   if (fs.existsSync(HOST_REAL_ENTRY)) return { entry: HOST_REAL_ENTRY, mode: 'real' }
   if (fs.existsSync(HOST_STUB_ENTRY)) return { entry: HOST_STUB_ENTRY, mode: 'stub' }
   return { entry: null, mode: 'missing' }
-}
-
-// Claude ACP adapter needs a Claude CLI. We do not ship the ~350 MB native bundle;
-// instead reuse the locally installed CLI (explicit env override first, then
-// PATH/npm-global locations). Returns '' when nothing is found.
-function resolveClaudeExecutable() {
-  const override = process.env.CLAUDE_CODE_EXECUTABLE
-  if (override && fs.existsSync(override)) return override
-  const exeName = process.platform === 'win32' ? 'claude.exe' : 'claude'
-  const candidates = []
-  for (const dir of (process.env.PATH ?? '').split(path.delimiter).filter(Boolean)) {
-    candidates.push(path.join(dir, exeName))
-    if (process.platform === 'win32') {
-      // npm shim (claude.cmd) points at the package's native binary.
-      candidates.push(path.join(dir, 'node_modules', '@anthropic-ai', 'claude-code', 'bin', exeName))
-    }
-  }
-  if (process.platform === 'win32' && process.env.APPDATA) {
-    candidates.push(path.join(process.env.APPDATA, 'npm', 'node_modules', '@anthropic-ai', 'claude-code', 'bin', exeName))
-  }
-  candidates.push(path.join(os.homedir(), '.local', 'bin', exeName))
-  candidates.push(path.join(os.homedir(), '.claude', 'local', exeName))
-  return (
-    candidates.find(candidate => {
-      try {
-        return fs.statSync(candidate).isFile()
-      } catch {
-        return false
-      }
-    }) ?? ''
-  )
-}
-
-// The Claude ACP adapter must run on a real Node.js runtime, not on
-// Electron-as-node: when Electron executes the adapter with ELECTRON_RUN_AS_NODE,
-// the Claude CLI it spawns cannot open its transcript files
-// (EPERM opening ~/.claude/projects/*.jsonl), so session/load fails. Use the
-// system Node when present, with Electron as the last-resort fallback.
-function resolveNodeExecutable() {
-  const override = process.env.DSH_HOST_CLAUDE_NODE
-  if (override && fs.existsSync(override)) return override
-  const exeName = process.platform === 'win32' ? 'node.exe' : 'node'
-  for (const dir of (process.env.PATH ?? '').split(path.delimiter).filter(Boolean)) {
-    const candidate = path.join(dir, exeName)
-    try {
-      if (fs.statSync(candidate).isFile() && path.resolve(candidate) !== path.resolve(process.execPath)) return candidate
-    } catch {
-      /* keep looking */
-    }
-  }
-  return process.execPath
 }
 
 // The ACP runtime uses the host process cwd as the Claude project directory:
