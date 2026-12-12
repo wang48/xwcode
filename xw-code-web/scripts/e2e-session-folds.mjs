@@ -9,7 +9,7 @@ import { once } from 'node:events'
 import { verifyFirstConnection, verifyLoginServerPicker } from './e2e-first-connection.mjs'
 import { verifyArchiveSearch } from './archive-search.mjs'
 import { verifyOfflineDraft } from './offline-draft.mjs'
-import { verifyBackgroundSync, verifyCatalogStatus, verifyColdCodexPreview, verifyIndependentCatalogs } from './background-sync.mjs'
+import { verifyBackgroundSync, verifyCatalogStatus, verifyColdCodexPreview, verifyIndependentCatalogs, verifyHostPairingIsolation } from './background-sync.mjs'
 import { verifyProjectActions } from './project-actions.mjs'
 import { verifyMobileKeyboard } from './mobile-keyboard.mjs'
 
@@ -1179,6 +1179,7 @@ try {
   })
   await check('Mobile / project actions create in the targeted DSH workspace', () => verifyProjectActions(browser, prepare, true))
   await check('Conversation drafts / keep editing offline and send manually after reconnect', () => verifyOfflineDraft(browser, prepare))
+  await check('Desktop / re-pairing the same device isolates history, drafts and unread state', () => verifyHostPairingIsolation(browser, prepare))
   await check('Desktop / source order persists across a reload and keeps the selected chat and folds', () => checkSourceOrder(browser, false))
   await check('Desktop / running rings, unread completions and taskbar count stay in sync', () => checkCompletionBadges(browser, false))
   await check('Mobile / opening a finished chat clears only its unread dot', () => checkCompletionBadges(browser, true))

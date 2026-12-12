@@ -297,6 +297,35 @@ check('unread uses host revisions for background completions and preserves activ
   activity.forgetHost('second')
   assert.equal(activity.snapshot().size, 0)
 })
+check('reconnecting keeps badges, replacing one pairing clears only its running state, unread and baseline', () => {
+  const original = globalThis.sessionStorage
+  const data = new Map()
+  globalThis.sessionStorage = {
+    getItem: key => data.get(key), setItem: (key, value) => data.set(key, value), removeItem: key => data.delete(key),
+  }
+  try {
+    const create = () => new SessionActivity({serverUrl:'https://example.test', account:'reader'}, false)
+    const activity = create()
+    for (const host of ['studio', 'office']) {
+      activity.bindHost(host, host + '-original')
+      activity.observe(host, 'codex:same', true, false)
+      activity.observe(host, 'codex:same', false, false)
+      activity.observe(host, 'dsh', true, false)
+    }
+    const reopened = create()
+    reopened.bindHost('studio', 'studio-original')
+    assert.equal(reopened.snapshot().size, 2)
+    reopened.observeCatalog('studio', 'codex', [{sessionId:'codex:old', title:'A'}])
+    reopened.bindHost('studio', 'studio-new')
+    reopened.observeCatalog('studio', 'codex', [{sessionId:'codex:new', title:'B'}])
+    reopened.observe('studio', 'dsh', false, false)
+    assert.deepEqual([...reopened.snapshot()], [sessionActivityKey('office', 'codex:same')])
+    assert.deepEqual([...create().snapshot()], [...reopened.snapshot()])
+  } finally {
+    if (original === undefined) delete globalThis.sessionStorage
+    else globalThis.sessionStorage = original
+  }
+})
 check('warm history keeps recent complete transcripts within a memory budget and drops expired actions', () => {
   const cache = new SessionHistoryCache({ serverUrl: 'https://a.test', account: 'reader' }, true, undefined)
   const now = Date.now()
@@ -351,6 +380,32 @@ check('switching servers tracks unsent content across hosts, sessions and attach
   unwatch()
   first.update({ text: 'previous account' })
   assert.deepEqual(transitions, [false, true, false])
+})
+
+check('re-pairing or removing a host retires only its drafts from the desktop pending signal', () => {
+  const drafts = new PromptDrafts()
+  const transitions = []
+  drafts.watchPending(pending => transitions.push(pending))
+  drafts.bindHost('A', 'first')
+  const old = drafts.get('first', 'thread')
+  old.update({ text: 'first draft' })
+  drafts.moveToBranch('first', 'thread', 'branch')
+  drafts.bindHost('B', 'second')
+  const other = drafts.get('second', 'thread')
+  other.update({ text: 'keep me' })
+  drafts.bindHost('A', 'first')
+  assert.equal(drafts.get('first', 'branch').snapshot().text, 'first draft')
+  drafts.bindHost('A', 'replacement')
+  assert.equal(drafts.get('replacement', 'branch').snapshot().text, '')
+  assert.equal(drafts.get('second', 'thread').snapshot().text, 'keep me')
+  assert.deepEqual(transitions, [false, true])
+  other.update({ text: '' })
+  assert.deepEqual(transitions, [false, true, false])
+  old.update({ reading: true })
+  assert.deepEqual(transitions, [false, true, false])
+  other.update({ sending: true })
+  drafts.forgetHost('B')
+  assert.deepEqual(transitions, [false, true, false, true, false])
 })
 
 const history = [

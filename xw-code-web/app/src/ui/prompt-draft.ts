@@ -60,8 +60,23 @@ async function readImage(file: File): Promise<PromptImage> {
 // One store per signed-in account. Files stay in memory only.
 export class PromptDrafts {
   private drafts = new Map<string, PromptDraft>()
+  private pairings = new Map<string, string>()
   private pendingListener?: (pending: boolean) => void
   private reported?: boolean
+  bindHost(deviceId: string, pairing: string) {
+    const previous = this.pairings.get(deviceId)
+    if (previous !== undefined && previous !== pairing) this.forgetHost(deviceId)
+    this.pairings.set(deviceId, pairing)
+  }
+  forgetHost(deviceId: string) {
+    const pairing = this.pairings.get(deviceId)
+    if (pairing === undefined) return
+    this.pairings.delete(deviceId)
+    // Retire only inaccessible drafts. Switching or disconnecting keeps the same pairing.
+    const prefix = JSON.stringify([pairing]).slice(0, -1) + ','
+    for (const key of this.drafts.keys()) if (key.startsWith(prefix)) this.drafts.delete(key)
+    this.reportPending()
+  }
   watchPending(listener: (pending: boolean) => void) {
     this.pendingListener = listener
     this.reported = undefined

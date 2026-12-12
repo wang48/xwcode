@@ -1,5 +1,47 @@
 import assert from 'node:assert/strict'
 
+export async function verifyHostPairingIsolation(browser, prepare) {
+  const { ctx, page, root } = await prepare(browser, false, 'ready', false, () => {
+    window.desktopSettings = { reportPendingDrafts: pending => { window.pendingDraft = pending } }
+    const client = window.__dshClient
+    client.previewHistory = undefined
+    client.history = async () => [{ id: 'old-host-reply', role: 'assistant', text: 'Previous pairing' }]
+  })
+  try {
+    const session = root + ' [data-session-id="codex:other"]'
+    const other = root + ' [data-session-id="s-3"]'
+    await page.click(session)
+    await page.waitForFunction(() => Object.keys(localStorage).some(key =>
+      key.startsWith('remote.history.v1:') && localStorage.getItem(key).includes('Previous pairing')))
+    const input = '[data-testid="composer-input"]'
+    await page.type(input, 'unsent on previous host')
+    assert.equal(await page.$eval(input, el => el.value), 'unsent on previous host')
+    assert.equal(await page.evaluate(() => window.pendingDraft), true)
+    await page.evaluate(() => {
+      for (const running of [true, false]) window.__dshClient.emit({ type: 'session/updated', sessionId: 's-3', running })
+    })
+    await page.waitForSelector(other + '[data-state="unread"]')
+    await page.evaluate(async () => {
+      const client = window.__dshClient
+      const list = client.listHosts.bind(client)
+      client.listHosts = async () => (await list()).map(host => ({ ...host, membershipId: 'new-pairing' }))
+      client.history = () => new Promise(resolve => { window.finishNewPairing = resolve })
+      await client.disconnect()
+    })
+    await page.waitForSelector('[data-message-id="old-host-reply"]', { hidden: true })
+    await page.waitForSelector(session, { visible: true })
+    await page.click(session)
+    await page.waitForFunction(() => typeof window.finishNewPairing === 'function')
+    assert.equal(await page.$('[data-message-id="old-host-reply"]'), null,
+      'the previous pairing must never supply a transcript while the new one loads')
+    assert.equal(await page.$eval(other, el => el.dataset.state), 'idle', 'unread state belongs to the previous pairing')
+    await page.evaluate(() => window.finishNewPairing([{ id: 'new-host-reply', role: 'assistant', text: 'Current pairing' }]))
+    await page.waitForSelector('[data-message-id="new-host-reply"]', { visible: true })
+    assert.equal(await page.$eval(input, el => el.value), '', 'do not restore an unsent draft into a replacement pairing')
+    assert.equal(await page.evaluate(() => window.pendingDraft), false, 'retired drafts must not block desktop updates')
+  } finally { await ctx.close() }
+}
+
 export async function verifyIndependentCatalogs(browser, prepare) {
   const { ctx, page, root } = await prepare(browser, true, 'ready', false, () => {
     const client = window.__dshClient

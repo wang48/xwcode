@@ -202,9 +202,15 @@ export function Shell({
   const openingHistoryVersion = useRef(0)
   const openingBaseline = useRef<Set<ChatMessage> | undefined>(undefined)
   const deviceId = host?.deviceId
-  const historyHost = host && standalone() ? JSON.stringify([host.deviceId, host.membershipId, host.identityKey]) : deviceId
+  // Re-pairing can reuse both the device ID and the native thread IDs.
+  const hostScope = host && JSON.stringify([host.deviceId, host.membershipId, host.identityKey])
+  useEffect(() => {
+    if (!deviceId || !hostScope) return
+    activity.bindHost(deviceId, hostScope)
+    drafts.bindHost(deviceId, hostScope)
+  }, [activity, drafts, deviceId, hostScope])
   const liveSessions = useMemo(() => sessions.filter(row => loadedSources.includes(backendOf(row))), [sessions, loadedSources])
-  useHistoryPrefetch(client, historyCache, historyHost, liveSessions, selectedId,
+  useHistoryPrefetch(client, historyCache, hostScope, liveSessions, selectedId,
     connection === 'connected' && !switchingHostId && loadedSources.length > 0)
   const [outgoing, setOutgoing] = useState<OutgoingTurn>()
   const [observedState, setObservedState] = useState<ComposerProps['observedState']>()
@@ -473,8 +479,8 @@ export function Shell({
     async (sessionId: string, reason: 'select' | 'retry' | 'reconnect' = 'select'): Promise<void> => {
       const same = selectedRef.current === sessionId
       if (same && reason === 'select') return
-      const full = !same && historyHost ? historyCache?.readFull(historyHost, sessionId) : undefined
-      const initial = same ? latestMessages.current : full ?? (historyHost ? historyCache?.read(historyHost, sessionId) : undefined) ?? []
+      const full = !same && hostScope ? historyCache?.readFull(hostScope, sessionId) : undefined
+      const initial = same ? latestMessages.current : full ?? (hostScope ? historyCache?.read(hostScope, sessionId) : undefined) ?? []
       const hasSnapshot = full !== undefined || initial.length > 0 || (same && loadedHistory.current === sessionId)
       openingBaseline.current = new Set(initial)
       if (!same) setModels(undefined)
@@ -532,7 +538,7 @@ export function Shell({
             loadedHistory.current = undefined
             setCachedPreview(false)
             setMessages([])
-            if (historyHost) historyCache?.forget(historyHost, sessionId)
+            if (hostScope) historyCache?.forget(hostScope, sessionId)
           } else if (transcriptVersion.current !== openingVersion) {
             // The subscription already supplied a fresh transcript during this read.
             return
@@ -547,15 +553,15 @@ export function Shell({
         }
       }
     },
-    [client, historyHost, historyCache, observeMessages],
+    [client, hostScope, historyCache, observeMessages],
   )
 
   useEffect(() => {
-    if (!selectedId || selectedId !== loadedHistory.current || !historyHost || !historyCache) return
+    if (!selectedId || selectedId !== loadedHistory.current || !hostScope || !historyCache) return
     const observedAt = Date.now()
     let saved = false
     const flush = () => {
-      if (!saved) historyCache.write(historyHost, selectedId, messages, observedAt)
+      if (!saved) historyCache.write(hostScope, selectedId, messages, observedAt)
       saved = true
     }
     const onHidden = () => { if (document.hidden) flush() }
@@ -568,7 +574,7 @@ export function Shell({
       window.removeEventListener('pagehide', flush)
       if (selectedRef.current !== selectedId) flush()
     }
-  }, [messages, historyHost, historyCache, selectedId])
+  }, [messages, hostScope, historyCache, selectedId])
 
   // On a cold Codex open, show the recent turns while the authoritative
   // subscription checks control and loads the complete conversation.
@@ -1311,7 +1317,7 @@ export function Shell({
   const composerNotice = writeConflict === 'remote-turn' ? '草稿已保留，可在本轮结束后发送。'
     : writeLocked && !writeControl?.canTakeOver && !writeControl?.canQueue ? `消息尚未发送。退出占用此会话的 ${selectedBackend === 'codex' ? 'Codex' : 'DSH'} 客户端后，可在这里重试。` : undefined
   const composerProps: ComposerProps = {
-    draft: drafts.get(host?.deviceId, selectedId),
+    draft: drafts.get(hostScope, selectedId),
     backend: selectedBackend,
     automaticInput: selectedBackend === 'codex' && !!client.submitCodexInput,
     connected: connection === 'connected',
@@ -1395,7 +1401,7 @@ export function Shell({
         if (selectedSession) setSessions(previous => previous.some(item => item.sessionId === fork) ? previous : [
           { ...selectedSession, sessionId: fork, running: false, updatedAt: Date.now() }, ...previous,
         ])
-        drafts.moveToBranch(host?.deviceId, source, fork)
+        drafts.moveToBranch(hostScope, source, fork)
         await selectSession(fork)
       }
     } : undefined,

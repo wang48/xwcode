@@ -4,6 +4,7 @@ export const sessionActivityKey = (hostId: string, sessionId: string) => JSON.st
 
 /** Track observed turns across host switches and reloads of this client window. */
 export class SessionActivity {
+  private readonly pairings = new Map<string, string>()
   private catalogs = new Map<string, Map<string, SessionInfo>>()
   private running = new Set<string>()
   private unread = new Set<string>()
@@ -17,8 +18,12 @@ export class SessionActivity {
       const raw = sessionStorage.getItem(this.storageKey)
       if (!raw) return
       const saved = JSON.parse(raw)
-      if (Array.isArray(saved.running) && Array.isArray(saved.unread) &&
+      // Old unscoped badges cannot be attributed to the current pairing.
+      if (saved.pairings && Array.isArray(saved.running) && Array.isArray(saved.unread) &&
           [...saved.running, ...saved.unread].every(id => typeof id === 'string')) {
+        for (const [id, pairing] of Object.entries(saved.pairings)) {
+          if (typeof pairing === 'string') this.pairings.set(id, pairing)
+        }
         this.running = new Set(saved.running)
         this.unread = new Set(saved.unread)
       }
@@ -35,8 +40,16 @@ export class SessionActivity {
     if (!this.storageKey) return
     try {
       if (this.running.size + this.unread.size === 0) sessionStorage.removeItem(this.storageKey)
-      else sessionStorage.setItem(this.storageKey, JSON.stringify({running: [...this.running], unread: [...this.unread]}))
+      else sessionStorage.setItem(this.storageKey, JSON.stringify({
+        pairings: Object.fromEntries(this.pairings), running: [...this.running], unread: [...this.unread],
+      }))
     } catch { /* The in-memory state is still current. */ }
+  }
+
+  bindHost(hostId: string, pairing: string) {
+    const previous = this.pairings.get(hostId)
+    if (previous !== undefined && previous !== pairing) this.forgetHost(hostId)
+    this.pairings.set(hostId, pairing)
   }
 
   observe(hostId: string, sessionId: string, running: boolean, reading: boolean) {
@@ -89,6 +102,7 @@ export class SessionActivity {
   }
 
   clear() {
+    this.pairings.clear()
     this.catalogs.clear()
     this.running.clear()
     this.unread = new Set()
@@ -97,6 +111,7 @@ export class SessionActivity {
   }
 
   forgetHost(hostId: string) {
+    this.pairings.delete(hostId)
     const prefix = JSON.stringify([hostId]).slice(0, -1) + ','
     for (const key of this.catalogs.keys()) if (key.startsWith(prefix)) this.catalogs.delete(key)
     for (const key of this.running) if (key.startsWith(prefix)) this.running.delete(key)

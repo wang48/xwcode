@@ -591,10 +591,11 @@ export function App({ client, isMock }: AppProps) {
       return next
     })
     activity.forgetHost(deviceId)
+    drafts.forgetHost(deviceId)
     if (readChoice(hostKey(account)) === deviceId) rememberChoice(hostKey(account), '')
     setHostFilter(filter => filter === deviceId ? 'all' : filter)
     if (currentHost?.deviceId === deviceId) void backToHosts()
-  }), [settings, account, currentHost?.deviceId, activity, backToHosts])
+  }), [settings, account, currentHost?.deviceId, activity, drafts, backToHosts])
 
   if (phase === 'boot') {
     return (
