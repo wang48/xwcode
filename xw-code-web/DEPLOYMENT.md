@@ -14,7 +14,9 @@ $env:DSH_SERVER_PASSWORD = [System.Net.NetworkCredential]::new('', $secret).Pass
 docker compose -f app/deploy/compose.yaml up -d --build
 ```
 
-浏览器打开 [本机 Web](http://localhost:8080) 并登录。默认映射端口为 8080。手机访问前，在启动 Compose 的环境中将 `DSH_SERVER_PUBLIC_URL` 设置为手机实际访问的 origin，再执行相同的 `up` 命令。例如通过 HTTPS 域名访问时，填该域名的 HTTPS 地址；反代应同时转发普通 HTTP 和 WebSocket。局域网访问需要放通 Web 端口。
+默认在 [本机 Web](http://localhost:8080) 登录。端口被占用时可设置 `DSH_WEB_PORT`，例如 `18080`。只在本机访问时可将 `DSH_WEB_BIND` 设为 `127.0.0.1`。
+
+手机访问前，将 `DSH_SERVER_PUBLIC_URL` 设为手机实际访问的协议、主机和端口，例如 `http://192.168.1.10:18080`，再执行相同的 `up` 命令。通过 HTTPS 域名访问时，填写对外的 HTTPS 地址，并让反向代理转发普通 HTTP 和 WebSocket。
 
 ## 手机主屏应用与通知
 

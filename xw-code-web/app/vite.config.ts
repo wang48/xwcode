@@ -111,6 +111,5 @@ export default defineConfig({
   build: {
     license: { fileName: 'bundled-licenses.md' },
     target: 'es2022',
-    sourcemap: true,
   },
 })
