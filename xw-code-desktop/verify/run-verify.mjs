@@ -667,6 +667,9 @@ async function main() {
     let setupTarget
     const setupDeadline = Date.now() + 30000
     while (!setupTarget && Date.now() < setupDeadline) {
+      if (electronChild.exitCode !== null || electronChild.signalCode) {
+        throw new Error(`Desktop exited before opening home (exit ${electronChild.exitCode ?? electronChild.signalCode})`)
+      }
       const targets = await fetch(`http://127.0.0.1:${debugPort}/json/list`).then(r => r.json()).catch(() => [])
       setupTarget = targets.find(target => target.url.startsWith('file:') && target.url.endsWith('/index.html'))
       if (!setupTarget) await sleep(200)

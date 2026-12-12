@@ -43,7 +43,7 @@ function inspect(root, requireRuntime) {
     requireNotice(root, 'desktop-dependencies-LICENSES.txt', notice(ROOT, 'node_modules/jsqr/LICENSE'), 'qrcode@')
   }
   if (fs.existsSync(path.join(root, 'host/agent-runtime'))) throw new Error('Unexpected bundled agent runtime')
-  scanDirectories(root, requireRuntime && process.platform !== 'win32')
+  scanDirectories(root, requireRuntime)
 }
 
 function scanDirectories(root, checkPortableLinks = false) {

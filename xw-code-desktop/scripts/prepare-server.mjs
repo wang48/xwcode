@@ -148,8 +148,9 @@ function extractFromDocker() {
 // Docker may reject pnpm's server self-link into /workspace when copying
 // /app/node_modules. Record links first and copy only the ordinary files.
 // POSIX builds (including Linux-built macOS resources) need relative links so
-// the result survives packaging. Windows uses junctions without Developer Mode.
-function recreateSymlinks(linksText, nodeModulesRoot) {
+// the result survives packaging. On Windows an absolute junction would keep
+// pointing into the build checkout after the application is moved.
+function restoreDependencies(linksText, nodeModulesRoot) {
   let count = 0
   for (const line of linksText.split(/\r?\n/u)) {
     if (!line) continue
@@ -168,16 +169,14 @@ function recreateSymlinks(linksText, nodeModulesRoot) {
     if (target !== SERVER_DIR && !target.startsWith(SERVER_DIR + path.sep)) {
       throw new Error(`invalid link target: ${rawTarget}`)
     }
-    if (process.platform !== 'win32') {
-      fs.symlinkSync(path.relative(path.dirname(linkPath), target), linkPath)
-    } else if (fs.statSync(target).isDirectory()) {
-      fs.symlinkSync(target, linkPath, 'junction')
+    if (process.platform === 'win32') {
+      fs.cpSync(target, linkPath, { recursive: true })
     } else {
-      fs.copyFileSync(target, linkPath)
+      fs.symlinkSync(path.relative(path.dirname(linkPath), target), linkPath)
     }
     count += 1
   }
-  log(`restored ${count} internal dependency links`)
+  log(`restored ${count} internal dependencies`)
 }
 
 function extractWithLinkRebuild() {
@@ -203,9 +202,9 @@ function extractWithLinkRebuild() {
     docker(['cp', `${containerId}:/app/node_modules`, path.join(SERVER_DIR, 'node_modules')])
     docker(['cp', `${containerId}:/app/package.json`, path.join(SERVER_DIR, 'package.json')])
     if (!hasServer()) throw new Error('extracted image is missing /app/dist/main.js')
-    recreateSymlinks(linksText, path.join(SERVER_DIR, 'node_modules'))
+    restoreDependencies(linksText, path.join(SERVER_DIR, 'node_modules'))
     log(`Server extracted: ${mb(dirSize(SERVER_DIR))}`)
-    return { source: 'docker-image-rebuilt-links', image: IMAGE }
+    return { source: process.platform === 'win32' ? 'docker-image-windows-safe' : 'docker-image-rebuilt-links', image: IMAGE }
   } finally {
     if (containerId) {
       try {
@@ -234,7 +233,9 @@ function copyLocalServer() {
 
 function prepareServer() {
   const marker = readMarker()
-  const needsPortableLinks = process.platform !== 'win32' && marker?.source === 'docker-image-windows-safe'
+  const needsPortableLinks = process.platform === 'win32'
+    ? marker?.source === 'docker-image-rebuilt-links'
+    : marker?.source === 'docker-image-windows-safe'
   if (hasServer() && !FORCE && !needsPortableLinks) {
     log(`Server already prepared (${marker?.source ?? 'unknown'}${marker?.image ? `, ${marker.image}` : ''}); use --force to re-extract`)
     return
