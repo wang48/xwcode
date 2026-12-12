@@ -23,6 +23,7 @@ const fs = require('node:fs')
 const { attachUnreadBadge } = require('./src/unread-badge.cjs')
 const { probePort, checkWebPort, networkConfigReader, webOrigin, networkServiceUrls } = require('./src/web-port.cjs')
 const { serverOrigin, restoreWorkspace } = require('./src/server-endpoints.cjs')
+const { createHostStarter, hostHealthPatch } = require('./src/host-lifecycle.cjs')
 const { trackHostFiles } = require('./src/host-update.cjs')
 const { checkForUpdates, requestRelease } = require('./src/release-updates.cjs')
 const { createDesktopUpdater } = require('./src/desktop-updater.cjs')
@@ -128,7 +129,6 @@ function hostUpdatePending() {
   return Boolean(hostProc && state.hostStatus === 'ready' && hostFilesChanged?.())
 }
 let sharedCodex = null
-let hostStartPromise = null
 let hostMonitorTimer = null
 let mainWindow = null
 let tray = null
@@ -314,14 +314,16 @@ function spawnEmbedded(name, entry, env, options = {}) {
           (name === 'server' && child !== serverProc) || (name === 'web' && child !== webProc)) return
       appLog(`${name} exited unexpectedly (code=${code} signal=${signal})`)
       if (name === 'host') {
-        if (hostProc && hostProc.exitCode !== null) hostProc = null
+        hostProc = null
         stopHostMonitor()
-        writeStatus({ hostPid: 0, hostStatus: 'error', hostHealth: null, lastError: `host exited (code=${code} signal=${signal})` })
+        writeStatus({ hostPid: 0, hostStatus: 'error', hostOnline: false, hostHealth: null, hostHealthPort: 0,
+          lastError: `host exited (code=${code} signal=${signal})` })
         return
       }
       if (state.phase === 'ready') {
         writeStatus({ phase: 'degraded', lastError: `${name} exited (code=${code})` })
         tray?.setToolTip(`${displayTitle} — ${name} stopped`)
+        buildTrayMenu()
       }
     }
   })
@@ -572,34 +574,30 @@ async function waitForRealHostReady(healthPort, timeoutMs, child) {
 function startHostMonitor(healthPort) {
   stopHostMonitor()
   let signature = ''
-  hostMonitorTimer = setInterval(async () => {
+  const timer = setInterval(async () => {
     if (shuttingDown || !hostProc) return
     try {
       const response = await fetch(`http://127.0.0.1:${healthPort}/health`, { signal: AbortSignal.timeout(2500) })
       const data = await response.json().catch(() => null)
-      if (!data || typeof data !== 'object') return
+      if (timer !== hostMonitorTimer || !data || typeof data !== 'object') return
       const backends = Array.isArray(data.backends) ? data.backends : []
       const nextSignature = JSON.stringify({
         status: data.status,
         online: data.online,
+        error: data.error,
         backends: backends.map(backend => `${backend.backend}:${backend.version ?? backend.status ?? ''}`),
       })
-      state.hostOnline = data.online === true
-      state.hostHealth = data
-      if (backends.length > 0) state.hostBackends = backends
-      if (data.status === 'error') {
-        writeStatus({ hostStatus: 'error', hostHealth: data, lastError: `host: ${data.error ?? 'error'}` })
-        return
-      }
+      const patch = hostHealthPatch(state, data)
       if (nextSignature !== signature) {
         signature = nextSignature
-        writeStatus({ hostHealth: data, hostOnline: state.hostOnline, hostBackends: state.hostBackends })
-      }
+        writeStatus(patch)
+      } else Object.assign(state, patch)
     } catch {
       /* transient fetch failure; the exit handler reports real failures */
     }
   }, 5000)
-  hostMonitorTimer.unref?.()
+  hostMonitorTimer = timer
+  timer.unref?.()
 }
 
 function stopHostMonitor() {
@@ -688,12 +686,14 @@ async function spawnHostProcess(serverPort, entry, mode, extra = {}) {
       extra.dsh ? path.join(path.dirname(entry), 'dsh-host.mjs') : entry,
       path.join(path.dirname(entry), 'standalone.cjs'),
     ]) : undefined
-    hostProc = spawnEmbedded('host', entry, hostEnv, launch)
-    writeStatus({ hostPid: hostProc.pid ?? 0 })
+    const child = spawnEmbedded('host', entry, hostEnv, launch)
+    hostProc = child
+    writeStatus({ hostPid: child.pid ?? 0 })
     const health =
       mode === 'real'
-        ? await waitForRealHostReady(healthPort, 60_000, hostProc)
-        : await waitForHealthz(`http://127.0.0.1:${healthPort}/health`, HOST_READY_TIMEOUT_MS, hostProc, 'host')
+        ? await waitForRealHostReady(healthPort, 60_000, child)
+        : await waitForHealthz(`http://127.0.0.1:${healthPort}/health`, HOST_READY_TIMEOUT_MS, child, 'host')
+    if (owner !== serverProc || child !== hostProc) return { mode, error: 'host stopped' }
     const info = normalizeHostHealth(health)
     writeStatus({
       hostStatus: 'ready',
@@ -712,12 +712,9 @@ async function spawnHostProcess(serverPort, entry, mode, extra = {}) {
     if (owner !== serverProc) return { mode, error: 'server stopped' }
     // Host failure must never break the Web console.
     appLog(`embedded host failed (${mode}): ${error.message} — Web continues`)
-    writeStatus({ hostStatus: 'error', hostHealth: null, lastError: `host: ${error.message}` })
-    const failed = hostProc
-    hostProc = null
-    stopHostMonitor()
-    if (failed) await killChild(failed, 'host', { gracefulIpc: true }).catch(() => {})
-    writeStatus({ hostPid: 0 })
+    writeStatus({ hostStatus: 'error', hostHealth: null, hostPid: 0, hostOnline: false, hostHealthPort: 0,
+      lastError: `host: ${error.message}` })
+    await stopHost()
     return { mode, error: error.message }
   }
 }
@@ -768,30 +765,28 @@ async function startHost(serverPort) {
   return result
 }
 
-async function retryHost() {
-  if (shuttingDown) return { ok: false, reason: 'shutting down' }
-  if (hostStartPromise) return hostStartPromise
-  appLog('retrying embedded host')
-  if (hostProc) {
-    const previous = hostProc
-    hostProc = null
-    stopHostMonitor()
-    await killChild(previous, 'host', { gracefulIpc: true }).catch(() => {})
-  }
-  const pending = startHost(state.serverPort)
-  hostStartPromise = pending.finally(() => {
-    hostStartPromise = null
-  })
-  return pending
+async function stopHost() {
+  stopHostMonitor()
+  const previous = hostProc
+  hostProc = null
+  if (previous) await killChild(previous, 'host', { gracefulIpc: true }).catch(() => {})
 }
+
+const startEmbeddedHost = createHostStarter({
+  currentServer: () => !shuttingDown && state.phase === 'ready' ? serverProc : null,
+  stop: stopHost,
+  launch: () => startHost(state.serverPort),
+  onError(error) {
+    appLog(`embedded host startup failed: ${error.message}`)
+    writeStatus({ hostStatus: 'error', hostPid: 0, hostHealth: null, hostHealthPort: 0,
+      hostOnline: false, lastError: `host: ${error.message}` })
+  },
+})
 
 async function stopServices() {
   // Stop the Host first: it only talks to the Server, so no new relay work starts
   // while the Server/Web are shutting down.
-  stopHostMonitor()
-  const hostStopping = hostProc ? killChild(hostProc, 'host', { gracefulIpc: true }) : Promise.resolve()
-  hostProc = null
-  hostStartPromise = null
+  const hostStopping = stopHost()
   const stopping = [killChild(serverProc, 'server'), killChild(webProc, 'web', { gracefulIpc: true })]
   readRelayClients = null
   serverProc = null
@@ -805,6 +800,10 @@ async function stopServices() {
     webPid: 0,
     hostPid: 0,
     hostHealth: null,
+    hostHealthPort: 0,
+    hostOnline: false,
+    hostBackends: [],
+    hostDeviceId: '',
     hostStatus: shuttingDown ? 'stopped' : 'starting',
   })
   appLog('embedded services stopped (host, web, server)')
@@ -871,14 +870,10 @@ async function startServices() {
     writeStatus({ phase: 'ready', url: publicUrl, startedAt: new Date().toISOString() })
     appLog(`ready: ${publicUrl}`)
     tray?.setToolTip(`${displayTitle} — ${publicUrl}`)
-    buildTrayMenu()
     // Start the embedded Host after Server+Web are up. It is intentionally NOT
     // awaited here so the window opens immediately; host progress is reported via
     // desktop-status.json and settings. A host failure never blocks the Web console.
-    hostStartPromise = startHost(serverPort).finally(() => {
-      hostStartPromise = null
-    })
-    return publicUrl
+    return { url: publicUrl, hostReady: startEmbeddedHost() }
   } catch (error) {
     writeStatus({ phase: 'error', lastError: error.message })
     appLog(`startup failed: ${error.message}`)
@@ -886,6 +881,7 @@ async function startServices() {
     throw error
   } finally {
     servicesStarting = false
+    if (!shuttingDown) buildTrayMenu()
   }
 }
 
@@ -1148,10 +1144,9 @@ async function restartServices() {
   appLog('restarting embedded services')
   if (mainWindow && !mainWindow.isDestroyed()) mainWindow.webContents.send?.('desktop:restarting')
   await stopServices()
-  const url = await startServices()
+  const { url, hostReady } = await startServices()
   // An explicit restart also waits for the Host startup attempt.
-  const pendingHost = hostStartPromise
-  if (pendingHost) await pendingHost.catch(() => {})
+  await hostReady
   if (mainWindow && !mainWindow.isDestroyed() && wasConsole) {
     if (settingsView) reloadWorkspaceOnReturn = true
     else await mainWindow.loadURL(url)
@@ -1903,7 +1898,7 @@ ipcMain.handle('desktop:host-status', () => ({
   hostPid: state.hostPid,
   hostHealthPort: state.hostHealthPort,
 }))
-ipcMain.handle('desktop:host-retry', async () => ({ result: await retryHost() }))
+ipcMain.handle('desktop:host-retry', async () => ({ result: await startEmbeddedHost() }))
 ipcMain.handle('desktop:host-open-log', () => shell.openPath(path.join(state.userData, 'logs', 'host.log')))
 ipcMain.handle('desktop:show-window', event => { requireManager(event); showWindow() })
 ipcMain.handle('desktop:open-pairing', () => { openServerManager('pairing'); return true })
@@ -1996,7 +1991,11 @@ if (!gotLock) {
         } catch (error) { appLog('Could not read workspace preferences: ' + error.message) }
       }
       nativeTheme.themeSource = desktopTheme
-      showWindow()
+      // The remote client uses bundled assets and its own server. Do not load
+      // the home page first or block it on local Relay, Web or Host startup.
+      const openedRemote = !mainWindow && serverOrigin(resumeState.destination)
+      if (openedRemote) mainWindow = createWindow(workspaceUrl())
+      else showWindow()
       createTray()
       if (canAutoUpdate) {
         const failureLog = path.join(state.userData, 'update-install-error.txt')
@@ -2015,14 +2014,14 @@ if (!gotLock) {
         try {
           if (resumeState.running) {
             try {
-              await startServices()
-              if (hostStartPromise) await hostStartPromise
+              const { hostReady } = await startServices()
+              if (resumeState.destination === 'local') await hostReady
             } catch (error) {
               if (!serverOrigin(resumeState.destination)) throw error
               appLog('Could not restore local services: ' + error.message)
             }
           }
-          if (!shuttingDown && mainWindow && ['', homeUrl].includes(mainWindow.webContents.getURL())) {
+          if (!openedRemote && !shuttingDown && mainWindow && ['', homeUrl].includes(mainWindow.webContents.getURL())) {
             const url = workspaceUrl()
             if (url !== homeUrl) {
               if (settingsView) reloadWorkspaceOnReturn = true
