@@ -1,0 +1,47 @@
+/* Keep the permission picker header reachable on short screens, like the model picker. */
+.composer-pop[data-kind="permissions"] {
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+}
+
+.composer-pop .pop-scroll { position: relative; }
+.composer-pop[data-kind="permissions"] .pop-head { flex: none; }
+.composer-pop[data-kind="permissions"] .pop-scroll {
+  min-height: 0;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+}
+
+.composer-pop:is([data-kind="models"], [data-kind="permissions"]) .pop-title {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.composer-pop[data-kind="permissions"] :is(.pop-item-title, .pop-item-sub),
+.composer-pop[data-kind="models"] :is([data-model-id] .pop-item-title, .pop-item-sub, .pop-section-label) {
+  overflow-wrap: anywhere;
+  white-space: normal;
+}
+
+.composer-pop .pop-item[aria-disabled="true"] {
+  cursor: progress;
+  opacity: .55;
+}
+
+.composer-pop .pop-item:focus-visible { outline-offset: -2px; }
+
+.composer-pop .pop-error {
+  overflow-wrap: anywhere;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+}
+
+.composer-pop .pop-error button { flex: none; }
+.composer-pop .pop-error-inline {
+  display: block;
+  flex: none;
+  max-height: min(100px, 12dvh);
+}

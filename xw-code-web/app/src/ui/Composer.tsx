@@ -8,6 +8,7 @@ import {
   useState,
   useSyncExternalStore,
   type KeyboardEvent as ReactKeyboardEvent,
+  type MouseEvent as ReactMouseEvent,
   type ReactNode,
 } from 'react'
 import { PROMPT_IMAGE_TYPES, type PromptImage } from '../lib/types'
@@ -30,6 +31,7 @@ import type {
 } from '../lib/types.js'
 import { errorMessage } from './errors'
 import { SessionWriteNotice } from './SessionWriteNotice'
+import './composer-menu.css'
 import { CodexQueue } from './CodexQueue'
 import { AttachmentPreview } from './file-preview'
 import { buildComposerStats, formatTokens } from './usage.js'
@@ -108,6 +110,30 @@ export interface ComposerProps {
 }
 
 type Menu = 'plus' | 'models' | 'permissions' | 'input-control' | null
+
+function focusMenuItem(panel: HTMLElement, key = 'open'): void {
+  const options = Array.from(panel.querySelectorAll<HTMLButtonElement>('.pop-item:enabled, .pop-error button:enabled'))
+  const index = options.findIndex(item => item === document.activeElement)
+  // Speed, effort and model can each have a checked radio. Start at the
+  // actual model so a keyboard user can change it in one step.
+  const selected = options.find(item => item.matches('[data-model-id].active, [data-preset].active'))
+  const item = key === 'Home' ? options[0]
+    : key === 'End' ? options.at(-1)
+    : index < 0 ? selected ?? options[0]
+    : options[(index + (key === 'ArrowUp' ? -1 : 1) + options.length) % options.length]
+  if (!item) {
+    panel.querySelector<HTMLButtonElement>('.pop-head button')?.focus({ preventScroll: true })
+    return
+  }
+  item.focus({ preventScroll: true })
+  // Scroll only the picker. scrollIntoView can also move the conversation or
+  // the page while the on-screen keyboard is settling.
+  const list = item.closest('.pop-scroll') ?? panel
+  const bottom = item.offsetTop + item.offsetHeight
+  if (item.offsetTop < list.scrollTop) list.scrollTop = item.offsetTop
+  else if (bottom > list.scrollTop + list.clientHeight) list.scrollTop = bottom - list.clientHeight
+}
+
 type StatsPanelKind = 'session' | 'token' | 'context'
 const CONTEXT_RING_RADIUS = 5.5
 const CONTEXT_RING_CIRCUMFERENCE = 2 * Math.PI * CONTEXT_RING_RADIUS
@@ -199,6 +225,7 @@ function CommandRow({
       className="pop-item"
       data-testid={testId}
       role="menuitem"
+      aria-haspopup={chevron ? 'menu' : undefined}
       disabled={disabled || busy}
       title={titleAttr}
       onClick={onClick}
@@ -267,7 +294,8 @@ export function Composer({
   const [menu, setMenu] = useState<Menu>(null)
   const [statsAtMenuOpen, setStatsAtMenuOpen] = useState<ComposerStats>()
   const menuTrigger = useRef<HTMLButtonElement | null>(null)
-  const [directMobileMenu, setDirectMobileMenu] = useState(false)
+  const keyboardMenu = useRef(false)
+  const [directMenu, setDirectMenu] = useState(false)
   const [busy, setBusy] = useState(false)
   const [stopping, setStopping] = useState(false)
   const harnessRequest = useRef<AbortController | null>(null)
@@ -371,26 +399,54 @@ export function Composer({
     }
   }, [])
 
+  const waitingForCatalog = menu === 'models' && modelsLoading
+  useLayoutEffect(() => {
+    if (keyboardMenu.current && menuRef.current) focusMenuItem(menuRef.current)
+  }, [menu, waitingForCatalog])
+
+  const closeMenu = useCallback(() => {
+    setMenu(null)
+    setActionError(undefined)
+  }, [])
+
+  const dismissMenu = useCallback(() => {
+    closeMenu()
+    menuTrigger.current?.focus({ preventScroll: true })
+  }, [closeMenu])
+
   useEffect(() => {
     if (menu === null) return
-    const handlePointerDown = (event: PointerEvent): void => {
+    const handleOutside = (event: Event): void => {
       const target = event.target
-      if (target instanceof Element && formRef.current?.contains(target)) return
-      setMenu(null)
+      if (!(target instanceof Element) || menuRef.current?.contains(target)) return
+      // A draft can be edited while waiting for input control, or carried
+      // into a branch. Keep those actions available during editing.
+      if (formRef.current?.contains(target) && (menu === 'input-control' || target.closest('[aria-haspopup="menu"]'))) return
+      closeMenu()
     }
     const handleKeyDown = (event: KeyboardEvent): void => {
-      if (event.key === 'Escape') {
-        setMenu(null)
-        menuTrigger.current?.focus({ preventScroll: true })
-      }
+      if (event.isComposing || event.keyCode === 229 || event.defaultPrevented || event.altKey || event.ctrlKey || event.metaKey) return
+      if (event.key === 'Escape') return dismissMenu()
+      const panel = menuRef.current
+      if (!panel || menu === 'input-control' || !(event.target instanceof Element)) return
+      if (!panel.contains(event.target) && event.target !== menuTrigger.current) return
+      if (event.key === 'Tab') return dismissMenu()
+      if (event.key === 'ArrowLeft') return panel.querySelector<HTMLButtonElement>('.pop-back')?.click()
+      if (event.key === 'ArrowRight') return panel.querySelector<HTMLButtonElement>('[aria-haspopup="menu"]:focus')?.click()
+      if (!['ArrowDown', 'ArrowUp', 'Home', 'End'].includes(event.key)) return
+      event.preventDefault()
+      keyboardMenu.current = true
+      focusMenuItem(panel, event.key)
     }
-    document.addEventListener('pointerdown', handlePointerDown)
+    document.addEventListener('pointerdown', handleOutside)
+    document.addEventListener('focusin', handleOutside)
     document.addEventListener('keydown', handleKeyDown)
     return () => {
-      document.removeEventListener('pointerdown', handlePointerDown)
+      document.removeEventListener('pointerdown', handleOutside)
+      document.removeEventListener('focusin', handleOutside)
       document.removeEventListener('keydown', handleKeyDown)
     }
-  }, [menu])
+  }, [menu, closeMenu, dismissMenu])
 
   const showToast = useCallback((kind: ToastState['kind'], text: string) => {
     setToast({ kind, text })
@@ -403,9 +459,27 @@ export function Composer({
     setQueueReceipt(previous => previous + 1)
   }, [])
 
+  const handleNewSession = useCallback(async (): Promise<void> => {
+    if (busy || newSessionBusy || !connected) return
+    setBusy(true)
+    setActionError(undefined)
+    try {
+      await onNewSession()
+      closeMenu()
+    } catch (cause) {
+      setActionError(errorMessage(cause, '新建会话失败'))
+    } finally {
+      setBusy(false)
+    }
+  }, [busy, newSessionBusy, connected, onNewSession, closeMenu])
+
+  const startingSession = !hasSession && connected
+  const chooseDestination = '选择智能体和目录'
   const harnessQueue = backend === 'harness'
-  const goalDraft = (backend === 'codex' || harnessQueue) && /^\/goal(?:\s|$)/.test(value.trimStart())
-  const canSubmit = canSend && !busy && (goalDraft || automaticInput || (blockedInput !== 'acquire' && (!running || harnessQueue || !!onSteer)))
+  const goalDraft = hasSession && (backend === 'codex' || harnessQueue) && /^\/goal(?:\s|$)/.test(value.trimStart())
+  const canSubmit = canSend && !busy && (startingSession
+    ? !newSessionBusy && Boolean(value.trim())
+    : goalDraft || automaticInput || (blockedInput !== 'acquire' && (!running || harnessQueue || !!onSteer)))
   const followUpDraft = Boolean((goalDraft || automaticInput || harnessQueue || onSteer) && (value.trim() || images.length))
   const stopUnavailable = observingTurn && !(writeControl?.canTakeOver && writeControl.turnId)
   const stopReason = writeControl?.canQueue
@@ -419,6 +493,10 @@ export function Composer({
     const current = draft.snapshot()
     const text = current.text.trim()
     if (!canSubmit || current.reading || current.sending || (!text && !current.images.length)) return
+    if (!hasSession) {
+      if (text) await handleNewSession()
+      return
+    }
     setMenu(null)
     draft.update({ sending: true })
     const request = harnessQueue ? new AbortController() : null
@@ -466,7 +544,7 @@ export function Composer({
       resize()
       if (!window.matchMedia('(pointer: coarse)').matches) textareaRef.current?.focus()
     })
-  }, [automaticInput, backend, canSubmit, harnessQueue, onExecuteCommand, onSend, onSteer, resize, running, draft, refreshQueue, showToast])
+  }, [automaticInput, backend, canSubmit, hasSession, handleNewSession, harnessQueue, onExecuteCommand, onSend, onSteer, resize, running, draft, refreshQueue, showToast])
 
   const handleKeyDown = (event: ReactKeyboardEvent<HTMLTextAreaElement>): void => {
     if (!connected) return
@@ -481,34 +559,33 @@ export function Composer({
     void submit()
   }
 
-  const closeMenu = (): void => {
-    setMenu(null)
-    setActionError(undefined)
+  const openMenuWithArrows = (event: ReactKeyboardEvent<HTMLButtonElement>) => {
+    if (event.altKey || event.ctrlKey || event.metaKey) return
+    if (event.key !== 'ArrowUp' && event.key !== 'ArrowDown') return
+    if (event.currentTarget.getAttribute('aria-expanded') === 'true') return
+    event.preventDefault()
+    event.currentTarget.click()
   }
 
-  const dismissMenu = () => {
-    closeMenu()
-    menuTrigger.current?.focus({ preventScroll: true })
-  }
-
-  const toggleMenu = (next: Menu, trigger: HTMLButtonElement): void => {
+  const toggleMenu = (next: Menu, event: ReactMouseEvent<HTMLButtonElement>): void => {
     if (window.matchMedia('(pointer: coarse)').matches) textareaRef.current?.blur()
     // A late usage snapshot can move the footer and the menu anchored above it.
     if (menu === null) setStatsAtMenuOpen(stats)
-    menuTrigger.current = trigger
-    setDirectMobileMenu(next !== 'plus' && window.matchMedia('(max-width: 719px)').matches)
+    menuTrigger.current = event.currentTarget
+    keyboardMenu.current = event.detail === 0
+    setDirectMenu(next !== 'plus')
     setActionError(undefined)
     setMenu(current => (current === next ? null : next))
   }
 
   const pickerHeading = (title: string) => (
     <div className="pop-head">
-      {directMobileMenu ? <span className="pop-head-spacer" /> :
+      {directMenu ? <span className="pop-head-spacer" /> :
         <button type="button" className="icon-btn pop-back" aria-label="返回" onClick={() => setMenu('plus')}>
           <IconChevronRight size={16} style={{ transform: 'rotate(180deg)' }} />
         </button>}
-      <span className="pop-title">{title}</span>
-      {directMobileMenu ?
+      <span className="pop-title" role="status">{busy ? '正在切换…' : title}</span>
+      {directMenu ?
         <button type="button" className="icon-btn pop-close" aria-label="关闭" onClick={dismissMenu}>
           <IconX size={16} />
         </button> : <span className="pop-head-spacer" />}
@@ -567,56 +644,36 @@ export function Composer({
     }
   }
 
-  const handleNewSession = async (): Promise<void> => {
-    if (busy || !connected) return
+  const applySelection = async (save: () => Promise<void>, fallback: string): Promise<void> => {
+    if (busy || !hasSession) return
+    const panel = menuRef.current
     setBusy(true)
     setActionError(undefined)
     try {
-      await onNewSession()
-      closeMenu()
+      await save()
+      // A slow reply must not close a newer menu or steal focus from a draft.
+      if (panel && panel === menuRef.current) dismissMenu()
     } catch (cause) {
-      setActionError(errorMessage(cause, '新建会话失败'))
+      const message = errorMessage(cause, fallback)
+      if (panel && panel === menuRef.current) setActionError(message)
+      else if (formRef.current) showToast('error', message)
     } finally {
       setBusy(false)
     }
   }
 
-  const handleSelectModel = async (group: ModelGroup, option: ModelOption, requestedEffort?: string, requestedTier?: string | null): Promise<void> => {
-    if (busy || !hasSession) return
-    setBusy(true)
-    setActionError(undefined)
-    try {
-      const selection: ModelSelection = { provider: group.id, model: option.id }
-      const preferred = requestedEffort ?? models?.current.reasoningEffort
-      const effort = option.reasoning?.efforts.find(value => value.id === preferred)?.id ?? option.reasoning?.defaultEffort
-      if (option.reasoning !== undefined && effort !== undefined) {
-        selection.reasoningEffort = effort
-      }
-      if (backend === 'codex') {
-        const tier = requestedTier === undefined ? models?.current.serviceTier : requestedTier
-        if (tier !== undefined) selection.serviceTier = option.serviceTiers?.some(value => value.id === tier) ? tier : null
-      }
-      await onSelectModel(selection)
-      closeMenu()
-    } catch (cause) {
-      setActionError(errorMessage(cause, '切换模型失败'))
-    } finally {
-      setBusy(false)
+  const handleSelectModel = (group: ModelGroup, option: ModelOption, requestedEffort?: string, requestedTier?: string | null): Promise<void> => {
+    const selection: ModelSelection = { provider: group.id, model: option.id }
+    const preferred = requestedEffort ?? models?.current.reasoningEffort
+    const effort = option.reasoning?.efforts.find(value => value.id === preferred)?.id ?? option.reasoning?.defaultEffort
+    if (option.reasoning !== undefined && effort !== undefined) {
+      selection.reasoningEffort = effort
     }
-  }
-
-  const handleSelectPermission = async (preset: string): Promise<void> => {
-    if (busy || !hasSession) return
-    setBusy(true)
-    setActionError(undefined)
-    try {
-      await onSelectPermission(preset)
-      closeMenu()
-    } catch (cause) {
-      setActionError(errorMessage(cause, '切换权限模式失败'))
-    } finally {
-      setBusy(false)
+    if (backend === 'codex') {
+      const tier = requestedTier === undefined ? models?.current.serviceTier : requestedTier
+      if (tier !== undefined) selection.serviceTier = option.serviceTiers?.some(value => value.id === tier) ? tier : null
     }
+    return applySelection(() => onSelectModel(selection), '切换模型失败')
   }
 
   const isHarness = backend === 'harness'
@@ -640,7 +697,7 @@ export function Composer({
   const hint = (() => {
     if (!connected) return { text: disabledReason ?? '主机未连接，连接后可继续发送。', warn: false }
     if (error !== undefined && error !== '') return { text: error, warn: true }
-    if (actionError !== undefined) return { text: actionError, warn: true }
+    if (actionError !== undefined && !menu) return { text: actionError, warn: true }
     if (!hasSession) return { text: '请选择或新建一个会话', warn: false }
     if (readOnly) {
       return {
@@ -1053,7 +1110,7 @@ export function Composer({
         placeholder={
           readOnly
             ? readOnlyReason ?? '此会话仅支持查看历史'
-            : placeholder
+            : startingSession ? '写下任务，再选择智能体和目录…' : placeholder
         }
         disabled={readOnly || (!connected && !hasSession)}
         onChange={event => setValue(event.target.value)}
@@ -1066,7 +1123,7 @@ export function Composer({
           void draft.addFiles(files)
         }}
         autoComplete="off"
-        enterKeyHint="send"
+        enterKeyHint={startingSession ? 'next' : 'send'}
         spellCheck={false}
       />
 
@@ -1080,7 +1137,8 @@ export function Composer({
             aria-label="添加与操作"
             aria-haspopup="menu"
             aria-expanded={plusOpen}
-            onClick={event => plusOpen ? closeMenu() : toggleMenu('plus', event.currentTarget)}
+            onKeyDown={openMenuWithArrows}
+            onClick={event => plusOpen ? closeMenu() : toggleMenu('plus', event)}
           >
             <IconPlus size={17} />
           </button>
@@ -1093,7 +1151,8 @@ export function Composer({
             aria-label={`选择权限模式：${permissionLabel}`}
             aria-haspopup="menu"
             aria-expanded={menu === 'permissions'}
-            onClick={event => toggleMenu('permissions', event.currentTarget)}
+            onKeyDown={openMenuWithArrows}
+            onClick={event => toggleMenu('permissions', event)}
           >
             <IconShield size={13} />
             <span className="composer-pill-label">{permissionLabel}</span>
@@ -1110,7 +1169,8 @@ export function Composer({
             aria-label={modelHint}
             aria-haspopup="menu"
             aria-expanded={menu === 'models'}
-            onClick={event => toggleMenu('models', event.currentTarget)}
+            onKeyDown={openMenuWithArrows}
+            onClick={event => toggleMenu('models', event)}
           >
             <span className="composer-model-label">{modelLabel.name}</span>
             {modelLabel.detail && <span className="composer-model-effort">{modelLabel.detail}</span>}
@@ -1142,8 +1202,8 @@ export function Composer({
               className={retrySend ? 'send-btn retry-send' : 'send-btn'}
               data-testid="composer-send"
               data-state={automaticInput ? 'auto' : running && onSteer ? 'steer' : retrySend ? 'retry' : 'idle'}
-              title={canQueueDraft ? `发送消息（${alternateKey}+Enter 临时切换排队或引导）` : automaticInput ? '发送消息' : running && harnessQueue ? '排队发送，当前回复会继续' : running && onSteer ? '追加指令到本轮' : blockedInput === 'acquire' ? '接回输入后可发送' : observingTurn ? '等待当前回复完成' : retrySend ? '向原会话重试发送' : '发送'}
-              aria-label={running && harnessQueue ? '排队发送' : !automaticInput && running && onSteer ? '追加指令' : retrySend ? '重试发送' : '发送消息'}
+              title={startingSession ? chooseDestination : canQueueDraft ? `发送消息（${alternateKey}+Enter 临时切换排队或引导）` : automaticInput ? '发送消息' : running && harnessQueue ? '排队发送，当前回复会继续' : running && onSteer ? '追加指令到本轮' : blockedInput === 'acquire' ? '接回输入后可发送' : observingTurn ? '等待当前回复完成' : retrySend ? '向原会话重试发送' : '发送'}
+              aria-label={startingSession ? chooseDestination : running && harnessQueue ? '排队发送' : !automaticInput && running && onSteer ? '追加指令' : retrySend ? '重试发送' : '发送消息'}
               disabled={!canSubmit || reading || sending || (!value.trim() && !images.length)}
             >
               {retrySend ? '重试发送' : <IconSend size={17} />}
@@ -1359,12 +1419,14 @@ export function Composer({
 
       {menu !== null ? (
         <div
+          key={menu}
           ref={menuRef}
           className="composer-pop"
           data-testid={menu === 'plus' ? 'composer-plus-menu' : undefined}
           data-menu="true"
           data-kind={menu}
           role="menu"
+          aria-label={menu === 'models' ? '选择模型' : menu === 'permissions' ? '权限模式' : menu === 'plus' ? '添加与操作' : '输入权与分支'}
         >
           {feedback}
           {menu === 'plus' ? (
@@ -1521,12 +1583,12 @@ export function Composer({
                 ? ` · ${models.groups.reduce((total, group) => total + group.models.length, 0)}` : ''))}
 
               {modelsLoading ? (
-                <div className="pop-loading">
+                <div className="pop-loading" role="status">
                   <span className="spinner" aria-hidden="true" />
                   正在读取模型列表…
                 </div>
               ) : modelsError !== undefined ? (
-                <div className="pop-error">
+                <div className="pop-error" role="alert">
                   <span>{modelsError}</span>
                   <button type="button" className="btn-ghost" onClick={onReloadModels}>
                     <IconRefresh size={13} />
@@ -1540,13 +1602,13 @@ export function Composer({
                   {models.groups.flatMap(group => group.models.filter(option =>
                     group.id === models.current.provider && option.id === models.current.model && option.serviceTiers?.length
                   ).map(option => (
-                    <div className="pop-section" key={group.id + ':speed'}>
+                    <div className="pop-section" role="group" aria-label="速度" key={group.id + ':speed'}>
                       <div className="pop-section-label">速度{models.current.serviceTier === undefined && ' · 沿用会话设置'}</div>
                       {[{id: null, name: '标准', description: undefined}, ...(option.serviceTiers ?? [])].map(tier => {
                         const active = models.current.serviceTier === tier.id
                         return (
                           <button key={tier.id ?? ''} className={active ? 'pop-item active' : 'pop-item'}
-                            role="menuitemradio" aria-checked={active} type="button" disabled={busy}
+                            role="menuitemradio" aria-checked={active} type="button" aria-disabled={busy}
                             onClick={() => void handleSelectModel(group, option, undefined, tier.id)}>
                             <span className="pop-item-body">
                               <span className="pop-item-title">{tierName(tier)}</span>
@@ -1569,7 +1631,7 @@ export function Composer({
                           return (
                             <button key={effort.id} className={active ? 'pop-item active' : 'pop-item'}
                               role="menuitemradio" aria-checked={active} type="button"
-                              disabled={busy} onClick={() => void handleSelectModel(group, option, effort.id)}>
+                              aria-disabled={busy} onClick={() => void handleSelectModel(group, option, effort.id)}>
                               <span className="pop-item-body"><span className="pop-item-title">{effort.name}</span></span>
                               {active && <span className="pop-check" aria-hidden="true">✓</span>}
                             </button>
@@ -1579,7 +1641,7 @@ export function Composer({
                     </div>
                   )))}
                   {models.groups.map(group => (
-                    <div className="pop-section" key={group.id}>
+                    <div className="pop-section" role="group" aria-label={group.name} key={group.id}>
                       <div className="pop-section-label">{group.name}</div>
                       {group.models.map(option => {
                         const active = models.current.provider === group.id && models.current.model === option.id
@@ -1592,7 +1654,7 @@ export function Composer({
                             data-model-id={option.id}
                             role="menuitemradio"
                             aria-checked={active}
-                            disabled={busy}
+                            aria-disabled={busy}
                             onClick={() => {
                               void handleSelectModel(group, option)
                             }}
@@ -1625,9 +1687,10 @@ export function Composer({
                       data-preset={option.id}
                       role="menuitemradio"
                       aria-checked={active}
-                      disabled={busy || !hasSession}
+                      disabled={!hasSession}
+                      aria-disabled={busy}
                       onClick={() => {
-                        void handleSelectPermission(option.id)
+                        void applySelection(() => onSelectPermission(option.id), '切换权限模式失败')
                       }}
                     >
                       <span className="pop-item-body">
@@ -1643,7 +1706,7 @@ export function Composer({
             </>
           )}
 
-          {actionError !== undefined ? <div className="pop-error pop-error-inline">{actionError}</div> : null}
+          {actionError !== undefined ? <div className="pop-error pop-error-inline" role="alert">{actionError}</div> : null}
         </div>
       ) : null}
     </form>

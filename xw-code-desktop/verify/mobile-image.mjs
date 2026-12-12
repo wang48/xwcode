@@ -42,14 +42,14 @@ export async function verifyMobileImage(cdp, sessionId) {
     await cdp.send('Emulation.setDeviceMetricsOverride', {width:320, height:430, deviceScaleFactor:2, mobile:true})
     await cdp.waitFor(`(() => {
       const menu = document.querySelector('.composer-pop[data-kind=models]')
-      const back = menu?.querySelector('.pop-back')
-      if (!back) return false
-      const bounds = menu.getBoundingClientRect(), button = back.getBoundingClientRect()
+      const close = menu?.querySelector('.pop-close')
+      if (!close) return false
+      const bounds = menu.getBoundingClientRect(), button = close.getBoundingClientRect()
       return bounds.top >= Math.max(visualViewport.offsetTop, document.querySelector('.chat-area').getBoundingClientRect().top)
         && bounds.bottom <= visualViewport.offsetTop + visualViewport.height
-        && back.contains(document.elementFromPoint(button.x + button.width / 2, button.y + button.height / 2))
-    })()`, 5000, 'short phone model menu and Back button remain reachable with an attached photo')
-    await click('composer-model')
+        && close.contains(document.elementFromPoint(button.x + button.width / 2, button.y + button.height / 2))
+    })()`, 5000, 'short phone model menu and Close button remain reachable with an attached photo')
+    await cdp.evaluate("document.querySelector('.composer-pop[data-kind=models] .pop-close').click()")
     await cdp.send('Emulation.setDeviceMetricsOverride', {width:390, height:844, deviceScaleFactor:2, mobile:true})
     await cdp.waitFor(element('composer-send') + '?.matches(":enabled") && ' + element('composer-input') + '.value === ""', 5000, 'image-only send')
     await click('composer-send')
