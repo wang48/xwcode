@@ -510,11 +510,25 @@ export class CodexRemoteDomain extends UpstreamDomain {
     }
     // Other native subscribers can receive the same approval. An observing
     // Host must leave decisions on their turns to the originating client.
-    if (this.sharedAppServer && !this.#runningTurns.get(message.params?.threadId)?.peerDeviceId) return
+    const {threadId, turnId} = message.params ?? {}
+    const active = this.#runningTurns.get(threadId)
+    if (this.sharedAppServer && !active?.peerDeviceId) return
+    // Detach drops the native approval route, but the turn still belongs to
+    // the same device. Restore only a single authorized stream for this turn.
+    const approval = message.method === 'item/commandExecution/requestApproval' || message.method === 'item/fileChange/requestApproval'
+    if (approval && active?.peerDeviceId && turnId &&
+        active.id === turnId && !this.turnOwners.has(threadId)) {
+      const matches = [...this.peers].filter(([id, peer]) =>
+        this.peerDeviceIds.get(id) === active.peerDeviceId && peer.hasThreadSubscription(threadId))
+      if (matches.length === 1) {
+        const [connectionId] = matches[0]
+        this.turnOwners.set(threadId, {connectionId, peerDeviceId:active.peerDeviceId, turnId})
+      }
+    }
     await super.handleServerRequest(message)
-    if (!this.reportTask || !message.method.endsWith('/requestApproval')) return
+    if (!this.reportTask || !approval) return
     for (const [handle, pending] of this.approvals) {
-      if (pending.upstreamId === message.id && pending.threadId === message.params?.threadId) {
+      if (pending.upstreamId === message.id && pending.threadId === threadId) {
         // Transferring input replaces the UI handle; the native approval remains pending.
         const server = this.appServer
         this.reportTask('codex', pending.threadId, 'approval', handle, () =>
@@ -1147,6 +1161,7 @@ export class CodexRemoteDomain extends UpstreamDomain {
       }
       if (idleClaim && thread.status?.type === 'idle') {
         this.#reserveIdleWriter(threadId, connectionId, device)
+        if (this.#goalWriters.has(threadId)) this.#goalWriters.set(threadId, {connectionId, peerDeviceId:device})
         return {status:'ready', canRelease:true}
       }
     }

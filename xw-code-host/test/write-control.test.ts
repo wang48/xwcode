@@ -98,6 +98,74 @@ test('Codex writer recovery respects the precise turn, authenticated device and 
     assert.equal(domain.turnOwners.get(threadId)?.turnId, 'goal-continuation')
     assert.deepEqual(writes, ['thread/settings/update', 'thread/goal/set'])
   })
+  async function startGoal(threadId: string) {
+    const domain = new CodexRemoteDomain({enabled:true}, {warn() {}})
+    const thread = {id:threadId, cwd:directory, status:{type:'idle'}}
+    const responses: unknown[] = []
+    domain.available = true
+    domain.readKnownThread = async () => ({thread, cwd:directory})
+    domain.appServer = {
+      isReady: () => true,
+      async respond(id: number, response: unknown) { responses.push([id, response]) },
+      async call(method: string, params: Record<string, string>) {
+        if (method === 'thread/resume') return {thread}
+        if (method === 'thread/goal/set') return {goal:params}
+        throw new Error(method)
+      },
+    }
+    const requests: {connectionId:string; requestHandle:string}[] = []
+    const connect = (connectionId:string, peerDeviceId:string) =>
+      domain.createPeer({connectionId, peerDeviceId}, async (_event:string, data:any) => {
+        if (data.frame?.params.requestHandle) requests.push({connectionId, requestHandle:data.frame.params.requestHandle})
+      })
+    const phone = connect('mobile', 'phone')
+    await phone.call({method:'thread/goal/set', params:{threadId, objective:'Stay connected'}})
+    return {domain, threadId, phone, connect, requests, responses}
+  }
+  await t.test('a goal follows an idle takeover before Codex starts its first turn', async () => {
+    const {domain, threadId, phone, connect} = await startGoal('idle-goal')
+    const desktop = connect('window', 'desk')
+    const control = {method:'dsh/threadWriteControl', params:{threadId, action:'takeover'}}
+    assert.equal((await desktop.call(control)).status, 'ready')
+    await domain.handleInbound({kind:'notification', method:'turn/started', params:{threadId, turn:{id:'first'}}})
+    assert.deepEqual(domain.turnOwners.get(threadId), {connectionId:'window', peerDeviceId:'desk', turnId:'first'})
+    await assert.rejects(phone.call(control), {code:'CODEX_CONTROL_CHANGED'})
+    await phone.call({...control, params:{...control.params, expectedTurnId:'first'}})
+    await domain.handleInbound({kind:'notification', method:'turn/completed', params:{threadId, turn:{id:'first',status:'completed'}}})
+    await domain.handleInbound({kind:'notification', method:'turn/started', params:{threadId, turn:{id:'second'}}})
+    assert.deepEqual(domain.turnOwners.get(threadId), {connectionId:'mobile', peerDeviceId:'phone', turnId:'second'})
+  })
+  await t.test('a reconnected goal owner receives approvals on subsequent turns', async () => {
+    const {domain, threadId, connect, requests, responses} = await startGoal('reconnected-goal')
+    const request = (id:number, turnId:string) => domain.handleInbound({kind:'request', id,
+      method:'item/commandExecution/requestApproval', params:{threadId, turnId, command:'review'}})
+    await domain.handleInbound({kind:'notification', method:'turn/started', params:{threadId, turn:{id:'turn-1'}}})
+    await domain.detachPeer('mobile')
+    const observer = connect('observer', 'other')
+    await observer.openStream({threadId, streamId:'reading'})
+    await request(31, 'turn-1')
+    const replacement = connect('new', 'phone')
+    await replacement.openStream({threadId, streamId:'writing'})
+    await request(32, 'old-turn')
+    await connect('extra', 'phone').openStream({threadId, streamId:'duplicate'})
+    await request(33, 'turn-1')
+    await domain.detachPeer('extra')
+    assert.equal(requests.length, 0)
+    assert.deepEqual(responses.splice(0), [31,32,33].map(id => [id, {decision:'decline'}]))
+    for (const id of [1, 2]) {
+      const turnId = 'turn-' + id
+      if (id === 2) await domain.handleInbound({kind:'notification', method:'turn/started', params:{threadId, turn:{id:turnId}}})
+      await request(id, turnId)
+      assert.equal(requests.length, id)
+      assert.equal(requests.at(-1)?.connectionId, 'new')
+      assert.equal(responses.length, id - 1)
+      const answer = {requestHandle:requests.at(-1)!.requestHandle, decision:'decline'}
+      await assert.rejects(observer.respond(answer), {code:'CODEX_APPROVAL_NOT_FOUND'})
+      await replacement.respond(answer)
+      assert.deepEqual(responses.at(-1), [id, {decision:'decline'}])
+      await domain.handleInbound({kind:'notification', method:'turn/completed', params:{threadId, turn:{id:turnId,status:'completed'}}})
+    }
+  })
   await t.test('a successful Codex turn can notify without a phone stream, subject to Host workspace access', async () => {
     const instance = new CodexRemoteDomain({ enabled: true }, { warn() {} })
     const results: unknown[][] = []
