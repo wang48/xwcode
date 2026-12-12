@@ -200,7 +200,7 @@ try {
     const features = await page.evaluate(() => window.__dshClient.hostRuntimeCapabilities())
     assert.deepEqual(features, {
       hostDeviceId: hostId, codexSubmit: 'unsupported', codexNativeQueue: 'unsupported', codexQueueManagement: 'unsupported',
-      codexQuota: 'unsupported', dshQuota: 'supported', claudeInput: 'unsupported',
+      codexServiceTier: 'unsupported', codexQuota: 'unsupported', dshQuota: 'supported', claudeInput: 'unsupported',
     })
   }
   await page.goto('about:blank')
