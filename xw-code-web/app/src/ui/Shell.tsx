@@ -181,11 +181,11 @@ export function Shell({
   const [preview] = useState(() => host && historyCache ? readCatalogPreview(historyCache, host) : undefined)
   const [allWorkspaces, setWorkspaces] = useState<WorkspaceInfo[]>(preview?.workspaces ?? [])
   const [allSessions, setSessions] = useState<SessionInfo[]>(preview?.sessions ?? [])
-  const receivedCatalog = useRef(false)
+  const [loadedSources, setLoadedSources] = useState<AgentBackend[]>([])
   const workspaces = useMemo(() => allWorkspaces.filter(item => visibleSources.includes(item.backend ?? 'harness')), [allWorkspaces, visibleSources])
   const sessions = useMemo(() => allSessions.filter(item => visibleSources.includes(item.backend ?? 'harness')), [allSessions, visibleSources])
-  const [catalogLoading, setCatalogLoading] = useState(true)
   const [catalogSync, setCatalogSync] = useState('同步中')
+  const catalogLoading = connection === 'connected' && loadedSources.length === 0 && catalogSync === '同步中'
   const [harnessCatalogState, setHarnessCatalogState] = useState<'pending' | 'ready' | 'failed'>('pending')
   const [selectedId, setSelectedId] = useState<string | undefined>(undefined)
   const [messages, setMessages] = useState<ChatMessage[]>([])
@@ -203,8 +203,9 @@ export function Shell({
   const openingBaseline = useRef<Set<ChatMessage> | undefined>(undefined)
   const deviceId = host?.deviceId
   const historyHost = host && standalone() ? JSON.stringify([host.deviceId, host.membershipId, host.identityKey]) : deviceId
-  useHistoryPrefetch(client, historyCache, historyHost, sessions, selectedId,
-    connection === 'connected' && receivedCatalog.current && !switchingHostId && !catalogLoading)
+  const liveSessions = useMemo(() => sessions.filter(row => loadedSources.includes(backendOf(row))), [sessions, loadedSources])
+  useHistoryPrefetch(client, historyCache, historyHost, liveSessions, selectedId,
+    connection === 'connected' && !switchingHostId && loadedSources.length > 0)
   const [outgoing, setOutgoing] = useState<OutgoingTurn>()
   const [observedState, setObservedState] = useState<ComposerProps['observedState']>()
   const [sendError, setSendError] = useState<string | undefined>(undefined)
@@ -326,82 +327,38 @@ export function Shell({
   }, [confirmFirstTurn, publishOutgoing])
   const streamIdRef = useRef<string | null>(null)
   const requestRef = useRef(0)
-  const catalogTokenRef = useRef(0)
-  const readingCatalog = useRef(false)
-  const catalogLiveUpdates = useRef(new Map<AgentBackend | 'all', LiveCatalogChanges>())
+  const refreshCatalog = useRef<(source: AgentBackend) => Promise<void>>(undefined)
+  const catalogLiveUpdates = useRef(new Map<AgentBackend, LiveCatalogChanges>())
   const usageCacheRef = useRef(new Map<string, RemoteUsage>())
   const usageTokenRef = useRef(0)
-
-  const refreshCatalog = useCallback(async (): Promise<{ workspaces: WorkspaceInfo[]; sessions: SessionInfo[] } | undefined> => {
-    if (client.getState() !== 'connected') return
-    const token = catalogTokenRef.current + 1
-    catalogTokenRef.current = token
-    readingCatalog.current = true
-    const liveUpdates: LiveCatalogChanges = new Map()
-    catalogLiveUpdates.current.set('all', liveUpdates)
-    try {
-      const [nextWorkspaces, nextSessions] = await Promise.all([
-        client.listWorkspaces(),
-        client.listSessions(),
-      ])
-      if (catalogTokenRef.current !== token || host === undefined || creatingOnGeneration.current === hostGeneration.current) return undefined
-      receivedCatalog.current = true
-      // A backend can briefly disappear from the first directory read after
-      // reconnecting. Keep the open conversation while its history is restored.
-      setSessions(previous => {
-        const open = previous.find(item => item.sessionId === selectedRef.current)
-        const incoming = reconcileSessionActivity(previous, nextSessions, liveUpdates)
-        return open && !incoming.some(item => item.sessionId === open.sessionId) ? [open, ...incoming] : incoming
-      })
-      setWorkspaces(nextWorkspaces)
-      setHarnessCatalogState('ready')
-      return { workspaces: nextWorkspaces, sessions: nextSessions }
-    } catch (error) {
-      if (catalogTokenRef.current === token) setShellError(errorMessage(error))
-      return undefined
-    } finally {
-      if (catalogLiveUpdates.current.get('all') === liveUpdates) catalogLiveUpdates.current.delete('all')
-      if (catalogTokenRef.current === token) {
-        readingCatalog.current = false
-        setCatalogLoading(false)
-      }
-    }
-  }, [client, host])
-
-  // Initial catalog load for the connected host.
-  useEffect(() => {
-    if (!host || connection !== 'connected') { setCatalogLoading(false); return }
-    setShellError(undefined)
-    setCatalogLoading(true)
-    void refreshCatalog()
-    return () => {
-      catalogTokenRef.current += 1
-    }
-  }, [refreshCatalog, host, connection])
 
   useEffect(() => {
     if (host && (!catalogLoading || allSessions.length > 0)) onCatalogLoaded({host, workspaces:allWorkspaces, sessions:allSessions})
   }, [host, catalogLoading, allWorkspaces, allSessions, onCatalogLoaded])
 
   useEffect(() => {
-    if (historyCache && host && connection === 'connected' && !catalogLoading && receivedCatalog.current) {
+    if (historyCache && host && connection === 'connected' && loadedSources.length) {
       saveCatalogPreview(historyCache, host, { workspaces: allWorkspaces, sessions: allSessions })
     }
-  }, [historyCache, host, connection, catalogLoading, allWorkspaces, allSessions])
+  }, [historyCache, host, connection, loadedSources, allWorkspaces, allSessions])
 
   useEffect(() => {
-    if (!host || connection !== 'connected' || switchingHostId || catalogLoading) return
-    const sources = visibleSources.filter(source => backendStatuses.some(status => status.backend === source && status.available))
-    if (sources.length === 0) { setCatalogSync(''); return }
+    if (!host || connection !== 'connected' || switchingHostId || !backendStatuses.length) return
+    const available = backendStatuses.filter(status => status.available).map(status => status.backend)
+    const sources = visibleSources.filter(source => available.includes(source))
+    // A reconnect may temporarily lose a backend. Keep the open chat while its
+    // history is restored, but don't leave other unavailable rows in the sidebar.
+    setSessions(previous => previous.filter(row => available.includes(backendOf(row)) || row.sessionId === selectedRef.current))
+    setWorkspaces(previous => previous.filter(row => available.includes(backendOf(row))))
     let stopped = false
     const status = new Map<AgentBackend, 'slow' | 'failed'>(sources.map(source => [source, 'slow']))
     const publish = () => {
       if (stopped) return
       const failed = sources.filter(source => status.get(source) === 'failed')
-      setCatalogSync(failed.length ? failed.map(backendLabel).join('、') + ' 等待重试' : status.size ? '同步中' : '已同步')
+      setCatalogSync(!sources.length ? '' : failed.length ? failed.map(backendLabel).join('、') + ' 等待重试' : status.size ? '同步中' : '已同步')
     }
     publish()
-    const inFlight = new Set<AgentBackend>()
+    const inFlight = catalogLiveUpdates.current
     const dirty = new Set<AgentBackend>()
     const pending = new Map<AgentBackend, number>()
     const lastInvalidationRead = new Map<AgentBackend, number>()
@@ -411,22 +368,28 @@ export function Shell({
       const delay = Math.max(0, (lastInvalidationRead.get(source) ?? 0) + 800 - Date.now())
       pending.set(source, window.setTimeout(() => { pending.delete(source); void sync(source) }, delay))
     }
-    const sync = async (source: AgentBackend) => {
-      if (stopped || inFlight.has(source) || isBackgroundBrowserTab() || readingCatalog.current) return
+    const sync = async (source: AgentBackend, afterMutation = false) => {
+      if (stopped || (!afterMutation && (inFlight.has(source) || isBackgroundBrowserTab()))) return
       if (dirty.delete(source)) lastInvalidationRead.set(source, Date.now())
       window.clearTimeout(pending.get(source))
       pending.delete(source)
-      inFlight.add(source)
-      const version = catalogTokenRef.current
+      // A successful mutation supersedes only the affected source's previous read.
       const liveUpdates: LiveCatalogChanges = new Map()
-      catalogLiveUpdates.current.set(source, liveUpdates)
-      const slow = window.setTimeout(() => { if (!status.has(source)) { status.set(source, 'slow'); publish() } }, 650)
+      inFlight.set(source, liveUpdates)
+      const currentRead = () => !stopped && inFlight.get(source) === liveUpdates
+      const visible = sources.includes(source)
+      const slow = window.setTimeout(() => {
+        if (currentRead() && visible && !status.has(source)) { status.set(source, 'slow'); publish() }
+      }, 650)
       try {
         const catalog = await client.listBackendCatalog(source)
-        if (stopped || catalogTokenRef.current !== version || creatingOnGeneration.current === hostGeneration.current) return
-        activity.observeCatalog(host.deviceId, source, catalog.sessions,
-          !document.hidden && document.hasFocus() ? readingSession.current : undefined,
-          preview?.sessions.filter(row => backendOf(row) === source), preview?.savedAt)
+        if (!currentRead()) return
+        if (visible) {
+          activity.observeCatalog(host.deviceId, source, catalog.sessions,
+            !document.hidden && document.hasFocus() ? readingSession.current : undefined,
+            preview?.sessions.filter(row => backendOf(row) === source), preview?.savedAt)
+          setLoadedSources(previous => previous.includes(source) ? previous : [...previous, source])
+        }
         status.delete(source)
         if (source === 'harness') setHarnessCatalogState('ready')
         setWorkspaces(previous => replaceCatalogSource(previous, source, catalog.workspaces))
@@ -439,28 +402,35 @@ export function Shell({
         })
       } catch {
         // Retry this source on its own schedule, keeping its last good rows.
+        if (!currentRead() || !visible) return
         status.set(source, 'failed')
-        if (source === 'harness' && !stopped && catalogTokenRef.current === version) setHarnessCatalogState('failed')
+        if (source === 'harness') setHarnessCatalogState('failed')
       } finally {
         window.clearTimeout(slow)
-        publish()
-        inFlight.delete(source)
-        if (dirty.has(source)) schedule(source)
-        if (catalogLiveUpdates.current.get(source) === liveUpdates) catalogLiveUpdates.current.delete(source)
+        if (currentRead()) {
+          inFlight.delete(source)
+          publish()
+          if (dirty.has(source)) schedule(source)
+        }
       }
     }
+    refreshCatalog.current = source => sync(source, true)
     const syncVisible = () => { for (const source of sources) void sync(source) }
     const unsubscribe = client.onEvent(event => {
       if (event.type === 'catalog/changed' && sources.includes(event.backend)) schedule(event.backend)
     })
     const timers = sources.map(source => window.setInterval(() => void sync(source),
       source === 'harness' || source === 'codex' ? 5000 : 30000))
-    syncVisible()
+    // Read each source once on connection, including optional agents discoverable
+    // from host preferences. The first ready source can be opened immediately.
+    for (const source of available) void sync(source)
     window.addEventListener('focus', syncVisible)
     window.addEventListener('pageshow', syncVisible)
     document.addEventListener('visibilitychange', syncVisible)
     return () => {
       stopped = true
+      refreshCatalog.current = undefined
+      inFlight.clear()
       unsubscribe()
       pending.forEach(timer => window.clearTimeout(timer))
       timers.forEach(timer => window.clearInterval(timer))
@@ -468,16 +438,20 @@ export function Shell({
       window.removeEventListener('pageshow', syncVisible)
       document.removeEventListener('visibilitychange', syncVisible)
     }
-  }, [activity, preview, backendStatuses, catalogLoading, client, connection, host, switchingHostId, visibleSources])
+  }, [activity, preview, backendStatuses, client, connection, host, switchingHostId, visibleSources])
 
   // Agent capabilities of the connected Host (native Harness + Codex/ACP).
   useEffect(() => {
     let cancelled = false
     setBackendStatuses([])
+    setLoadedSources([])
+    setCatalogSync('同步中')
+    setHarnessCatalogState('pending')
     if (connection !== 'connected' || host === undefined) return undefined
+    setShellError(undefined)
     const applyStatuses = (statuses: AgentBackendStatus[]) => {
       if (cancelled) return
-      setBackendStatuses(statuses)
+      setBackendStatuses(statuses.length ? statuses : [{ backend: 'harness', available: false }])
       const canWriteClaude = statuses.some(item => item.backend === 'claude' && item.available)
         && client.hostRuntimeCapabilities?.()?.claudeInput === 'supported'
       setClaudeDraftHost(canWriteClaude ? host.deviceId : undefined)
@@ -671,8 +645,8 @@ export function Shell({
     }
     if (connection !== 'connected' || catalogLoading) return
 
-    // The combined catalog may have fallen back to an empty source while the
-    // Host was connecting. Confirm against that source before declaring it gone.
+    // Another source may have finished first. Join the pending source's read
+    // before declaring this session gone.
     let cancelled = false
     void client.listBackendCatalog(source).then(catalog => {
       if (cancelled) return
@@ -892,12 +866,11 @@ export function Shell({
           }
           const source = sessionBackendFromId(event.sessionId)
           const observedAt = Date.now()
-          for (const updates of [catalogLiveUpdates.current.get('all'), catalogLiveUpdates.current.get(source)]) {
-            if (updates) updates.set(event.sessionId, { ...updates.get(event.sessionId),
-              ...(event.title !== undefined && { title: event.title }),
-              ...((event.running !== undefined || event.updatedAt !== undefined || unconfirmed) && { activity: true }),
-            })
-          }
+          const updates = catalogLiveUpdates.current.get(source)
+          if (updates) updates.set(event.sessionId, { ...updates.get(event.sessionId),
+            ...(event.title !== undefined && { title: event.title }),
+            ...((event.running !== undefined || event.updatedAt !== undefined || unconfirmed) && { activity: true }),
+          })
           setSessions(previous =>
             previous.map(session =>
               session.sessionId === event.sessionId
@@ -1047,15 +1020,15 @@ export function Shell({
   // Background sessions can finish between subscriptions. Reconcile their latest
   // known running state with the Host catalog, ignoring cached startup previews.
   useEffect(() => {
-    if (!deviceId || connection !== 'connected' || !receivedCatalog.current || catalogLoading) return
+    if (!deviceId || connection !== 'connected') return
     const reading = document.hasFocus() && !document.hidden ? readingSession.current : undefined
-    for (const session of allSessions) {
+    for (const session of liveSessions) {
       const selected = session.sessionId === selectedId && observedState !== undefined
       if (selected && observedState === 'unknown') continue
       const active = selected ? observedState !== 'idle' : session.running
       if (active !== undefined) activity.observe(deviceId, session.sessionId, active, session.sessionId === reading)
     }
-  }, [activity, deviceId, connection, catalogLoading, allSessions, selectedId, observedState])
+  }, [activity, deviceId, connection, liveSessions, selectedId, observedState])
 
   const handleSelectGroupSession = useCallback(
     (group: { hostId: string }, session: SessionInfo): void => {
@@ -1103,7 +1076,7 @@ export function Shell({
       setDrawerOpen(false)
       setMobileScreen('chat')
       void selectSession(created.sessionId)
-      void refreshCatalog()
+      void refreshCatalog.current?.(backendOf(created))
     } catch (error) {
       if (generation === hostGeneration.current) throw error
     } finally {
@@ -1416,7 +1389,7 @@ export function Shell({
       if (!source || !client.forkSession) return
       const fork = await client.forkSession(source)
       if (requestRef.current !== selection) return
-      await refreshCatalog()
+      await refreshCatalog.current?.(sessionBackendFromId(source))
       if (requestRef.current === selection) {
         // The fork can exist before the next catalog snapshot includes it.
         if (selectedSession) setSessions(previous => previous.some(item => item.sessionId === fork) ? previous : [
@@ -1477,8 +1450,6 @@ export function Shell({
       if (action === 'pin') await client.setSessionPinned(id, !session.pinned)
       else await client.setSessionArchived(id, action === 'archive')
       if (hostGeneration.current !== generation) return
-      // Discard catalog requests issued before this mutation.
-      ++catalogTokenRef.current
       if (action === 'archive') {
         activity.read(host.deviceId, id)
         if (selectedRef.current === id) clearSession()
@@ -1488,7 +1459,7 @@ export function Shell({
         if (action === 'restore') return rows.some(row => row.sessionId === id) ? rows : [...rows, session]
         return rows.map(row => row.sessionId === id ? { ...row, pinned: !session.pinned } : row)
       })
-      await refreshCatalog()
+      await refreshCatalog.current?.(backendOf(session))
     } finally {
       organizingRef.current = false
       setOrganizing(false)

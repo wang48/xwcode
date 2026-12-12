@@ -1,5 +1,44 @@
 import assert from 'node:assert/strict'
 
+export async function verifyIndependentCatalogs(browser, prepare) {
+  const { ctx, page, root } = await prepare(browser, true, 'ready', false, () => {
+    const client = window.__dshClient
+    const sessions = client.listSessions.bind(client)
+    const workspaces = client.listWorkspaces.bind(client)
+    const gate = new Promise(resolve => { window.resumeHarness = resolve })
+    window.reads = { harness: 0, codex: 0 }
+    client.listBackendCatalog = async backend => {
+      const revision = ++window.reads[backend]
+      if (backend === 'harness' && revision === 1) await gate
+      return {
+        workspaces: (await workspaces()).filter(row => row.backend === backend),
+        sessions: (await sessions()).filter(row => row.backend === backend).map(row =>
+          revision > 1 ? { ...row, title: 'Updated ' + row.sessionId } : row),
+      }
+    }
+    // The aggregate APIs share their underlying reads, but wait for every source.
+    let combined
+    const all = () => combined ??= Promise.all(['harness', 'codex'].map(client.listBackendCatalog))
+    client.listWorkspaces = async () => (await all()).flatMap(rows => rows.workspaces)
+    client.listSessions = async () => (await all()).flatMap(rows => rows.sessions)
+  })
+  try {
+    // prepare waits for the first Codex row. At this point DSH is still blocked.
+    const harness = root + ' [data-session-id="s-3"]'
+    assert.equal(await page.$(harness), null)
+    await page.waitForSelector(root + ' [aria-label="会话列表同步中"]', { visible: true })
+    assert.deepEqual(await page.evaluate(() => window.reads), { harness: 1, codex: 1 })
+    await page.evaluate(() => {
+      for (let i = 0; i < 5; i++) window.__dshClient.emit({ type: 'catalog/changed', backend: 'harness' })
+      window.resumeHarness()
+    })
+    await page.waitForFunction(sel => document.querySelector(sel)?.textContent.includes('Updated s-3'), {}, harness)
+    await page.waitForSelector(root + ' [aria-label="会话列表已同步"]', { visible: true })
+    assert.deepEqual(await page.evaluate(() => window.reads), { harness: 2, codex: 1 },
+      'a burst of changes during startup schedules one follow-up read for that source only')
+  } finally { await ctx.close() }
+}
+
 // Runs inside the test browser. Both paths pay the same latency for a history read.
 function installDelayedHistory(passive) {
   const client = window.__dshClient

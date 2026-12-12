@@ -9,7 +9,7 @@ import { once } from 'node:events'
 import { verifyFirstConnection, verifyLoginServerPicker } from './e2e-first-connection.mjs'
 import { verifyArchiveSearch } from './archive-search.mjs'
 import { verifyOfflineDraft } from './offline-draft.mjs'
-import { verifyBackgroundSync, verifyCatalogStatus, verifyColdCodexPreview } from './background-sync.mjs'
+import { verifyBackgroundSync, verifyCatalogStatus, verifyColdCodexPreview, verifyIndependentCatalogs } from './background-sync.mjs'
 import { verifyProjectActions } from './project-actions.mjs'
 import { verifyMobileKeyboard } from './mobile-keyboard.mjs'
 
@@ -2127,7 +2127,7 @@ try {
       assert.equal(await reopened.$('[data-testid="turn-status"][data-state="syncing"]'), null)
     } finally { await reopened.close() }
   })
-  await check('A second window displays the saved catalog while the live catalog request is pending', async () => {
+  await check('A second window retains the saved catalog through a pending read and a failed read until recovery', async () => {
     const next = await desktop.ctx.newPage()
     await next.setViewport({ width: 393, height: 800, isMobile: true, hasTouch: true })
     await next.evaluateOnNewDocument(() => {
@@ -2140,7 +2140,13 @@ try {
           for (const method of ['listWorkspaces', 'listSessions']) {
             client[method] = async () => { window.catalogRequested = true; await gate; return [] }
           }
-          client.listBackendCatalog = async () => ({ sessions: [], workspaces: [] })
+          window.failCodexCatalog = true
+          client.listBackendCatalog = async backend => {
+            window.catalogRequested = true
+            await gate
+            if (backend === 'codex' && window.failCodexCatalog) throw new Error('Fixture: Codex temporarily unavailable')
+            return { sessions: [], workspaces: [] }
+          }
         },
       })
     })
@@ -2149,10 +2155,18 @@ try {
     const savedRow = row('[data-testid="sessions-screen"]', 'Codex', 'codex:review-1')
     await next.waitForSelector(savedRow, { visible: true, timeout: 3000 })
     await next.evaluate(() => window.releaseCatalog())
+    await next.waitForSelector('[aria-label="会话列表Codex 等待重试"]', { visible: true })
+    await next.waitForSelector(savedRow, { visible: true })
+    await next.evaluate(() => {
+      window.failCodexCatalog = false
+      window.__dshClient.emit({ type: 'catalog/changed', backend: 'codex' })
+    })
     await next.waitForSelector(savedRow, { hidden: true })
     await next.close()
   })
   await desktop.ctx.close()
+  await check('Catalog / a slow DSH does not block Codex or duplicate startup reads',
+    () => verifyIndependentCatalogs(browser, prepare))
 
   const mobile = await prepare(browser, true)
   await check('Mobile / Host capabilities distinguish old and unsupported hosts before sending', () =>

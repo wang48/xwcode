@@ -1328,14 +1328,17 @@ export class RemoteConnection {
   }
 
   async forkSession(sessionId: string): Promise<string> {
+    const core = this.requireCore()
     if (sessionBackendFromId(sessionId) === 'codex') {
       const { nativeId } = splitAgentSessionId(sessionId)
-      const fork = await new CodexRemoteClient(this.requireCore()).fork(nativeId)
-      this.codexCatalogCache = undefined
+      const fork = await new CodexRemoteClient(core).fork(nativeId)
+      this.invalidateSidebarCatalog('codex', core)
       return fork.id
     }
     if (sessionBackendFromId(sessionId) !== 'harness') throw new Error('此会话不支持创建分支。')
-    return (await this.requireAlpha().sessionFork(sessionId)).sessionId
+    const fork = await this.requireAlpha().sessionFork(sessionId)
+    this.invalidateSidebarCatalog('harness', core)
+    return fork.sessionId
   }
 
   async closeSession(): Promise<void> {
@@ -1723,6 +1726,7 @@ export class RemoteConnection {
     const workspaceId = options.workspaceId
     const cwd = options.cwd
     const backend = resolveCreateBackend(options)
+    const core = this.requireCore()
     if (backend === 'claude') {
       if (!this.canSendClaude()) throw new Error('请在主机上启用 Claude ACP 并更新 XW Code Host。')
       if (!cwd?.trim()) throw new Error('请选择 Claude 工作目录。')
@@ -1730,6 +1734,7 @@ export class RemoteConnection {
       const created = await acp.createSession(cwd, undefined, 'claude')
       // Creation has already succeeded. Losing the release acknowledgement must not create a second chat on retry.
       await acp.call('xw/releaseClaudeInput', { sessionId: created.sessionId }).catch(() => {})
+      this.invalidateSidebarCatalog('claude', core)
       this.newClaudeSessions.add(created.sessionId)
       this.ownedClaudeSessions.add(created.sessionId)
       return { sessionId: 'claude:' + created.sessionId, title: '新 Claude 对话', cwd,
@@ -1737,12 +1742,12 @@ export class RemoteConnection {
     }
     if (backend === 'codex') {
       if (!cwd) throw new Error('请选择 Codex 工作目录。')
-      const thread = await new CodexRemoteClient(this.requireCore()).start(cwd)
+      const thread = await new CodexRemoteClient(core).start(cwd)
+      this.invalidateSidebarCatalog('codex', core)
       this.newCodexThreads.add(thread.nativeId)
       if (thread.model) this.codexModels.set(thread.nativeId, {
         provider: 'codex', model: thread.model, reasoningEffort: thread.reasoningEffort,
       })
-      this.codexCatalogCache = undefined
       return { sessionId: thread.id, title: thread.title || '新 Codex 对话', cwd, updatedAt: Date.now(), running: false, backend: 'codex', ...(workspaceId ? { workspaceId } : {}) }
     }
     if (workspaceId !== undefined && workspaceId.length === 0) throw new Error('A workspace id is required to create a session in that workspace.')
@@ -1759,6 +1764,7 @@ export class RemoteConnection {
     if (typeof created?.sessionId !== 'string' || created.sessionId.length === 0) {
       throw new Error('The Host returned an invalid session creation result.')
     }
+    this.invalidateSidebarCatalog('harness', core)
     return createdSessionInfo(created.sessionId, {
       workspaceId: workspaceId ?? (harnessCwd && agentCwdWorkspaceId('harness', harnessCwd)),
       cwd: harnessCwd,

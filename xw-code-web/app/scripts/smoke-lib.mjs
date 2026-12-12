@@ -1191,6 +1191,39 @@ await checkAsync('DSH reopens cwd-only sessions in their directory and never sen
     ['claude:shared',undefined],['codex:shared',undefined]])
 })
 
+await checkAsync('Creating and forking detach a pending catalog read before refreshing the sidebar', async () => {
+  for (const action of ['create', 'fork']) {
+    const connection = makeConnection()
+    const thread = { id: 'new', name: 'New', cwd: '/project', updatedAt: 100 }
+    let release
+    connection.core = { async rpc(method, { method: command }) {
+      if (action === 'fork' && method.startsWith('codex.app.transfer.')) {
+        return method === 'codex.app.transfer.commit' ? { kind: 'inline', response: { thread } } : {}
+      }
+      assert.equal(method, 'codex.app.call')
+      if (command === 'project/list') return { data: [] }
+      if (command === 'thread/list') {
+        if (!release) return new Promise(resolve => { release = () => resolve({ data: [] }) })
+        return { data: [thread] }
+      }
+      assert.equal(command, 'thread/start')
+      return { thread }
+    } }
+    const read = () => connection.listBackendCatalog('codex')
+    const stale = read()
+    assert.equal(read(), stale, 'simultaneous readers normally share one request')
+    if (action === 'create') await connection.createSession({ backend: 'codex', cwd: thread.cwd })
+    else await connection.forkSession('codex:original')
+    const fresh = read()
+    assert.notEqual(fresh, stale)
+    assert.equal((await fresh).sessions[0].sessionId, 'codex:new')
+    release()
+    await stale
+    assert.equal(connection.lastCatalogs.get('codex').sessions[0].sessionId, 'codex:new')
+    assert.equal(connection.codexCatalogCache.catalog.sessions[0].sessionId, 'codex:new')
+  }
+})
+
 await checkAsync('A newly created Codex session keeps its confirmed model and loads every picker option before its first turn', async () => {
   const connection = makeConnection()
   let pageCount = 0
