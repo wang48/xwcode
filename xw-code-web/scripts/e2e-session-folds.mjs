@@ -15,6 +15,9 @@ import { verifyMobileKeyboard } from './mobile-keyboard.mjs'
 import { verifySessionStart } from './session-start.mjs'
 import { verifyComposerMenu } from './composer-menu.mjs'
 import { verifySessionNavigation, verifyStartDraft } from './session-navigation.mjs'
+import { verifySessionCreateRace } from './session-create-race.mjs'
+import { verifyQuestionInput } from './question-input.mjs'
+import { verifyUsageRotation, verifyUsageSwitch } from './usage-interactions.mjs'
 
 const puppeteer = createRequire(import.meta.url)('puppeteer-core')
 const dist = path.resolve(process.env.APP_DIST ?? path.join(import.meta.dirname, '../app/dist'))
@@ -818,14 +821,49 @@ async function checkUsageFooter(page, mobile) {
     }, sessionId, role, id)
     assert.equal(await page.$('.composer-dock .composer-stats'), null)
     await append('user', 'usage-question')
-    await page.waitForSelector('.chat-inner > .chat-usage-slot ' + action)
+    const besideStatus = async state => {
+      const status = '.turn-status-row .turn-status[data-state="' + state + '"]'
+      await page.waitForSelector(status + ' + .chat-usage-slot ' + action, { visible: true })
+      const layout = await page.evaluate((action, status) => {
+        const button = document.querySelector(action)
+        const rect = button.getBoundingClientRect()
+        const text = document.querySelector(status).getBoundingClientRect()
+        const y = rect.top + rect.height / 2
+        return {
+          count: document.querySelectorAll(action).length,
+          size: Math.min(rect.width, rect.height),
+          center: Math.abs(y - text.top - text.height / 2),
+          gap: rect.left - text.right,
+          hit: button.contains(document.elementFromPoint(rect.left + rect.width / 2, y)),
+          label: button.innerText.trim(),
+        }
+      }, action, status)
+      assert.equal(layout.count, 1)
+      assert.ok(layout.size >= 44 && layout.gap >= 0 && layout.center <= 1 && layout.hit, JSON.stringify(layout))
+      assert.equal(layout.label, '用量')
+    }
     await page.evaluate(sessionId => {
       const client = window.__dshClient
       client.emit({ type: 'session/observed', sessionId, state: 'active' })
       client.emit({ type: 'session/updated', sessionId, running: true })
-      client.emit({ type: 'assistant/delta', sessionId, text: '正在处理', kind: 'reasoning' })
     }, sessionId)
-    await page.waitForSelector('.msg-group-body > .chat-usage-slot ' + action)
+    await besideStatus('running')
+    await page.evaluate(sessionId => window.__dshClient.emit({
+      type: 'assistant/delta', sessionId, text: '正在处理', kind: 'reasoning',
+    }), sessionId)
+    await page.waitForSelector('.turn-status-row button.turn-status')
+    await besideStatus('running')
+    await openDetail('session', /2438/)
+    assert.equal(await page.$eval('.turn-status-row button.turn-status', el => el.getAttribute('aria-expanded')), 'true')
+    await page.tap('.turn-status-row button.turn-status')
+    await page.waitForSelector('.turn-status-row button.turn-status[aria-expanded="false"]')
+    assert.equal(await page.$('.stats-detail-popover'), null)
+    await page.evaluate(sessionId => window.__dshClient.emit({
+      type: 'session/observed', sessionId, state: 'waitingApproval',
+    }), sessionId)
+    await besideStatus('waiting')
+    await page.tap(action)
+    await page.waitForSelector('[data-testid="stats-session-popover"][data-state="open"]')
     await page.evaluate(sessionId => {
       const client = window.__dshClient
       client.emit({ type: 'session/observed', sessionId, state: 'idle' })
@@ -834,6 +872,13 @@ async function checkUsageFooter(page, mobile) {
     await append('assistant', 'usage-answer')
     await page.waitForSelector('[data-testid="message-share"] + .chat-usage-slot ' + action)
     assert.equal((await page.$$(action)).length, 1)
+    assert.ok(await page.$('[data-testid="stats-session-popover"][data-state="open"]'))
+    await page.keyboard.press('Escape')
+    await page.waitForSelector('.stats-detail-popover', { hidden: true })
+    assert.ok(await page.$eval(action, button => {
+      const bar = button.closest('.message-actions')
+      return button === document.activeElement && bar.offsetHeight <= 50 && bar.scrollWidth <= bar.clientWidth
+    }), 'Closing a live panel restores focus to a single compact action row')
     await openDetail('session', /46/)
     await openDetail('detail', /98%/)
     await openDetail('context', /15%/)
@@ -1043,6 +1088,10 @@ try {
   await check('Web / first login opens the destination and discovers a new host', () => verifyFirstConnection(browser, url))
   await check('Desktop / recent sessions and new chat on the start screen', () => verifySessionStart(browser, prepare))
   await check('Desktop / unsent task follows creation only', () => verifyStartDraft(browser, prepare))
+  await check('Project / delayed creation preserves newer navigation and search', () => verifySessionCreateRace(browser, prepare, row))
+  await check('Codex / custom answers, radio choices and IME composition', () => verifyQuestionInput(browser, prepare, row))
+  await check('Desktop / late sends respect search focus and usage follows the session', () => verifyUsageSwitch(browser, prepare, row))
+  await check('Mobile / live usage, rotation and process-only replies', () => verifyUsageRotation(browser, prepare, row))
   await check('Sessions / deep navigation, search and keyboard intent', () => verifySessionNavigation(browser, prepare))
   await check('Composer / keyboard selection, late responses and compact touch menus', () => verifyComposerMenu(browser, prepare, row))
   await check('Web / saved server and account selection isolates login credentials', () => verifyLoginServerPicker(browser, url))
