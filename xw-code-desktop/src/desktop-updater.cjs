@@ -11,7 +11,6 @@ function validVersion(value) {
 
 function createDesktopUpdater({ currentVersion, cacheDir, getTarget, checkRelease, request, applyUpdate, onChange }) {
   const marker = path.join(cacheDir, 'pending.json')
-  const partial = path.join(cacheDir, 'download.part')
   const abort = new AbortController()
   let pending
   let target
@@ -99,16 +98,13 @@ function createDesktopUpdater({ currentVersion, cacheDir, getTarget, checkReleas
     if (!name) return set('manual', { latestVersion: version })
     set('downloading', { latestVersion: version })
     await fs.mkdir(cacheDir, { recursive: true, mode: 0o700 })
-    await fs.rm(partial, { force: true })
-    try {
-      const metadata = await downloadAsset({ request, tag, name, file: partial, signal: abort.signal,
-        progress: (downloadedBytes, totalBytes) => set('downloading', { downloadedBytes, totalBytes }) })
-      const file = path.join(cacheDir, name)
-      await fs.rename(partial, file)
-      await save({ version, tag, name, ...metadata, attempted: false })
-      if (previous && previous.name !== name) await fs.rm(path.join(cacheDir, previous.name), { force: true })
-      return ready()
-    } finally { await fs.rm(partial, { force: true }) }
+    const { file, sha256, size } = await downloadAsset({ request, tag, name, cacheDir, signal: abort.signal,
+      progress: (downloadedBytes, totalBytes) => set('downloading', { downloadedBytes, totalBytes }) })
+    abort.signal.throwIfAborted()
+    await fs.rename(file, path.join(cacheDir, name))
+    await save({ version, tag, name, sha256, size, attempted: false })
+    if (previous && previous.name !== name) await fs.rm(path.join(cacheDir, previous.name), { force: true })
+    return ready()
   }
   function check({ background = false } = {}) {
     return checking ??= download(background).catch(error => set('error', { message: error.message })).finally(() => { checking = null })

@@ -82,6 +82,104 @@ test('corrupt transfers leave no installable package and manual retry succeeds',
   assert.deepEqual(await fs.readdir(f.cacheDir), [])
 })
 
+test('an interrupted update resumes on restart and verifies the combined file', { timeout: 8000 }, async t => {
+  const f = await fixture(t)
+  const original = f.config.request
+  const split = 12
+  const started = Promise.withResolvers()
+  f.config.request = async url => {
+    if (url.endsWith('.txt')) return original(url)
+    return new Response(new ReadableStream({
+      start(controller) {
+        controller.enqueue(binary.subarray(0, split))
+        started.resolve()
+      },
+    }), { headers: { 'content-length': String(binary.length) } })
+  }
+  const first = f.create()
+  const downloading = first.check()
+  await started.promise
+  // Simulate quitting only after the first block has reached the disk.
+  const deadline = Date.now() + 3000
+  try {
+    for (;;) {
+      const part = (await fs.readdir(f.cacheDir)).find(name => name.endsWith('.part'))
+      if (part && (await fs.stat(path.join(f.cacheDir, part))).size === split) break
+      assert.ok(Date.now() < deadline, 'first block timed out')
+      await new Promise(resolve => setTimeout(resolve, 10))
+    }
+  } finally {
+    first.stop()
+    await downloading
+  }
+  let range
+  f.config.request = async (url, options) => {
+    if (url.endsWith('.txt')) return original(url)
+    range = new Headers(options.headers).get('range')
+    return new Response(binary.subarray(split), { status: 206, headers: {
+      'content-range': 'bytes ' + split + '-' + (binary.length - 1) + '/' + binary.length,
+      'content-length': String(binary.length - split),
+    } })
+  }
+  f.states.length = 0
+  const resumed = f.create()
+  assert.equal((await resumed.initialize()).phase, 'idle')
+  const result = await resumed.check()
+  assert.equal(range, 'bytes=' + split + '-')
+  assert.equal(result.phase, 'ready')
+  assert.equal(result.totalBytes, binary.length)
+  assert.ok(f.states.some(s => s.downloadedBytes === split && s.totalBytes === binary.length))
+  assert.deepEqual(await fs.readFile(path.join(f.cacheDir, f.name)), binary)
+  assert.deepEqual((await fs.readdir(f.cacheDir)).sort(), [f.name, 'pending.json'].sort())
+})
+
+test('a complete partial file is rehashed against a fresh manifest without downloading again', async t => {
+  const f = await fixture(t)
+  await fs.writeFile(path.join(f.cacheDir, 'download-' + sha256 + '.part'), binary)
+  await fs.writeFile(path.join(f.cacheDir, 'download.part'), 'legacy')
+  const updater = f.create()
+  assert.equal((await updater.check()).phase, 'ready')
+  assert.equal(f.requests.length, 1)
+  assert.ok(f.requests[0].endsWith('SHA256SUMS.txt'))
+  assert.deepEqual(await fs.readFile(path.join(f.cacheDir, f.name)), binary)
+  assert.deepEqual((await fs.readdir(f.cacheDir)).sort(), [f.name, 'pending.json'].sort())
+})
+
+test('only resumes the matching checksum and handles servers that ignore or reject ranges', async t => {
+  for (const status of [200, 206, 416]) {
+    const f = await fixture(t)
+    const original = f.config.request
+    await fs.writeFile(path.join(f.cacheDir, 'download-' + sha256 + '.part'), binary.subarray(0, 3))
+    await fs.writeFile(path.join(f.cacheDir, 'download-' + 'f'.repeat(64) + '.part'), 'previous version')
+    const ranges = []
+    f.config.request = async (url, options) => {
+      if (url.endsWith('.txt')) return original(url)
+      const range = new Headers(options.headers).get('range')
+      ranges.push(range)
+      if (range && status !== 200) {
+        return new Response('wrong offset', { status, headers: { 'content-range': 'bytes 0-11/12' } })
+      }
+      return original(url)
+    }
+    assert.equal((await f.create().check()).phase, 'ready')
+    assert.deepEqual(ranges, status === 200 ? ['bytes=3-'] : ['bytes=3-', null])
+    assert.deepEqual(await fs.readFile(path.join(f.cacheDir, f.name)), binary)
+    assert.deepEqual((await fs.readdir(f.cacheDir)).sort(), [f.name, 'pending.json'].sort())
+  }
+})
+
+test('a damaged prefix cannot be installed even when the remaining bytes are valid', async t => {
+  const f = await fixture(t)
+  const original = f.config.request
+  await fs.writeFile(path.join(f.cacheDir, 'download-' + sha256 + '.part'), 'bad')
+  f.config.request = async url => url.endsWith('.txt') ? original(url) :
+    new Response(binary.subarray(3), { status: 206, headers: {
+      'content-range': 'bytes 3-' + (binary.length - 1) + '/' + binary.length,
+    } })
+  assert.equal((await f.create().check()).phase, 'error')
+  assert.deepEqual(await fs.readdir(f.cacheDir), [])
+})
+
 test('failed helper leaves the current session usable and can retry offline', async t => {
   let attempts = 0
   const f = await fixture(t, { applyUpdate: async () => { if (++attempts === 1) throw Error('helper failed') } })
