@@ -71,10 +71,12 @@ XW Code 自带的 DSH Host 和原生桌面可以共享会话目录，但各自�
 
 | 首发前实测 | 结果与范围 |
 | --- | --- |
+| `0.1.0-rc.11` → `0.1.0` 本地构建 | 保持 rc.11 Host 运行，在同一地址替换 Web 和 Relay。手机尺寸 Chrome 沿用原设备与账号，可以在原会话中读到升级前后的消息。用插件版 Host 重建服务也通过了同一测试。 |
+| Windows 上的 Codex App Server | 桌面自带的 `0.177.1` 通过独立窗口排队、回复问题、手机接管和三端共享控制测试。独立进程取消订阅后，本次等待约 64 秒才取得输入权，期间图文草稿保留。npm 版 `0.106.0` 不支持测试初始化所需的 `project/create`，未验证该版本的跨端接管。 |
 | 旧内部开发包 `0.2.0` → 首个公开候选 `0.1.0-rc.1` | 手机尺寸 Chrome 在旧版打开原会话并发送，替换 Web 和 Relay 进程后，原 Host 进程重新上线。浏览器沿用登录和设备密钥，读到旧回复、再次发送，重新打开可见新回复。两个构建使用同一固定 Relay 协议基线。 |
 | npm 原版 `ds-harness-remote@0.6.4` 的 Host 运行时 + 自托管 Relay | 自动化测试实际完成设备授权、发现主机、读取会话历史、发送并收到回复。测试使用上游包中的 Host 运行时和合成 Harness 后端，未覆盖上游桌面插件的安装界面、真实模型或官方托管站点。 |
 
-[升级回归](../xw-code-web/scripts/e2e-selfhost-upgrade.mjs)在独立账号、临时数据库及浏览器配置中运行。两个场景均使用生产 Web、Relay、WebSocket 和 Noise 传输。常规推送检查同一构建的服务重建；具备基线源码的拉取请求额外使用目标分支旧版本产生的 Web、Relay 与 Host。[CI 配置](../.github/workflows/ci.yml)
+[升级回归](../xw-code-web/scripts/e2e-selfhost-upgrade.mjs)在独立账号、临时数据库及浏览器配置中运行，使用生产 Web、Relay、WebSocket 和 Noise 传输。常规推送检查同一构建的服务重建。具备基线源码的拉取请求额外使用目标分支旧版本产生的 Web、Relay 与 Host。[CI 配置](../.github/workflows/ci.yml)
 
 [交接测试](../xw-code-host/test/write-control.test.ts)覆盖任务轮次、授权设备和原生写入者的约束。在桌面目录运行 `node verify/chat-roundtrip.mjs --handoff-only` 会让手机尺寸的浏览器向原会话发送图文，再由独立的 Codex 进程发起下一轮，并检查手机在该轮进行中能否继续发送。它也检查手动接回后图片草稿能否正常发送一次。完整的 `node verify/chat-roundtrip.mjs` 还会验证本地 DSH 和 Codex 的新建、发送和历史重开。运行前需要准备好桌面资源、同步后的原插件运行时和本机 Agent。Codex 指令路径可用 `DSH_HOST_CODEX_BINARY` 指定。
 

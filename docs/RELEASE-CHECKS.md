@@ -1,5 +1,24 @@
 # XW Code 发布检查
 
+## v0.1.0 封版预检
+
+本轮从 `v0.1.0-rc.11` 验证升级。以下结果来自 Windows x64 本地构建，使用 Node.js 25.3.0、Electron 43.8.13、隔离账号和模拟模型。正式发布前仍需在最终提交上运行仓库指定的 Node.js 22 CI 和桌面打包工作流。
+
+| 检查 | 本地结果 |
+| --- | --- |
+| Web 与 Host | 两端的 TypeScript 检查通过。Web 152 项、Host 56 项、Chrome 74 项回归通过。重新配对后，即使主机和会话 ID 相同，也不会显示旧配对的会话预览、未读标记或草稿。 |
+| PWA | 安装引导、离线启动、网关无响应、通知跳转和重连通过。键盘和触屏行为使用浏览器模拟。 |
+| 会话与升级 | 保持 rc.11 Host 在线升级 Web 和 Relay、使用插件版 Host 重建服务均通过。Codex 0.177.1 验证了原窗口问题回执、三端控制、接管后图文草稿仅发送一次。[兼容范围与等待时间](COMPATIBILITY.md) |
+| Windows | 57 项单元测试通过。安装版和便携版均构建成功。复制解包目录后，在 Chromium 沙箱下通过 123 项客户端检查。另两次专项验收分别通过 118 项，包含重复检查。 |
+| 部署 | [双容器回归](../xw-code-web/scripts/e2e-compose.mjs)验证登录、注册、WebSocket 和重建后的原配对。一体镜像通过健康检查、静态页面、许可和管理页面排除检查。 |
+| 分发依赖 | 四份 npm 锁文件的生产依赖审计均未报告已知漏洞。独立核对两种 Docker 部署和 Windows 包内的 Relay 均加载 `ws` 8.23.0。Windows 包内 Web 文件由 7,477,827 降至 1,878,228 字节，主要来自移除源码映射。 |
+
+### 公开前复验
+
+1. 在最终提交上运行 [CI](../.github/workflows/ci.yml) 和 [Desktop packages](../.github/workflows/macos.yml)。试构建时保持 `publish_rc` 关闭、`publish_stable_tag` 为空。确认 Windows 安装和便携升级、macOS 两种架构的 DMG 与 ZIP 启动、签名和更新回退。
+2. 按[桌面验证步骤](DESKTOP-VERIFICATION.md)在独立环境检查从浏览器下载后的首次安装。Windows 包未签名，macOS 采用临时签名、未经 Apple 公证。用 iPhone 和 Android 真机验证安装、中文输入、通知跳转及断线重连。
+3. 发布获确认后，在 `main` 上手动运行 Desktop packages，保持 `publish_rc` 关闭，输入完整标签 `v0.1.0`。无需预先建标签。工作流核对版本、CI 提交、主分支位置、同名标签和附件摘要。RC 发布只勾选 `publish_rc`，版本号需匹配 `X.Y.Z-rc.N`。
+
 ## v0.1.0-rc.11
 
 - Host 的 54 项测试、Web 的 150 项冒烟测试及 73 项 Chrome 浏览器回归全部通过。覆盖手机提交目标、快速模式选择、前台自动刷新套餐余量，以及旧 Host 截断排队回答和会话历史延迟到达的情况。Host 与 Web 均通过 TypeScript 检查。
