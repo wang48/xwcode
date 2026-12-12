@@ -6,7 +6,7 @@ const path = require('node:path')
 const os = require('node:os')
 const { createDesktopUpdater } = require('../src/desktop-updater.cjs')
 const { assetName } = require('../src/update-download.cjs')
-const { RELEASES_PAGE } = require('../src/release-updates.cjs')
+const { checkForUpdates, RELEASES_PAGE } = require('../src/release-updates.cjs')
 
 const version = '0.1.0-rc.10'
 const binary = Buffer.from('verified fixture package')
@@ -42,6 +42,72 @@ test('selects the release artifact that matches the running installation', () =>
     assert.equal(assetName('1.0.2', { kind: 'mac', arch }), 'XW-Code-1.0.2-mac-' + arch + '.zip')
   }
   assert.equal(assetName('1.0.2', { kind: 'mac', arch: 'ia32' }), null)
+})
+
+test('RC 11 stages the first stable installer for each target, then ignores the next RC', async t => {
+  const stable = '0.1.0'
+  const tag = 'v' + stable
+  const release = RELEASES_PAGE + '/tag/' + tag
+  const base = RELEASES_PAGE + '/download/' + tag + '/'
+  const targets = [
+    [{ kind: 'nsis' }, 'XW-Code-Setup-0.1.0-x64.exe'],
+    [{ kind: 'portable' }, 'XW-Code-0.1.0-win-x64-portable.exe'],
+    [{ kind: 'mac', arch: 'arm64' }, 'XW-Code-0.1.0-mac-arm64.zip'],
+    [{ kind: 'mac', arch: 'x64' }, 'XW-Code-0.1.0-mac-x64.zip'],
+  ]
+  const manifest = targets.map(([, name]) => sha256 + '  ' + name).join('\n')
+  for (const [target, name] of targets) {
+    const downloads = []
+    const f = await fixture(t, {
+      currentVersion: '0.1.0-rc.11', getTarget: () => target,
+      checkRelease: current => checkForUpdates(current, url => {
+        if (url === RELEASES_PAGE + '.atom') {
+          return new Response('<feed xmlns="http://www.w3.org/2005/Atom"><entry>' +
+            '<link rel="alternate" href="' + release + '"/></entry></feed>')
+        }
+        if (url === RELEASES_PAGE + '/latest') return Response.redirect(RELEASES_PAGE + '/tag/v0.2.0-rc.1')
+        return Response.json(['v0.2.0-rc.1', tag].map(tag_name => ({
+          tag_name, html_url: RELEASES_PAGE + '/tag/' + tag_name, draft: false, prerelease: tag_name !== tag,
+        })))
+      }),
+      request(url) {
+        downloads.push(url)
+        return new Response(url.endsWith('.txt') ? manifest : binary)
+      },
+    })
+    const updater = f.create()
+    assert.equal((await updater.check({ background: true })).phase, 'ready')
+    assert.equal(updater.releasePage(), release)
+    assert.equal((await updater.install()).phase, 'installing')
+    assert.deepEqual(f.applied, [{ target, file: path.join(f.cacheDir, name), version: stable, sha256 }])
+    f.config.currentVersion = stable
+    const next = await f.create().check()
+    assert.equal(next.phase, 'current')
+    assert.equal(next.latestVersion, stable)
+    assert.deepEqual(downloads, [base + 'SHA256SUMS.txt', base + name])
+    assert.deepEqual(await fs.readdir(f.cacheDir), [])
+  }
+})
+
+test('a failed or incomplete check cannot direct the settings link to a stale candidate', async t => {
+  for (const phase of ['error', 'current']) {
+    const f = await fixture(t, { getTarget: () => null })
+    const original = f.config.checkRelease
+    let first = true
+    f.config.checkRelease = async () => {
+      if (first) return original()
+      if (phase === 'error') throw Error('offline')
+      return { latestVersion: null, updateAvailable: false, recentOnly: true }
+    }
+    const updater = f.create()
+    assert.equal((await updater.check()).phase, 'manual')
+    assert.equal(updater.releasePage(), RELEASES_PAGE + '/tag/v' + version)
+    first = false
+    const next = await updater.check()
+    assert.equal(next.phase, phase)
+    assert.equal(updater.releasePage(), RELEASES_PAGE)
+    assert.equal(next.latestVersion, null)
+  }
 })
 
 test('downloads once, restores offline and installs once, clears cache on upgraded launch', async t => {

@@ -77,7 +77,10 @@ function createDesktopUpdater({ currentVersion, cacheDir, getTarget, checkReleas
     await initialize()
     if (abort.signal.aborted || state.phase === 'installing' || state.phase === 'ready') return snapshot()
     const previous = pending
-    set('checking', { downloadedBytes: 0, totalBytes: null, recentOnly: false })
+    // A failed or partial lookup exposes the release link in Settings. Only
+    // point it at a specific tag after this check has validated the candidate.
+    releaseUrl = RELEASES_PAGE
+    set('checking', { latestVersion: null, downloadedBytes: 0, totalBytes: null, recentOnly: false })
     let result
     try { result = await checkRelease(currentVersion) }
     catch (error) {
