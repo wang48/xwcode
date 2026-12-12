@@ -290,11 +290,21 @@ export function Shell({
   const organizingRef = useRef(false)
   const hostGeneration = useRef(0)
   const creatingOnGeneration = useRef<number | undefined>(undefined)
+  const unindexedProjectSessions = useRef(new Set<string>())
+  const projectNavigation = useRef(0)
+  // A project shortcut doesn't block navigation while the Host creates the thread.
+  // Track changes, including a trip away and back to the same view.
+  useLayoutEffect(() => {
+    projectNavigation.current++
+  }, [selectedId, mobileScreen, query, searchOpen, hostFilter, drawerOpen, pickerOpen, switchingHostId, settingsSection, archiveOpen])
   useEffect(() => {
     setCreatingSession(false)
     setCreateDialogOpen(false)
     setArchiveOpen(false)
-    return () => { hostGeneration.current++ }
+    return () => {
+      hostGeneration.current++
+      unindexedProjectSessions.current.clear()
+    }
   }, [host?.deviceId, connection])
 
   const selectedRef = useRef<string | undefined>(undefined)
@@ -402,11 +412,22 @@ export function Shell({
         status.delete(source)
         if (source === 'harness') setHarnessCatalogState('ready')
         setWorkspaces(previous => replaceCatalogSource(previous, source, catalog.workspaces))
+        // Stop retaining a local thread as soon as the Host indexes it. A later
+        // omission then reflects an archive or removal on another device.
+        const unindexed = unindexedProjectSessions.current
+        if (unindexed.size) {
+          for (const item of catalog.sessions) unindexed.delete(item.sessionId)
+        }
+        const pendingIds = unindexed.size ? new Set(unindexed) : undefined
         setSessions(previous => {
           const current = previous.find(item => item.sessionId === selectedRef.current && backendOf(item) === source)
-          let incoming = reconcileSessionActivity(previous, catalog.sessions, liveUpdates)
-          // New threads may be absent from the index until their first turn.
-          if (current && !incoming.some(item => item.sessionId === current.sessionId)) incoming = [...incoming, current]
+          const incoming = reconcileSessionActivity(previous, catalog.sessions, liveUpdates)
+          if (current && !incoming.some(item => item.sessionId === current.sessionId)) incoming.push(current)
+          if (pendingIds) {
+            for (const item of previous) {
+              if (item !== current && pendingIds.has(item.sessionId) && backendOf(item) === source) incoming.push(item)
+            }
+          }
           return replaceCatalogSource(previous, source, incoming)
         })
       } catch {
@@ -1048,6 +1069,8 @@ export function Shell({
 
   const handleSelectGroupSession = useCallback(
     (group: { hostId: string }, session: SessionInfo): void => {
+      // Re-selecting the same row is also an explicit choice.
+      projectNavigation.current++
       onConsumePendingSession()
       if (group.hostId !== host?.deviceId) {
         const target = hosts.find(item => item.deviceId === group.hostId)
@@ -1069,6 +1092,7 @@ export function Shell({
 
   const createChosenSession = async (options: CreateSessionOptions, project?: SessionGroup): Promise<void> => {
     const generation = hostGeneration.current
+    const navigation = projectNavigation.current
     if (creatingOnGeneration.current === generation) return
     creatingOnGeneration.current = generation
     setCreatingSession(true)
@@ -1087,15 +1111,18 @@ export function Shell({
         if (indexed.running || indexed.blank !== undefined) return previous
         return previous.map(item => item === indexed ? { ...item, blank: true } : item)
       })
-      if (project) {
-        changeQuery('')
-        setSearchOpen(false)
-        setCollapsedGroups(previous => ({ ...previous, [project.backend]: false, [project.key]: false }))
+      if (project) unindexedProjectSessions.current.add(created.sessionId)
+      if (!project || navigation === projectNavigation.current) {
+        if (project) {
+          changeQuery('')
+          setSearchOpen(false)
+          setCollapsedGroups(previous => ({ ...previous, [project.backend]: false, [project.key]: false }))
+        }
+        setCreateDialogOpen(false)
+        setDrawerOpen(false)
+        setMobileScreen('chat')
+        void selectSession(created.sessionId)
       }
-      setCreateDialogOpen(false)
-      setDrawerOpen(false)
-      setMobileScreen('chat')
-      void selectSession(created.sessionId)
       void refreshCatalog.current?.(backendOf(created))
     } catch (error) {
       if (generation === hostGeneration.current) throw error
@@ -1473,6 +1500,7 @@ export function Shell({
       else await client.setSessionArchived(id, action === 'archive')
       if (hostGeneration.current !== generation) return
       if (action === 'archive') {
+        unindexedProjectSessions.current.delete(id)
         activity.read(host.deviceId, id)
         if (selectedRef.current === id) clearSession()
       }
