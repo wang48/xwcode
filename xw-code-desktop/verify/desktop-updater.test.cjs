@@ -35,6 +35,12 @@ async function fixture(t, overrides = {}) {
   return { config, create: () => createDesktopUpdater(config), requests, states, applied, cacheDir, name }
 }
 
+async function acceptDownload(updater) {
+  const result = await updater.check()
+  assert.equal(result.phase, 'available')
+  return updater.download(result.latestVersion)
+}
+
 test('selects the release artifact that matches the running installation', () => {
   assert.equal(assetName('1.0.2', { kind: 'nsis' }), 'XW-Code-Setup-1.0.2-x64.exe')
   assert.equal(assetName('1.0.2', { kind: 'portable' }), 'XW-Code-1.0.2-win-x64-portable.exe')
@@ -76,7 +82,9 @@ test('RC 11 stages the first stable installer for each target, then ignores the 
       },
     })
     const updater = f.create()
-    assert.equal((await updater.check({ background: true })).phase, 'ready')
+    assert.equal((await updater.check({ background: true })).phase, 'available')
+    assert.deepEqual(downloads, [])
+    assert.equal((await updater.download(stable)).phase, 'ready')
     assert.equal(updater.releasePage(), release)
     assert.equal((await updater.install()).phase, 'installing')
     assert.deepEqual(f.applied, [{ target, file: path.join(f.cacheDir, name), version: stable, sha256 }])
@@ -110,12 +118,20 @@ test('a failed or incomplete check cannot direct the settings link to a stale ca
   }
 })
 
-test('downloads once, restores offline and installs once, clears cache on upgraded launch', async t => {
+test('discovery stages nothing, stale clicks are ignored, download and offline restart each run once', async t => {
   const f = await fixture(t)
   const updater = f.create()
   const [first, second] = await Promise.all([updater.check(), updater.check()])
-  assert.equal(first.phase, 'ready')
+  assert.equal(first.phase, 'available')
   assert.deepEqual(first, second)
+  assert.equal((await updater.download('0.1.0-rc.11')).phase, 'available')
+  await assert.rejects(updater.install(), /尚无/)
+  assert.deepEqual(await fs.readdir(f.cacheDir), [])
+  assert.deepEqual(f.requests, [])
+  const [a, b, c] = await Promise.all([updater.download(version), updater.download(version), updater.check({ background: true })])
+  assert.equal(a.phase, 'ready')
+  assert.deepEqual(a, b)
+  assert.deepEqual(a, c)
   assert.equal(f.requests.length, 2)
   assert.ok(f.states.some(s => s.phase === 'downloading' && s.downloadedBytes === binary.length))
   assert.equal(f.applied.length, 0)
@@ -132,16 +148,43 @@ test('downloads once, restores offline and installs once, clears cache on upgrad
   assert.deepEqual(await fs.readdir(f.cacheDir), [])
 })
 
+test('only opt-in automatic downloads stage a package without a click', async t => {
+  let automatic = false
+  const f = await fixture(t, { autoDownload: () => automatic })
+  const updater = f.create()
+  assert.equal((await updater.check({ background: true })).phase, 'available')
+  assert.equal(f.requests.length, 0)
+  automatic = true
+  assert.equal((await updater.check({ background: true })).phase, 'ready')
+  assert.equal(f.requests.length, 2)
+  assert.equal(f.applied.length, 0)
+})
+
+test('rechecking picks up a repaired installation and hides manual steps', async t => {
+  let writable = false
+  const f = await fixture(t, { getTarget: () => writable ? { kind: 'nsis' } : { kind: 'manual', message: '不可写' } })
+  const updater = f.create()
+  const manual = await updater.check()
+  assert.equal(manual.phase, 'manual')
+  assert.equal(manual.message, '不可写')
+  assert.equal((await updater.download(version)).phase, 'manual')
+  writable = true
+  assert.equal((await updater.check()).phase, 'available')
+  assert.equal(f.requests.length, 0)
+})
+
 test('corrupt transfers leave no installable package and manual retry succeeds', async t => {
   const f = await fixture(t)
   const request = f.config.request
   let corrupt = true
   f.config.request = async url => corrupt && url.endsWith('.exe') ? new Response('incorrect bytes') : request(url)
   const updater = f.create()
-  assert.equal((await updater.check()).phase, 'error')
+  assert.equal((await acceptDownload(updater)).phase, 'error')
+  assert.equal(updater.snapshot().retryDownload, true)
   assert.deepEqual(await fs.readdir(f.cacheDir), [])
   corrupt = false
-  assert.equal((await updater.check()).phase, 'ready')
+  assert.equal((await updater.download(version)).phase, 'ready')
+  assert.equal(updater.snapshot().retryDownload, false)
   await fs.writeFile(path.join(f.cacheDir, f.name), Buffer.alloc(binary.length))
   assert.equal((await updater.install()).phase, 'error')
   assert.equal(f.applied.length, 0)
@@ -163,7 +206,7 @@ test('an interrupted update resumes on restart and verifies the combined file', 
     }), { headers: { 'content-length': String(binary.length) } })
   }
   const first = f.create()
-  const downloading = first.check()
+  const downloading = acceptDownload(first)
   await started.promise
   // Simulate quitting only after the first block has reached the disk.
   const deadline = Date.now() + 3000
@@ -190,7 +233,7 @@ test('an interrupted update resumes on restart and verifies the combined file', 
   f.states.length = 0
   const resumed = f.create()
   assert.equal((await resumed.initialize()).phase, 'idle')
-  const result = await resumed.check()
+  const result = await acceptDownload(resumed)
   assert.equal(range, 'bytes=' + split + '-')
   assert.equal(result.phase, 'ready')
   assert.equal(result.totalBytes, binary.length)
@@ -204,7 +247,7 @@ test('a complete partial file is rehashed against a fresh manifest without downl
   await fs.writeFile(path.join(f.cacheDir, 'download-' + sha256 + '.part'), binary)
   await fs.writeFile(path.join(f.cacheDir, 'download.part'), 'legacy')
   const updater = f.create()
-  assert.equal((await updater.check()).phase, 'ready')
+  assert.equal((await acceptDownload(updater)).phase, 'ready')
   assert.equal(f.requests.length, 1)
   assert.ok(f.requests[0].endsWith('SHA256SUMS.txt'))
   assert.deepEqual(await fs.readFile(path.join(f.cacheDir, f.name)), binary)
@@ -227,7 +270,7 @@ test('only resumes the matching checksum and handles servers that ignore or reje
       }
       return original(url)
     }
-    assert.equal((await f.create().check()).phase, 'ready')
+    assert.equal((await acceptDownload(f.create())).phase, 'ready')
     assert.deepEqual(ranges, status === 200 ? ['bytes=3-'] : ['bytes=3-', null])
     assert.deepEqual(await fs.readFile(path.join(f.cacheDir, f.name)), binary)
     assert.deepEqual((await fs.readdir(f.cacheDir)).sort(), [f.name, 'pending.json'].sort())
@@ -242,7 +285,7 @@ test('a damaged prefix cannot be installed even when the remaining bytes are val
     new Response(binary.subarray(3), { status: 206, headers: {
       'content-range': 'bytes 3-' + (binary.length - 1) + '/' + binary.length,
     } })
-  assert.equal((await f.create().check()).phase, 'error')
+  assert.equal((await acceptDownload(f.create())).phase, 'error')
   assert.deepEqual(await fs.readdir(f.cacheDir), [])
 })
 
@@ -250,7 +293,7 @@ test('failed helper leaves the current session usable and can retry offline', as
   let attempts = 0
   const f = await fixture(t, { applyUpdate: async () => { if (++attempts === 1) throw Error('helper failed') } })
   const updater = f.create()
-  await updater.check()
+  await acceptDownload(updater)
   assert.equal((await updater.install()).message, 'helper failed')
   const reopened = f.create()
   await reopened.initialize()
@@ -266,14 +309,15 @@ test('failed helper leaves the current session usable and can retry offline', as
 test('a newer release supersedes a failed install and removes its old package', async t => {
   const f = await fixture(t, { applyUpdate: async () => { throw Error('failed') } })
   const original = f.create()
-  await original.check()
+  await acceptDownload(original)
   await original.install()
   const fixed = '0.1.0-rc.11+build.1'
   const name = assetName(fixed, { kind: 'nsis' })
   f.config.checkRelease = async () => ({ latestVersion: fixed, updateAvailable: true, releaseUrl: RELEASES_PAGE + '/tag/v' + encodeURIComponent(fixed) })
   f.config.request = async url => new Response(url.endsWith('.txt') ? sha256 + '  ' + name : binary)
   const restarted = f.create()
-  const state = await restarted.check({ background: true })
+  assert.equal((await restarted.check({ background: true })).phase, 'available')
+  const state = await restarted.download(fixed)
   assert.equal(state.phase, 'ready')
   assert.equal(state.latestVersion, fixed)
   assert.deepEqual((await fs.readdir(f.cacheDir)).sort(), [name, 'pending.json'].sort())
@@ -301,7 +345,7 @@ test('a transient installation probe failure can be retried without restarting',
   const updater = f.create()
   assert.equal((await updater.check()).phase, 'error')
   assert.equal(f.requests.length, 0)
-  assert.equal((await updater.check()).phase, 'ready')
+  assert.equal((await acceptDownload(updater)).phase, 'ready')
   assert.equal(probes, 2)
 })
 
@@ -315,7 +359,7 @@ test('fails closed on duplicated, oversized or missing checksums and truncated f
       if (url.endsWith('.exe')) return new Response(binary, { headers: { 'content-length': '1024' } })
       return request(url)
     }
-    assert.equal((await f.create().check()).phase, 'error')
+    assert.equal((await acceptDownload(f.create())).phase, 'error')
     assert.deepEqual(await fs.readdir(f.cacheDir), [])
   }
 })

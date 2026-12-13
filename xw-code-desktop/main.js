@@ -1713,14 +1713,30 @@ ipcMain.handle('desktop:about', async event => {
 })
 const updateCache = path.join(state.userData, 'desktop-updates')
 const canAutoUpdate = IS_PACKAGED && !isPreview && ['win32', 'darwin'].includes(process.platform)
-let lastReadyVersion
-let menuWasReady = false
+const updateHint = canAutoUpdate ? '' : (isPreview || !IS_PACKAGED)
+  ? '开发版和预览版只检查版本。请打开已安装的 XW Code 进行应用内更新。'
+  : '当前平台不支持应用内更新。'
+let lastUpdateMenu
+let updatePromptOpen = false
+function settingsUpdateState(next = updater.snapshot()) {
+  return { ...next, hint: updateHint, autoDownload: canAutoUpdate && resumeState.autoDownload === true }
+}
+function updateIndicator({ phase, latestVersion, downloadedBytes, totalBytes }) {
+  if (!canAutoUpdate || !latestVersion || !['available', 'downloading', 'ready', 'installing', 'error', 'manual'].includes(phase)) {
+    return { phase: 'idle' }
+  }
+  const indicator = { phase, latestVersion }
+  if (phase === 'downloading' && totalBytes > 0) indicator.percent = Math.min(100, Math.floor(downloadedBytes / totalBytes * 100))
+  return indicator
+}
 const updater = createDesktopUpdater({
   currentVersion: app.getVersion(),
   cacheDir: updateCache,
+  autoDownload: () => canAutoUpdate && resumeState.autoDownload === true,
   getTarget() {
-    if (!canAutoUpdate) return null
-    const options = { execPath: process.execPath, env: process.env, arch: process.arch }
+    const unavailable = message => ({ kind: 'manual', message })
+    if (!canAutoUpdate) return unavailable(updateHint)
+    const options = { execPath: process.execPath, env: process.env, arch: process.arch, unavailable }
     return process.platform === 'darwin' ? getMacUpdateTarget(options) : getWindowsUpdateTarget(options)
   },
   checkRelease: version => checkForUpdates(version, (url, options) => requestRelease(net, url, options)),
@@ -1729,50 +1745,88 @@ const updater = createDesktopUpdater({
   onChange(next) {
     if (shuttingDown) return
     for (const contents of [settingsView?.webContents, mainWindow?.webContents]) {
-      if (contents && !contents.isDestroyed() && contents.getURL() === settingsUrl) contents.send('desktop:update-state', next)
+      if (!contents || contents.isDestroyed()) continue
+      if (contents.getURL() === settingsUrl) contents.send('desktop:update-state', settingsUpdateState(next))
+      else if (isClientWorkspace({ sender: contents, senderFrame: contents.mainFrame })) {
+        contents.send('desktop:update-indicator', updateIndicator(next))
+      }
     }
-    const ready = next.phase === 'ready'
-    if (ready !== menuWasReady && tray) buildTrayMenu()
-    menuWasReady = ready
-    if (ready) notifyUpdateReady()
+    const menu = next.phase + ':' + next.latestVersion
+    if (menu !== lastUpdateMenu && tray) buildTrayMenu()
+    lastUpdateMenu = menu
   },
 })
-function notifyUpdateReady() {
-  const { phase, latestVersion } = updater.snapshot()
-  if (phase !== 'ready' || !mainWindow?.isFocused() || settingsAttached || mainWindow.webContents.getURL() === settingsUrl ||
-      lastReadyVersion === latestVersion) return
-  lastReadyVersion = latestVersion
-  dialog.showMessageBox(mainWindow, { type: 'info', message: 'XW Code ' + latestVersion + ' 已下载',
-    detail: '可继续工作，下次启动时安装更新。', buttons: ['稍后', '重启并更新'], defaultId: 0, cancelId: 0,
-  }).then(({ response }) => { if (response === 1) return restartForUpdate() }).catch(error => appLog(error.message))
-}
 function updateMenuItem() {
-  return updater.snapshot().phase === 'ready'
-    ? { label: '重启并更新…', click: () => restartForUpdate().catch(error => appLog(error.message)) }
-    : { label: '检查更新…', click: () => openServerManager('about') }
+  const { phase, latestVersion } = updater.snapshot()
+  if (phase === 'ready') return { label: '重启并更新…', click: () => restartForUpdate().catch(error => appLog(error.message)) }
+  if (phase === 'available') return { label: '下载更新 ' + latestVersion, click: () => {
+    void updater.download(latestVersion)
+    openServerManager('about')
+  } }
+  if (phase === 'downloading') return { label: '查看下载进度…', click: () => openServerManager('about') }
+  if (phase === 'installing') return { label: '正在更新…', enabled: false }
+  return { label: '检查更新…', click: () => {
+    openServerManager('about')
+    void updater.check()
+  } }
 }
-async function restartForUpdate() {
-  if (workspaceHasDrafts && mainWindow && !mainWindow.isDestroyed()) {
-    const { response } = await dialog.showMessageBox(mainWindow, { type: 'question', message: '工作区有尚未发送的草稿，现在重启？',
-      buttons: ['继续编辑', '重启并更新'], defaultId: 0, cancelId: 0 })
-    if (response === 0) return updater.snapshot()
+async function restartForUpdate(confirm = false) {
+  const { phase, latestVersion } = updater.snapshot()
+  if (phase !== 'ready') return updater.snapshot()
+  if (confirm || workspaceHasDrafts) {
+    if (!mainWindow || mainWindow.isDestroyed()) return updater.snapshot()
+    const { response } = await dialog.showMessageBox(mainWindow, { type: 'question',
+      message: workspaceHasDrafts ? '工作区有尚未发送的草稿，现在重启？' : '重启并更新到 XW Code ' + latestVersion + '？',
+      detail: '也可以继续工作，下次启动时安装更新。',
+      buttons: [workspaceHasDrafts ? '继续编辑' : '稍后', '重启并更新'], defaultId: 0, cancelId: 0 })
+    if (response !== 1 || shuttingDown || updater.snapshot().phase !== 'ready') return updater.snapshot()
   }
   const result = await updater.install()
   if (result.phase === 'installing') await shutdownAndExit(0)
   else if (!settingsAttached && mainWindow?.webContents.getURL() !== settingsUrl) openServerManager('about')
   return result
 }
+// Workspaces can request a native prompt, never supply a URL or silently
+// download or install. The local About view has separate privileged actions.
+ipcMain.on('desktop:read-update-indicator', event => {
+  if (isClientWorkspace(event)) event.reply('desktop:update-indicator', updateIndicator(updater.snapshot()))
+})
+ipcMain.handle('desktop:request-update', async (event, phase, version) => {
+  if (!isClientWorkspace(event) || !mainWindow.isFocused() || updatePromptOpen || shuttingDown) return
+  const current = updater.snapshot()
+  if (phase !== current.phase || version !== current.latestVersion) return
+  updatePromptOpen = true
+  try {
+    if (phase === 'ready') await restartForUpdate(true)
+    else if (phase === 'available') {
+      const { response } = await dialog.showMessageBox(mainWindow, { type: 'question',
+        message: '下载 XW Code ' + current.latestVersion + '？',
+        detail: '下载时可以继续工作。下载完成后，重启应用即可更新。',
+        buttons: ['稍后', '下载更新'], defaultId: 1, cancelId: 0 })
+      if (response === 1 && !shuttingDown) void updater.download(current.latestVersion)
+    }
+  } finally { updatePromptOpen = false }
+})
 ipcMain.handle('desktop:update-state', event => {
   requireManager(event)
-  return updater.snapshot()
+  return settingsUpdateState()
 })
-ipcMain.handle('desktop:check-for-updates', event => {
+ipcMain.handle('desktop:set-auto-download', (event, enabled) => {
   requireManager(event)
-  return updater.check()
+  if (canAutoUpdate && typeof enabled === 'boolean') saveResume({ autoDownload: enabled })
+  return settingsUpdateState()
 })
-ipcMain.handle('desktop:install-update', event => {
+ipcMain.handle('desktop:check-for-updates', async event => {
   requireManager(event)
-  return restartForUpdate()
+  return settingsUpdateState(await updater.check())
+})
+ipcMain.handle('desktop:download-update', async (event, version) => {
+  requireManager(event)
+  return settingsUpdateState(await updater.download(version))
+})
+ipcMain.handle('desktop:install-update', async event => {
+  requireManager(event)
+  return settingsUpdateState(await restartForUpdate())
 })
 ipcMain.handle('desktop:open-update-release', event => {
   requireManager(event)
@@ -1947,7 +2001,6 @@ if (!gotLock) {
   app.exit(0)
 } else {
   app.on('second-instance', () => showWindow())
-  app.on('browser-window-focus', notifyUpdateReady)
 
   app.on('before-quit', event => {
     if (!shuttingDown) {
@@ -1984,6 +2037,7 @@ if (!gotLock) {
         try {
           const saved = JSON.parse(fs.readFileSync(resumeFile, 'utf8'))
           resumeState = restoreWorkspace(saved)
+          resumeState.autoDownload = saved.autoDownload === true
           if (saved.theme === 'dark' || saved.theme === 'light') {
             desktopTheme = saved.theme
             resumeState.theme = saved.theme

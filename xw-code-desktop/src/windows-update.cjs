@@ -65,8 +65,8 @@ function Read-InstallLocation([string]$root) {
 } | ConvertTo-Json -Compress
 `
 
-async function getWindowsUpdateTarget({ execPath, env, arch }) {
-  if (process.platform !== 'win32' || arch !== 'x64') return null
+async function getWindowsUpdateTarget({ execPath, env, arch, unavailable = () => null }) {
+  if (process.platform !== 'win32' || arch !== 'x64') return unavailable('Windows 应用内更新仅支持 x64 客户端。')
   const { stdout } = await run(powershell(), argumentsFor(probe), {
     windowsHide: true, timeout: 15000, env: { ...env, XW_UPDATE_PARENT: String(process.ppid) },
   })
@@ -74,14 +74,16 @@ async function getWindowsUpdateTarget({ execPath, env, arch }) {
   if (env.PORTABLE_EXECUTABLE_FILE && sameFile(installed.launcher, env.PORTABLE_EXECUTABLE_FILE)) {
     return { kind: 'portable', executable: installed.launcher, launcherPid: process.ppid }
   }
-  if (path.basename(execPath).toLowerCase() !== 'xw code.exe') return null
+  if (path.basename(execPath).toLowerCase() !== 'xw code.exe') return unavailable('请使用已安装的 XW Code 或便携版启动程序检查更新。')
   for (const scope of ['currentuser', 'allusers']) {
     if (!sameFile(installed[scope], path.dirname(execPath))) continue
     // The NSIS all-users installer also uninstalls a parallel per-user copy.
-    if (scope === 'allusers' && installed.currentuser) return null
+    if (scope === 'allusers' && installed.currentuser) return unavailable('检测到两份安装。请从当前用户的安装目录打开 XW Code 再更新。')
     return { kind: 'nsis', executable: execPath, scope }
   }
-  return null
+  return unavailable(env.PORTABLE_EXECUTABLE_FILE
+    ? '无法确认便携版位置，请直接运行原来的便携版程序。'
+    : '无法确认安装位置，请从原安装目录打开 XW Code 再更新。')
 }
 
 async function applyWindowsUpdate({ target, file, version, sha256, userData }) {

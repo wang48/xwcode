@@ -1,3 +1,9 @@
+interface DesktopUpdateState {
+  phase: 'idle' | 'available' | 'downloading' | 'ready' | 'installing' | 'error' | 'manual'
+  latestVersion?: string
+  percent?: number
+}
+
 interface Window {
   desktopLoginServers?: {
     list?(): Promise<string[]>
@@ -12,6 +18,8 @@ interface Window {
   desktopChrome?: {
     platform?: 'win32' | 'darwin'
     openMenu?(menu: 'file' | 'edit' | 'view' | 'help', x: number, y: number): Promise<void>
+    onUpdate?(callback: (state: DesktopUpdateState) => void): () => void
+    requestUpdate?(phase: 'available' | 'ready', version: string): Promise<void>
   }
   desktopSettings?: {
     onReadHostDirectory?(callback: () => Promise<{

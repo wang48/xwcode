@@ -879,6 +879,25 @@
 .desktop-menu-bar > button:first-child { width: 40px; }
 .desktop-menu-bar button:hover:enabled { color: var(--text); background: var(--bg-hover); }
 .desktop-menu-bar button:disabled { opacity: 0.38; cursor: default; }
+.desktop-menu-bar .desktop-update {
+  order: 1;
+  margin-inline-start: auto;
+  display: inline-flex;
+  gap: 5px;
+  padding-inline: 9px;
+  border-radius: 13px;
+  background: var(--accent-soft);
+  color: var(--text);
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+.desktop-menu-bar[data-platform='win32'] .desktop-update { margin-inline-end: 8px; }
+@media (max-width: 620px) {
+  .desktop-menu-bar button[aria-haspopup] { padding-inline: 4px; }
+  .desktop-menu-bar .desktop-update { padding-inline: 6px; }
+  .desktop-menu-bar .desktop-update span { display: none; }
+}
 .desktop-arrow-back { transform: rotate(90deg); }
 .desktop-arrow-forward { transform: rotate(-90deg); }
 @media (max-width: 719px) {

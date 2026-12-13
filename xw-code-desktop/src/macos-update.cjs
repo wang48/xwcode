@@ -10,17 +10,19 @@ const name = 'XW Code'
 const identifier = 'com.deepseek.dsh.remote.desktop'
 const helperPath = bundle => path.join(bundle, 'Contents', 'Helpers', 'XW Code Update')
 
-async function getMacUpdateTarget({ execPath, arch }) {
-  if (process.platform !== 'darwin' || !['arm64', 'x64'].includes(arch)) return null
+async function getMacUpdateTarget({ execPath, arch, unavailable = () => null }) {
+  if (process.platform !== 'darwin' || !['arm64', 'x64'].includes(arch)) return unavailable('当前系统架构不支持应用内更新。')
   try {
     const executable = await io.realpath(execPath)
     const bundle = path.resolve(executable, '../../..')
     if (!bundle.endsWith('.app') || executable !== path.join(bundle, 'Contents', 'MacOS', name) ||
-        bundle.includes('/AppTranslocation/')) return null
-    await io.access(path.dirname(bundle), fs.constants.W_OK | fs.constants.X_OK)
-    await io.access(helperPath(bundle), fs.constants.X_OK)
+        bundle.includes('/AppTranslocation/')) return unavailable('请将 XW Code 拖入「应用程序」，从那里重新打开后再检查更新。')
+    try { await io.access(path.dirname(bundle), fs.constants.W_OK | fs.constants.X_OK) }
+    catch { return unavailable('当前位置不可写。请将 XW Code 移到可写的「应用程序」目录并重新打开。') }
+    try { await io.access(helperPath(bundle), fs.constants.X_OK) }
+    catch { return unavailable('更新助手不可用。请从发布页下载完整的 macOS 应用。') }
     return { kind: 'mac', bundle, arch }
-  } catch { return null }
+  } catch { return unavailable('无法确认应用位置，请从「应用程序」重新打开 XW Code。') }
 }
 
 async function readBundleKey(bundle, key) {

@@ -923,9 +923,16 @@ async function main() {
     const version = JSON.parse(fs.readFileSync(path.join(ROOT, 'package.json'), 'utf8')).version
     await manager.waitFor(`document.getElementById('about-version').textContent === ${JSON.stringify('v' + version)}`, 5000, 'current application version')
     const updateState = await manager.evaluate('window.desktopShell.getUpdateState()')
-    record('only the local settings page can restart for an update',
+    record('only the local settings page can directly download, configure or install an update',
       updateState.currentVersion === version && typeof updateState.phase === 'string' &&
-      await setup.evaluate('typeof window.desktopShell.installUpdate === "undefined"'))
+      await manager.evaluate("['installUpdate','downloadUpdate','setAutoDownload'].every(key => typeof window.desktopShell[key] === 'function')") &&
+      await setup.evaluate("['installUpdate','downloadUpdate','setAutoDownload'].every(key => typeof window.desktopShell[key] === 'undefined')"))
+    if (!PACKAGED_EXE) {
+      await manager.waitFor("document.getElementById('update-status').textContent.includes('预览版')", 5000, 'development update hint')
+      record('development clients do not offer to replace installed applications', await manager.evaluate(
+        "['auto-download-row','download-update','install-update'].every(id => !document.getElementById(id).checkVisibility())"
+      ))
+    }
     await manager.evaluate("document.querySelector('.about-license summary').click()")
     record('About shows the installed version, application icon and MIT license', await manager.evaluate(
       "document.querySelector('[data-panel=about]').checkVisibility() && document.querySelector('.about-product img').naturalWidth > 0 && document.getElementById('about-license-text').checkVisibility() && document.getElementById('about-license-text').textContent.includes('Permission is hereby granted')"

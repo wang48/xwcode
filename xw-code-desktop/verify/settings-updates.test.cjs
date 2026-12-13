@@ -23,6 +23,57 @@ function loadSettings(handlers) {
   return { el, publish }
 }
 
+test('About waits for a download click, retries the same version and preserves a cancelled restart', async () => {
+  const latestVersion = '0.1.0-rc.13'
+  const calls = []
+  const { el } = loadSettings({
+    getUpdateState: async () => ({ phase: 'idle', autoDownload: false }),
+    checkForUpdates: async () => ({ phase: 'available', latestVersion, autoDownload: false }),
+    downloadUpdate: async version => {
+      calls.push(version)
+      return calls.length === 1
+        ? { phase: 'error', latestVersion, retryDownload: true, message: '网络中断' }
+        : { phase: 'ready', latestVersion }
+    },
+    installUpdate: async () => ({ phase: 'ready', latestVersion }),
+  })
+  await nextTick()
+  assert.equal(el('download-update').hidden, true)
+  await el('check-updates').onclick()
+  assert.equal(el('download-update').hidden, false)
+  assert.equal(el('download-update').textContent, '下载更新')
+  assert.equal(el('install-update').hidden, true)
+  assert.equal(el('open-update').hidden, true)
+  assert.deepEqual(calls, [])
+  const download = el('download-update').onclick()
+  assert.equal(el('update-transfer').hidden, false)
+  await download
+  assert.equal(el('download-update').textContent, '重试下载')
+  assert.equal(el('download-update').hidden, false)
+  await el('download-update').onclick()
+  assert.deepEqual(calls, [latestVersion, latestVersion])
+  assert.equal(el('install-update').hidden, false)
+  await el('install-update').onclick()
+  assert.equal(el('install-update').disabled, false)
+  assert.equal(el('download-update').hidden, true)
+})
+
+test('automatic downloads are optional, and preview builds explain their limitation', async () => {
+  const { el, publish } = loadSettings({
+    getUpdateState: async () => ({ phase: 'idle', autoDownload: false }),
+    setAutoDownload: async enabled => ({ phase: 'idle', autoDownload: enabled }),
+  })
+  await nextTick()
+  assert.equal(el('auto-download-row').hidden, false)
+  assert.equal(el('auto-download').checked, false)
+  el('auto-download').checked = true
+  await el('auto-download').onchange()
+  assert.equal(el('auto-download').checked, true)
+  publish({ phase: 'idle', hint: '预览版只检查版本。', autoDownload: false })
+  assert.equal(el('auto-download-row').hidden, true)
+  assert.match(el('update-status').textContent, /预览版/)
+})
+
 test('ready notification takes precedence over a late initial snapshot; restart is explicit', async () => {
   let resolveInitial
   let installs = 0

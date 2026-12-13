@@ -173,15 +173,25 @@ if (process.isMainFrame && !settingsDocument && process.platform === 'win32') {
   watchDisplayScale()
 }
 if (process.isMainFrame && !settingsDocument && supportsWorkspaceSettings) {
+  const updates = {
+    onUpdate(callback) {
+      const listener = (_event, indicator) => callback(indicator)
+      ipcRenderer.on('desktop:update-indicator', listener)
+      ipcRenderer.send('desktop:read-update-indicator')
+      return () => ipcRenderer.removeListener('desktop:update-indicator', listener)
+    },
+    requestUpdate: (phase, version) => ipcRenderer.invoke('desktop:request-update', phase, version),
+  }
   if (process.platform === 'win32') contextBridge.exposeInMainWorld('desktopChrome', {
     platform: 'win32',
+    ...updates,
     openMenu: (name, x, y) => {
       reportWorkspaceLayout?.()
       return ipcRenderer.invoke('desktop:open-menu', name, x, y)
     },
   })
   if (process.platform === 'darwin' && process.argv.includes('--xw-mac-titlebar')) {
-    contextBridge.exposeInMainWorld('desktopChrome', { platform: 'darwin' })
+    contextBridge.exposeInMainWorld('desktopChrome', { platform: 'darwin', ...updates })
   }
 }
 if (process.isMainFrame) contextBridge.exposeInMainWorld('desktopSettings', {
@@ -277,6 +287,8 @@ if (location.protocol === 'file:' || (!location.pathname.startsWith('/__dsh_cons
       return () => ipcRenderer.removeListener('desktop:update-state', listener)
     },
     checkForUpdates: () => ipcRenderer.invoke('desktop:check-for-updates'),
+    setAutoDownload: enabled => ipcRenderer.invoke('desktop:set-auto-download', enabled),
+    downloadUpdate: version => ipcRenderer.invoke('desktop:download-update', version),
     installUpdate: () => ipcRenderer.invoke('desktop:install-update'),
     openUpdateRelease: () => ipcRenderer.invoke('desktop:open-update-release'),
   } : {}),

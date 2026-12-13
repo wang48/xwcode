@@ -9,16 +9,19 @@ function validVersion(value) {
   return parsed && value === parsed.version + (parsed.build.length ? '+' + parsed.build.join('.') : '')
 }
 
-function createDesktopUpdater({ currentVersion, cacheDir, getTarget, checkRelease, request, applyUpdate, onChange }) {
+function createDesktopUpdater({ currentVersion, cacheDir, getTarget, checkRelease, request, applyUpdate, onChange,
+  autoDownload = () => false }) {
   const marker = path.join(cacheDir, 'pending.json')
   const abort = new AbortController()
   let pending
   let target
   let checking
+  let candidate
+  let transferring
   let installing
   let releaseUrl = RELEASES_PAGE
   let state = { phase: 'idle', currentVersion, latestVersion: null, downloadedBytes: 0, totalBytes: null, message: '' }
-  const snapshot = () => ({ ...state })
+  const snapshot = () => ({ ...state, retryDownload: state.phase === 'error' && Boolean(candidate) })
   function set(phase, fields = {}) {
     state = { ...state, phase, message: '', ...fields }
     onChange?.(snapshot())
@@ -44,7 +47,11 @@ function createDesktopUpdater({ currentVersion, cacheDir, getTarget, checkReleas
   }
   async function restore() {
     target = await getTarget()
-    if (!target) return snapshot()
+    if (!target || target.kind === 'manual') {
+      // A subsequent check can succeed after the user fixes permissions.
+      initialization = null
+      return snapshot()
+    }
     let record
     try { record = JSON.parse(await fs.readFile(marker, 'utf8')) }
     catch (error) {
@@ -73,10 +80,11 @@ function createDesktopUpdater({ currentVersion, cacheDir, getTarget, checkReleas
       throw error
     })
   }
-  async function download(background) {
+  async function discover(background) {
     await initialize()
-    if (abort.signal.aborted || state.phase === 'installing' || state.phase === 'ready') return snapshot()
+    if (abort.signal.aborted || transferring || state.phase === 'installing' || state.phase === 'ready') return snapshot()
     const previous = pending
+    candidate = null
     // A failed or partial lookup exposes the release link in Settings. Only
     // point it at a specific tag after this check has validated the candidate.
     releaseUrl = RELEASES_PAGE
@@ -98,19 +106,35 @@ function createDesktopUpdater({ currentVersion, cacheDir, getTarget, checkReleas
     if (!newer(version) || !tag) throw new Error('无法确认更新版本及其发布地址。')
     releaseUrl = result.releaseUrl
     const name = assetName(version, target)
-    if (!name) return set('manual', { latestVersion: version })
-    set('downloading', { latestVersion: version })
+    if (!name) return set('manual', { latestVersion: version, message: target?.message || '' })
+    candidate = { version, tag, name }
+    if (autoDownload()) return download(version)
+    return set('available', { latestVersion: version })
+  }
+  function check({ background = false } = {}) {
+    if (transferring) return transferring
+    return checking ??= discover(background).catch(error => set('error', { message: error.message })).finally(() => { checking = null })
+  }
+  async function transfer({ version, tag, name }) {
+    const previous = pending
+    set('downloading', { latestVersion: version, downloadedBytes: 0, totalBytes: null })
     await fs.mkdir(cacheDir, { recursive: true, mode: 0o700 })
     const { file, sha256, size } = await downloadAsset({ request, tag, name, cacheDir, signal: abort.signal,
       progress: (downloadedBytes, totalBytes) => set('downloading', { downloadedBytes, totalBytes }) })
     abort.signal.throwIfAborted()
     await fs.rename(file, path.join(cacheDir, name))
     await save({ version, tag, name, sha256, size, attempted: false })
+    candidate = null
     if (previous && previous.name !== name) await fs.rm(path.join(cacheDir, previous.name), { force: true })
     return ready()
   }
-  function check({ background = false } = {}) {
-    return checking ??= download(background).catch(error => set('error', { message: error.message })).finally(() => { checking = null })
+  function download(version) {
+    // A stale button must never consent to a different release. Only the main
+    // process can select the release tag, destination and platform artifact.
+    if (transferring) return transferring
+    if (abort.signal.aborted || !candidate || candidate.version !== version) return Promise.resolve(snapshot())
+    return transferring = transfer(candidate).catch(error => set('error', { message: error.message }))
+      .finally(() => { transferring = null })
   }
   async function apply() {
     await initialize()
@@ -132,7 +156,7 @@ function createDesktopUpdater({ currentVersion, cacheDir, getTarget, checkReleas
   function install() {
     return installing ??= apply().finally(() => { installing = null })
   }
-  return { initialize, check, install, snapshot, releasePage: () => releaseUrl, stop: () => abort.abort() }
+  return { initialize, check, download, install, snapshot, releasePage: () => releaseUrl, stop: () => abort.abort() }
 }
 
 module.exports = { createDesktopUpdater }

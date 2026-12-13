@@ -176,7 +176,16 @@
       <div class="setting-row"><div><strong>版本更新</strong><p id="update-status" role="status">正在读取更新状态…</p>
           <div id="update-transfer" hidden><progress id="update-progress" aria-label="更新下载进度"></progress><span id="update-size"></span></div>
         </div>
-        <div class="actions"><button id="check-updates" type="button" disabled>检查更新</button><button id="install-update" class="primary" type="button" hidden>重启并更新</button><button id="open-update" type="button" hidden>查看发布页</button></div>
+        <div class="actions">
+          <button id="check-updates" type="button" disabled>检查更新</button>
+          <button id="download-update" class="primary" type="button" hidden>下载更新</button>
+          <button id="install-update" class="primary" type="button" hidden>重启并更新</button>
+          <button id="open-update" type="button" hidden>查看发布页</button>
+        </div>
+      </div>
+      <div class="setting-row" id="auto-download-row" hidden>
+        <div><label for="auto-download">自动下载更新</label><p>下次检查到新版本时在后台下载，重启后生效。</p></div>
+        <label class="toggle"><input id="auto-download" type="checkbox" role="switch"><span aria-hidden="true"></span></label>
       </div>
     </section>
     <section><h3>开源许可</h3>

@@ -1249,6 +1249,7 @@ try {
       for (let i = 0; i < 2; i++) {
         await page.click(theme)
         await page.waitForSelector(toggle, {visible:true})
+        assert.equal(await page.$('.desktop-menu-bar .desktop-update'), null, 'older desktop without update bridge')
         assert.equal(await page.$eval(toggle, button => {
           const strip = button.parentElement
           return button.getBoundingClientRect().left >= 84 &&
@@ -1260,6 +1261,59 @@ try {
         await page.waitForFunction(expanded => document.querySelector('.desktop-menu-bar button').getAttribute('aria-expanded') === String(expanded) &&
           document.querySelector('.shell').classList.contains('sidebar-collapsed') !== expanded, {}, i === 1)
       }
+    } finally { await ctx.close() }
+  })
+  for (const platform of ['win32', 'darwin']) await check('Desktop / ' + platform + ' title bar follows native update state', async () => {
+    const { ctx, page } = await prepare(browser, false)
+    const button = '.desktop-menu-bar .desktop-update'
+    try {
+      const version = '1.2.3-rc.4'
+      await page.evaluate((platform, latestVersion) => {
+        window.updateActions = []
+        window.desktopSettings = { open: async section => window.updateActions.push(section) }
+        window.desktopChrome = {
+          platform,
+          openMenu: platform === 'win32' ? async () => {} : undefined,
+          onUpdate(callback) {
+            window.publishUpdate = (phase, percent) => callback({ phase, latestVersion, percent })
+            window.publishUpdate('available')
+            return () => { delete window.publishUpdate }
+          },
+          requestUpdate: async (...args) => window.updateActions.push(args),
+        }
+      }, platform, version)
+      await page.click('.desktop-rail .theme-btn')
+      await page.waitForSelector(button, { visible: true })
+      assert.equal(await page.$eval(button, b => b.textContent), '下载更新')
+      assert.ok(await page.$eval(button, b => getComputedStyle(b).webkitAppRegion === 'no-drag'))
+      assert.deepEqual(await page.evaluate(() => window.updateActions), [])
+      await page.click(button)
+      async function show(phase, label, percent) {
+        await page.evaluate((phase, percent) => window.publishUpdate(phase, percent), phase, percent)
+        await page.waitForFunction((selector, label) => document.querySelector(selector)?.textContent === label, {}, button, label)
+      }
+      await show('downloading', '下载中')
+      await show('downloading', '下载中 43%', 43)
+      await page.click(button)
+      await page.click('.desktop-rail .theme-btn')
+      await show('ready', '重启并更新')
+      await page.setViewport({ width: 560, height: 640 })
+      assert.ok(await page.$eval(button, (b, platform) => {
+        const rect = b.getBoundingClientRect()
+        return b.getAttribute('aria-label').includes('重启并更新') && b.previousElementSibling.getBoundingClientRect().right <= rect.left &&
+          rect.right <= innerWidth - (platform === 'win32' ? 140 : 8)
+      }, platform))
+      await page.focus(button)
+      await page.keyboard.press('Enter')
+      await show('error', '更新失败')
+      await page.click(button)
+      await show('manual', '查看更新')
+      await page.click(button)
+      await show('installing', '正在更新')
+      assert.ok(await page.$eval(button, b => b.disabled))
+      await page.evaluate(() => window.publishUpdate('idle'))
+      await page.waitForSelector(button, { hidden: true })
+      assert.deepEqual(await page.evaluate(() => window.updateActions), [['available', version], 'about', ['ready', version], 'about', 'about'])
     } finally { await ctx.close() }
   })
   await check('Desktop / rail buttons share hover bounds and show filled icons for open controls', async () => {
