@@ -5,7 +5,9 @@ import type {
   LoginInput,
   RemoteClient,
   RemoteHostInfo,
+  SessionInfo,
 } from '../lib/types.js'
+import { hasHarnessAgent } from '../lib/harness-input.js'
 import { errorMessage } from './errors'
 import { SignInRequiredError } from '../lib/errors.js'
 import { defaultHostPreferences, readHostPreferences, withNativeSource, type HostPreferences } from './host-preferences'
@@ -14,7 +16,7 @@ import { connectionIssue, HostReconnect, HOST_RETRY_DELAYS, needsConnectionActio
 import { IconAlertCircle } from './icons'
 import { LoginScreen } from './LoginScreen'
 import { rememberLoginAccount } from './login-history'
-import { PromptDrafts } from './prompt-draft'
+import { draftHostScope, PromptDrafts } from './prompt-draft'
 import { Shell } from './Shell'
 import { SessionHistoryCache } from './session-history-cache.js'
 import { SessionActivity } from './session-activity.js'
@@ -35,6 +37,8 @@ export interface AppProps {
 interface SwitchOptions {
   filter?: HostFilter
   sessionId?: string
+  harnessHandoff?: SessionInfo
+  forceReconnect?: boolean
   keepPickerOpen?: boolean
 }
 
@@ -401,7 +405,7 @@ export function App({ client, isMock }: AppProps) {
   const switchHost = useCallback(
     async (target: RemoteHostInfo, options?: SwitchOptions): Promise<void> => {
       if (switching.current) return
-      if (target.deviceId === currentHost?.deviceId) {
+      if (!options?.forceReconnect && target.deviceId === currentHost?.deviceId) {
         if (options?.filter !== undefined) setHostFilter(options.filter)
         if (options?.sessionId !== undefined) setPendingSessionId(options.sessionId)
         if (!options?.keepPickerOpen) setPhase('shell')
@@ -414,6 +418,8 @@ export function App({ client, isMock }: AppProps) {
       }
       const previousHost = currentHost
       const previousFilter = hostFilter
+      const source = options?.harnessHandoff
+      const moveDraft = source && previousHost && drafts.prepareHandoff(previousHost, target, source.sessionId)
       const operation = ++hostOperation.current
       ++directoryRequest.current
       switching.current = true
@@ -429,6 +435,22 @@ export function App({ client, isMock }: AppProps) {
         if (hostOperation.current !== operation) return
         await client.connect(target)
         if (hostOperation.current !== operation) return
+        if (source) {
+          // Check over the newly authenticated connection. Cached catalogs can
+          // contain the same history even when a different process owns it.
+          const backends = await client.agentBackends()
+          if (hostOperation.current !== operation) return
+          if (!backends.some(row => row.backend === 'harness' && row.available)) {
+            throw new Error('该主机未启用 DSH。请选择原 DSH 桌面端配对的主机，草稿已保留。')
+          }
+          const { sessions } = await client.listBackendCatalog('harness')
+          if (hostOperation.current !== operation) return
+          if (!moveDraft || client.getState() !== 'connected' || !hasHarnessAgent(source, sessions)) {
+            throw new Error('该主机未持有这条 DSH 会话，草稿仍在原主机。')
+          }
+          moveDraft()
+          setHosts(list => [...list.filter(item => item.deviceId !== target.deviceId), target])
+        }
         recovery.watch(target)
         if (account) rememberChoice(hostKey(account), target.deviceId)
         if (!options?.keepPickerOpen) setPhase('shell')
@@ -472,7 +494,7 @@ export function App({ client, isMock }: AppProps) {
         }
       }
     },
-    [account, client, currentHost, hostFilter, recovery],
+    [account, client, currentHost, drafts, hostFilter, recovery],
   )
 
   const handleOpenSessionOnHost = useCallback(
@@ -490,13 +512,17 @@ export function App({ client, isMock }: AppProps) {
       const owner = client.getAccount()
       if (!owner) { notificationTarget.current = target; return true }
       if (owner.serverUrl !== location.origin || target.deviceId !== client.getDeviceId?.()) return false
-      if (switching.current) cancelHostIntent()
+      // The transport may already be on the new host while DSH is still
+      // validating its catalog and the UI still shows the original host.
+      const interrupted = switching.current
+      if (interrupted) cancelHostIntent()
       const host = hosts.find(item => item.deviceId === target.hostId)
       if (host?.online) {
         notificationTarget.current = undefined
         clearLaunchHash()
-        void switchHost(host, { sessionId: target.sessionId, filter: host.deviceId })
+        void switchHost(host, { sessionId: target.sessionId, filter: host.deviceId, forceReconnect: interrupted })
       } else {
+        if (interrupted) void client.disconnect().catch(() => {})
         notificationTarget.current = target
         void loadHosts(owner)
       }
@@ -634,7 +660,7 @@ export function App({ client, isMock }: AppProps) {
       historyCache={historyCache}
       pickerOpen={phase === 'hosts' || (desktopHome && desktopRoute === '#connect')}
       showInstallNotice={phase === 'shell' && !isMock}
-      key={currentHost ? JSON.stringify([currentHost.deviceId, currentHost.membershipId, currentHost.identityKey]) : 'none'}
+      key={currentHost ? draftHostScope(currentHost) : 'none'}
       client={client}
       account={account}
       host={displayCurrent}
@@ -653,6 +679,9 @@ export function App({ client, isMock }: AppProps) {
       pendingSessionId={pendingSessionId}
       onToggleTheme={toggleTheme}
       onOpenSessionOnHost={handleOpenSessionOnHost}
+      onHandoffHarness={(target, session) => void switchHost(target, {
+        sessionId: session.sessionId, filter: target.deviceId, harnessHandoff: session,
+      })}
       onCatalogLoaded={handleCatalogLoaded}
       onConsumePendingSession={consumePendingSession}
       onDismissSwitchError={() => setSwitchError(undefined)}

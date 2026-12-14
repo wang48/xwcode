@@ -363,7 +363,79 @@ async function checkAsync(name, run) {
   }
 }
 
-const { PromptDrafts } = await import(new URL('../ui/prompt-draft.ts', lib))
+const { PromptDrafts, draftHostScope } = await import(new URL('../ui/prompt-draft.ts', lib))
+const { hasHarnessAgent } = await import(new URL('harness-input.ts', lib))
+check('DSH fork only takes the chosen draft into a distinct empty branch', () => {
+  const drafts = new PromptDrafts()
+  const host = { deviceId:'A', membershipId:'a', identityKey:'1' }
+  const scope = draftHostScope(host)
+  drafts.bindHost(host.deviceId, scope)
+  const draft = drafts.get(scope, 'original')
+  const target = drafts.get(scope, 'fork')
+  const prepare = () => drafts.prepareHarnessFork(host, 'original')
+  const image = { name:'note.png', mediaType:'image/png', data:'AA==' }
+  draft.update({text:'first', images:[image]})
+  for (const id of ['original', '', ' ']) assert.throws(() => prepare()(id), /未返回新的分支/)
+  assert.equal(drafts.get(scope, 'original'), draft)
+  const stale = prepare()
+  draft.update({text:'second'})
+  assert.throws(() => stale('fork'), /未移动草稿/)
+  for (const field of ['reading', 'sending']) {
+    const move = prepare()
+    draft.update({[field]:true})
+    assert.throws(prepare, /正在处理/)
+    assert.throws(() => move('fork'), /未移动草稿/)
+    draft.update({[field]:false})
+  }
+  for (const content of [{text:'other'}, {images:[image]}, {reading:true}, {sending:true}]) {
+    const move = prepare()
+    const previous = target.snapshot()
+    target.update(content)
+    assert.throws(() => move('fork'), /目标分支已有草稿/)
+    assert.deepEqual(drafts.get(scope, 'fork').snapshot(), {...previous, ...content})
+    assert.equal(drafts.get(scope, 'original').snapshot().text, 'second')
+    target.update(previous)
+  }
+  prepare()('fork')
+  assert.equal(drafts.get(scope, 'fork').snapshot().text, 'second')
+  assert.deepEqual(drafts.get(scope, 'fork').snapshot().images, [image])
+  assert.equal(drafts.get(scope, 'original').snapshot().text, '')
+})
+check('DSH handoff preserves both drafts on conflict and aborts if the draft or pairing changes', () => {
+  const drafts = new PromptDrafts()
+  const from = { deviceId: 'A', membershipId: 'a', identityKey: '1' }
+  const to = { deviceId: 'B', membershipId: 'b', identityKey: '2' }
+  drafts.bindHost('A', draftHostScope(from))
+  drafts.bindHost('B', draftHostScope(to))
+  const current = drafts.get(draftHostScope(from), 's')
+  const target = drafts.get(draftHostScope(to), 's')
+  const prepare = () => drafts.prepareHandoff(from, to, 's')
+  const image = { name: 'note.png', mediaType: 'image/png', data: 'AA==' }
+  current.update({ text: 'one', images: [image] })
+  const stale = prepare()
+  current.update({ text: 'two' })
+  assert.throws(stale, /变化/)
+  for (const occupied of [{ text: 'other' }, { images: [image] }, { sending: true }, { reading: true }]) {
+    const transfer = prepare()
+    const initial = target.snapshot()
+    target.update(occupied)
+    assert.throws(transfer, /目标主机已有草稿/)
+    assert.deepEqual(target.snapshot(), { ...initial, ...occupied })
+    assert.equal(current.snapshot().text, 'two')
+    target.update(initial)
+  }
+  prepare()()
+  assert.equal(current.snapshot().text, '')
+  assert.deepEqual(current.snapshot().images, [])
+  assert.equal(target.snapshot().text, 'two')
+  assert.deepEqual(target.snapshot().images, [image])
+  current.update({ text: 'three' })
+  target.update({ text: '', images: [] })
+  const repaired = prepare()
+  drafts.bindHost('A', 'replacement')
+  assert.throws(repaired, /变化/)
+  assert.equal(target.snapshot().text, '')
+})
 check('switching servers tracks unsent content across hosts, sessions and attachment reads', () => {
   const drafts = new PromptDrafts()
   const transitions = []
@@ -1164,6 +1236,26 @@ await checkAsync('Codex standard speed clears the previous tier on a direct turn
   await connection.selectModel('codex:speed', {...picker.current, serviceTier:null})
   connection.newCodexThreads.add('speed')
   await connection.prompt('codex:speed', 'hello')
+})
+
+await checkAsync('DSH handoff requires an explicit live agent on the same native session and workspace', async () => {
+  const connection = makeConnection()
+  connection.core = {}
+  const source = { sessionId: 's', cwd: 'D:\\Project\\demo', running: false }
+  let rows = []
+  connection.alpha = {
+    workspaceList: async () => ({ items: [], archivedSessionIds: [] }),
+    sessionList: async () => rows,
+  }
+  for (const [flag, expected] of [[true, true], [false, false], ['true', false], [undefined, false]]) {
+    rows = [{ ...source, cwd: 'd:/project/demo/', agentAvailable: flag }, { sessionId: 'other', agentAvailable: true }]
+    const { sessions } = await connection.listBackendCatalog('harness')
+    assert.equal(hasHarnessAgent(source, sessions), expected)
+  }
+  const live = { ...source, agentAvailable: true }
+  assert.equal(hasHarnessAgent(source, [{ ...live, cwd: 'D:\\elsewhere' }]), false)
+  assert.equal(hasHarnessAgent(source, [{ ...live, backend: 'codex' }]), false)
+  assert.equal(hasHarnessAgent({ ...source, backend: 'claude' }, [live]), false)
 })
 
 await checkAsync('DSH titles reach open and background rows through metadata, even when a directory read overlaps a rename', async () => {

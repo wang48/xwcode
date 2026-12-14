@@ -142,6 +142,109 @@ async function check(name, run) {
   }
 }
 
+async function checkHarnessHostHandoff(browser, outcome) {
+  const { ctx, page, root } = await prepare(browser, true, 'ready', false, async outcome => {
+    const client = window.__dshClient
+    localStorage.removeItem(JSON.stringify(['remote.hostPreferences.v1', location.origin, 'reader@example.test']))
+    const trace = window.handoff = { hosts: [], probed: false, attempts: [] }
+    const list = client.listHosts.bind(client)
+    // The target can go offline after login. The chooser must refresh the directory.
+    client.listHosts = async () => (await list()).map(host =>
+      outcome === 'offline' && trace.attempts.length && host.deviceId === 'host-office' ? { ...host, online: false } : host)
+    const connect = client.connect.bind(client)
+    client.connect = async host => {
+      await connect(host)
+      trace.hosts.push(host.deviceId)
+    }
+    // Both hosts have the same history. A live agent on a different session must not qualify.
+    const sessions = await client.listSessions()
+    const agents = await client.agentBackends()
+    client.agentBackends = async () => outcome === 'unsupported' && trace.hosts.at(-1) === 'host-office'
+      ? [{backend:'codex', available:true}] : agents
+    client.listSessions = async () => sessions.map(session => ({ ...session }))
+    const catalog = client.listBackendCatalog.bind(client)
+    client.listBackendCatalog = async backend => {
+      const result = await catalog(backend)
+      if (backend === 'harness' && trace.hosts.at(-1) === 'host-office') {
+        trace.probed = true
+        for (const session of result.sessions) {
+          session.agentAvailable = session.sessionId !== 's-1' || outcome === 'ready'
+          if (session.sessionId === 's-1') session.title = 'Office shared'
+        }
+      }
+      return result
+    }
+    client.prompt = async (id, text, images, options) => {
+      trace.attempts.push([trace.hosts.at(-1), id, text, images?.[0]?.name])
+      if (trace.hosts.at(-1) === 'host-office') return
+      options.onWriterWait()
+      await new Promise((_, reject) => options.signal.addEventListener('abort', () =>
+        reject(Object.assign(new Error('Writer held'), { code: 'session/writer-held' })), { once: true }))
+    }
+  }, outcome)
+  const input = '[data-testid="composer-input"]'
+  const image = '[data-testid="composer-image-preview"]'
+  const send = '[data-testid="composer-send"]:enabled'
+  const dialog = 'dialog.harness-handoff-dialog[open]'
+  const draft = ['s-1', 'keep this draft', 'handoff.png']
+  try {
+    await page.tap(row(root, 'DSH', draft[0]))
+    await page.waitForSelector(input)
+    await page.type(input, draft[1])
+    await page.$eval('[data-testid="composer-image-input"]', async (el, name) => {
+      const canvas = document.createElement('canvas')
+      canvas.width = canvas.height = 1
+      const pixel = await new Promise(resolve => canvas.toBlob(resolve))
+      const transfer = new DataTransfer()
+      transfer.items.add(new File([pixel], name, { type: 'image/png' }))
+      el.files = transfer.files
+      el.dispatchEvent(new Event('change', { bubbles: true }))
+    }, draft[2])
+    await page.waitForSelector(image)
+    await page.waitForSelector(send, { visible: true })
+    await page.tap(send)
+    const action = '.writer-handoff button:enabled'
+    await page.waitForSelector(action, { visible: true })
+    assert.match(await page.$eval(action, el => el.textContent), /在其他主机继续/)
+    await page.tap(action)
+    await page.waitForSelector(dialog, { visible: true })
+    const candidate = dialog + ' .handoff-hosts button'
+    if (outcome === 'offline') {
+      await page.waitForFunction(css => document.querySelector(css)?.textContent.includes('未找到其他在线主机'), {}, dialog)
+      assert.equal(await page.$(candidate), null)
+      await page.tap(dialog + ' [aria-label="关闭主机选择"]')
+    } else {
+      await page.waitForSelector(candidate, { visible: true })
+      assert.deepEqual(await page.$$eval(candidate + ' strong', nodes => nodes.map(el => el.textContent)), ['Office Workstation'])
+      await page.tap(candidate)
+      if (outcome === 'ready') {
+        await page.waitForFunction(() => document.querySelector('.topbar-chat')?.textContent.includes('Office shared'))
+      } else {
+        await page.waitForSelector('[data-testid="switch-error"]', { visible: true })
+        assert.match(await page.$eval('[data-testid="switch-error"]', el => el.textContent),
+          outcome === 'unsupported' ? /该主机未启用 DSH/ : /该主机未持有这条 DSH 会话/)
+      }
+    }
+    await page.waitForSelector(dialog, { hidden: true })
+    await page.waitForSelector(send, { visible: true })
+    if (outcome !== 'ready') await page.waitForSelector(action, { visible: true })
+    assert.equal(await page.$eval(input, el => el.value), draft[1])
+    assert.ok(await page.$(image))
+    const { hosts, probed, attempts } = await page.evaluate(() => window.handoff)
+    const expected = ['host-studio']
+    if (outcome !== 'offline') expected.push('host-office')
+    if (outcome === 'cold' || outcome === 'unsupported') expected.push('host-studio')
+    assert.deepEqual(hosts, expected)
+    assert.equal(probed, outcome === 'ready' || outcome === 'cold')
+    assert.deepEqual(attempts, [['host-studio', ...draft]], 'Switching hosts must never send the draft')
+    if (outcome === 'ready') {
+      await page.tap(send)
+      await page.waitForFunction(css => document.querySelector(css)?.value === '', {}, input)
+      assert.deepEqual(await page.evaluate(() => window.handoff.attempts), [...attempts, ['host-office', ...draft]])
+    }
+  } finally { await ctx.close() }
+}
+
 async function checkMobileControls(browser, width, theme) {
   const ctx = await browser.createBrowserContext()
   const page = await ctx.newPage()
@@ -1235,6 +1338,10 @@ try {
   })
   await check('Mobile / project actions create in the targeted DSH workspace', () => verifyProjectActions(browser, prepare, true))
   await check('Conversation drafts / keep editing offline and send manually after reconnect', () => verifyOfflineDraft(browser, prepare))
+  await check('Mobile / DSH moves an unsent draft to its live agent for manual sending', () => checkHarnessHostHandoff(browser, 'ready'))
+  await check('Mobile / DSH rolls back and keeps the draft when only a different session is live', () => checkHarnessHostHandoff(browser, 'cold'))
+  await check('Mobile / DSH reports no other online hosts without switching', () => checkHarnessHostHandoff(browser, 'offline'))
+  await check('Mobile / DSH returns from a Codex-only host without requesting a native catalog', () => checkHarnessHostHandoff(browser, 'unsupported'))
   await check('Desktop / re-pairing the same device isolates history, drafts and unread state', () => verifyHostPairingIsolation(browser, prepare))
   await check('Desktop / source order persists across a reload and keeps the selected chat and folds', () => checkSourceOrder(browser, false))
   await check('Desktop / running rings, unread completions and taskbar count stay in sync', () => checkCompletionBadges(browser, false))
@@ -2683,6 +2790,7 @@ try {
         const client = window.__dshClient
         window.harnessMessages = []
         client.cancel = () => { throw new Error('Cancelling a wait must not stop the turn') }
+        client.forkSession = async () => { throw new Error('Cancelling a wait must not create a branch') }
         client.prompt = async (_id, text, _images, options) => {
           if (!window.harnessReleased) {
             options.onWriterWait()
@@ -2699,20 +2807,180 @@ try {
       await page.tap(send)
       await page.waitForSelector(cancelWait, {visible: true})
       assert.equal(await page.$('[data-testid="composer-stop"]'), null)
+      assert.match(await page.$eval('.writer-notice-copy', node => node.textContent), /原 DSH 进程.*自动重试.*最近完成的一轮/)
+      assert.equal(await page.$eval('.fork-session:enabled', node => node.textContent), '带草稿创建分支')
       assert.equal(await page.$eval(input, node => node.value), 'draft for DSH')
       await page.tap(cancelWait)
-      await page.waitForSelector(send + ':enabled')
+      await page.waitForSelector(send + '[data-state="retry"]:enabled')
+      assert.match(await page.$eval('.writer-notice-copy', node => node.textContent), /已停止等待.*草稿已保留/)
+      assert.ok(await page.$('.fork-session:enabled'))
       assert.deepEqual(await page.evaluate(() => window.harnessMessages), [])
       await page.tap(send)
       await page.waitForSelector(cancelWait, {visible: true})
       await page.evaluate(() => { window.harnessReleased = true; window.releaseHarness() })
       await page.waitForFunction(css => document.querySelector(css)?.value === '', {}, input)
+      await page.waitForSelector('[data-testid="writer-notice"]', {hidden:true})
       await page.evaluate(() => window.__dshClient.emit({type:'session/updated', sessionId:'s-1', running:true}))
       await page.type(input, 'next DSH turn')
       await page.waitForSelector(send + '[aria-label="排队发送"]:enabled')
       await page.tap(send)
       await page.waitForFunction(css => document.querySelector(css)?.value === '', {}, input)
       assert.deepEqual(await page.evaluate(() => window.harnessMessages), ['draft for DSH', 'next DSH turn'])
+    } finally { await ctx.close() }
+  })
+
+  await check('Mobile / DSH branches only after a confirmed refusal and carries the unsent text and image', async () => {
+    const { ctx, page, root } = await prepare(browser, true)
+    const input = '[data-testid="composer-input"]'
+    const send = '[data-testid="composer-send"]:enabled'
+    const image = '[data-testid="composer-image-preview"]'
+    const fork = '.fork-session:enabled'
+    try {
+      await page.setViewport({width:320, height:680, isMobile:true, hasTouch:true})
+      await page.evaluate(() => {
+        const client = window.__dshClient
+        window.forks = []
+        window.dshAttempts = []
+        client.forkSession = async id => { window.forks.push(id); return 's-3' }
+        client.prompt = async (id, text, images, options) => {
+          window.dshAttempts.push([id, text, images?.[0]?.name ?? null])
+          options.onWriterWait()
+          await new Promise((resolve, reject) => {
+            window.finishRetry = outcome => {
+              if (!options.signal.aborted) throw new Error('Fork did not cancel the wait')
+              if (outcome === 'accepted') resolve()
+              else reject(Object.assign(new Error(outcome), {code:outcome}))
+            }
+          })
+        }
+      })
+      await page.tap(row(root, 'DSH', 's-1'))
+      await page.waitForSelector(input)
+      await page.type(input, 'first')
+      const requestFork = async outcome => {
+        await page.waitForSelector(send, {visible:true})
+        await page.tap(send)
+        await page.waitForSelector(fork, {visible:true})
+        assert.ok(await page.$eval(fork, el => {
+          const box = el.getBoundingClientRect()
+          return box.left >= 0 && box.right <= innerWidth && box.bottom <= innerHeight && box.height >= 44
+        }))
+        await page.tap(fork)
+        await page.waitForSelector('[data-testid="cancel-writer-wait"]:disabled')
+        assert.deepEqual(await page.evaluate(() => window.forks), [])
+        await page.evaluate(result => window.finishRetry(result), outcome)
+      }
+      await requestFork('RPC_TIMEOUT')
+      await page.waitForSelector(send, {visible:true})
+      assert.equal(await page.$eval(input, node => node.value), 'first')
+      await requestFork('accepted')
+      await page.waitForFunction(css => document.querySelector(css)?.value === '', {}, input)
+      assert.deepEqual(await page.evaluate(() => window.forks), [])
+      await page.type(input, 'unsent')
+      await page.$eval('[data-testid="composer-image-input"]', el => {
+        const transfer = new DataTransfer()
+        const pixel = Uint8Array.from(atob('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jRZkAAAAASUVORK5CYII='), c => c.charCodeAt(0))
+        transfer.items.add(new File([pixel], 'draft.png', {type:'image/png'}))
+        el.files = transfer.files
+        el.dispatchEvent(new Event('change', {bubbles:true}))
+      })
+      await page.waitForSelector(image)
+      await requestFork('session/writer-held')
+      await page.waitForFunction(() => document.querySelector('.topbar-chat')?.textContent.includes('H other'))
+      await page.waitForSelector(send, {visible:true})
+      assert.equal(await page.$eval(input, node => node.value), 'unsent')
+      assert.ok(await page.$(image))
+      assert.deepEqual(await page.evaluate(() => window.forks), ['s-1'])
+      assert.deepEqual(await page.evaluate(() => window.dshAttempts), [
+        ['s-1','first',null], ['s-1','first',null], ['s-1','unsent','draft.png'],
+      ])
+    } finally { await ctx.close() }
+  })
+
+  await check('Mobile / revisiting the same DSH chat or editing a draft invalidates a delayed fork', async () => {
+    const { ctx, page, root } = await prepare(browser, true)
+    const input = '[data-testid="composer-input"]'
+    const original = row(root, 'DSH', 's-1')
+    const fork = '.fork-session:enabled'
+    try {
+      await page.evaluate(() => {
+        const client = window.__dshClient
+        window.dshSends = 0
+        client.prompt = async () => {
+          window.dshSends++
+          throw Object.assign(new Error('held'), {code:'session/writer-held'})
+        }
+        client.forkSession = async () => new Promise(resolve => {
+          window.finishFork = () => { delete window.finishFork; resolve('s-3') }
+        })
+      })
+      const startFork = async () => {
+        await page.waitForSelector(fork, {visible:true})
+        await page.tap(fork)
+        await page.waitForFunction(() => typeof window.finishFork === 'function')
+      }
+      await page.tap(original)
+      await page.waitForSelector(input, {visible:true})
+      await page.type(input, 'keep')
+      await page.waitForSelector('[data-testid="composer-send"]:enabled')
+      await page.tap('[data-testid="composer-send"]')
+      await startFork()
+      await page.tap('[data-testid="back-button"]')
+      await page.waitForSelector(original, {visible:true})
+      await page.tap(original)
+      await page.waitForSelector(fork, {visible:true})
+      await page.evaluate(async () => {
+        window.finishFork()
+        await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)))
+      })
+      assert.match(await page.$eval('[data-testid="chat-header"]', el => el.textContent), /H shared/)
+      assert.equal(await page.$eval(input, el => el.value), 'keep')
+      await startFork()
+      await page.focus(input)
+      await page.keyboard.press('End')
+      await page.keyboard.type(' edited')
+      await page.evaluate(() => window.finishFork())
+      await page.waitForFunction(() => document.querySelector('[data-testid="composer-toast"]')?.textContent.includes('未移动草稿'))
+      assert.match(await page.$eval('[data-testid="chat-header"]', el => el.textContent), /H shared/)
+      assert.equal(await page.$eval(input, el => el.value), 'keep edited')
+      assert.equal(await page.evaluate(() => window.dshSends), 1)
+    } finally { await ctx.close() }
+  })
+
+  await check('Desktop / switching DSH sessions invalidates a pending branch without losing the draft', async () => {
+    const { ctx, page, root } = await prepare(browser, false)
+    const input = '[data-testid="composer-input"]'
+    const send = '[data-testid="composer-send"]:enabled'
+    try {
+      await page.evaluate(() => {
+        const client = window.__dshClient
+        window.forks = []
+        client.forkSession = async id => { window.forks.push(id); return 's-3' }
+        client.prompt = async (_id, _text, _images, options) => {
+          options.onWriterWait()
+          await new Promise((_, reject) => {
+            window.rejectRetry = () => reject(Object.assign(new Error('held'), {code:'session/writer-held'}))
+          })
+        }
+      })
+      const open = async (id, title) => {
+        await page.click(row(root, 'DSH', id))
+        await page.waitForFunction(text => document.querySelector('[data-testid="chat-header"]')?.textContent.includes(text), {}, title)
+      }
+      await open('s-1', 'H shared')
+      await page.type(input, 'keep on original')
+      await page.waitForSelector(send)
+      await page.click(send)
+      await page.waitForSelector('.fork-session:enabled')
+      await page.click('.fork-session')
+      await page.waitForSelector('[data-testid="cancel-writer-wait"]:disabled')
+      await open('s-3', 'H other')
+      await page.evaluate(() => window.rejectRetry())
+      await open('s-1', 'H shared')
+      await page.waitForSelector(send)
+      assert.equal(await page.$eval(input, node => node.value), 'keep on original')
+      assert.deepEqual(await page.evaluate(() => window.forks), [])
+      assert.equal(await page.$('.fork-session'), null)
     } finally { await ctx.close() }
   })
 

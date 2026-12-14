@@ -1,18 +1,16 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import { CodexPromptLimitError } from '../lib/codex-usage-limit.js'
+import { HarnessWaitCancelled } from '../lib/harness-input.js'
 import type {
   AccountInfo,
   AgentBackend,
   AgentBackendStatus,
   ChatMessage,
-  CodexFollowUpBehavior,
   CodexWriteControl,
   CodexWriteControlResult,
   ConnectionState,
   CreateSessionOptions,
   ModelSelection,
-  PromptImage,
-  PromptOptions,
   RemoteClient,
   RemoteHostInfo,
   RemoteUsage,
@@ -47,6 +45,7 @@ import { buildSessionGroups, reconcileSessionActivity, sessionWorkspace, type Ca
 import { useProjectPins } from './project-pins'
 import { Sidebar } from './Sidebar'
 import { ArchivedSessionsDialog } from './ArchivedSessionsDialog'
+import { HarnessHandoffDialog } from './HarnessHandoffDialog'
 import { SessionSearch } from './SessionSearch'
 import { AccountMenu, ThemeToggle } from './WorkspaceTools'
 import { PwaInstallAction } from './PwaInstallAction'
@@ -57,7 +56,7 @@ import { useMediaQuery } from './useMediaQuery.js'
 import { IconServer, IconMessageSquare } from './icons'
 import type { Theme } from './theme.js'
 
-import type { PromptDrafts } from './prompt-draft'
+import { draftHostScope, type PromptDrafts } from './prompt-draft'
 import { historyPreview, type SessionHistoryCache } from './session-history-cache.js'
 
 export interface ShellProps {
@@ -86,6 +85,7 @@ export interface ShellProps {
   pendingSessionId: string | undefined
   onToggleTheme: () => void
   onOpenSessionOnHost: (host: RemoteHostInfo, sessionId: string) => void
+  onHandoffHarness: (host: RemoteHostInfo, session: SessionInfo) => void
   onCatalogLoaded: (snapshot: CatalogSnapshot) => void
   onConsumePendingSession: () => void
   onDismissSwitchError: () => void
@@ -171,6 +171,7 @@ export function Shell({
   pendingSessionId,
   onToggleTheme,
   onOpenSessionOnHost,
+  onHandoffHarness,
   onCatalogLoaded,
   onConsumePendingSession,
   onDismissSwitchError,
@@ -205,7 +206,7 @@ export function Shell({
   const openingBaseline = useRef<Set<ChatMessage> | undefined>(undefined)
   const deviceId = host?.deviceId
   // Re-pairing can reuse both the device ID and the native thread IDs.
-  const hostScope = host && JSON.stringify([host.deviceId, host.membershipId, host.identityKey])
+  const hostScope = host && draftHostScope(host)
   useEffect(() => {
     if (!deviceId || !hostScope) return
     activity.bindHost(deviceId, hostScope)
@@ -288,6 +289,8 @@ export function Shell({
   const [claudeDraftHost, setClaudeDraftHost] = useState<string>()
   const [createDialogOpen, setCreateDialogOpen] = useState(false)
   const [archiveOpen, setArchiveOpen] = useState(false)
+  const [handoffSession, setHandoffSession] = useState<SessionInfo>()
+  useEffect(() => { setHandoffSession(undefined) }, [selectedId, connection])
   const [organizing, setOrganizing] = useState(false)
   const organizingRef = useRef(false)
   const hostGeneration = useRef(0)
@@ -531,7 +534,11 @@ export function Shell({
       setHistorySync('current')
       setHistoryError(undefined)
       setSendError(undefined)
-      setWriteConflict(undefined)
+      // A rejected handoff reconnects this same session. Let the user choose
+      // another host or fork without submitting the draft again.
+      if (!same || reason !== 'reconnect' || sessionBackendFromId(sessionId) !== 'harness') {
+        setWriteConflict(undefined)
+      }
 
       const token = requestRef.current + 1
       requestRef.current = token
@@ -799,6 +806,7 @@ export function Shell({
 
   // Live updates for the open session + session list metadata.
   useEffect(() => {
+    if (switchingHostId) return
     const unsubscribe = client.onEvent(event => {
       switch (event.type) {
         case 'assistant/delta': {
@@ -972,7 +980,7 @@ export function Shell({
       }
     })
     return unsubscribe
-  }, [activity, deviceId, client, loadUsage, finishOutgoing, publishOutgoing, observeMessages])
+  }, [activity, deviceId, client, loadUsage, finishOutgoing, publishOutgoing, observeMessages, switchingHostId])
 
   // Release the open session when the shell unmounts.
   useEffect(() => {
@@ -1204,14 +1212,15 @@ export function Shell({
   // transcript can still be in flight after its live subscription is ready.
   const inputReady = (!historyLoading && !cachedPreview) ||
     (selectedId !== undefined && subscribedInputSession === selectedId && !!client.submitCodexInput)
-  const handleSend = useCallback(
-    async (text: string, images?: PromptImage[], followUpBehavior?: CodexFollowUpBehavior, options?: PromptOptions): Promise<boolean | 'queued'> => {
+  const handleSend = useCallback<ComposerProps['onSend']>(
+    async (text, images, followUpBehavior, options) => {
       const sessionId = selectedRef.current
       if (!sessionId || sessionId !== selectedId || !inputReady || client.getState() !== 'connected') return false
       const existing = outgoingBySession.current.get(sessionId)
       const backend = sessionBackendFromId(sessionId)
       const automatic = backend === 'codex' && !!client.submitCodexInput
       const harnessFollowUp = backend === 'harness' && running
+      let waitingForWriter = false
       if (!automatic && !harnessFollowUp && existing && !existing.finished) return false
       const selection = requestRef.current
       const pending = !harnessFollowUp && (!automatic || (!running && !writeControl?.canQueue && !writeControl?.canTakeOver))
@@ -1227,9 +1236,13 @@ export function Shell({
             onWriterWait: () => {
               // The writer rejected this prompt before acceptance. Keep only the draft while waiting.
               if (pending && outgoingBySession.current.get(sessionId)?.user.id === pending.user.id) publishOutgoing(sessionId, undefined)
+              if (selectedRef.current !== sessionId || selection !== requestRef.current) return
+              waitingForWriter = true
+              setWriteConflict('writer-held')
               options?.onWriterWait?.()
             },
           } : undefined)
+        if (waitingForWriter && selectedRef.current === sessionId && selection === requestRef.current) setWriteConflict(undefined)
         if (result !== 'queued') confirmFirstTurn(sessionId, Date.now())
         const current = outgoingBySession.current.get(sessionId)
         if (pending && current?.user.id === pending.user.id) {
@@ -1244,6 +1257,14 @@ export function Shell({
         const current = outgoingBySession.current.get(sessionId)
         if (pending && current?.user.id === pending.user.id) publishOutgoing(sessionId, undefined)
         if (selectedRef.current === sessionId && selection === requestRef.current) {
+          // A cancelled timer or an explicit writer refusal proves non-admission.
+          // A generic abort, timeout or dropped transport does not.
+          if (waitingForWriter && options?.signal?.aborted && error instanceof Error &&
+            (error instanceof HarnessWaitCancelled || error.name === 'SessionAlreadyOwnedError' ||
+              ('code' in error && error.code === 'session/writer-held'))) {
+            options.onWriterCancelled?.()
+            return false
+          }
           if (backend === 'harness' && error instanceof Error && error.name === 'AbortError') return false
           const conflict = sessionWriteConflict(error)
           setWriteConflict(conflict)
@@ -1456,19 +1477,34 @@ export function Shell({
         }
         return result
       } : undefined,
+    onHandoffHarness: selectedBackend === 'harness' && selectedSession && host && !switchingHostId ? () => {
+      if (selectedRef.current === selectedSession.sessionId && client.getState() === 'connected') {
+        setHandoffSession(selectedSession)
+      }
+    } : undefined,
     onForkLockedSession: canBranch && client.forkSession ? async () => {
       const source = selectedRef.current
       const selection = requestRef.current
-      if (!source || !client.forkSession) return
+      if (!source || source !== selectedId || !client.forkSession) return
+      const backend = sessionBackendFromId(source)
+      if (backend === 'harness' && (!host || switchingHostId || client.getState() !== 'connected')) return
+      const moveDraft = backend === 'harness' && host ? drafts.prepareHarnessFork(host, source) : undefined
+      // Back to the mobile list and back into this same chat keeps the original
+      // subscription, but cancels the earlier intent to move to a branch.
+      const navigation = projectNavigation.current
+      const current = () => requestRef.current === selection && (!moveDraft ||
+        (navigation === projectNavigation.current && selectedRef.current === source && client.getState() === 'connected'))
       const fork = await client.forkSession(source)
-      if (requestRef.current !== selection) return
-      await refreshCatalog.current?.(sessionBackendFromId(source))
-      if (requestRef.current === selection) {
+      if (!current()) return
+      if (moveDraft && sessionBackendFromId(fork) !== backend) throw new Error('主机返回的分支不属于 DSH，草稿已保留。')
+      await refreshCatalog.current?.(backend)
+      if (current()) {
+        if (moveDraft) moveDraft(fork)
+        else drafts.moveToSession(hostScope, source, fork)
         // The fork can exist before the next catalog snapshot includes it.
         if (selectedSession) setSessions(previous => previous.some(item => item.sessionId === fork) ? previous : [
           { ...selectedSession, sessionId: fork, running: false, updatedAt: Date.now() }, ...previous,
         ])
-        drafts.moveToSession(hostScope, source, fork)
         await selectSession(fork)
       }
     } : undefined,
@@ -1590,6 +1626,14 @@ export function Shell({
 
   return (
     <div ref={shellViewport} className={shellClass} data-testid="app-shell" data-mock={isMock ? 'true' : 'false'} data-settings-visible={settingsVisible || undefined}>
+      {handoffSession && handoffSession.sessionId === selectedId && host && connection === 'connected' && !switchingHostId &&
+        <HarnessHandoffDialog client={client} host={host} hosts={hosts} onClose={() => setHandoffSession(undefined)}
+          onChoose={target => {
+            setHandoffSession(undefined)
+            if (selectedRef.current === handoffSession.sessionId && client.getState() === 'connected') {
+              onHandoffHarness(target, handoffSession)
+            }
+          }} />}
       {archiveOpen && host && connection === 'connected' && <ArchivedSessionsDialog
         client={client} hostName={host.name}
         sources={visibleSources}

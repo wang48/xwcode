@@ -1526,6 +1526,14 @@ select:focus-visible {
 .about-dialog details { margin-top: 8px; }
 .about-dialog summary { cursor: pointer; width: fit-content; }
 .about-dialog pre { white-space: pre-wrap; font: 13px/1.5 var(--font-mono); }
+.harness-handoff-dialog article { grid-template-columns: minmax(0, 1fr); }
+.handoff-hosts { display: grid; gap: 8px; }
+.handoff-hosts .btn-ghost {
+  display: grid; justify-items: start; justify-content: stretch; gap: 2px;
+  min-width: 0; min-height: 52px; height: auto; padding: 8px 12px;
+  text-align: start; white-space: normal; overflow-wrap: anywhere;
+}
+.handoff-hosts .btn-ghost span { font-size: 12px; color: var(--text-secondary); }
 .pwa-install-action:is(.link-btn, .btn-ghost, .mobile-more-button) {
   display: inline-flex;
   align-items: center;

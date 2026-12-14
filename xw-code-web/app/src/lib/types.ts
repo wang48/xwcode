@@ -83,6 +83,8 @@ export interface SessionInfo {
   /** Opaque Host history cursor; useful when multiple writes share a timestamp. */
   historyRevision?: string
   running?: boolean
+  /** DSH has the agent loaded in this process. Only meaningful on a fresh session/list. */
+  agentAvailable?: boolean
   blank?: boolean
   pinned?: boolean
   /** Agent surface that owns this session (absent = native Harness). */

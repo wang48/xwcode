@@ -1,4 +1,8 @@
-import { MAX_PROMPT_IMAGES, MAX_PROMPT_IMAGE_BYTES, MAX_PROMPT_TOTAL_BYTES, PROMPT_IMAGE_TYPES, type PromptImage } from '../lib/types.js'
+import { MAX_PROMPT_IMAGES, MAX_PROMPT_IMAGE_BYTES, MAX_PROMPT_TOTAL_BYTES, PROMPT_IMAGE_TYPES, type PromptImage, type RemoteHostInfo } from '../lib/types.js'
+
+export function draftHostScope(host: RemoteHostInfo) {
+  return JSON.stringify([host.deviceId, host.membershipId, host.identityKey])
+}
 
 interface DraftValue {
   text: string
@@ -103,6 +107,44 @@ export class PromptDrafts {
       draft.subscribe(this.reportPending)
     }
     return draft
+  }
+  // Prepare locally, then commit only after a fresh catalog confirms the original DSH agent.
+  prepareHandoff(source: RemoteHostInfo, target: RemoteHostInfo, sessionId: string) {
+    const from = draftHostScope(source)
+    const to = draftHostScope(target)
+    const draft = this.get(from, sessionId)
+    const value = draft.snapshot()
+    return () => {
+      if (source.deviceId === target.deviceId || this.pairings.get(source.deviceId) !== from ||
+          this.get(from, sessionId).snapshot() !== value || value.reading || value.sending) {
+        throw new Error('草稿或连接已变化，请重新选择主机。')
+      }
+      const destination = this.get(to, sessionId)
+      const existing = destination.snapshot()
+      if (existing.text || existing.images.length || existing.reading || existing.sending) {
+        throw new Error('目标主机已有草稿，已保留两边的内容。请先处理目标主机的草稿。')
+      }
+      destination.update({ text: value.text, images: value.images, imageError: value.imageError })
+      draft.update({ text: '', images: [], imageError: '' })
+    }
+  }
+  // A branch may take two network round trips. Only transfer the draft the
+  // reader actually chose, never a later edit or a new submission.
+  prepareHarnessFork(host: RemoteHostInfo, source: string) {
+    const scope = draftHostScope(host)
+    const value = this.get(scope, source).snapshot()
+    if (value.reading || value.sending) throw new Error('还有附件或消息正在处理，请稍后再试。')
+    return (destination: string) => {
+      if (!destination.trim() || destination === source) throw new Error('主机未返回新的分支，草稿已保留。')
+      if (this.pairings.get(host.deviceId) !== scope || this.get(scope, source).snapshot() !== value) {
+        throw new Error('分支已创建，但草稿或连接已变化，未移动草稿。')
+      }
+      const existing = this.get(scope, destination).snapshot()
+      if (existing.text || existing.images.length || existing.reading || existing.sending) {
+        throw new Error('目标分支已有草稿，已保留两边的内容。')
+      }
+      this.moveToSession(scope, source, destination)
+    }
   }
   moveToSession(hostId: string | undefined, source: string | undefined, destination: string) {
     const draft = this.get(hostId, source)

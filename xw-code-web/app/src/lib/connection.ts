@@ -54,7 +54,7 @@ import {
 } from './agent-backends.js'
 import { CodexPromptLimitError, usageLimitMessage } from './codex-usage-limit.js'
 import { ClaudeSession } from './claude-session.js'
-import { sendHarnessInput } from './harness-input.js'
+import { harnessPathKey, sendHarnessInput } from './harness-input.js'
 import { executeHostCommand } from './commands.js'
 import { composeContextBreakdown, foldSurfaceEstimate } from './context-estimate.js'
 import { MuxFrameMapper } from './events.js'
@@ -2457,11 +2457,6 @@ export class RemoteConnection {
   }
 }
 
-function harnessPathKey(path: string): string {
-  if (/^(?:[a-z]:[\\/]|\\\\)/i.test(path)) return path.replaceAll('\\', '/').toLowerCase().replace(/\/+$/, '')
-  return path.replace(/\/+$/, '') || '/'
-}
-
 function catalogHarnessTitle(session: HarnessRemoteSession): string | undefined {
   const values = session.projections?.values
   return harnessTitle(values?.title) ?? harnessTitle(values?.sessionTitle) ??
@@ -2477,6 +2472,7 @@ function toSessionInfo(session: HarnessRemoteSession, workspaceId: string | unde
     ...(typeof session.updatedAt === 'number' ? { updatedAt: session.updatedAt } : {}),
     ...(Number.isSafeInteger(session.projections?.asOfSeq) ? { historyRevision: String(session.projections!.asOfSeq) } : {}),
     running: session.running === true,
+    ...(typeof session.agentAvailable === 'boolean' ? { agentAvailable: session.agentAvailable } : {}),
     ...(session.blank === undefined ? {} : { blank: session.blank }),
   }
 }

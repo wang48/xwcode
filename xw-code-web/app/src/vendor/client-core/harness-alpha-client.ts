@@ -45,6 +45,7 @@ export interface HarnessRemoteSession {
   sessionId: string
   updatedAt: number
   running: boolean
+  agentAvailable?: boolean
   blank?: boolean
   title?: string
   parentSessionId?: string

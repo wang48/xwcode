@@ -1,4 +1,17 @@
-import type { PromptOptions } from './types.js'
+import type { PromptOptions, SessionInfo } from './types.js'
+
+export function harnessPathKey(path: string): string {
+  if (/^(?:[a-z]:[\\/]|\\\\)/i.test(path)) return path.replaceAll('\\', '/').toLowerCase().replace(/\/+$/, '')
+  return path.replace(/\/+$/, '') || '/'
+}
+
+// Multiple processes can list the same idle session. Only the one with a live
+// agent can accept input without waiting for the other process to exit.
+export function hasHarnessAgent(source: SessionInfo, sessions: SessionInfo[]) {
+  return (source.backend ?? 'harness') === 'harness' && sessions.some(row =>
+    (row.backend ?? 'harness') === 'harness' && row.sessionId === source.sessionId && row.agentAvailable === true &&
+    (!source.cwd || !row.cwd || harnessPathKey(source.cwd) === harnessPathKey(row.cwd)))
+}
 
 const WAIT_LIMIT_MS = 30_000
 const RETRY_INTERVAL_MS = 1500

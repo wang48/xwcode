@@ -7,7 +7,9 @@ import { IconLock } from './icons'
 interface Props {
   visible: boolean
   automaticInput?: boolean
-  harnessWriterHeld?: boolean
+  harnessWriterHeld?: 'waiting' | 'confirming' | 'stopped'
+  continueHere?: (action: () => void) => void
+  onHandoffHarness?: () => void
   control?: CodexWriteControl
   observed?: CodexObservedState
   connected: boolean
@@ -36,7 +38,7 @@ function waitForNextCheck(delay: number, signal: AbortSignal): Promise<void> {
   })
 }
 
-export function SessionWriteNotice({ visible, automaticInput, harnessWriterHeld, control, observed, connected, disabled, busy, setBusy, hasDraft, onQueue, onControl, onFork, showToast }: Props) {
+export function SessionWriteNotice({ visible, automaticInput, harnessWriterHeld, continueHere, onHandoffHarness, control, observed, connected, disabled, busy, setBusy, hasDraft, onQueue, onControl, onFork, showToast }: Props) {
   const [confirmTurn, setConfirmTurn] = useState<string>()
   const [feedback, setFeedback] = useState<CodexWriteControlResult>()
   const [waitState, setWaitState] = useState<'checking' | 'waiting' | 'expired' | 'backgrounded'>()
@@ -92,8 +94,12 @@ export function SessionWriteNotice({ visible, automaticInput, harnessWriterHeld,
     title = working ? '其他设备正在处理本轮' : '输入权在其他设备'
     description = working ? '等本轮结束，或在发起设备交还后再试。' : '在持有输入权的设备点「交还输入权」，或稍后再试。'
   } else if (harnessWriterHeld) {
-    title = 'DSH 会话仍被占用，已停止等待'
-    description = '草稿已保留。可切换到持有会话的主机，或等任务完成、退出原 DSH 后重试。'
+    title = harnessWriterHeld === 'confirming' ? '正在确认原会话是否已接收消息'
+      : harnessWriterHeld === 'waiting' ? '原 DSH 进程占用会话，30 秒内自动重试' : '已停止等待，草稿已保留'
+    if (harnessWriterHeld !== 'confirming') {
+      description = harnessWriterHeld === 'waiting' ? '等任务完成再完全退出独立 DSH，释放后自动发送。' : '等任务完成，完全退出独立 DSH 后重试。下次可从 XW Code 打开共享 DSH 窗口。'
+      if (onFork) description += '分支保留到最近完成的一轮，需手动发送。'
+    }
   } else if (!onControl && !working) {
     title = '等待其他窗口释放输入权'
   }
@@ -195,13 +201,18 @@ export function SessionWriteNotice({ visible, automaticInput, harnessWriterHeld,
         {description && <span>{description}</span>}
       </div>
       <div className="writer-notice-actions">
+        {onHandoffHarness && continueHere && <div className="writer-handoff">
+          <button type="button" className="write-control-action" disabled={disabled}
+            onClick={() => continueHere(onHandoffHarness)}>在其他主机继续</button>
+        </div>}
         {onQueue && <button type="button" className="write-control-action" data-testid="queue-to-original"
           disabled={disabled || !hasDraft || acquiring} onClick={() => void onQueue()}>发送到原窗口</button>}
         {onControl && <button type="button" className="write-control-action" data-testid="write-control-action"
           disabled={!acquiring && (disabled || stopping)} onClick={() => void handleControl()}>{acquiring ? '取消等待' : busy ? '请稍候…' : label}</button>}
         {confirming && <button type="button" className="link-btn" disabled={disabled} onClick={() => setConfirmTurn(undefined)}>取消</button>}
         {!confirming && onFork && <button type="button" className="link-btn fork-session" disabled={disabled || acquiring}
-          title="保留历史和当前草稿，在分支中继续" onClick={() => void fork()}>
+          title={harnessWriterHeld ? '从最近完成的一轮创建分支，保留草稿和附件' : '保留历史和当前草稿，在分支中继续'}
+          onClick={() => continueHere ? continueHere(() => void fork()) : void fork()}>
           <span>{hasDraft ? '带草稿创建分支' : '创建分支'}</span>
         </button>}
       </div>

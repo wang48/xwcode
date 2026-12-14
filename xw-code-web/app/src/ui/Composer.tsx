@@ -81,11 +81,13 @@ export interface ComposerProps {
   backend: string
   permission: string
   onForkLockedSession?: () => Promise<void>
+  onHandoffHarness?: () => void
   writeControl?: CodexWriteControl
   onControlSession?: (action: 'acquire' | 'release' | 'takeover', expectedTurnId?: string, signal?: AbortSignal) => Promise<CodexWriteControlResult>
   onSteer?: (text: string, images?: PromptImage[]) => Promise<boolean>
   onQueueExternal?: (text: string, images?: PromptImage[]) => Promise<void>
-  onSend: (text: string, images?: PromptImage[], followUpBehavior?: CodexFollowUpBehavior, options?: PromptOptions) => Promise<boolean | 'queued'>
+  onSend: (text: string, images?: PromptImage[], followUpBehavior?: CodexFollowUpBehavior,
+    options?: PromptOptions & { onWriterCancelled?: () => void }) => Promise<boolean | 'queued'>
   onCancel: () => Promise<void>
   onSelectModel: (selection: ModelSelection) => Promise<void>
   onSelectPermission: (preset: string) => Promise<void>
@@ -267,6 +269,7 @@ export function Composer({
   backend,
   permission,
   onForkLockedSession,
+  onHandoffHarness,
   writeControl,
   onControlSession,
   onSend,
@@ -298,20 +301,26 @@ export function Composer({
   const [directMenu, setDirectMenu] = useState(false)
   const [busy, setBusy] = useState(false)
   const [stopping, setStopping] = useState(false)
-  const harnessRequest = useRef<AbortController | null>(null)
-  const [waitingForWriter, setWaitingForWriter] = useState(false)
+  const harnessRequest = useRef<{ controller: AbortController; afterCancel?: () => void } | null>(null)
+  const [writerWait, setWriterWait] = useState<'waiting' | 'confirming'>()
+  const waitingForWriter = writerWait !== undefined
+  const cancelWriterWait = useCallback(() => {
+    const request = harnessRequest.current
+    if (!request) return
+    request.afterCancel = undefined
+    request.controller.abort()
+  }, [])
   useEffect(() => {
     if (backend !== 'harness') return
-    const cancel = () => harnessRequest.current?.abort()
-    const onVisibility = () => { if (document.hidden) cancel() }
+    const onVisibility = () => { if (document.hidden) cancelWriterWait() }
     document.addEventListener('visibilitychange', onVisibility)
-    window.addEventListener('pagehide', cancel)
+    window.addEventListener('pagehide', cancelWriterWait)
     return () => {
       document.removeEventListener('visibilitychange', onVisibility)
-      window.removeEventListener('pagehide', cancel)
-      cancel()
+      window.removeEventListener('pagehide', cancelWriterWait)
+      cancelWriterWait()
     }
-  }, [backend, sessionId, connected])
+  }, [backend, sessionId, connected, cancelWriterWait])
   const [actionError, setActionError] = useState<string | undefined>(undefined)
   const [toast, setToast] = useState<ToastState | null>(null)
   const [queueReceipt, setQueueReceipt] = useState(0)
@@ -501,12 +510,13 @@ export function Composer({
     // typing in search, a question, or another session.
     if (!window.matchMedia('(pointer: coarse)').matches) textareaRef.current?.focus({ preventScroll: true })
     draft.update({ sending: true })
-    const request = harnessQueue ? new AbortController() : null
+    const request = harnessQueue ? { controller: new AbortController() } : null
     harnessRequest.current = request
     const unsubscribe = request && draft.subscribe(() => {
       const latest = draft.snapshot()
-      if (latest.text !== current.text || latest.images !== current.images) request.abort()
+      if (latest.text !== current.text || latest.images !== current.images || latest.reading) cancelWriterWait()
     })
+    let writerCancelled = false
     try {
       const attachments = current.images.length ? current.images : undefined
       if ((backend === 'codex' || harnessQueue) && /^\/goal(?:\s|$)/.test(text)) {
@@ -524,8 +534,13 @@ export function Composer({
       }
       const receipt = !automaticInput && running && onSteer
         ? await onSteer(text, attachments) : await onSend(text, attachments, behavior, request ? {
-          signal: request.signal,
-          onWriterWait: () => { if (!request.signal.aborted) setWaitingForWriter(true) },
+          signal: request.controller.signal,
+          onWriterCancelled: () => { writerCancelled = true },
+          onWriterWait: () => {
+            if (request.controller.signal.aborted) return
+            setWriterWait('waiting')
+            request.controller.signal.addEventListener('abort', () => setWriterWait('confirming'), { once: true })
+          },
         } : undefined)
       if (!receipt) return
       if (receipt === 'queued') refreshQueue()
@@ -536,13 +551,16 @@ export function Composer({
       })
     } finally {
       unsubscribe?.()
+      let next: (() => void) | undefined
       if (request && harnessRequest.current === request) {
+        if (writerCancelled && !document.hidden) next = harnessRequest.current.afterCancel
         harnessRequest.current = null
-        setWaitingForWriter(false)
+        setWriterWait(undefined)
       }
       draft.update({ sending: false })
+      next?.()
     }
-  }, [automaticInput, backend, canSubmit, hasSession, handleNewSession, harnessQueue, onExecuteCommand, onSend, onSteer, running, draft, refreshQueue, showToast])
+  }, [automaticInput, backend, canSubmit, cancelWriterWait, hasSession, handleNewSession, harnessQueue, onExecuteCommand, onSend, onSteer, running, draft, refreshQueue, showToast])
 
   const handleKeyDown = (event: ReactKeyboardEvent<HTMLTextAreaElement>): void => {
     if (!connected) return
@@ -1018,10 +1036,26 @@ export function Composer({
       ? `${(Math.min(100, contextPercent) / 100) * CONTEXT_RING_CIRCUMFERENCE} ${CONTEXT_RING_CIRCUMFERENCE}`
       : undefined
 
+  const writerDisabled = busy || reading || (sending && writerWait !== 'waiting') || !connected || !hasSession || readOnly
+  const continueHere = (action: () => void) => {
+    if (writerDisabled || document.hidden) return
+    const request = harnessRequest.current
+    if (!request) {
+      if (!waitingForWriter && !draft.snapshot().sending) action()
+      return
+    }
+    // A retry may already be on the wire. Never leave this session until the
+    // Host confirms it rejected the original message.
+    if (!waitingForWriter || request.controller.signal.aborted) return
+    request.afterCancel = action
+    request.controller.abort()
+  }
   const writeOptions = (
     <SessionWriteNotice visible={inlineControl || menu === 'input-control'}
       control={writeControl} onControl={onControlSession} onFork={onForkLockedSession}
-      harnessWriterHeld={harnessQueue && retrySend}
+      harnessWriterHeld={harnessQueue && retrySend ? writerWait ?? 'stopped' : undefined}
+      continueHere={harnessQueue && retrySend ? continueHere : undefined}
+      onHandoffHarness={harnessQueue && retrySend ? onHandoffHarness : undefined}
       automaticInput={automaticInput}
       hasDraft={Boolean(value.trim() || images.length)} connected={connected} observed={observedState}
       onQueue={!goalDraft && !automaticInput && onQueueExternal ? async () => {
@@ -1039,7 +1073,7 @@ export function Composer({
           showToast('error', errorMessage(error, '尚未确认是否排队，请核对原会话。草稿已保留。'))
         } finally { draft.update({ sending: false }) }
       } : undefined}
-      disabled={busy || reading || sending || !connected || !hasSession || readOnly}
+      disabled={writerDisabled}
       busy={busy} setBusy={setBusy} showToast={showToast} />
   )
 
@@ -1188,7 +1222,7 @@ export function Composer({
             </button>
           )}
           {waitingForWriter && <button type="button" className="send-btn retry-send" data-testid="cancel-writer-wait"
-            onClick={() => harnessRequest.current?.abort()}>取消等待</button>}
+            disabled={writerWait === 'confirming'} onClick={cancelWriterWait}>{writerWait === 'confirming' ? '确认中…' : '取消等待'}</button>}
           {!waitingForWriter && (!running || (followUpDraft && !(harnessQueue && sending))) && (
             <button
               type="submit"
@@ -1205,8 +1239,7 @@ export function Composer({
         </div>
       </div>
 
-      {waitingForWriter && <div className="composer-hint" role="status">正在等待 DSH 释放输入权，释放后会自动发送。</div>}
-      {!waitingForWriter && backend !== 'codex' && (retrySend || onForkLockedSession || onControlSession) && writeOptions}
+      {backend !== 'codex' && (retrySend || onForkLockedSession || onControlSession) && writeOptions}
       {connected && (hint.warn || (backend !== 'codex' && !inlineControl && notice)) && (
         <div className={hint.warn ? 'composer-hint warn' : 'composer-hint'} role="status">{hint.text}</div>
       )}
