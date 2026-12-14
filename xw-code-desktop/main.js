@@ -33,6 +33,7 @@ const { getWindowsUpdateTarget, applyWindowsUpdate } = require('./src/windows-up
 const os = require('node:os')
 const path = require('node:path')
 const { resolveWindowsDshRuntime, resolveMacDshRuntime } = require('./src/dsh-runtime.cjs')
+const { sharedDshWindow } = require('./src/shared-dsh.cjs')
 
 if (process.platform === 'darwin') {
   // Finder starts apps without the user's shell PATH. Include the standard
@@ -125,6 +126,7 @@ let readRelayClients = null
 let serverProc = null
 let webProc = null
 let hostProc = null
+let sharedDsh
 let hostFilesChanged
 function hostUpdatePending() {
   return Boolean(hostProc && state.hostStatus === 'ready' && hostFilesChanged?.())
@@ -285,9 +287,13 @@ function spawnEmbedded(name, entry, env, options = {}) {
     stdio: ['ignore', 'pipe', 'pipe', 'ipc'],
     windowsHide: true,
   })
-  if (options.dsh) {
-    // DSH prints its local Web login token during startup. Keep that output private.
-    child.stdout.resume()
+  if (options.dshPort) {
+    // Keep the login line inside the main process, out of all log streams.
+    sharedDsh = sharedDshWindow({
+      child, port: options.dshPort, BrowserWindow, session: require('electron').session,
+      icon: WINDOW_ICON, backgroundColor: windowBackground(desktopTheme),
+      onReady: () => { if (!shuttingDown && child === hostProc && tray) buildTrayMenu() },
+    })
     child.stderr.resume()
   } else if (name === 'server') {
     connectionHistory().observe(child, options.relayLogLevel, line => {
@@ -315,6 +321,8 @@ function spawnEmbedded(name, entry, env, options = {}) {
           (name === 'server' && child !== serverProc) || (name === 'web' && child !== webProc)) return
       appLog(`${name} exited unexpectedly (code=${code} signal=${signal})`)
       if (name === 'host') {
+        sharedDsh = undefined
+        if (tray) buildTrayMenu()
         hostProc = null
         stopHostMonitor()
         writeStatus({ hostPid: 0, hostStatus: 'error', hostOnline: false, hostHealth: null, hostHealthPort: 0,
@@ -673,13 +681,13 @@ async function spawnHostProcess(serverPort, entry, mode, extra = {}) {
       const plugin = path.join(path.dirname(entry), 'dsh-host.mjs')
       fs.writeFileSync(patch, JSON.stringify([{ insert: [{ id: 'remote-console-host', name: require('node:url').pathToFileURL(plugin).href }] }]))
       const port = await getFreePort()
-      // A separate profile keeps Web UI plugins out of the service process while
+      // The shared Web UI and Host run together in a dedicated profile.
       // DSH_HOME still points at the owner's normal sessions and model settings.
       const profile = 'remote-console-' + crypto.createHash('sha256').update(state.userData).digest('hex').slice(0, 12)
       const dshHome = process.env.DSH_HOME || path.join(os.homedir(), '.dsh')
       const profileDirectory = path.join(dshHome, 'profiles', profile)
       const template = fs.existsSync(profileDirectory) ? [] : ['--from-default-profile', 'web']
-      launch = { ...launch, dsh: true, executable: extra.dsh.executable,
+      launch = { ...launch, dshPort: port, executable: extra.dsh.executable,
         args: ['--expose-internals', extra.dsh.cli, '--profile', profile, ...template, '--patch', patch, '--no-open', '--host', '127.0.0.1', '--port', String(port)] }
     }
     if (owner !== serverProc) return { mode, error: 'server stopped' }
@@ -704,6 +712,7 @@ async function spawnHostProcess(serverPort, entry, mode, extra = {}) {
       hostBackends: info.backends,
     })
     if (mode === 'real') startHostMonitor(healthPort)
+    if (tray) buildTrayMenu()
     appLog(
       `embedded host ready (${mode === 'real' ? 'real' : mode})${info.deviceId ? ` deviceId=${info.deviceId}` : ''}` +
         ` online=${info.online} backends=${info.backends.length}${info.backends.length ? ` [${info.backends.map(b => b.backend).join(',')}]` : ''}`,
@@ -768,6 +777,8 @@ async function startHost(serverPort) {
 
 async function stopHost() {
   stopHostMonitor()
+  sharedDsh?.close()
+  sharedDsh = undefined
   const previous = hostProc
   hostProc = null
   if (previous) await killChild(previous, 'host', { gracefulIpc: true }).catch(() => {})
@@ -900,7 +911,7 @@ function windowsOverlay(theme, height = 32) {
 }
 
 const rendererPreferences = {
-  additionalArguments: ['--dsh-workspace-settings', '--dsh-shared-theme', '--xw-open-codex-thread', '--xw-login-servers',
+  additionalArguments: ['--dsh-workspace-settings', '--dsh-shared-theme', '--xw-open-codex-thread', '--xw-open-shared-dsh', '--xw-login-servers',
     ...(process.platform === 'darwin' ? ['--xw-mac-titlebar'] : []), ...(isPreview ? ['--xw-preview'] : [])],
   preload: PRELOAD,
   contextIsolation: true,
@@ -1020,6 +1031,13 @@ function showWindow() {
 }
 
 // ---------------------------------------------------------------------------
+function sharedDshItem() {
+  return {
+    label: '打开共享 DSH 窗口',
+    click: () => sharedDsh?.open().catch(error => dialog.showErrorBox('共享 DSH', error.message)),
+  }
+}
+
 function settingsItems() {
   return [
       { label: '返回 XW Code 主页', click: () => settingsView ? closeSettings() : mainWindow.loadURL(workspaceUrl()) },
@@ -1027,6 +1045,7 @@ function settingsItems() {
         click: item => toggleServer(item.checked).catch(error => dialog.showErrorBox('本机服务', error.message)).finally(buildTrayMenu) },
       { label: '切换服务器…', click: () => openServerManager('endpoints') },
       { label: '打开控制台', enabled: state.phase === 'ready', click: openConsole },
+      ...(sharedDsh?.available() ? [sharedDshItem()] : []),
       { label: '复制访问地址', click: () => clipboard.writeText(serviceUrls()[0] || '') },
       { label: '本机服务设置…', click: () => openServerManager('network') },
       { label: '复制登录账号', click: () => clipboard.writeText(credentials?.account ?? '') },
@@ -1058,6 +1077,7 @@ function workspaceMenu(name, win) {
     case 'file':
       return [
         { label: '设置…', click: () => openServerManager() },
+        ...(sharedDsh?.available() ? [sharedDshItem()] : []),
         { label: '设备配对…', click: () => openServerManager('pairing') },
         { label: '切换服务器…', click: () => openServerManager('endpoints') },
         { type: 'separator' },
@@ -1776,12 +1796,13 @@ function updateMenuItem() {
 async function restartForUpdate(confirm = false) {
   const { phase, latestVersion } = updater.snapshot()
   if (phase !== 'ready') return updater.snapshot()
-  if (confirm || workspaceHasDrafts) {
+  const sharedOpen = sharedDsh?.isOpen()
+  if (confirm || workspaceHasDrafts || sharedOpen) {
     if (!mainWindow || mainWindow.isDestroyed()) return updater.snapshot()
     const { response } = await dialog.showMessageBox(mainWindow, { type: 'question',
       message: workspaceHasDrafts ? '工作区有尚未发送的草稿，现在重启？' : '重启并更新到 XW Code ' + latestVersion + '？',
-      detail: '也可以继续工作，下次启动时安装更新。',
-      buttons: [workspaceHasDrafts ? '继续编辑' : '稍后', '重启并更新'], defaultId: 0, cancelId: 0 })
+      detail: sharedOpen ? '重启会关闭共享 DSH 窗口，请先保存其中未发送的内容。' : '也可以继续工作，下次启动时安装更新。',
+      buttons: [workspaceHasDrafts || sharedOpen ? '继续编辑' : '稍后', '重启并更新'], defaultId: 0, cancelId: 0 })
     if (response !== 1 || shuttingDown || updater.snapshot().phase !== 'ready') return updater.snapshot()
   }
   const result = await updater.install()
@@ -1846,10 +1867,19 @@ ipcMain.handle('desktop:local-login', async event => {
   const { account, token } = await response.json()
   return { account, token }
 })
+function isLocalHostWorkspace(event, hostId) {
+  return isReadyWorkspace(event) && event.senderFrame.url.split('#', 1)[0] === state.url + '/' &&
+    hostProc?.exitCode === null && state.hostMode === 'real' && state.hostStatus === 'ready' &&
+    state.hostOnline && Boolean(state.hostDeviceId) && hostId === state.hostDeviceId
+}
+ipcMain.handle('desktop:open-shared-dsh', async (event, hostId) => {
+  if (!isLocalHostWorkspace(event, hostId) || !sharedDsh?.available()) {
+    throw new Error('请先连接本机已启用 DSH 的主机。')
+  }
+  await sharedDsh.open()
+})
 ipcMain.handle('desktop:open-codex-thread', async (event, hostId, threadId) => {
-  if (!isReadyWorkspace(event) || event.senderFrame.url.split('#', 1)[0] !== state.url + '/' ||
-      !hostProc || hostProc.exitCode !== null || state.hostMode !== 'real' || state.hostStatus !== 'ready' ||
-      !state.hostOnline || !state.hostDeviceId || hostId !== state.hostDeviceId) {
+  if (!isLocalHostWorkspace(event, hostId)) {
     throw new Error('只能打开本机已连接主机的 Codex 会话。')
   }
   await shell.openExternal(codexThreadUrl(threadId))
@@ -1944,6 +1974,7 @@ ipcMain.handle('desktop:open-data', () => shell.openPath(state.userData))
 ipcMain.handle('desktop:open-logs', () => shell.openPath(path.join(state.userData, 'logs')))
 // Embedded Host ("本机 Agent") controls.
 ipcMain.handle('desktop:host-status', () => ({
+  sharedDsh: sharedDsh?.available() ?? false,
   updatePending: hostUpdatePending(),
   hostStatus: state.hostStatus,
   hostMode: state.hostMode,

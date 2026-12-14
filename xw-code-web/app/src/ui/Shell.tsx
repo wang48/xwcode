@@ -33,6 +33,7 @@ import { sessionActivityKey, type SessionActivity } from './session-activity.js'
 import { echoesPrompt, outgoingTurn, reconcileOutgoingSnapshot, withOutgoingUser, type OutgoingTurn } from './outgoing-turn'
 import { DesktopMenuBar } from './DesktopMenuBar'
 import { DesktopUpdateButton } from './DesktopUpdateButton'
+import { useSharedDshWindow } from './SharedDshWindow'
 import { HostMenuButton } from './HostMenuButton'
 import { HostQuotaButton } from './HostQuotaButton'
 import { CreateSessionDialog } from './CreateSessionDialog'
@@ -1581,6 +1582,9 @@ export function Shell({
     collapsed: searchTerm ? searchFolds : collapsedGroups,
     toggle: (key: string) => setFolds(current => ({ ...current, [key]: !current[key] })),
   }
+  const localDshCandidate = selectedSession && selectedBackend === 'harness' && !settingsVisible && (!isMobile || screen === 'chat') &&
+    connection === 'connected' && !switchingHostId && backendStatuses.some(status => status.backend === 'harness' && status.available)
+  const sharedDshWindow = useSharedDshWindow(localDshCandidate ? host?.deviceId : undefined, setShellError)
   const showUpdateInList = !isMobile && sessionListOpen
   const updateButton = window.desktopChrome?.onUpdate && <DesktopUpdateButton
     compact={!showUpdateInList} onError={error => setShellError(errorMessage(error))} />
@@ -1591,6 +1595,7 @@ export function Shell({
       wide={isMobile ? undefined : {
         selectedHostId: host?.deviceId, connected: connection === 'connected' && !switchingHostId,
         pending: organizing, searching: !!searchTerm,
+        sharedDshWindow,
         togglePin: session => { void organizeSession(session, 'pin').catch(reason => setShellError(errorMessage(reason))) },
         archive: session => { void organizeSession(session, 'archive').catch(reason => setShellError(errorMessage(reason))) },
       }}
@@ -1712,6 +1717,7 @@ export function Shell({
             connection={connection}
             serverHealth={serverHealth}
             session={selectedSession}
+            sharedDshWindow={sharedDshWindow}
             syncStatus={connection !== 'connected' ? (cachedPreview || messages.length ? '离线缓存' : '等待连接')
               : historyError ? '同步失败' : historySync === 'retrying' ? '等待重试'
               : historyLoading || cachedPreview || historySync === 'updating' ? '同步中' : '已同步'}

@@ -238,6 +238,32 @@ async function readJson(file) {
   }
 }
 
+async function verifySharedDsh(page, debugPort) {
+  const targets = async () => (await fetch(`http://127.0.0.1:${debugPort}/json/list`)).json()
+  const before = new Set((await targets()).map(item => item.id))
+  await page.waitFor('window.desktopShell.getHostStatus().then(status => status.sharedDsh && status.hostOnline)', 15000, 'shared DSH Host')
+  record('shared DSH accepts only the local Host', await page.evaluate(`(async () => {
+    const { hostDeviceId } = await window.desktopShell.getHostStatus()
+    const open = window.desktopShell.openSharedDsh
+    const rejected = await open(hostDeviceId + '-other').then(() => false, () => true)
+    await Promise.all([open(hostDeviceId), open(hostDeviceId)])
+    return rejected
+  })()`))
+  const added = (await targets()).filter(item => item.type === 'page' && !before.has(item.id))
+  if (added.length !== 1 || !/^http:\/\/127\.0\.0\.1:\d+\/$/.test(added[0].url)) {
+    throw new Error('Expected a single shared DSH window with a clean loopback URL')
+  }
+  const view = await Cdp.connect(added[0].webSocketDebuggerUrl)
+  try {
+    await view.waitFor("document.querySelectorAll('button').length > 1", 10000, 'DSH Web UI')
+    record('shared DSH loads without desktop IPC or a token in the URL',
+      await view.evaluate('!window.desktopShell && !window.require && !location.search && !location.hash'))
+  } finally {
+    view.close()
+    await fetch(`http://127.0.0.1:${debugPort}/json/close/${added[0].id}`)
+  }
+}
+
 async function settingsView(debugPort, section) {
   const deadline = Date.now() + 15000
   while (Date.now() < deadline) {
@@ -956,7 +982,8 @@ async function main() {
     manager = await settingsView(debugPort, 'overview')
     await manager.waitFor("Boolean(window.desktopShell && document.getElementById('save'))", 15000, 'settings loaded')
     const initial = await manager.evaluate('window.desktopShell.getServerInfo()')
-    record('native Codex chat links are absent in settings', await manager.evaluate("typeof window.desktopShell.openCodexThread === 'undefined'"))
+    record('native Codex and shared DSH links are absent in settings',
+      await manager.evaluate("!window.desktopShell.openCodexThread && !window.desktopShell.openSharedDsh"))
     captureRenderedWindow(electronChild.pid, 'desktop-settings')
     record('captured the composite settings window with its workspace toolbar', true)
     record('first launch waits for configuration', initial.phase === 'stopped' && !initial.url && !initial.passwordSet)
@@ -1166,6 +1193,7 @@ async function main() {
         return (await rejectMessage(hostDeviceId)).includes('无效的 Codex 会话 ID') &&
           (await rejectMessage(hostDeviceId + '-other')).includes('本机已连接主机')
       })()`))
+      if (process.env.DSH_VERIFY_SHARED_DSH === '1') await verifySharedDsh(cdp, debugPort)
       if (process.env.DSH_VERIFY_INPUT_HANDOFF !== '1' && !sharedControl) {
         await verifyWorkspaceSwitches(cdp, debugPort, electronChild.pid)
       }

@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react'
+import { useEffect, useState, type ReactNode } from 'react'
 import type { AgentBackend, SessionInfo } from '../lib/types.js'
 import { BACKEND_META } from './backend.js'
 import { formatRelativeTime } from './format'
@@ -26,6 +26,7 @@ export interface LiveSessionStatus {
 }
 
 export interface WideListActions {
+  sharedDshWindow?: ReactNode
   selectedHostId: string | undefined
   connected: boolean
   pending: boolean
@@ -180,7 +181,9 @@ export function SessionList({
             <IconChevronRight size={12} /><span>{BACKEND_META[backend].label}</span>
             {collapsed[backend] && sections.some(group => hasUnread(group)) && <SessionIndicator state="unread" />}
             <span className="ws-count">{sections.reduce((count, group) => count + group.sessions.length, 0)}</span>
-          </button></h3>
+          </button>
+          {backend === 'harness' && wide?.sharedDshWindow && sections.every(group => group.hostId === wide.selectedHostId)
+            ? wide.sharedDshWindow : null}</h3>
           {notice && !collapsed[backend] && <p className="source-status-note">{notice}</p>}
           {!collapsed[backend] && sections.map(group => {
             const rows = wide || mobileHome ? group.sessions.filter(session => !session.pinned) : group.sessions

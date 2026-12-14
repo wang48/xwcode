@@ -11,8 +11,9 @@ interface Window {
     connect(address: string): Promise<boolean>
   }
   desktopShell?: {
-    getHostStatus(): Promise<{ hostDeviceId?: string; updatePending?: boolean }>
+    getHostStatus(): Promise<{ hostDeviceId?: string; updatePending?: boolean; sharedDsh?: boolean }>
     openCodexThread?(hostId: string, threadId: string): Promise<void>
+    openSharedDsh?(hostId: string): Promise<void>
   }
   desktopAppearance?: { theme: 'light' | 'dark' | null }
   desktopChrome?: {

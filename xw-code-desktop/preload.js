@@ -312,6 +312,9 @@ if (location.protocol === 'file:' || (!location.pathname.startsWith('/__dsh_cons
   captureWindow: () => ipcRenderer.invoke('desktop:capture-window'),
   /** Embedded Host ("本机 Agent") status/backends. */
   getHostStatus: () => ipcRenderer.invoke('desktop:host-status'),
+  ...(localConsole && !location.search && process.argv.includes('--xw-open-shared-dsh') ? {
+    openSharedDsh: hostId => ipcRenderer.invoke('desktop:open-shared-dsh', hostId),
+  } : {}),
   ...(localConsole && !location.search && process.argv.includes('--xw-open-codex-thread') ? {
     openCodexThread: (hostId, threadId) => ipcRenderer.invoke('desktop:open-codex-thread', hostId, threadId),
   } : {}),

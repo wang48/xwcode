@@ -2,7 +2,7 @@ import { SessionTitle } from './SessionTitle'
 import { previewInstance } from './instance'
 import type { ServerHealth } from './useServerHealth'
 import { HostMenuButton } from './HostMenuButton'
-import { useLayoutEffect, useRef } from 'react'
+import { useLayoutEffect, useRef, type ReactNode } from 'react'
 import { AccountMenu, SearchToggle, ThemeToggle } from './WorkspaceTools'
 import { PwaInstallAction } from './PwaInstallAction'
 import { SessionSearch } from './SessionSearch'
@@ -29,6 +29,7 @@ export interface TopbarProps {
   connection: ConnectionState
   serverHealth: ServerHealth
   session: SessionInfo | undefined
+  sharedDshWindow?: ReactNode
   syncStatus: string
   workspace: WorkspaceInfo | undefined
   account: AccountInfo | undefined
@@ -60,6 +61,7 @@ export function Topbar({
   connection,
   serverHealth,
   session,
+  sharedDshWindow,
   syncStatus,
   workspace,
   account,
@@ -139,6 +141,7 @@ export function Topbar({
           </div>
         ) : null}
       </div>
+      {sharedDshWindow}
       {isChatScreen && !isMock && <PwaInstallAction placement="toolbar" />}
       {isChatScreen && <HostMenuButton placement="chat" label={hostLabel} description={hostDescription}
         connection={indicatorState} statusLabel={indicatorLabel}

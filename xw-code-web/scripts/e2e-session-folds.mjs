@@ -142,6 +142,68 @@ async function check(name, run) {
   }
 }
 
+async function checkSharedDshWindow(browser) {
+  const { ctx, page, root } = await prepare(browser, false)
+  const button = '[data-testid="open-shared-dsh"]'
+  const primary = '.topbar ' + button
+  const source = section(root, 'DSH') + ' ' + button
+  const draft = '[data-testid="composer-input"]'
+  try {
+    await page.click(row(root, 'DSH', 's-1'))
+    await page.waitForSelector(draft)
+    assert.equal(await page.$(button), null, 'ordinary web sessions have no desktop action')
+    await page.type(draft, 'keep here')
+    const headerHeight = await page.$eval('.topbar', el => el.offsetHeight)
+    await page.click(row(root, 'Codex', 'codex:review-1'))
+    await page.evaluate(() => {
+      window.sharedChecks = 0
+      window.sharedCalls = []
+      window.sharedStatus = {hostDeviceId:'different-device', sharedDsh:true}
+      window.desktopShell = {
+        getHostStatus: async () => { window.sharedChecks++; return window.sharedStatus },
+        openSharedDsh: async (...args) => {
+          window.sharedCalls.push(args)
+          if (window.sharedCalls.length > 1) throw new Error('本机 DSH 已停止')
+          await new Promise(resolve => { window.finishShared = resolve })
+        },
+      }
+    })
+    await page.click(row(root, 'DSH', 's-1'))
+    await page.waitForFunction(() => window.sharedChecks > 0)
+    assert.equal(await page.$(button), null, 'a different paired host cannot open the local DSH')
+    const refresh = async enabled => {
+      const previous = await page.evaluate(sharedDsh => {
+        const checks = window.sharedChecks
+        window.sharedStatus = {hostDeviceId:'host-studio', sharedDsh}
+        window.dispatchEvent(new Event('focus'))
+        return checks
+      }, enabled)
+      await page.waitForFunction(before => window.sharedChecks > before, {}, previous)
+    }
+    await refresh(false)
+    assert.equal(await page.$(button), null, 'the embedded DSH is unavailable')
+    // Startup completes without switching sessions or refocusing the window.
+    await page.evaluate(() => { window.sharedStatus.sharedDsh = true })
+    await page.waitForSelector(primary, {visible:true})
+    await page.waitForSelector(source, {visible:true})
+    assert.equal(await page.$eval('.topbar', el => el.offsetHeight), headerHeight)
+    assert.match(await page.$eval(primary, el => el.title), /内置.*同一会话.*任务结束.*完全退出独立 DSH/)
+    assert.deepEqual(await page.evaluate(() => window.sharedCalls), [])
+    await page.click(primary)
+    await page.waitForSelector(source + ':disabled')
+    await page.evaluate(() => window.finishShared())
+    await page.waitForSelector(source + ':enabled')
+    await page.click(source)
+    await page.waitForFunction(() => document.querySelector('[data-testid="shell-error"]')?.textContent.includes('本机 DSH 已停止'))
+    assert.deepEqual(await page.evaluate(() => window.sharedCalls), [['host-studio'], ['host-studio']])
+    assert.equal(await page.$eval(draft, el => el.value), 'keep here')
+    assert.equal(await expanded(page, section(root, 'DSH') + ' .backend-section-toggle'), true)
+    await page.click(row(root, 'Codex', 'codex:review-1'))
+    await page.waitForSelector(button, {hidden:true})
+    assert.equal(await page.$(button), null, 'Codex does not expose the DSH window')
+  } finally { await ctx.close() }
+}
+
 async function checkHarnessHostHandoff(browser, outcome) {
   const { ctx, page, root } = await prepare(browser, true, 'ready', false, async outcome => {
     const client = window.__dshClient
@@ -1338,6 +1400,7 @@ try {
   })
   await check('Mobile / project actions create in the targeted DSH workspace', () => verifyProjectActions(browser, prepare, true))
   await check('Conversation drafts / keep editing offline and send manually after reconnect', () => verifyOfflineDraft(browser, prepare))
+  await check('Desktop / shared DSH opens only for the active local DSH without sending a draft', () => checkSharedDshWindow(browser))
   await check('Mobile / DSH moves an unsent draft to its live agent for manual sending', () => checkHarnessHostHandoff(browser, 'ready'))
   await check('Mobile / DSH rolls back and keeps the draft when only a different session is live', () => checkHarnessHostHandoff(browser, 'cold'))
   await check('Mobile / DSH reports no other online hosts without switching', () => checkHarnessHostHandoff(browser, 'offline'))
