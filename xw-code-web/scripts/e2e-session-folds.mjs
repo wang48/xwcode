@@ -1249,7 +1249,7 @@ try {
       for (let i = 0; i < 2; i++) {
         await page.click(theme)
         await page.waitForSelector(toggle, {visible:true})
-        assert.equal(await page.$('.desktop-menu-bar .desktop-update'), null, 'older desktop without update bridge')
+        assert.equal(await page.$('.desktop-update'), null, 'older desktop without update bridge')
         assert.equal(await page.$eval(toggle, button => {
           const strip = button.parentElement
           return button.getBoundingClientRect().left >= 84 &&
@@ -1263,46 +1263,77 @@ try {
       }
     } finally { await ctx.close() }
   })
-  for (const platform of ['win32', 'darwin']) await check('Desktop / ' + platform + ' title bar follows native update state', async () => {
+  for (const platform of ['win32', 'darwin']) await check('Desktop / ' + platform + ' sidebar shows native updates without manual refresh', async () => {
     const { ctx, page } = await prepare(browser, false)
-    const button = '.desktop-menu-bar .desktop-update'
+    const button = '.desktop-update'
+    const wide = '#workspace-sidebar .desktop-update'
+    const compact = '.desktop-rail .desktop-update'
+    const toggle = '.desktop-menu-bar [data-testid=sidebar-toggle]'
     try {
       const version = '1.2.3-rc.4'
+      assert.equal(await page.$(button), null, 'regular web has no desktop update button')
       await page.evaluate((platform, latestVersion) => {
+        let current = { phase: 'idle' }
+        const listeners = new Set()
+        window.publishUpdate = (phase, percent) => {
+          current = { phase, latestVersion, percent }
+          for (const listener of listeners) listener(current)
+        }
+        window.updateListenerCount = () => listeners.size
         window.updateActions = []
         window.desktopSettings = { open: async section => window.updateActions.push(section) }
         window.desktopChrome = {
           platform,
           openMenu: platform === 'win32' ? async () => {} : undefined,
           onUpdate(callback) {
-            window.publishUpdate = (phase, percent) => callback({ phase, latestVersion, percent })
-            window.publishUpdate('available')
-            return () => { delete window.publishUpdate }
+            listeners.add(callback)
+            callback(current)
+            return () => listeners.delete(callback)
           },
           requestUpdate: async (...args) => window.updateActions.push(args),
         }
       }, platform, version)
       await page.click('.desktop-rail .theme-btn')
-      await page.waitForSelector(button, { visible: true })
-      assert.equal(await page.$eval(button, b => b.textContent), '下载更新')
-      assert.ok(await page.$eval(button, b => getComputedStyle(b).webkitAppRegion === 'no-drag'))
+      await page.waitForFunction(() => window.updateListenerCount() === 1)
+      assert.equal(await page.$(button), null, 'no update yet')
+      await page.evaluate(() => window.publishUpdate('available'))
+      await page.waitForSelector(wide, { visible: true })
+      assert.equal(await page.$eval(wide, b => b.textContent), '下载更新v' + version)
+      assert.equal(await page.$('.desktop-menu-bar .desktop-update'), null)
+      assert.ok(await page.$eval(wide, b => {
+        const rect = b.getBoundingClientRect()
+        const list = b.parentElement.querySelector('.sidebar-scroll')
+        return list.getBoundingClientRect().bottom <= rect.top && rect.bottom <= innerHeight &&
+          rect.left >= 0 && rect.right < innerWidth / 2 && innerHeight - rect.bottom < 30 &&
+          b.contains(document.elementFromPoint(rect.left + rect.width / 2, rect.top + rect.height / 2))
+      }), 'update stays below the scroll area and is clickable')
       assert.deepEqual(await page.evaluate(() => window.updateActions), [])
       await page.click(button)
       async function show(phase, label, percent) {
         await page.evaluate((phase, percent) => window.publishUpdate(phase, percent), phase, percent)
-        await page.waitForFunction((selector, label) => document.querySelector(selector)?.textContent === label, {}, button, label)
+        await page.waitForFunction((selector, label) => document.querySelector(selector)?.getAttribute('aria-label').startsWith(label), {}, button, label)
+        assert.equal(await page.$$eval(button, nodes => nodes.length), 1)
+        assert.equal(await page.evaluate(() => window.updateListenerCount()), 1)
       }
       await show('downloading', '下载中')
-      await show('downloading', '下载中 43%', 43)
+      await show('downloading', '下载中 · 43%', 43)
+      assert.equal(await page.$eval(wide, b => b.textContent), '下载中43%')
+      await page.click(toggle)
+      await page.waitForSelector(compact, { visible: true })
+      assert.equal(await page.$eval(compact, b => b.textContent), '43%')
       await page.click(button)
       await page.click('.desktop-rail .theme-btn')
       await show('ready', '重启并更新')
+      await page.click(toggle)
+      await page.waitForSelector(wide, { visible: true })
+      assert.equal(await page.$eval(wide, b => b.textContent), '重启并更新v' + version)
       await page.setViewport({ width: 560, height: 640 })
-      assert.ok(await page.$eval(button, (b, platform) => {
+      await page.waitForSelector(compact, { visible: true })
+      assert.ok(await page.$eval(compact, b => {
         const rect = b.getBoundingClientRect()
-        return b.getAttribute('aria-label').includes('重启并更新') && b.previousElementSibling.getBoundingClientRect().right <= rect.left &&
-          rect.right <= innerWidth - (platform === 'win32' ? 140 : 8)
-      }, platform))
+        return b.getAttribute('aria-label').includes('重启并更新') && rect.left >= 0 &&
+          rect.right <= 56 && rect.height >= 40 && rect.bottom <= b.nextElementSibling.getBoundingClientRect().top
+      }))
       await page.focus(button)
       await page.keyboard.press('Enter')
       await show('error', '更新失败')

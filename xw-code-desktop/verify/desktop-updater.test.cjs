@@ -148,6 +148,107 @@ test('discovery stages nothing, stale clicks are ignored, download and offline r
   assert.deepEqual(await fs.readdir(f.cacheDir), [])
 })
 
+test('background checks keep the offer through outages and let the next release replace it without a download', async t => {
+  const f = await fixture(t)
+  const check = f.config.checkRelease
+  let attempt = 0
+  const next = '0.1.0-rc.11'
+  f.config.checkRelease = async (_, options) => {
+    assert.equal(options.background, true)
+    switch (++attempt) {
+      case 1: return check()
+      case 2: throw Error('offline')
+      case 3: return { updateAvailable: false, recentOnly: true }
+      case 4: return { updateAvailable: true, latestVersion: next, releaseUrl: RELEASES_PAGE + '/tag/v' + next }
+      default: return { updateAvailable: false, latestVersion: f.config.currentVersion }
+    }
+  }
+  const updater = f.create()
+  const poll = () => updater.check({ background: true })
+  const offered = await poll()
+  assert.equal(offered.phase, 'available')
+  f.states.length = 0
+  assert.equal((await poll()).refreshFailed, true)
+  assert.deepEqual(updater.snapshot(), offered)
+  assert.deepEqual(await poll(), offered)
+  assert.equal((await poll()).latestVersion, next)
+  assert.deepEqual(f.states.map(s => s.phase), ['available'])
+  assert.equal((await updater.download(version)).latestVersion, next)
+  assert.equal((await poll()).phase, 'current')
+  assert.equal((await updater.download(next)).phase, 'current')
+  assert.equal(f.requests.length, 0)
+})
+
+test('a failed download remains retryable while background polls look for a replacement', async t => {
+  let transfers = 0
+  let automatic = true
+  const f = await fixture(t, {
+    autoDownload: () => automatic,
+    request: async () => { ++transfers; throw Error('offline') },
+  })
+  const check = f.config.checkRelease
+  const next = '0.1.0-rc.11'
+  const offers = []
+  f.config.checkRelease = async (_, { offeredVersion }) => {
+    offers.push(offeredVersion)
+    if (offers.length < 3) return check()
+    return { latestVersion: next, updateAvailable: true, releaseUrl: RELEASES_PAGE + '/tag/v' + next }
+  }
+  const updater = f.create()
+  const poll = () => updater.check({ background: true })
+  const failed = await poll()
+  assert.ok(failed.retryDownload)
+  assert.deepEqual(await poll(), failed)
+  automatic = false
+  assert.equal((await poll()).latestVersion, next)
+  assert.equal(updater.snapshot().phase, 'available')
+  assert.deepEqual(offers, [undefined, version, version])
+  assert.equal(transfers, 1)
+})
+
+test('clicking the sidebar during refresh wins over a newer result or a late network failure', async t => {
+  for (const fail of [true, false]) {
+    const f = await fixture(t)
+    const check = f.config.checkRelease
+    const refresh = Promise.withResolvers()
+    const started = Promise.withResolvers()
+    let first = true
+    f.config.checkRelease = async () => {
+      if (first) { first = false; return check() }
+      started.resolve()
+      return refresh.promise
+    }
+    const updater = f.create()
+    await updater.check()
+    const poll = updater.check({ background: true })
+    await started.promise
+    assert.equal(updater.snapshot().phase, 'available')
+    assert.equal((await updater.download(version)).phase, 'ready')
+    if (fail) refresh.reject(Error('offline'))
+    else refresh.resolve({ updateAvailable: true, latestVersion: '0.1.0-rc.11', releaseUrl: RELEASES_PAGE + '/tag/v0.1.0-rc.11' })
+    assert.equal((await poll).phase, 'ready')
+    assert.equal(updater.snapshot().latestVersion, version)
+    assert.equal(f.requests.length, 2)
+  }
+})
+
+test('an explicit refresh during a feed-only poll still gets a complete check', async t => {
+  const f = await fixture(t)
+  const check = f.config.checkRelease
+  const checks = []
+  f.config.checkRelease = async (_, { background }) => {
+    checks.push(background)
+    return background ? { updateAvailable: false, recentOnly: true } : check()
+  }
+  const updater = f.create()
+  const poll = updater.check({ background: true })
+  const manual = updater.check()
+  assert.equal((await poll).phase, 'current')
+  assert.equal((await manual).phase, 'available')
+  assert.deepEqual(checks, [true, false])
+  assert.equal(f.requests.length, 0)
+})
+
 test('only opt-in automatic downloads stage a package without a click', async t => {
   let automatic = false
   const f = await fixture(t, { autoDownload: () => automatic })

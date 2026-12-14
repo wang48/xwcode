@@ -43,6 +43,34 @@ test('RC installs use a newer Atom release immediately, applying semantic order 
     updateAvailable: true, releaseUrl: RELEASES_PAGE + '/tag/v1.0.0-rc.10', recentOnly: true })
 })
 
+test('background checks revalidate the feed and skip the full catalog only for a known build', async () => {
+  const current = '1.0.0-rc.9'
+  const feed = replies(atomFeed('v' + current), atomFeed('v1.0.0-rc.10'))
+  const first = await checkForUpdates(current, feed.request, { background: true })
+  assert.equal(first.updateAvailable, false)
+  assert.equal(first.recentOnly, true)
+  assert.equal(feed.calls[0].options.cache, 'no-cache')
+  const next = await checkForUpdates(current, feed.request, { background: true })
+  assert.equal(next.latestVersion, '1.0.0-rc.10')
+  assert.equal(next.updateAvailable, true)
+  assert.deepEqual(feed.urls(), [atomUrl, atomUrl])
+
+  const incomplete = replies(atomFeed('v1.0.0-rc.8'), Response.json([release('v1.0.0-rc.11')]))
+  const fallback = await checkForUpdates(current, incomplete.request, { background: true })
+  assert.deepEqual(incomplete.urls(), [atomUrl, catalogUrl(1)])
+  assert.equal(fallback.latestVersion, '1.0.0-rc.11')
+})
+
+test('a background poll confirms a missing offer in the full catalog', async () => {
+  for (const tag of ['v1.0.0-rc.9', 'v1.0.0-rc.10']) {
+    const source = replies(atomFeed(tag), Response.json([release(tag)]))
+    const result = await checkForUpdates('1.0.0-rc.9', source.request, { background: true, offeredVersion: '1.0.0-rc.11' })
+    assert.deepEqual(source.urls(), [atomUrl, catalogUrl(1)])
+    assert.equal(result.latestVersion, tag.slice(1))
+    assert.ok(!result.recentOnly)
+  }
+})
+
 test('an RC install graduates to the stable release in Atom', async () => {
   const feed = replies(atomFeed('v1.0.0', 'v1.0.0-rc.12'))
   const result = await checkForUpdates('1.0.0-rc.10', feed.request)
@@ -187,12 +215,16 @@ test('Electron reads the stable permalink redirect without following it', async 
     request(options) {
       assert.deepEqual(options, {url:RELEASES_PAGE + '/latest', method:'HEAD', redirect:'manual', credentials:'omit'})
       const req = new EventEmitter()
-      req.end = () => req.emit('redirect', 302, 'HEAD', location)
+      req.setHeader = (name, value) => { req.header = [name, value] }
+      req.end = () => {
+        assert.deepEqual(req.header, ['Cache-Control', 'no-cache'])
+        req.emit('redirect', 302, 'HEAD', location)
+      }
       req.abort = () => { aborted = true }
       return req
     },
   }
-  const response = await requestRelease(net, RELEASES_PAGE + '/latest', {method:'HEAD', redirect:'manual', signal})
+  const response = await requestRelease(net, RELEASES_PAGE + '/latest', {method:'HEAD', redirect:'manual', cache:'no-cache', signal})
   assert.equal(response.status, 302)
   assert.equal(response.headers.get('location'), location)
   assert.equal(aborted, true)

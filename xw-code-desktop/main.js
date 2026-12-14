@@ -16,7 +16,7 @@
 // window is shown. State, credentials and logs live under app.getPath('userData').
 //
 // The embedded Host is a third child process with its own health check and log.
-const { app, BrowserWindow, WebContentsView, MessageChannelMain, Tray, Menu, nativeImage, nativeTheme, clipboard, dialog, ipcMain, net, screen, shell } = require('electron')
+const { app, BrowserWindow, WebContentsView, MessageChannelMain, Tray, Menu, nativeImage, nativeTheme, clipboard, dialog, ipcMain, net, powerMonitor, screen, shell } = require('electron')
 const { spawn } = require('node:child_process')
 const crypto = require('node:crypto')
 const fs = require('node:fs')
@@ -27,6 +27,7 @@ const { createHostStarter, hostHealthPatch } = require('./src/host-lifecycle.cjs
 const { trackHostFiles } = require('./src/host-update.cjs')
 const { checkForUpdates, requestRelease } = require('./src/release-updates.cjs')
 const { createDesktopUpdater } = require('./src/desktop-updater.cjs')
+const { scheduleUpdateChecks } = require('./src/update-schedule.cjs')
 const { getMacUpdateTarget, applyMacUpdate } = require('./src/macos-update.cjs')
 const { getWindowsUpdateTarget, applyWindowsUpdate } = require('./src/windows-update.cjs')
 const os = require('node:os')
@@ -1157,6 +1158,7 @@ async function restartServices() {
 async function shutdownAndExit(exitCode = 0) {
   if (shuttingDown) return
   shuttingDown = true
+  updateSchedule?.stop()
   updater.stop()
   appLog('shutting down')
   writeStatus({ phase: 'stopping' })
@@ -1718,6 +1720,7 @@ const updateHint = canAutoUpdate ? '' : (isPreview || !IS_PACKAGED)
   : '当前平台不支持应用内更新。'
 let lastUpdateMenu
 let updatePromptOpen = false
+let updateSchedule
 function settingsUpdateState(next = updater.snapshot()) {
   return { ...next, hint: updateHint, autoDownload: canAutoUpdate && resumeState.autoDownload === true }
 }
@@ -1739,7 +1742,7 @@ const updater = createDesktopUpdater({
     const options = { execPath: process.execPath, env: process.env, arch: process.arch, unavailable }
     return process.platform === 'darwin' ? getMacUpdateTarget(options) : getWindowsUpdateTarget(options)
   },
-  checkRelease: version => checkForUpdates(version, (url, options) => requestRelease(net, url, options)),
+  checkRelease: (version, options) => checkForUpdates(version, (url, init) => requestRelease(net, url, init), options),
   request: (url, options) => net.fetch(url, options),
   applyUpdate: options => (process.platform === 'darwin' ? applyMacUpdate : applyWindowsUpdate)({ ...options, userData: state.userData }),
   onChange(next) {
@@ -1767,7 +1770,7 @@ function updateMenuItem() {
   if (phase === 'installing') return { label: '正在更新…', enabled: false }
   return { label: '检查更新…', click: () => {
     openServerManager('about')
-    void updater.check()
+    void (updateSchedule ?? updater).check()
   } }
 }
 async function restartForUpdate(confirm = false) {
@@ -1818,7 +1821,7 @@ ipcMain.handle('desktop:set-auto-download', (event, enabled) => {
 })
 ipcMain.handle('desktop:check-for-updates', async event => {
   requireManager(event)
-  return settingsUpdateState(await updater.check())
+  return settingsUpdateState(await (updateSchedule ?? updater).check())
 })
 ipcMain.handle('desktop:download-update', async (event, version) => {
   requireManager(event)
@@ -2058,11 +2061,11 @@ if (!gotLock) {
           await fs.promises.unlink(failureLog)
           dialog.showErrorBox('更新未完成', detail.slice(0, 1200))
         } catch (error) { if (error.code !== 'ENOENT') appLog('Could not read update result: ' + error.message) }
-        const check = () => {
-          if (!shuttingDown) void updater.check({ background: true })
-        }
-        setTimeout(check, 30000).unref()
-        setInterval(check, 6 * 60 * 60 * 1000).unref()
+        if (!shuttingDown) updateSchedule = scheduleUpdateChecks({
+          updater, net, app, powerMonitor, ipcMain,
+          canReportOnline: event => isClientWorkspace(event) || isManagerFrame(event),
+          onError: error => appLog('Could not check for updates: ' + error.message),
+        })
       }
       if (hasResume) {
         try {

@@ -16,6 +16,7 @@ function createDesktopUpdater({ currentVersion, cacheDir, getTarget, checkReleas
   let pending
   let target
   let checking
+  let checkingInBackground
   let candidate
   let transferring
   let installing
@@ -84,19 +85,33 @@ function createDesktopUpdater({ currentVersion, cacheDir, getTarget, checkReleas
     await initialize()
     if (abort.signal.aborted || transferring || state.phase === 'installing' || state.phase === 'ready') return snapshot()
     const previous = pending
-    candidate = null
-    // A failed or partial lookup exposes the release link in Settings. Only
-    // point it at a specific tag after this check has validated the candidate.
-    releaseUrl = RELEASES_PAGE
-    set('checking', { latestVersion: null, downloadedBytes: 0, totalBytes: null, recentOnly: false })
+    // Leave the verified offer clickable during a background refresh. A
+    // download started during the lookup takes precedence over its response.
+    const before = state
+    const offer = background ? candidate : null
+    if (!offer) {
+      candidate = null
+      releaseUrl = RELEASES_PAGE
+      set('checking', { latestVersion: null, downloadedBytes: 0, totalBytes: null, recentOnly: false })
+    }
     let result
-    try { result = await checkRelease(currentVersion) }
+    try { result = await checkRelease(currentVersion, { background, offeredVersion: offer?.version }) }
     catch (error) {
+      if (offer) return { ...snapshot(), refreshFailed: state === before }
       if (previous && !background && !abort.signal.aborted) return ready()
       throw error
     }
+    if (offer && state !== before) return snapshot()
     abort.signal.throwIfAborted()
     const version = result.latestVersion
+    if (offer && result.recentOnly && (!result.updateAvailable || (validVersion(version) && semver.lt(version, offer.version)))) {
+      return snapshot()
+    }
+    // Keep the user's retry action and don't restart a failed transfer
+    // automatically. A newer release can still supersede it.
+    if (offer && state.phase === 'error' && result.updateAvailable && version === offer.version) return snapshot()
+    candidate = null
+    releaseUrl = RELEASES_PAGE
     if (previous && (!result.updateAvailable || (validVersion(version) && !semver.gt(version, previous.version)))) {
       if (!background) return ready()
       return set('error', { latestVersion: previous.version, message: '上次安装未完成。请重试或从发布页下载安装。' })
@@ -113,7 +128,13 @@ function createDesktopUpdater({ currentVersion, cacheDir, getTarget, checkReleas
   }
   function check({ background = false } = {}) {
     if (transferring) return transferring
-    return checking ??= discover(background).catch(error => set('error', { message: error.message })).finally(() => { checking = null })
+    if (checking) {
+      if (background || !checkingInBackground) return checking
+      // An explicit check can ask for the full catalog after a feed-only poll.
+      return checking.then(result => result.phase === 'current' && result.recentOnly ? check() : result)
+    }
+    checkingInBackground = background
+    return checking = discover(background).catch(error => set('error', { message: error.message })).finally(() => { checking = null })
   }
   async function transfer({ version, tag, name }) {
     const previous = pending

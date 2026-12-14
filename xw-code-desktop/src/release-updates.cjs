@@ -12,6 +12,7 @@ async function requestRelease(net, url, options) {
   const {signal} = options
   signal.throwIfAborted()
   const req = net.request({url, method: 'HEAD', redirect: 'manual', credentials: 'omit'})
+  if (options.cache === 'no-cache') req.setHeader('Cache-Control', 'no-cache')
   let onAbort
   try {
     return await new Promise((resolve, reject) => {
@@ -62,7 +63,7 @@ function candidateFromLink(href, allowPrereleases) {
 // The public releases feed and the stable-release permalink are served by
 // github.com, independently of api.github.com's anonymous REST quota.
 async function checkPublishedReleases(installed, request, signal) {
-  const options = { credentials: 'omit', redirect: 'error', signal }
+  const options = { credentials: 'omit', redirect: 'error', cache: 'no-cache', signal }
   if (!installed.prerelease.length) {
     const response = await request(RELEASES_PAGE + '/latest', { ...options, method: 'HEAD', redirect: 'manual' })
     const location = response.headers.get('location')
@@ -100,7 +101,7 @@ async function readCatalogPage(page, request, signal) {
   try {
     response = await request(RELEASES_API + '?per_page=100&page=' + page, {
       headers: { Accept: 'application/vnd.github+json', 'User-Agent': 'XW-Code-Desktop' },
-      credentials: 'omit', redirect: 'error', signal,
+      credentials: 'omit', redirect: 'error', cache: 'no-cache', signal,
     })
     if (response.ok) releases = await response.json()
   } catch {
@@ -134,7 +135,7 @@ async function checkReleaseCatalog(installed, request, signal) {
   }
 }
 
-async function checkForUpdates(currentVersion, request = fetch) {
+async function checkForUpdates(currentVersion, request = fetch, { background = false, offeredVersion } = {}) {
   const installed = semver.parse(currentVersion)
   if (!installed) throw new Error('无法识别当前应用的版本。')
   let published
@@ -143,7 +144,12 @@ async function checkForUpdates(currentVersion, request = fetch) {
   } catch {
     // The GitHub website and REST API can be reached independently.
   }
-  if (published && (!published.recentOnly || published.updateAvailable)) return published
+  // Confirm an apparent withdrawal against the full catalog before hiding
+  // the sidebar action. The Atom feed only includes recent releases.
+  if (published && !published.recentOnly) return published
+  if (published?.latestVersion && (!offeredVersion || semver.gte(published.latestVersion, offeredVersion))) {
+    if (published.updateAvailable || (background && published.latestVersion === currentVersion)) return published
+  }
 
   // Atom contains only recent releases. Look further back before declaring an
   // RC up to date, and keep the limited result if the catalog is unavailable.

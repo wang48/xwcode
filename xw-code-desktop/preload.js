@@ -5,6 +5,9 @@
 const { contextBridge, ipcRenderer, webFrame } = require('electron')
 const settingsDocument = location.protocol === 'file:' && location.pathname.endsWith('/server-manager.html')
 const supportsWorkspaceSettings = process.argv.includes('--dsh-workspace-settings')
+if (process.isMainFrame && (settingsDocument || supportsWorkspaceSettings)) {
+  window.addEventListener('online', () => ipcRenderer.send('desktop:update-online'))
+}
 const sharedTheme = process.isMainFrame && process.argv.includes('--dsh-shared-theme')
   ? ipcRenderer.sendSync('desktop:settings-theme') : null
 if (process.isMainFrame && !settingsDocument) {

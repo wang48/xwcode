@@ -34,6 +34,7 @@ import type { LiveSessionStatus, ProjectActions } from './SessionList'
 import { sessionActivityKey, type SessionActivity } from './session-activity.js'
 import { echoesPrompt, outgoingTurn, reconcileOutgoingSnapshot, withOutgoingUser, type OutgoingTurn } from './outgoing-turn'
 import { DesktopMenuBar } from './DesktopMenuBar'
+import { DesktopUpdateButton } from './DesktopUpdateButton'
 import { HostMenuButton } from './HostMenuButton'
 import { HostQuotaButton } from './HostQuotaButton'
 import { CreateSessionDialog } from './CreateSessionDialog'
@@ -1544,8 +1545,12 @@ export function Shell({
     collapsed: searchTerm ? searchFolds : collapsedGroups,
     toggle: (key: string) => setFolds(current => ({ ...current, [key]: !current[key] })),
   }
+  const showUpdateInList = !isMobile && sessionListOpen
+  const updateButton = window.desktopChrome?.onUpdate && <DesktopUpdateButton
+    compact={!showUpdateInList} onError={error => setShellError(errorMessage(error))} />
   const sidebar = (
     <Sidebar
+      updateAction={showUpdateInList && updateButton}
       syncStatus={catalogStatusLabel}
       wide={isMobile ? undefined : {
         selectedHostId: host?.deviceId, connected: connection === 'connected' && !switchingHostId,
@@ -1620,6 +1625,7 @@ export function Shell({
           <IconMessageSquare size={19}/><span className="sr-only">会话</span>
         </button>
         <div className="rail-bottom">
+          {!showUpdateInList && updateButton}
           {!isMobile && <>
             <ThemeToggle placement="rail" theme={theme} onToggleTheme={onToggleTheme} />
             <HostQuotaButton key={JSON.stringify([account?.serverUrl, account?.account, quotaHost?.deviceId])}

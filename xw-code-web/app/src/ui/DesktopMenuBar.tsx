@@ -1,6 +1,6 @@
-import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
+import { useLayoutEffect, useMemo, useRef, useState } from 'react'
 import type { SessionInfo } from '../lib/types.js'
-import { IconArrowDown, IconDownload, IconInfo, IconPanelLeft, IconRefresh } from './icons'
+import { IconArrowDown, IconPanelLeft } from './icons'
 
 const menus = { file: '文件', edit: '编辑', view: '视图', help: '帮助' } as const
 type MenuName = keyof typeof menus
@@ -18,49 +18,6 @@ interface Props {
 
 function samePage(a: Page, b: Page) {
   return a.section === b.section && a.sessionId === b.sessionId
-}
-
-function DesktopUpdateButton({ onError }: Pick<Props, 'onError'>) {
-  const [state, setState] = useState<DesktopUpdateState>({ phase: 'idle' })
-  const [confirming, setConfirming] = useState<DesktopUpdateState['phase']>()
-  useEffect(() => window.desktopChrome?.onUpdate?.(setState), [])
-
-  const { phase, latestVersion, percent } = state
-  if (phase === 'idle') return null
-  const action = phase === 'available' || phase === 'ready'
-  const label = {
-    available: '下载更新',
-    downloading: percent == null ? '下载中' : `下载中 ${percent}%`,
-    ready: '重启并更新',
-    installing: '正在更新',
-    error: '更新失败',
-    manual: '查看更新',
-  }[phase]
-  const Icon = phase === 'ready' || phase === 'installing' ? IconRefresh :
-    phase === 'error' || phase === 'manual' ? IconInfo : IconDownload
-  const details = !action && phase !== 'installing'
-  const title = [label, latestVersion && 'XW Code ' + latestVersion, details && '查看详情'].filter(Boolean).join(' · ')
-
-  async function activate() {
-    try {
-      if (action && latestVersion && window.desktopChrome?.requestUpdate) {
-        setConfirming(phase)
-        await window.desktopChrome.requestUpdate(phase, latestVersion)
-      } else {
-        await window.desktopSettings?.open('about')
-      }
-    } catch (error) {
-      onError(error)
-    } finally {
-      setConfirming(undefined)
-    }
-  }
-  return (
-    <button className="desktop-update" type="button" title={title} aria-label={title}
-      disabled={phase === 'installing' || confirming === phase} onClick={() => void activate()}>
-      <Icon size={15}/><span>{label}</span>
-    </button>
-  )
 }
 
 export function DesktopMenuBar({ section, sessionId, sessions, sidebarExpanded, toggleSidebar, showSession, onError }: Props) {
@@ -132,7 +89,6 @@ export function DesktopMenuBar({ section, sessionId, sessions, sidebarExpanded, 
             void openMenu(name, Math.round(bounds.left), Math.round(bounds.bottom)).catch(onError)
           }}>{menus[name]}</button>
       ))}
-      <DesktopUpdateButton onError={onError}/>
     </div>
   )
 }
