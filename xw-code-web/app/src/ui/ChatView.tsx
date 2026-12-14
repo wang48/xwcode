@@ -473,9 +473,16 @@ export function ChatView({
         )}
       </div>
 
-      {(session || connection === 'connected') && <div className="composer-dock" onFocusCapture={() => {
+      {(session || connection === 'connected') && <div className="composer-dock" onFocusCapture={event => {
         const history = scrollRef.current
-        followKeyboard.current = !!history && history.scrollHeight - history.scrollTop - history.clientHeight < 96
+        if (!history || !event.target.matches('textarea, input, [contenteditable="true"]')) return
+        // A pending scroll can be delivered after the keyboard resize. Sample
+        // the actual reading position before resize handling uses either flag.
+        const next = history.scrollHeight - history.scrollTop - history.clientHeight < 96
+        userScrollUntil.current = 0
+        followKeyboard.current = next
+        atBottomRef.current = next
+        setAtBottom(next)
       }}>
         {!atBottom && messages.length > 0 ? (
           <button

@@ -268,12 +268,38 @@ export async function verifyMobileKeyboard(page) {
     assert.equal(restored.bottomGap, reading.bottomGap)
     assert.equal(restored.replyGap, reading.replyGap)
     assert.equal(await page.$eval(input, el => el.value), committedText)
+    // Reproduce a resize in the same task as focus, before the queued scroll
+    // event can tell React the reader has left the end of the conversation.
+    const race = await page.evaluate(async selector => {
+      const field = document.querySelector(selector)
+      const history = document.querySelector('.chat-scroll')
+      const paint = () => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)))
+      field.blur()
+      await paint()
+      const height = history.clientHeight
+      const maxHeight = history.style.maxHeight
+      try {
+        history.scrollTop = 60
+        field.focus()
+        history.style.maxHeight = (height - 120) + 'px'
+        await paint()
+        return { shrank: history.clientHeight < height, top: history.scrollTop,
+          jump: !!document.querySelector('.scroll-bottom-btn') }
+      } finally {
+        history.style.maxHeight = maxHeight
+        field.blur()
+        history.scrollTop = history.scrollHeight
+        await paint()
+      }
+    }, input)
+    assert.ok(race.shrank && race.jump && Math.abs(race.top - 60) <= 2, JSON.stringify(race))
     await page.$eval(input, el => el.blur())
     await page.$eval('.chat-scroll', el => { el.scrollTop = 60 })
     await page.focus(input)
     await resize(413)
     await page.waitForFunction(() => document.documentElement.hasAttribute('data-keyboard-open'))
     await page.waitForFunction(dockInViewport)
+    await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))))
     const readingPosition = await page.$eval('.chat-scroll', el => el.scrollTop)
     assert.ok(Math.abs(readingPosition - 60) <= 2, 'Keyboard moved the history reader: ' + readingPosition)
     await verifyRootKeyboardPan(page, resize, input)
