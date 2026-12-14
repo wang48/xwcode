@@ -218,6 +218,7 @@ export function ChatView({
 }: ChatViewProps) {
   const scrollRef = useRef<HTMLDivElement>(null)
   const atBottomRef = useRef(true)
+  const paneSize = useRef<{ width: number; height: number } | null>(null)
   const followKeyboard = useRef(false)
   // Scroll events also follow image layout and history updates. Only a recent
   // reader gesture should allow them to fold the navigation.
@@ -294,6 +295,11 @@ export function ChatView({
     // A smooth jump can be interrupted. Let onScroll confirm arrival before
     // consuming an unread reply.
     if (behavior === 'smooth') return
+    // A render can already have followed this resize before the observer runs.
+    if (paneSize.current) {
+      paneSize.current.width = element.clientWidth
+      paneSize.current.height = element.clientHeight
+    }
     atBottomRef.current = true
     setAtBottom(true)
   }, [setAtBottom])
@@ -303,17 +309,20 @@ export function ChatView({
   useLayoutEffect(() => {
     const element = scrollRef.current
     if (!compactUsage || !element) return
-    let height = element.clientHeight
-    let width = element.clientWidth
+    const size = { width: element.clientWidth, height: element.clientHeight }
+    paneSize.current = size
     const observer = new ResizeObserver(() => {
-      if (height === element.clientHeight && width === element.clientWidth) return
-      height = element.clientHeight
-      width = element.clientWidth
+      if (size.height === element.clientHeight && size.width === element.clientWidth) return
+      size.height = element.clientHeight
+      size.width = element.clientWidth
       if (window.visualViewport && window.visualViewport.scale !== 1) return
       if (atBottomRef.current || (followKeyboard.current && document.activeElement?.closest('.composer-dock'))) scrollToBottom()
     })
     observer.observe(element)
-    return () => observer.disconnect()
+    return () => {
+      observer.disconnect()
+      paneSize.current = null
+    }
   }, [compactUsage, scrollToBottom])
 
   // Follow new content while the reader is parked at the bottom.
@@ -342,11 +351,16 @@ export function ChatView({
     const next = distance < 96
     const userScroll = performance.now() < userScrollUntil.current
     if (userScroll) followKeyboard.current = next
+    handleChromeScroll(element, userScroll)
     if (atBottomRef.current !== next) {
+      // Rotation can dispatch scroll after text reflows but before ResizeObserver
+      // runs. Keep following until that observer catches up, unless the reader moved.
+      const size = paneSize.current
+      if (!next && !userScroll && size && (window.visualViewport?.scale ?? 1) === 1 &&
+          (size.width !== element.clientWidth || size.height !== element.clientHeight)) return
       atBottomRef.current = next
       setAtBottom(next)
     }
-    handleChromeScroll(element, userScroll)
   }
 
   const empty = messages.length === 0 && !pendingLabel
