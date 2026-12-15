@@ -137,7 +137,10 @@ export function Topbar({
         ) : session && !settingsVisible ? (
           <div className="topbar-chat-title" data-testid="chat-header">
             <SessionTitle title={session.title} subtitle={subtitle} path={workspace?.path ?? session.cwd} singleLine={!isMobile} />
-            <span className="session-sync-label" data-testid="session-sync-status" role="status">{syncStatus}</span>
+            {backendOf(session) === 'harness' && syncStatus === '已同步' ? (
+              <span className="session-sync-label" data-testid="session-sync-status" role="status"
+                title="已同步到当前主机。独立 DSH 窗口可能不会立即显示新会话，请在任务结束后完全退出并重新打开 DSH。">已同步到主机</span>
+            ) : <span className="session-sync-label" data-testid="session-sync-status" role="status">{syncStatus}</span>}
           </div>
         ) : null}
       </div>

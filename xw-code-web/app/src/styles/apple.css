@@ -1209,7 +1209,8 @@ select:focus-visible {
 .shared-dsh-window:hover:not(:disabled) { color: var(--text); background: var(--bg-hover); }
 .shared-dsh-window:disabled { cursor: wait; opacity: .55; }
 .backend-section h3:has(.shared-dsh-window) { display: flex; align-items: center; }
-.backend-section .shared-dsh-window span, .topbar-chat .shared-dsh-window span { display: none; }
+.topbar-chat .shared-dsh-window span { display: none; }
+.backend-section .shared-dsh-window { margin-inline-start: auto; font-weight: 400; }
 .topbar-chat .shared-dsh-window { width: 44px; min-height: 44px; }
 .session-sync-label { flex: none; color: var(--text-secondary); font-size: .6875rem; white-space: nowrap; }
 .session-heading {

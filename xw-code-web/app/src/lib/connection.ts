@@ -1844,11 +1844,28 @@ export class RemoteConnection {
     if (workspaceId !== undefined && workspaceId.length === 0) throw new Error('A workspace id is required to create a session in that workspace.')
     if (cwd !== undefined && cwd.length === 0) throw new Error('A working directory is required to create a session there.')
     const directory = workspaceId ? agentCwdWorkspacePath(workspaceId) : undefined
-    const nativeWorkspaceId = directory?.backend === 'harness' ? undefined : workspaceId
+    let nativeWorkspaceId = directory?.backend === 'harness' ? undefined : workspaceId
     const harnessCwd = cwd ?? (directory?.backend === 'harness' ? directory.path : undefined)
     let created: { sessionId: string }
     try {
-      created = await this.requireAlpha().sessionCreate(nativeWorkspaceId, harnessCwd)
+      const alpha = this.requireAlpha()
+      if (!nativeWorkspaceId && harnessCwd) {
+        // Only an explicit workspaceId attaches the session to DSH's native sidebar.
+        // workspace/create reuses the existing workspace for the same real path.
+        try {
+          const { workspace } = await alpha.workspaceCreate(harnessCwd)
+          nativeWorkspaceId = workspace.workspaceId
+        } catch (error) {
+          // Older gateways may expose only workspace/follow. Keep cwd-only creation
+          // for genuinely unregistered directories on those hosts.
+          if (!isRecord(error) || !['METHOD_NOT_ALLOWED', 'METHOD_NOT_FOUND', 'FEATURE_NOT_SUPPORTED',
+            'ENDPOINT_NOT_ALLOWED', 'TYPERT_ENDPOINT_NOT_ALLOWED'].includes(String(error.code))) throw error
+          const { items } = await alpha.workspaceList()
+          nativeWorkspaceId = items.find(item => item.path && harnessPathKey(item.path) === harnessPathKey(harnessCwd))?.workspaceId
+        }
+        if (this.alpha !== alpha || this.core !== core) throw new Error('连接的主机已发生变化。')
+      }
+      created = await alpha.sessionCreate(nativeWorkspaceId, nativeWorkspaceId ? undefined : harnessCwd)
     } catch (error) {
       throw toReadableError(error)
     }
@@ -1857,7 +1874,7 @@ export class RemoteConnection {
     }
     this.invalidateSidebarCatalog('harness', core)
     return createdSessionInfo(created.sessionId, {
-      workspaceId: workspaceId ?? (harnessCwd && agentCwdWorkspaceId('harness', harnessCwd)),
+      workspaceId: nativeWorkspaceId ?? (harnessCwd && agentCwdWorkspaceId('harness', harnessCwd)),
       cwd: harnessCwd,
     })
   }

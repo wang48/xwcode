@@ -187,6 +187,8 @@ async function checkSharedDshWindow(browser) {
     await page.evaluate(() => { window.sharedStatus.sharedDsh = true })
     await page.waitForSelector(primary, {visible:true})
     await page.waitForSelector(source, {visible:true})
+    assert.ok(await page.$eval(source + ' span', el => el.offsetWidth > 0))
+    await page.waitForFunction(() => document.querySelector('[data-testid="session-sync-status"]')?.textContent === '已同步到主机')
     assert.equal(await page.$eval('.topbar', el => el.offsetHeight), headerHeight)
     assert.match(await page.$eval(primary, el => el.title), /内置.*同一会话.*任务结束.*完全退出独立 DSH/)
     assert.deepEqual(await page.evaluate(() => window.sharedCalls), [])

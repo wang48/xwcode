@@ -1427,6 +1427,7 @@ await checkAsync('DSH reopens cwd-only sessions in their directory and never sen
       { sessionId: 'old', cwd: 'D:\\Unregistered' }, { sessionId: 'sibling', cwd: 'd:/UNREGISTERED/' },
       { sessionId: 'archived', cwd: '/archive' }, { sessionId: 'default' },
     ] },
+    async workspaceCreate() { throw Object.assign(new Error('unsupported'), {code:'METHOD_NOT_FOUND'}) },
     async sessionCreate(id, cwd) { calls.push([id,cwd]); return { sessionId: 'created' } },
   }
   const {workspaces,sessions} = await connection.listBackendCatalog('harness')
@@ -1441,12 +1442,42 @@ await checkAsync('DSH reopens cwd-only sessions in their directory and never sen
   assert.equal(newSession.workspaceId, directory.workspaceId)
   assert.equal(newSession.cwd, directory.path)
   await connection.createSession({ workspaceId:directory.workspaceId })
+  const matched = await connection.createSession({ backend:'harness', cwd:'d:/team/' })
+  assert.equal(matched.workspaceId, 'official')
   await connection.createSession({ workspaceId:'official' })
   await connection.createSession()
   await connection.createSession({ backend:'harness', workspaceId:'claude:shared' })
   await connection.createSession({ backend:'harness', workspaceId:'codex:shared' })
-  assert.deepEqual(calls, [[undefined,directory.path],[undefined,directory.path],['official',undefined],[undefined,undefined],
+  assert.deepEqual(calls, [[undefined,directory.path],[undefined,directory.path],['official',undefined],['official',undefined],[undefined,undefined],
     ['claude:shared',undefined],['codex:shared',undefined]])
+})
+
+await checkAsync('DSH links chosen directories to native workspaces before creating a session and never retries a failed creation', async () => {
+  const connection = makeConnection()
+  connection.core = {}
+  const calls = []
+  connection.alpha = {
+    async workspaceCreate(path) {
+      calls.push(path)
+      return { workspace: { workspaceId:'native', path }, created:true }
+    },
+    async sessionCreate(id, cwd) {
+      calls.push([id,cwd])
+      return { sessionId:'new' }
+    },
+  }
+  const session = await connection.createSession({ backend:'harness', cwd:'/project' })
+  assert.equal(session.workspaceId, 'native')
+  assert.equal(session.cwd, '/project')
+  assert.deepEqual(calls, ['/project',['native',undefined]])
+  connection.alpha.workspaceCreate = async () => { throw new Error('permission denied') }
+  await assert.rejects(connection.createSession({ backend:'harness', cwd:'/other' }))
+  connection.alpha.workspaceCreate = async () => {
+    connection.core = {}
+    return { workspace: { workspaceId:'stale' } }
+  }
+  await assert.rejects(connection.createSession({ backend:'harness', cwd:'/other' }))
+  assert.equal(calls.length, 2)
 })
 
 await checkAsync('Creating and forking detach a pending catalog read before refreshing the sidebar', async () => {

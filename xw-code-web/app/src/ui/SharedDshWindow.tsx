@@ -2,7 +2,7 @@ import { useEffect, useRef, useState } from 'react'
 import { errorMessage } from './errors'
 import { IconArrowUpRight } from './icons'
 
-const description = '复用 XW Code 内置的 DSH。在共享窗口选择同一会话，即可在两边继续。若独立 DSH 正占用会话，请等任务结束后完全退出独立 DSH。'
+const description = '复用 XW Code 内置的 DSH。在共享窗口选择同一会话，即可在两边继续。若独立 DSH 未显示新会话或仍占用输入权，请等任务结束后完全退出独立 DSH，再重新打开。'
 
 // Both entry points share the same local capability check and in-flight open.
 export function useSharedDshWindow(hostId: string | undefined, onError: (message: string) => void) {
