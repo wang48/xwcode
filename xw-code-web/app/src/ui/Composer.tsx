@@ -713,10 +713,12 @@ export function Composer({
   const permissionLabel = permissionOptions.find(option => option.id === permission)?.label
     ?? PERMISSION_OPTIONS.find(option => option.id === permission)?.label ?? (permission === 'custom' ? '自定义' : permission || '权限未知')
   const modelLabel = modelLabelOf(models)
+  const unavailableHarnessModel = isHarness && models && !models.routable && !modelsLoading && !modelsError
+    ? models.current : undefined
   const unlistedCodexModel = models?.current.provider === 'codex' && models.current.model &&
     !models.groups.some(group => group.id === 'codex' && group.models.some(option => option.id === models.current.model))
   const modelHint = models?.current.model
-    ? ['选择模型', modelLabel.name, modelLabel.description].filter(Boolean).join(' · ')
+    ? ['选择模型', modelLabel.name, unavailableHarnessModel ? '当前模型不可用' : modelLabel.description].filter(Boolean).join(' · ')
     : '选择模型'
 
   const hint = (() => {
@@ -1209,7 +1211,9 @@ export function Composer({
             onClick={openModels}
           >
             <span className="composer-model-label">{modelLabel.name}</span>
-            {modelLabel.detail && <span className="composer-model-effort">{modelLabel.detail}</span>}
+            {(unavailableHarnessModel || modelLabel.detail) && (
+              <span className="composer-model-effort">{unavailableHarnessModel ? '不可用' : modelLabel.detail}</span>
+            )}
             <IconChevronDown size={12} className="composer-model-chevron" />
           </button>)}
 
@@ -1622,6 +1626,15 @@ export function Composer({
                   <span className="pop-item-title">当前会话 · {[modelLabel.name, modelLabel.detail].filter(Boolean).join(' · ')}</span>
                 </div>
               )}
+              {unavailableHarnessModel && (
+                <div className="pop-error" data-testid="unavailable-harness-model" role="status">
+                  <span>当前主机未提供 {unavailableHarnessModel.provider} / {unavailableHarnessModel.model}。{models?.groups.length ? '请选择其他模型。' : '请检查 DSH 的模型配置。'}</span>
+                  <button type="button" className="btn-ghost" onClick={onReloadModels}>
+                    <IconRefresh size={13} />
+                    刷新
+                  </button>
+                </div>
+              )}
               {modelsLoading ? (
                 <div className="pop-loading" role="status">
                   <span className="spinner" aria-hidden="true" />
@@ -1636,7 +1649,7 @@ export function Composer({
                   </button>
                 </div>
               ) : models === undefined || models.groups.length === 0 ? (
-                <div className="pop-empty">该主机没有可用的模型目录。</div>
+                !unavailableHarnessModel && <div className="pop-empty">该主机没有可用的模型目录。</div>
               ) : (
                 <div className="pop-scroll">
                   {models.groups.flatMap(group => group.models.filter(option =>

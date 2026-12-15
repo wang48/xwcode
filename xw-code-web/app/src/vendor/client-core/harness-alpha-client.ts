@@ -393,14 +393,17 @@ export class HarnessAlphaClient {
     const projected = modelSelectionFromSession(this.sessionsCache.get(sessionId))
     const selection = this.selectedModels.get(sessionId) ?? projected
     const current = selection ?? catalog.default
-    const routable = Array.isArray(catalog.routableProviders)
-      ? catalog.routableProviders.includes(current.provider)
-      : catalog.groups.length > 0
+    // 0.2 may omit the provider list. A different provider offering the
+    // same model id is not a substitute for this session's selected route.
+    const routes = Array.isArray(catalog.routableProviders) ? new Set(catalog.routableProviders) : undefined
+    const groups = routes ? catalog.groups.filter(group => routes.has(group?.id)) : catalog.groups
+    const routable = groups.some(group => group?.id === current.provider && Array.isArray(group.models)
+      && group.models.some(option => option?.id === current.model))
     return {
       current,
       usesDefault: selection === undefined,
       routable,
-      groups: catalog.groups,
+      groups,
       failures: Array.isArray(catalog.failures) ? catalog.failures : [],
     }
   }

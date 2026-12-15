@@ -7,7 +7,7 @@
  * only imports types, which are erased at build time.
  */
 import type { HarnessSessionModels } from '@dsh-remote/client-core'
-import type { ModelGroup, ModelOption, ModelSelection, SessionInfo, SessionModels } from './types.js'
+import type { AgentBackend, ModelGroup, ModelOption, ModelSelection, SessionInfo, SessionModels } from './types.js'
 
 /** Default title shown for a freshly created (blank) session. */
 export const NEW_SESSION_TITLE = '新会话'
@@ -49,6 +49,14 @@ export function toSessionModels(raw: HarnessSessionModels): SessionModels {
     })
   }
   return { current, ...(raw.usesDefault ? {usesDefault:true} : {}), routable: raw?.routable === true, groups }
+}
+
+/** A DSH projection can override the catalog default, including with a retired route. */
+export function withSessionModel(models: SessionModels, current: ModelSelection, backend: AgentBackend): SessionModels {
+  const routable = backend === 'harness'
+    ? models.groups.some(group => group.id === current.provider && group.models.some(option => option.id === current.model))
+    : models.routable
+  return { ...models, current, routable, usesDefault: false }
 }
 
 /** Normalize the paged Codex App Server `model/list` result for the picker. */

@@ -18,6 +18,9 @@ const unsupported = new Set([
   'gateway/method-unavailable', 'gateway/definition-unavailable', 'gateway/service-unavailable',
   'FEATURE_NOT_SUPPORTED', 'METHOD_NOT_FOUND', 'METHOD_NOT_ALLOWED', 'TYPERT_ENDPOINT_NOT_ALLOWED',
 ])
+const catalogPayload = z.object({args:z.object({}).strict()}).strict()
+const missingCatalog = new Set(['gateway/invocation-unavailable', 'gateway/method-unavailable',
+  'gateway/definition-unavailable', 'gateway/service-unavailable', 'METHOD_NOT_FOUND'])
 
 const previewRequest = z.object({
   endpoint: z.literal('xw/sessionTextPreview'),
@@ -66,6 +69,17 @@ function textRecord(row) {
 export class HarnessRemoteBridge extends UpstreamBridge {
   async call(input) {
     if (input?.endpoint === 'session/list') return withDshCatalogTitles(await super.call(input), this.gateway)
+    if (input?.endpoint === 'session/modelCatalog') {
+      // Keep the allowlisted 0.2 wire method. DSH 0.3 moved this read to the
+      // global model controller. Never forward client-supplied args to it.
+      if (!catalogPayload.safeParse(input.payload).success) throw new RpcError('INVALID_MESSAGE', 'Invalid model catalog request.')
+      const result = await super.call(input)
+      if (result?.ok !== false || !missingCatalog.has(result.error?.code)) return result
+      const timeout = AbortSignal.timeout(60_000)
+      const signal = this.gateway.peer?.signal ? AbortSignal.any([timeout, this.gateway.peer.signal]) : timeout
+      signal.throwIfAborted()
+      return this.gateway.dispatch('models/catalog', {args:{}}, signal)
+    }
     if (input?.endpoint === 'xw/sessionTextPreview') {
       const parsed = previewRequest.safeParse(input)
       if (!parsed.success) throw new RpcError('INVALID_MESSAGE', 'Invalid DSH history preview request.')

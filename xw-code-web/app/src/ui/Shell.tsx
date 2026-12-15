@@ -21,6 +21,7 @@ import type {
 import { backendLabel, backendOf, isHarnessBackend } from './backend.js'
 import { sessionBackendFromId } from '../lib/agent-backends.js'
 import { mergeHarnessUsage } from '../lib/usage.js'
+import { withSessionModel } from '../lib/session-models.js'
 import { isBackgroundBrowserTab } from '../lib/page-visibility.js'
 import { isSessionUnavailable, sessionWriteConflict } from '../lib/errors.js'
 import { ChatView } from './ChatView'
@@ -855,7 +856,9 @@ export function Shell({
         }
         case 'session/model': {
           if (event.sessionId === selectedRef.current) {
-            setModels(previous => ({ ...(previous ?? { groups: [], routable: false }), current: event.current }))
+            setModels(previous => previous
+              ? withSessionModel(previous, event.current, sessionBackendFromId(event.sessionId))
+              : { groups: [], routable: false, current: event.current })
           }
           break
         }
@@ -1305,7 +1308,7 @@ export function Shell({
       if (sessionId === undefined) throw new Error('尚未选择会话')
       const next = await client.selectModel(sessionId, selection)
       if (selectedRef.current !== sessionId) return
-      setModels(previous => (previous === undefined ? previous : { ...previous, current: next, usesDefault:false }))
+      setModels(previous => previous && withSessionModel(previous, next, sessionBackendFromId(sessionId)))
     },
     [client],
   )

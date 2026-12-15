@@ -1876,6 +1876,34 @@ check('toSessionModels maps the Host catalog into ModelGroup/ModelOption', () =>
   assert.equal(models.groups[1].name, 'empty')
 })
 
+await checkAsync('DSH projections override route validity without changing the model automatically', async () => {
+  const connection = makeConnection()
+  const current = {provider:'deepseek-official', model:'deepseek-flash'}
+  const stale = {...current, provider:'deepseek'}
+  let projection
+  const groups = [{ id:current.provider, name:'API', models:[{id:current.model, name:'Flash'}] }]
+  connection.alpha = {
+    sessionModels: async () => ({current, groups, usesDefault:true, routable:true}),
+    sessionSelectModel: assert.fail,
+  }
+  connection.sessionProjections = async () => ({modelSelection:projection})
+  const initial = await connection.sessionModels('new-session')
+  assert.deepEqual(initial.current, current)
+  assert.equal(initial.usesDefault, true)
+  assert.equal(initial.routable, true)
+  projection = {next:stale}
+  const retired = await connection.sessionModels('old-session')
+  assert.deepEqual(retired.current, stale)
+  assert.equal(retired.usesDefault, false)
+  assert.equal(retired.routable, false)
+  assert.deepEqual(retired.groups, groups)
+  projection = {next:{...current, model:'missing'}}
+  assert.equal((await connection.sessionModels('old-session')).routable, false)
+  connection.alpha.sessionModels = async () => ({current:stale, groups, usesDefault:true, routable:false})
+  projection = {next:current}
+  assert.equal((await connection.sessionModels('old-session')).routable, true)
+})
+
 check('toSessionModels rejects a malformed current selection', () => {
   assert.throws(() => toSessionModels({ current: { provider: 'p' }, groups: [], routable: false }), /invalid model selection/i)
 })

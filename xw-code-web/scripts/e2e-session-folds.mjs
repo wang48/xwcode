@@ -2901,6 +2901,43 @@ try {
     } finally { await ctx.close() }
   })
 
+  await check('DSH / shows the default and lets the user repair an unavailable model route', async () => {
+    for (const mobile of [false, true]) {
+      const {ctx, page, root} = await prepare(browser, mobile, 'ready', false, () => {
+        const client = window.__dshClient
+        const current = {provider:'deepseek-official', model:'deepseek-flash'}
+        window.modelSelections = []
+        client.sessionModels = async () => ({
+          current, routable:true, usesDefault:true,
+          groups:[{id:current.provider, name:'DeepSeek API', models:[{id:current.model, name:'Flash'}]}],
+        })
+        client.selectModel = async (sessionId, selection) => {
+          window.modelSelections.push({sessionId, ...selection})
+          return selection
+        }
+      })
+      try {
+        await page.click(row(root, 'DSH', 's-1'))
+        const trigger = '[data-testid="composer-model"]'
+        const option = '[data-model-id="deepseek-flash"]'
+        await page.waitForFunction(selector => document.querySelector(selector)?.textContent.includes('Flash'), {}, trigger)
+        await page.click(trigger)
+        await page.waitForSelector(option + '[aria-checked="true"]', {visible:true})
+        await page.evaluate(() => window.__dshClient.emit({type:'session/model', sessionId:'s-1',
+          current:{provider:'deepseek', model:'deepseek-flash'}}))
+        await page.waitForSelector('[data-testid="unavailable-harness-model"]', {visible:true})
+        assert.equal(await page.$eval(option, el => el.getAttribute('aria-checked')), 'false')
+        assert.deepEqual(await page.evaluate(() => window.modelSelections), [])
+        await page.click(option)
+        await page.waitForSelector(option, {hidden:true})
+        assert.deepEqual(await page.evaluate(() => window.modelSelections), [
+          {sessionId:'s-1',provider:'deepseek-official',model:'deepseek-flash'},
+        ])
+        assert.equal(await page.$eval(trigger, el => el.textContent), 'Flash')
+      } finally { await ctx.close() }
+    }
+  })
+
   await check('Desktop / Codex shows an unlisted live model while history and the option catalog are still loading', async () => {
     const { ctx, page, root } = await prepare(browser, false)
     try {

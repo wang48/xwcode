@@ -70,7 +70,7 @@ import { SessionPreferences } from './session-preferences.js'
 import { sha256 } from '@noble/hashes/sha256'
 import { bytesToHex } from '@noble/hashes/utils'
 import { SecureTransport } from './secure-transport.js'
-import { createdSessionInfo, harnessTitle, toCodexModelOptions, toModelSelection, toSessionModels } from './session-models.js'
+import { createdSessionInfo, harnessTitle, toCodexModelOptions, toModelSelection, toSessionModels, withSessionModel } from './session-models.js'
 import { FRAME_TRANSFER_CAPABILITIES, withFrameTransfers } from './transfer-core.js'
 import {
   codexSessionUsage,
@@ -1880,11 +1880,11 @@ export class RemoteConnection {
       return snapshot(models, thread)
     }
     if (backend !== 'harness') throw new Error('当前后端未提供会话模型。')
-    let raw
+    let models: SessionModels
     let permissions: SessionModels['permissionOptions']
     let preset: string | undefined
     try {
-      raw = await this.requireAlpha().sessionModels(sessionId)
+      models = toSessionModels(await this.requireAlpha().sessionModels(sessionId))
       const projection = await this.sessionProjections(sessionId).catch(() => ({} as Record<string, unknown>))
       const values = projection.permissions
       if (isRecord(values)) {
@@ -1895,11 +1895,11 @@ export class RemoteConnection {
               description:typeof option.description === 'string' ? option.description : undefined}] : [])
       }
       const selected = readModelSelection(projection.modelSelection)
-      if (selected) raw = {...raw, current:selected, usesDefault:false}
+      if (selected) models = withSessionModel(models, selected, backend)
     } catch (error) {
       throw toReadableError(error)
     }
-    return { ...toSessionModels(raw), permissionPreset:preset, permissionOptions:permissions }
+    return { ...models, permissionPreset:preset, permissionOptions:permissions }
   }
 
   /** Switch the session model; returns the selection the Host confirmed. */
