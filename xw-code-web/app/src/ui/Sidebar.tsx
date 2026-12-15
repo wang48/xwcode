@@ -13,7 +13,6 @@ export interface SidebarProps {
   inert: boolean
   showSettingsHeading: boolean
   searchField?: ReactNode
-  updateAction?: ReactNode
   harnessNotice?: string | undefined
   searchEmptyText?: string | undefined
   folds: SessionListFolds
@@ -42,7 +41,6 @@ export function Sidebar({
   inert,
   showSettingsHeading,
   searchField,
-  updateAction,
   harnessNotice,
   searchEmptyText,
   folds,
@@ -131,7 +129,6 @@ export function Sidebar({
           />}
         </div>
 
-        {updateAction}
         {showConnectionFooter && <div className="sidebar-foot">
           <span className="foot-host connection-indicator" data-state={state}
             data-testid="host-connection-state" role="status" title={host ? host.name + ' · ' + CONNECTION_LABEL[connection] : undefined}>

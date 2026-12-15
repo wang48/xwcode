@@ -1433,11 +1433,10 @@ try {
       }
     } finally { await ctx.close() }
   })
-  for (const platform of ['win32', 'darwin']) await check('Desktop / ' + platform + ' sidebar shows native updates without manual refresh', async () => {
+  for (const platform of ['win32', 'darwin']) await check('Desktop / ' + platform + ' native updates stay above the rail theme button', async () => {
     const { ctx, page } = await prepare(browser, false)
     const button = '.desktop-update'
-    const wide = '#workspace-sidebar .desktop-update'
-    const compact = '.desktop-rail .desktop-update'
+    const rail = '.desktop-rail .rail-bottom > .desktop-update'
     const toggle = '.desktop-menu-bar [data-testid=sidebar-toggle]'
     try {
       const version = '1.2.3-rc.4'
@@ -1451,7 +1450,14 @@ try {
         }
         window.updateListenerCount = () => listeners.size
         window.updateActions = []
-        window.desktopSettings = { open: async section => window.updateActions.push(section) }
+        window.desktopSettings = {
+          open: async section => window.updateActions.push(section),
+          close: async () => window.notifySettings(null),
+          onVisibilityChange(callback) {
+            window.notifySettings = callback
+            return () => { delete window.notifySettings }
+          },
+        }
         window.desktopChrome = {
           platform,
           openMenu: platform === 'win32' ? async () => {} : undefined,
@@ -1460,25 +1466,43 @@ try {
             callback(current)
             return () => listeners.delete(callback)
           },
-          requestUpdate: async (...args) => window.updateActions.push(args),
+          requestUpdate: (...args) => {
+            window.updateActions.push(args)
+            return new Promise(resolve => { window.finishConfirmation = resolve })
+          },
         }
       }, platform, version)
       await page.click('.desktop-rail .theme-btn')
       await page.waitForFunction(() => window.updateListenerCount() === 1)
       assert.equal(await page.$(button), null, 'no update yet')
       await page.evaluate(() => window.publishUpdate('available'))
-      await page.waitForSelector(wide, { visible: true })
-      assert.equal(await page.$eval(wide, b => b.textContent), '下载更新v' + version)
-      assert.equal(await page.$('.desktop-menu-bar .desktop-update'), null)
-      assert.ok(await page.$eval(wide, b => {
+      const original = await page.waitForSelector(rail, { visible: true })
+      const position = () => page.$eval(button, (b, original) => {
         const rect = b.getBoundingClientRect()
-        const list = b.parentElement.querySelector('.sidebar-scroll')
-        return list.getBoundingClientRect().bottom <= rect.top && rect.bottom <= innerHeight &&
-          rect.left >= 0 && rect.right < innerWidth / 2 && innerHeight - rect.bottom < 30 &&
-          b.contains(document.elementFromPoint(rect.left + rect.width / 2, rect.top + rect.height / 2))
-      }), 'update stays below the scroll area and is clickable')
+        const theme = b.nextElementSibling
+        if (b !== original || !theme?.matches('.theme-btn') ||
+            rect.bottom > theme.getBoundingClientRect().top || rect.right > b.closest('.desktop-rail').getBoundingClientRect().right ||
+            !b.contains(document.elementFromPoint(rect.left + rect.width / 2, rect.top + rect.height / 2))) return null
+        return [rect.left, rect.top, rect.width, rect.height]
+      }, original)
+      const pinned = await position()
+      assert.ok(pinned, 'the update icon is clickable immediately above the theme toggle')
+      const actionIcon = () => page.$eval(button, (b, version) => {
+        const icon = b.querySelector('svg')
+        return icon && !b.textContent && b.title.includes(version) && b.title === b.getAttribute('aria-label') &&
+          b.getAttribute('aria-haspopup') === 'dialog' && getComputedStyle(b, '::after').content !== 'none' && icon.innerHTML
+      }, version)
+      const download = await actionIcon()
+      assert.ok(download)
+      assert.ok(await page.$eval(button, b => b.title.startsWith('下载更新')))
+      assert.equal((await page.$$(button)).length, 1)
       assert.deepEqual(await page.evaluate(() => window.updateActions), [])
       await page.click(button)
+      await page.waitForSelector(button + ':disabled')
+      await page.click(button)
+      assert.deepEqual(await page.evaluate(() => window.updateActions), [['available', version]], 'one native confirmation at a time')
+      await page.evaluate(() => window.finishConfirmation())
+      await page.waitForSelector(button + ':enabled')
       async function show(phase, label, percent) {
         await page.evaluate((phase, percent) => window.publishUpdate(phase, percent), phase, percent)
         await page.waitForFunction((selector, label) => document.querySelector(selector)?.getAttribute('aria-label').startsWith(label), {}, button, label)
@@ -1486,26 +1510,40 @@ try {
         assert.equal(await page.evaluate(() => window.updateListenerCount()), 1)
       }
       await show('downloading', '下载中')
+      await page.evaluate(() => window.notifySettings('about'))
+      await page.waitForSelector('.shell[data-settings-visible] ' + rail, { visible: true })
+      assert.deepEqual(await position(), pinned, 'the native settings view leaves the original button in place')
       await show('downloading', '下载中 · 43%', 43)
-      assert.equal(await page.$eval(wide, b => b.textContent), '下载中43%')
+      assert.equal(await page.$eval(rail, b => b.textContent), '43%')
+      await page.click('.desktop-rail .rail-chat')
+      await page.waitForSelector('.shell:not([data-settings-visible]) ' + rail, { visible: true })
+      assert.deepEqual(await position(), pinned)
       await page.click(toggle)
-      await page.waitForSelector(compact, { visible: true })
-      assert.equal(await page.$eval(compact, b => b.textContent), '43%')
+      await page.waitForSelector('.sidebar-collapsed ' + rail, { visible: true })
+      assert.deepEqual(await position(), pinned)
+      assert.equal(await page.$eval(rail, b => b.textContent), '43%')
       await page.click(button)
       await page.click('.desktop-rail .theme-btn')
+      await show('downloading', '下载中 · 100%', 100)
+      assert.ok(await page.$eval(rail, b => b.textContent === '100%' && b.scrollWidth <= b.clientWidth))
       await show('ready', '重启并更新')
+      const restart = await actionIcon()
+      assert.ok(restart && restart !== download, 'a distinct badged restart icon replaces the download icon')
       await page.click(toggle)
-      await page.waitForSelector(wide, { visible: true })
-      assert.equal(await page.$eval(wide, b => b.textContent), '重启并更新v' + version)
+      await page.waitForSelector('.shell:not(.sidebar-collapsed) ' + rail, { visible: true })
+      assert.deepEqual(await position(), pinned)
       await page.setViewport({ width: 560, height: 640 })
-      await page.waitForSelector(compact, { visible: true })
-      assert.ok(await page.$eval(compact, b => {
+      await page.waitForSelector('.desktop-rail .theme-btn', { hidden: true })
+      assert.ok(await page.$eval(rail, b => {
         const rect = b.getBoundingClientRect()
         return b.getAttribute('aria-label').includes('重启并更新') && rect.left >= 0 &&
           rect.right <= 56 && rect.height >= 40 && rect.bottom <= b.nextElementSibling.getBoundingClientRect().top
       }))
       await page.focus(button)
       await page.keyboard.press('Enter')
+      await page.waitForSelector(button + ':disabled')
+      await page.evaluate(() => window.finishConfirmation())
+      await page.waitForSelector(button + ':enabled')
       await show('error', '更新失败')
       await page.click(button)
       await show('manual', '查看更新')

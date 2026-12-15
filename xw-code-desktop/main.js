@@ -28,6 +28,7 @@ const { trackHostFiles } = require('./src/host-update.cjs')
 const { checkForUpdates, requestRelease } = require('./src/release-updates.cjs')
 const { createDesktopUpdater } = require('./src/desktop-updater.cjs')
 const { scheduleUpdateChecks } = require('./src/update-schedule.cjs')
+const { createUpdatePrompts } = require('./src/update-prompts.cjs')
 const { getMacUpdateTarget, applyMacUpdate } = require('./src/macos-update.cjs')
 const { getWindowsUpdateTarget, applyWindowsUpdate } = require('./src/windows-update.cjs')
 const os = require('node:os')
@@ -995,8 +996,10 @@ function createWindow(url) {
   win.webContents.on('did-fail-load', (_event, code, _description, _url, isMainFrame) => {
     if (isMainFrame && code !== -3) appLog(`main page failed to load (code ${code})`)
   })
+  win.on('focus', remindOnStartup)
   win.once('ready-to-show', () => {
     win.show()
+    remindOnStartup()
     appLog('window shown')
   })
   win.webContents.on('render-process-gone', (_event, details) => {
@@ -1761,7 +1764,7 @@ const updateHint = canAutoUpdate ? '' : (isPreview || !IS_PACKAGED)
   ? '开发版和预览版只检查版本。请打开已安装的 XW Code 进行应用内更新。'
   : '当前平台不支持应用内更新。'
 let lastUpdateMenu
-let updatePromptOpen = false
+let workspaceRestored = false
 let updateSchedule
 function settingsUpdateState(next = updater.snapshot()) {
   return { ...next, hint: updateHint, autoDownload: canAutoUpdate && resumeState.autoDownload === true }
@@ -1799,59 +1802,52 @@ const updater = createDesktopUpdater({
     const menu = next.phase + ':' + next.latestVersion
     if (menu !== lastUpdateMenu && tray) buildTrayMenu()
     lastUpdateMenu = menu
+    if (next.phase !== 'downloading') remindOnStartup()
   },
 })
+const updatePrompts = createUpdatePrompts({
+  updater,
+  getWindow: () => mainWindow,
+  isQuitting: () => shuttingDown,
+  showMessageBox: (win, options) => dialog.showMessageBox(win, options),
+  editState: () => ({ drafts: workspaceHasDrafts, shared: sharedDsh?.isOpen() }),
+  showDetails: () => openServerManager('about'),
+  onInstalled: () => shutdownAndExit(0),
+})
+function remindOnStartup() {
+  if (canAutoUpdate && workspaceRestored && !shuttingDown) {
+    void updatePrompts.remind().catch(error => appLog('Update reminder failed: ' + error.message))
+  }
+}
+function checkUpdatesManually() {
+  updatePrompts.dismissStartup()
+  return (updateSchedule ?? updater).check()
+}
 function updateMenuItem() {
   const { phase, latestVersion } = updater.snapshot()
-  if (phase === 'ready') return { label: '重启并更新…', click: () => restartForUpdate().catch(error => appLog(error.message)) }
-  if (phase === 'available') return { label: '下载更新 ' + latestVersion, click: () => {
-    void updater.download(latestVersion)
-    openServerManager('about')
-  } }
+  if (phase === 'ready' || phase === 'available') return {
+    label: phase === 'ready' ? '重启并更新…' : '下载更新 ' + latestVersion + '…',
+    click: () => {
+      showWindow()
+      void updatePrompts.request(phase, latestVersion).catch(error => appLog(error.message))
+    },
+  }
   if (phase === 'downloading') return { label: '查看下载进度…', click: () => openServerManager('about') }
   if (phase === 'installing') return { label: '正在更新…', enabled: false }
   return { label: '检查更新…', click: () => {
     openServerManager('about')
-    void (updateSchedule ?? updater).check()
+    void checkUpdatesManually()
   } }
 }
-async function restartForUpdate(confirm = false) {
-  const { phase, latestVersion } = updater.snapshot()
-  if (phase !== 'ready') return updater.snapshot()
-  const sharedOpen = sharedDsh?.isOpen()
-  if (confirm || workspaceHasDrafts || sharedOpen) {
-    if (!mainWindow || mainWindow.isDestroyed()) return updater.snapshot()
-    const { response } = await dialog.showMessageBox(mainWindow, { type: 'question',
-      message: workspaceHasDrafts ? '工作区有尚未发送的草稿，现在重启？' : '重启并更新到 XW Code ' + latestVersion + '？',
-      detail: sharedOpen ? '重启会关闭共享 DSH 窗口，请先保存其中未发送的内容。' : '也可以继续工作，下次启动时安装更新。',
-      buttons: [workspaceHasDrafts || sharedOpen ? '继续编辑' : '稍后', '重启并更新'], defaultId: 0, cancelId: 0 })
-    if (response !== 1 || shuttingDown || updater.snapshot().phase !== 'ready') return updater.snapshot()
-  }
-  const result = await updater.install()
-  if (result.phase === 'installing') await shutdownAndExit(0)
-  else if (!settingsAttached && mainWindow?.webContents.getURL() !== settingsUrl) openServerManager('about')
-  return result
-}
-// Workspaces can request a native prompt, never supply a URL or silently
-// download or install. The local About view has separate privileged actions.
+// The workspace can request confirmation only for an existing offer.
 ipcMain.on('desktop:read-update-indicator', event => {
   if (isClientWorkspace(event)) event.reply('desktop:update-indicator', updateIndicator(updater.snapshot()))
 })
 ipcMain.handle('desktop:request-update', async (event, phase, version) => {
-  if (!isClientWorkspace(event) || !mainWindow.isFocused() || updatePromptOpen || shuttingDown) return
-  const current = updater.snapshot()
-  if (phase !== current.phase || version !== current.latestVersion) return
-  updatePromptOpen = true
-  try {
-    if (phase === 'ready') await restartForUpdate(true)
-    else if (phase === 'available') {
-      const { response } = await dialog.showMessageBox(mainWindow, { type: 'question',
-        message: '下载 XW Code ' + current.latestVersion + '？',
-        detail: '下载时可以继续工作。下载完成后，重启应用即可更新。',
-        buttons: ['稍后', '下载更新'], defaultId: 1, cancelId: 0 })
-      if (response === 1 && !shuttingDown) void updater.download(current.latestVersion)
-    }
-  } finally { updatePromptOpen = false }
+  if (!isClientWorkspace(event) || !mainWindow.isFocused()) return
+  if ((phase === 'available' || phase === 'ready') && phase === updater.snapshot().phase) {
+    await updatePrompts.request(phase, version)
+  }
 })
 ipcMain.handle('desktop:update-state', event => {
   requireManager(event)
@@ -1864,15 +1860,15 @@ ipcMain.handle('desktop:set-auto-download', (event, enabled) => {
 })
 ipcMain.handle('desktop:check-for-updates', async event => {
   requireManager(event)
-  return settingsUpdateState(await (updateSchedule ?? updater).check())
+  return settingsUpdateState(await checkUpdatesManually())
 })
 ipcMain.handle('desktop:download-update', async (event, version) => {
   requireManager(event)
-  return settingsUpdateState(await updater.download(version))
+  return settingsUpdateState(await updatePrompts.request('available', version))
 })
-ipcMain.handle('desktop:install-update', async event => {
+ipcMain.handle('desktop:install-update', async (event, version) => {
   requireManager(event)
-  return settingsUpdateState(await restartForUpdate())
+  return settingsUpdateState(await updatePrompts.request('ready', version))
 })
 ipcMain.handle('desktop:open-update-release', event => {
   requireManager(event)
@@ -2083,8 +2079,9 @@ if (!gotLock) {
     writeStatus({ credentialsFile: state.credentialsFile, logsDir: path.join(state.userData, 'logs') })
     try {
       if (canAutoUpdate && fs.existsSync(path.join(updateCache, 'pending.json'))) {
-        const saved = await updater.initialize().catch(() => updater.snapshot())
-        if (saved.phase === 'ready' && (await updater.install()).phase === 'installing') return shutdownAndExit(0)
+        // Restore the downloaded offer for offline use. Starting the app does
+        // not authorize installation or closing the restored workspace.
+        await updater.initialize().catch(error => appLog('Could not restore update: ' + error.message))
       }
       writeStatus({ phase: 'stopped', url: '', hostStatus: 'stopped' })
       const resumeFile = path.join(state.userData, 'resume.json')
@@ -2143,6 +2140,8 @@ if (!gotLock) {
           if (mainWindow?.webContents.getURL() === homeUrl) openServerManager('network')
         }
       }
+      workspaceRestored = true
+      remindOnStartup()
     } catch (error) {
       crashLog('startup', error)
       dialog.showErrorBox(

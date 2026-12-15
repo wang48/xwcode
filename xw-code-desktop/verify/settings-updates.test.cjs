@@ -11,7 +11,7 @@ function loadSettings(handlers) {
   const nodes = new Map()
   function el(id) {
     assert.ok(markup.includes('id="' + id + '"'), 'missing settings element ' + id)
-    if (!nodes.has(id)) nodes.set(id, { removeAttribute(name) { delete this[name] } })
+    if (!nodes.has(id)) nodes.set(id, { dataset: {}, removeAttribute(name) { delete this[name] } })
     return nodes.get(id)
   }
   let publish
@@ -23,39 +23,93 @@ function loadSettings(handlers) {
   return { el, publish }
 }
 
-test('About waits for a download click, retries the same version and preserves a cancelled restart', async () => {
+test('standalone settings rail requests the same versioned confirmations as About', async () => {
+  const calls = []
+  const latestVersion = '0.1.0-rc.14'
+  const { el, publish } = loadSettings({
+    getUpdateState: async () => ({ phase: 'current', latestVersion }),
+    downloadUpdate: async version => { calls.push(['download', version]); return { phase: 'downloading', latestVersion } },
+    installUpdate: async version => { calls.push(['restart', version]); return { phase: 'ready', latestVersion } },
+  })
+  await nextTick()
+  const rail = el('rail-update')
+  assert.equal(rail.hidden, true)
+  publish({ phase: 'available', latestVersion })
+  assert.equal(rail.hidden, false)
+  assert.match(rail.ariaLabel, /下载更新/)
+  await rail.onclick()
+  assert.equal(rail.hidden, true)
+  publish({ phase: 'ready', latestVersion })
+  assert.match(rail.ariaLabel, /重启并更新/)
+  await rail.onclick()
+  assert.equal(rail.hidden, false)
+  assert.deepEqual(calls, [['download', latestVersion], ['restart', latestVersion]])
+})
+
+test('About keeps the current phase while confirming a download, retry or restart and after cancellation', async () => {
   const latestVersion = '0.1.0-rc.13'
   const calls = []
-  const { el } = loadSettings({
-    getUpdateState: async () => ({ phase: 'idle', autoDownload: false }),
-    checkForUpdates: async () => ({ phase: 'available', latestVersion, autoDownload: false }),
-    downloadUpdate: async version => {
-      calls.push(version)
-      return calls.length === 1
-        ? { phase: 'error', latestVersion, retryDownload: true, message: '网络中断' }
-        : { phase: 'ready', latestVersion }
-    },
-    installUpdate: async () => ({ phase: 'ready', latestVersion }),
+  let answer
+  const prompt = action => version => new Promise(resolve => {
+    calls.push([action, version])
+    answer = resolve
   })
+  const available = { phase: 'available', latestVersion, autoDownload: false }
+  const retry = { phase: 'error', latestVersion, retryDownload: true, message: '网络中断' }
+  const ready = { phase: 'ready', latestVersion }
+  const { el, publish } = loadSettings({
+    getUpdateState: async () => ({ phase: 'idle', autoDownload: false }),
+    checkForUpdates: async () => available,
+    downloadUpdate: prompt('download'),
+    installUpdate: prompt('install'),
+  })
+  const cancel = async (id, snapshot) => {
+    const button = el(id)
+    const status = el('update-status').textContent
+    const prior = calls.length
+    const pending = button.onclick()
+    assert.equal(button.disabled, true)
+    assert.equal(button.hidden, false)
+    assert.equal(el('update-status').textContent, status)
+    assert.equal(el('update-transfer').hidden, true)
+    button.onclick()
+    assert.equal(calls.length, prior + 1, 'a repeated click must not open a second prompt')
+    answer(snapshot)
+    await pending
+    assert.equal(button.disabled, false)
+    assert.equal(button.hidden, false)
+    assert.equal(el('update-status').textContent, status)
+    assert.equal(el('update-transfer').hidden, true)
+  }
   await nextTick()
   assert.equal(el('download-update').hidden, true)
   await el('check-updates').onclick()
-  assert.equal(el('download-update').hidden, false)
   assert.equal(el('download-update').textContent, '下载更新')
   assert.equal(el('install-update').hidden, true)
   assert.equal(el('open-update').hidden, true)
   assert.deepEqual(calls, [])
+  await cancel('download-update', available)
   const download = el('download-update').onclick()
+  publish({ phase: 'downloading', latestVersion, downloadedBytes: 25, totalBytes: 100 })
   assert.equal(el('update-transfer').hidden, false)
+  assert.equal(el('update-size').textContent, '25%')
+  publish(retry)
+  answer(available)
   await download
   assert.equal(el('download-update').textContent, '重试下载')
-  assert.equal(el('download-update').hidden, false)
-  await el('download-update').onclick()
-  assert.deepEqual(calls, [latestVersion, latestVersion])
-  assert.equal(el('install-update').hidden, false)
-  await el('install-update').onclick()
-  assert.equal(el('install-update').disabled, false)
+  assert.equal(el('update-status').textContent, '网络中断')
+  await cancel('download-update', retry)
+  const retryDownload = el('download-update').onclick()
+  publish(ready)
+  answer(ready)
+  await retryDownload
+  assert.match(el('update-status').textContent, /已下载.*确认.*稍后/)
+  await cancel('install-update', ready)
   assert.equal(el('download-update').hidden, true)
+  assert.deepEqual(calls, [
+    ['download', latestVersion], ['download', latestVersion],
+    ['download', latestVersion], ['download', latestVersion], ['install', latestVersion],
+  ])
 })
 
 test('automatic downloads are optional, and preview builds explain their limitation', async () => {
@@ -66,6 +120,7 @@ test('automatic downloads are optional, and preview builds explain their limitat
   await nextTick()
   assert.equal(el('auto-download-row').hidden, false)
   assert.equal(el('auto-download').checked, false)
+  assert.match(markup, /id="auto-download-help">[^<]*后台下载[^<]*安装前仍需确认/)
   el('auto-download').checked = true
   await el('auto-download').onchange()
   assert.equal(el('auto-download').checked, true)
@@ -97,6 +152,24 @@ test('ready notification takes precedence over a late initial snapshot; restart 
   await el('install-update').onclick()
   assert.equal(installs, 1)
   assert.equal(el('install-update').disabled, true)
+})
+
+test('settings preload forwards the displayed version for both confirmation dialogs', async () => {
+  const requests = []
+  const exposed = {}
+  const electron = {
+    contextBridge: { exposeInMainWorld: (name, api) => { exposed[name] = api } },
+    ipcRenderer: { invoke: async (...args) => { requests.push(args) } },
+  }
+  vm.runInNewContext(fs.readFileSync(require.resolve('../preload.js'), 'utf8'), {
+    require: name => { assert.equal(name, 'electron'); return electron },
+    process: { argv: [], isMainFrame: true },
+    window: { addEventListener() {} },
+    location: new URL('file:///app/src/server-manager.html'),
+  })
+  await exposed.desktopShell.downloadUpdate('1.2.0')
+  await exposed.desktopShell.installUpdate('1.2.1')
+  assert.deepEqual(requests, [['desktop:download-update', '1.2.0'], ['desktop:install-update', '1.2.1']])
 })
 
 test('a failed download can be retried; manual releases and check failures retain the release-page link', async () => {

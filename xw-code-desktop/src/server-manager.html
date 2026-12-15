@@ -33,6 +33,10 @@
 </svg>
 <nav class="workspace-rail" aria-label="工作区功能">
   <button id="home" title="返回会话" aria-label="返回会话"><svg aria-hidden="true"><use href="#i-chat"/></svg></button>
+  <button id="rail-update" hidden aria-haspopup="dialog">
+    <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3v12m-5-5 5 5 5-5M4 16v4h16v-4"/></svg>
+    <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M20 10a8 8 0 1 0-2 8m2-14v6h-6"/></svg>
+  </button>
   <button id="rail-network" title="本机服务" aria-label="本机服务" popovertarget="rail-service-info" aria-haspopup="dialog"><svg aria-hidden="true"><use href="#i-server"/></svg></button>
 </nav>
 <div id="rail-service-info" popover role="dialog" aria-label="本机服务">
@@ -193,8 +197,8 @@
         </div>
       </div>
       <div class="setting-row" id="auto-download-row" hidden>
-        <div><label for="auto-download">自动下载更新</label><p>下次检查到新版本时在后台下载，重启后生效。</p></div>
-        <label class="toggle"><input id="auto-download" type="checkbox" role="switch"><span aria-hidden="true"></span></label>
+        <div><label for="auto-download">自动下载更新</label><p id="auto-download-help">发现新版本时自动在后台下载。安装前仍需确认。</p></div>
+        <label class="toggle"><input id="auto-download" type="checkbox" role="switch" aria-describedby="auto-download-help"><span aria-hidden="true"></span></label>
       </div>
     </section>
     <section><h3>开源许可</h3>

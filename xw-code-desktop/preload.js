@@ -293,7 +293,7 @@ if (location.protocol === 'file:' || (!location.pathname.startsWith('/__dsh_cons
     checkForUpdates: () => ipcRenderer.invoke('desktop:check-for-updates'),
     setAutoDownload: enabled => ipcRenderer.invoke('desktop:set-auto-download', enabled),
     downloadUpdate: version => ipcRenderer.invoke('desktop:download-update', version),
-    installUpdate: () => ipcRenderer.invoke('desktop:install-update'),
+    installUpdate: version => ipcRenderer.invoke('desktop:install-update', version),
     openUpdateRelease: () => ipcRenderer.invoke('desktop:open-update-release'),
   } : {}),
   getServerPassword: () => ipcRenderer.invoke('desktop:server-password'),

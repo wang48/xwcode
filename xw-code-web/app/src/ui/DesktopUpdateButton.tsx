@@ -1,21 +1,16 @@
 import { useEffect, useState } from 'react'
 import { IconDownload, IconInfo, IconRefresh } from './icons'
 
-interface Props {
-  compact: boolean
-  onError(error: unknown): void
-}
-
-export function DesktopUpdateButton({ compact, onError }: Props) {
+export function DesktopUpdateButton({ onError }: { onError(error: unknown): void }) {
   const [state, setState] = useState<DesktopUpdateState>({ phase: 'idle' })
   const [confirming, setConfirming] = useState<DesktopUpdateState['phase']>()
-  // The main process replays the current transfer when the sidebar is toggled.
   useEffect(() => window.desktopChrome?.onUpdate?.(setState), [])
 
   const { phase, latestVersion, percent } = state
   if (phase === 'idle') return null
   const action = phase === 'available' || phase === 'ready'
-  const progress = phase === 'downloading' && percent != null ? `${percent}%` : ''
+  const progress = phase === 'downloading' && percent != null && Number.isFinite(percent)
+    ? `${Math.max(0, Math.min(100, Math.round(percent)))}%` : ''
   const label = {
     available: '下载更新',
     downloading: '下载中',
@@ -44,14 +39,11 @@ export function DesktopUpdateButton({ compact, onError }: Props) {
     }
   }
   return (
-    <button className={compact ? 'desktop-update rail-button' : 'desktop-update sidebar-update'}
+    <button className="desktop-update rail-button"
       type="button" title={title} aria-label={title} data-phase={phase}
+      aria-haspopup={action ? 'dialog' : undefined}
       disabled={phase === 'installing' || confirming === phase} onClick={() => void activate()}>
-      {compact && progress ? <span className="rail-update-progress">{progress}</span> : <Icon size={18}/>}
-      {!compact && <>
-        <span>{label}</span>
-        <small>{progress || (latestVersion && 'v' + latestVersion)}</small>
-      </>}
+      {progress ? <span className="rail-update-progress">{progress}</span> : <Icon size={22}/>}
     </button>
   )
 }

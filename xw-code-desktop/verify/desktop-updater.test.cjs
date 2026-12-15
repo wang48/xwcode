@@ -5,6 +5,7 @@ const fs = require('node:fs/promises')
 const path = require('node:path')
 const os = require('node:os')
 const { createDesktopUpdater } = require('../src/desktop-updater.cjs')
+const { createUpdatePrompts } = require('../src/update-prompts.cjs')
 const { assetName } = require('../src/update-download.cjs')
 const { checkForUpdates, RELEASES_PAGE } = require('../src/release-updates.cjs')
 
@@ -40,6 +41,122 @@ async function acceptDownload(updater) {
   assert.equal(result.phase, 'available')
   return updater.download(result.latestVersion)
 }
+
+function promptFixture(updater) {
+  const f = { response: 0, visible: true, focused: true, questions: [], installed: 0, details: 0 }
+  const win = { isDestroyed: () => false, isVisible: () => f.visible, isFocused: () => f.focused }
+  const prompts = createUpdatePrompts({
+    updater, getWindow: () => win, isQuitting: () => f.quitting,
+    editState: () => ({ drafts: f.drafts, shared: f.shared }),
+    showMessageBox: async (parent, options) => {
+      assert.equal(parent, win)
+      assert.equal(options.defaultId, 0)
+      assert.equal(options.cancelId, 0)
+      f.questions.push(options)
+      return { response: await f.response }
+    },
+    onInstalled: () => f.installed++,
+    showDetails: () => f.details++,
+  })
+  return Object.assign(f, prompts)
+}
+
+test('launch offers once in the foreground and keeps the rail usable after deferral', async t => {
+  const f = await fixture(t)
+  const updater = f.create()
+  const p = promptFixture(updater)
+  await p.remind()
+  await updater.check({ background: true })
+  p.visible = false
+  await p.remind()
+  p.visible = true
+  p.focused = false
+  await p.remind()
+  assert.equal(p.questions.length, 0)
+  p.focused = true
+  await Promise.all([p.remind(), p.remind(), p.request('available', version)])
+  await updater.check({ background: true })
+  await p.remind()
+  assert.equal(p.questions.length, 1)
+  assert.equal(p.questions[0].buttons[1], '下载更新')
+  assert.equal(f.requests.length, 0)
+  p.response = 1
+  await p.request('available', version)
+  await p.remind()
+  assert.equal(p.questions.length, 2)
+  assert.equal(updater.snapshot().phase, 'ready')
+  assert.equal(f.applied.length, 0)
+})
+
+test('a downloaded update survives a cancelled cold launch and needs explicit confirmation even offline', async t => {
+  const f = await fixture(t, { autoDownload: () => true })
+  assert.equal((await f.create().check()).phase, 'ready')
+  f.config.checkRelease = assert.fail
+  for (const response of [0, 1]) {
+    const updater = f.create()
+    const p = promptFixture(updater)
+    p.drafts = p.shared = true
+    p.response = response
+    await updater.initialize()
+    assert.equal(f.applied.length, 0)
+    await p.remind()
+    await p.remind()
+    assert.equal(p.questions.length, 1)
+    assert.equal(p.questions[0].buttons[1], '重启并更新')
+    assert.match(p.questions[0].detail, /草稿[\s\S]*共享 DSH/)
+    assert.equal(f.applied.length, response)
+    assert.equal(p.installed, response)
+  }
+})
+
+test('a later release, shutdown or an invalid action cannot reuse an old confirmation', async t => {
+  let latestVersion = version
+  const f = await fixture(t, {
+    checkRelease: async () => ({ latestVersion, updateAvailable: true, releaseUrl: RELEASES_PAGE + '/tag/v' + latestVersion }),
+  })
+  const updater = f.create()
+  await updater.check()
+  const p = promptFixture(updater)
+  await p.request('ready', version)
+  await p.request('available', '1.0.0')
+  assert.equal(p.questions.length, 0)
+  const answer = Promise.withResolvers()
+  p.response = answer.promise
+  const dialog = p.request('available', version)
+  p.quitting = true
+  answer.resolve(1)
+  await dialog
+  assert.equal(f.requests.length, 0)
+  p.quitting = false
+  const next = Promise.withResolvers()
+  p.response = next.promise
+  const stale = p.request('available', version)
+  latestVersion = '0.1.0-rc.11'
+  assert.equal((await updater.check({ background: true })).latestVersion, latestVersion)
+  next.resolve(1)
+  await stale
+  assert.equal(f.requests.length, 0)
+})
+
+test('a later poll only updates the icon after a current result or a manual check', async t => {
+  for (const manual of [true, false]) {
+    let updateAvailable = false
+    const f = await fixture(t, {
+      checkRelease: async () => ({ latestVersion: version, updateAvailable, releaseUrl: RELEASES_PAGE + '/tag/v' + version }),
+    })
+    const updater = f.create()
+    const p = promptFixture(updater)
+    if (manual) p.dismissStartup()
+    else {
+      await updater.check({ background: true })
+      await p.remind()
+    }
+    updateAvailable = true
+    assert.equal((await updater.check({ background: true })).phase, 'available')
+    await p.remind()
+    assert.equal(p.questions.length, 0)
+  }
+})
 
 test('selects the release artifact that matches the running installation', () => {
   assert.equal(assetName('1.0.2', { kind: 'nsis' }), 'XW-Code-Setup-1.0.2-x64.exe')

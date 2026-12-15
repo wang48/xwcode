@@ -1593,12 +1593,8 @@ export function Shell({
   const localDshCandidate = selectedSession && selectedBackend === 'harness' && !settingsVisible && (!isMobile || screen === 'chat') &&
     connection === 'connected' && !switchingHostId && backendStatuses.some(status => status.backend === 'harness' && status.available)
   const sharedDshWindow = useSharedDshWindow(localDshCandidate ? host?.deviceId : undefined, setShellError)
-  const showUpdateInList = !isMobile && sessionListOpen
-  const updateButton = window.desktopChrome?.onUpdate && <DesktopUpdateButton
-    compact={!showUpdateInList} onError={error => setShellError(errorMessage(error))} />
   const sidebar = (
     <Sidebar
-      updateAction={showUpdateInList && updateButton}
       syncStatus={catalogStatusLabel}
       wide={isMobile ? undefined : {
         selectedHostId: host?.deviceId, connected: connection === 'connected' && !switchingHostId,
@@ -1682,7 +1678,7 @@ export function Shell({
           <IconMessageSquare size={19}/><span className="sr-only">会话</span>
         </button>
         <div className="rail-bottom">
-          {!showUpdateInList && updateButton}
+          {window.desktopChrome?.onUpdate && <DesktopUpdateButton onError={error => setShellError(errorMessage(error))} />}
           {!isMobile && <>
             <ThemeToggle placement="rail" theme={theme} onToggleTheme={onToggleTheme} />
             <HostQuotaButton key={JSON.stringify([account?.serverUrl, account?.account, quotaHost?.deviceId])}
