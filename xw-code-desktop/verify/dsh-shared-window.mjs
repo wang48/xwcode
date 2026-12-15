@@ -5,7 +5,7 @@ import { spawn } from 'node:child_process'
 import { randomUUID } from 'node:crypto'
 import { once } from 'node:events'
 import { access, mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises'
-import { register } from 'node:module'
+import { createRequire, register } from 'node:module'
 import { createServer } from 'node:net'
 import { tmpdir } from 'node:os'
 import path from 'node:path'
@@ -25,6 +25,7 @@ const executable = path.resolve(install, 'DeepSeek Harness.exe')
 const cli = path.resolve(install, 'resources/app.asar/dsh/node_modules/@deepseek-ai/dsh-desktop-host/lib/cli.js')
 const resources = path.resolve(import.meta.dirname, '../resources')
 const relay = path.join(resources, 'server/dist/main.js')
+const WebSocket = createRequire(relay)('ws')
 const adapter = path.join(resources, 'host/dsh-host.mjs')
 await Promise.all([executable, relay, adapter, path.join(resources, 'host/standalone.cjs')].map(file => access(file)))
 const root = await mkdtemp(path.join(tmpdir(), 'xw-shared-dsh-'))
@@ -114,14 +115,33 @@ async function startDsh(profile, serverUrl) {
     const response = await fetch(origin + '/api/' + method, {
       method: 'POST', redirect: 'error', signal: timeout(15000),
       headers: { 'Content-Type': 'application/json', Origin: origin, Cookie: cookie },
-      body: JSON.stringify({ type: 'client-request', method, rpcId, payload: { args: { request } } }),
+      body: JSON.stringify({ type: 'client-request', method, rpcId, payload: {
+        args: method === 'session/list' ? { _request: {} } : { request },
+      } }),
     })
     const json = await response.json()
     assert.equal(json.rpcId, rpcId)
     assert.equal(json.result.ok, true, method + ': ' + json.result.error?.code)
     return json.result.value
   }
-  return { child, call }
+  async function workspaces() {
+    // DSH 0.3 exposes the workspace list as the first workspace/follow frame.
+    const socket = new WebSocket(origin.replace('http:', 'ws:') + '/api/remote.mux', {
+      headers: { Origin: origin, Cookie: cookie },
+    })
+    try {
+      await once(socket, 'open', { signal: timeout(5000) })
+      socket.send(JSON.stringify({ type: 'open', endpoint: 'workspace/follow', streamId: randomUUID(), payload: { args: {} } }))
+      const [data] = await once(socket, 'message', { signal: timeout(5000) })
+      const frame = JSON.parse(data.toString())
+      assert.equal(frame.type, 'item')
+      assert.equal(frame.value.type, 'baseline')
+      return frame.value.value.items
+    } finally {
+      socket.close()
+    }
+  }
+  return { child, call, workspaces }
 }
 
 async function turn(web, sessionId, text, send) {
@@ -138,15 +158,38 @@ async function turn(web, sessionId, text, send) {
   assert.ok(JSON.stringify(reply.output.records).includes('REMOTE_DSH_OK'))
 }
 
+async function inspectWorkspace(web, workspaceId, sessionId, live = false) {
+  const workspace = (await web.workspaces()).find(row => row.workspaceId === workspaceId)
+  assert.ok(workspace, 'Missing original workspace')
+  let item, title
+  for (let attempt = 0; attempt < 40; attempt++) {
+    const { items } = await web.call('session/list')
+    item = items.find(row => row.sessionId === sessionId)
+    title = item?.projections?.values?.title ?? item?.projections?.values?.sessionTitle
+    if (item && (live || title === 'REMOTE_DSH_OK')) break
+    await pause(125)
+  }
+  assert.ok(item, 'Missing session in the native DSH session list')
+  const attached = workspace.sessionIds.includes(sessionId)
+  // A running DSH process may cache workspace membership and title projections.
+  if (live) console.log('PASS independent DSH lists the XW session while running', { attached, title })
+  else {
+    assert.ok(attached, 'Missing session in the native DSH workspace')
+    assert.equal(title, 'REMOTE_DSH_OK')
+  }
+}
+
 async function verify() {
   await mkdir(cwd)
   model.listen(0, loopback)
   await once(model, 'listening', { signal: deadline })
   const serverUrl = await startRelay()
   const first = await startDsh('independent')
-  const { sessionId } = await first.call('session/create', { cwd })
+  const { workspace: { workspaceId } } = await first.call('workspace/create', { path: cwd })
+  const { sessionId } = await first.call('session/create', { workspaceId })
   const turns = ['independent start', 'XW resume', 'shared web reply', 'XW follow-up']
   await turn(first, sessionId, turns[0])
+  await inspectWorkspace(first, workspaceId, sessionId)
   const shared = await startDsh('shared', serverUrl)
   await client.login({ serverUrl, email: account, password })
   let host
@@ -156,6 +199,46 @@ async function verify() {
   }
   assert.ok(host, 'The bundled XW Host did not come online')
   await client.connect(host)
+  const created = await client.createSession({ backend: 'harness', cwd })
+  assert.equal(created.workspaceId, workspaceId, 'XW should resolve cwd to the existing native workspace')
+  const added = created.sessionId
+  const input = 'XW native workspace check'
+  await client.openSession(added)
+  await turn(shared, added, input, text => client.prompt(added, text))
+  await client.closeSession()
+  await inspectWorkspace(shared, workspaceId, added)
+  await inspectWorkspace(first, workspaceId, added, true)
+  // Exercise the installed gateway through the bundled bridge (0.3 moved
+  // the catalog endpoint). Never change a real profile or call a paid model.
+  const fresh = await shared.call('session/create', { cwd })
+  await client.openSession(fresh.sessionId)
+  const catalog = await client.sessionModels(fresh.sessionId)
+  assert.ok(catalog.current.provider && catalog.current.model, 'Expected a default DSH model')
+  assert.ok(catalog.routable, 'The default DSH model should be routable')
+  const chosen = await client.selectModel(fresh.sessionId, catalog.current)
+  assert.equal(chosen.provider, catalog.current.provider)
+  assert.equal(chosen.model, catalog.current.model)
+  const failed = new Set()
+  const off = client.onEvent(event => {
+    if (event.sessionId === fresh.sessionId && event.message?.noticeKind === 'dsh-error') failed.add(event.message.id)
+  })
+  try {
+    await client.prompt(fresh.sessionId, 'XW_TEST_REJECT_MODEL_REQUEST')
+    for (let count = 0; count < 100 && !failed.size; count++) await pause(100)
+    assert.equal(failed.size, 1, 'The live client should surface a model error')
+    await client.closeSession()
+    await client.openSession(fresh.sessionId)
+    const notices = (await client.history(fresh.sessionId)).filter(row => row.noticeKind === 'dsh-error')
+    assert.equal(notices.length, 1, 'DSH history should show the failed turn')
+    assert.match(notices[0].text, /凭据/)
+    assert.doesNotMatch(notices[0].text, /test-private-diagnostic/)
+    assert.deepEqual([...failed], [notices[0].id], 'DSH live and history errors should agree')
+    console.log('PASS failed model requests surface once in the live client and history')
+  } finally {
+    off()
+  }
+  await client.closeSession()
+  console.log('PASS the installed DSH gateway lists the default model and accepts model selection')
   const hasAgent = async () => (await client.listBackendCatalog('harness')).sessions.find(row => row.sessionId === sessionId)?.agentAvailable
   assert.equal(await hasAgent(), false)
   await client.openSession(sessionId)
@@ -168,6 +251,12 @@ async function verify() {
   })
   assert.equal(await hasAgent(), true)
   console.log('PASS XW resumed the original session after the independent DSH writer exited')
+  const restarted = await startDsh('independent')
+  await inspectWorkspace(restarted, workspaceId, added)
+  const saved = await restarted.call('session/events', { address: { kind: 'session', sessionId: added }, maxMessages: 30 })
+  assert.ok(JSON.stringify(saved.records).includes(input))
+  assert.ok(JSON.stringify(saved.records).includes('REMOTE_DSH_OK'))
+  console.log('PASS independent DSH recovers the XW session, workspace, title and history on restart')
   await turn(shared, sessionId, turns[2])
   await turn(shared, sessionId, turns[3], text => client.prompt(sessionId, text))
   const history = await shared.call('session/events', { address: { kind: 'session', sessionId }, maxMessages: 30 })
@@ -177,6 +266,7 @@ async function verify() {
   await client.closeSession()
   await client.openSession(sessionId)
   const messages = await client.history(sessionId)
+  assert.ok(messages.filter(item => item.role === 'user').every(item => item.createdAt > 0), 'Missing send time')
   assert.deepEqual(messages.filter(item => item.role === 'user').map(item => item.text), turns)
   assert.equal(messages.filter(item => item.role === 'assistant' && item.text.includes('REMOTE_DSH_OK')).length, turns.length)
   console.log('PASS DSH Web and XW Host alternated in one process, both histories contain each input exactly once')

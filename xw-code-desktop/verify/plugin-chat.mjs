@@ -71,6 +71,11 @@ export function createDshModel() {
     if (!req.url?.includes('/messages')) { res.writeHead(404); res.end(); return }
     let body = ''
     for await (const chunk of req) body += chunk
+    if (body.includes('XW_TEST_REJECT_MODEL_REQUEST')) {
+      res.writeHead(401, { 'Content-Type': 'application/json' })
+      res.end(JSON.stringify({ type: 'error', error: { type: 'authentication_error', message: 'test-private-diagnostic' } }))
+      return
+    }
     const marker = modelReceivedPhoto(JSON.parse(body).messages) ? photoReply : 'REMOTE_DSH_OK'
     const message = { id: 'msg_' + randomUUID(), type: 'message', role: 'assistant', model: 'deepseek-v4-flash', content: [], stop_reason: null, usage: {input_tokens: 5, output_tokens: 0} }
     res.writeHead(200, {'Content-Type':'text/event-stream'})
