@@ -1138,14 +1138,20 @@ export function Shell({
     const generation = hostGeneration.current
     const navigation = projectNavigation.current
     if (creatingOnGeneration.current === generation) return
+    const startDraft = !project && !isMobile && !selectedId ? drafts.get(hostScope) : undefined
+    if (startDraft?.snapshot().reading) throw new Error('图片正在读取，请稍后再创建会话。')
+    if (options.backend === 'claude' && startDraft?.snapshot().images.length) {
+      throw new Error('当前 Claude 会话仅支持文字，请移除草稿中的图片或选择 Codex、DSH。')
+    }
     creatingOnGeneration.current = generation
     setCreatingSession(true)
     setShellError(undefined)
     try {
       const created = await client.createSession(options)
       if (generation !== hostGeneration.current || client.getState() !== 'connected') return
-      // Only a new conversation from the start screen inherits its unsent text.
-      if (!project && !isMobile && !selectedId && drafts.get(hostScope).snapshot().text.trim()) {
+      // Only conversations created from the start screen inherit its draft.
+      const draft = startDraft?.snapshot()
+      if (draft && (draft.text.trim() || draft.images.length)) {
         drafts.moveToSession(hostScope, undefined, created.sessionId)
       }
       // Some Hosts omit a new thread from the catalog until its first turn.

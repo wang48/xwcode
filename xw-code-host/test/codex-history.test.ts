@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict'
+import { randomUUID } from 'node:crypto'
 import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
@@ -75,6 +76,52 @@ test('a listed Codex thread with unreadable native history uses its authorized l
   const peer = domain.createPeer({ connectionId: 'phone', peerDeviceId: 'device' }, async () => {})
   const history = (threadId: string) => peer.call({method: 'dsh/sessionHistory', params: {threadId}})
   const preview = (threadId: string, maxTurns = 2) => peer.call({method:'dsh/threadHistoryTail', params:{threadId, maxTurns}})
+  await t.test('clipboard reads refresh stale paths and require authorized native images in the temp root', async t => {
+    const threadId = 'clipboard'
+    const read = (name: string) => peer.call({method:'dsh/sessionAttachment', params:{threadId, attachmentId:'clipboard:' + name}})
+    const content: {type:string; path:string}[] = []
+    const turns = [{id:'t', status:'completed', items:[{type:'userMessage', id:'u', content}]}]
+    let reads = 0
+    let denied = false
+    const upstream = domain.appServer.call
+    t.mock.method(domain.appServer, 'call', async (method: string, params: any) => {
+      if (method === 'thread/read' && params.threadId === threadId) {
+        return {thread:{...metadata(threadId), ...(denied && {cwd:tmpdir()}), ...(params.includeTurns && {turns})}}
+      }
+      if (method === 'thread/turns/list' && params.threadId === threadId) {
+        reads++
+        return {data:turns, nextCursor:null}
+      }
+      return upstream(method, params)
+    })
+    const add = async (extension: string, header: string, type = 'localImage', root = tmpdir()) => {
+      const name = 'codex-clipboard-' + randomUUID() + '.' + extension
+      const path = join(root, name)
+      await writeFile(path, Buffer.from(header, 'hex'), {flag:'wx'})
+      t.after(() => rm(path, {force:true}))
+      content.push({type, path})
+      return name
+    }
+    await peer.call({method:'thread/read', params:{threadId, includeTurns:true}})
+    const jpeg = await add('JPEG', 'ffd8ffe0')
+    assert.deepEqual(await read(jpeg), {mediaType:'image/jpeg', data:'/9j/4A=='})
+    await read(jpeg)
+    assert.equal(reads, 1)
+    const png = await add('png', '89504e470d0a1a0a')
+    const gif = await add('gif', '474946383961')
+    const webp = await add('webp', '524946460800000057454250')
+    assert.equal((await read(png)).mediaType, 'image/png')
+    assert.equal((await read(gif)).mediaType, 'image/gif')
+    assert.equal((await read(webp)).mediaType, 'image/webp')
+    assert.equal(reads, 2)
+    for (const name of [
+      await add('jpg', '89504e470d0a1a0a'), await add('png', 'ffd8ff'),
+      await add('jpg', 'ffd8ff', 'text'), await add('jpg', 'ffd8ff', 'localImage', directory),
+      await add('svg', 'ffd8ff'), 'codex-clipboard-invalid.jpg',
+    ]) await assert.rejects(read(name), {code:'CODEX_ATTACHMENT_NOT_FOUND'})
+    denied = true
+    await assert.rejects(read(jpeg), {code:'CODEX_THREAD_NOT_ALLOWED'})
+  })
   await t.test('simultaneous devices share in-flight catalog and preview pages, then fetch fresh data', async t => {
     const readers = Array.from({length: 10}, (_, i) =>
       domain.createPeer({connectionId:'reader-' + i, peerDeviceId:'device-' + i}, async () => {}))

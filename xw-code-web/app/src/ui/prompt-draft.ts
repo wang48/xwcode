@@ -1,4 +1,5 @@
 import { MAX_PROMPT_IMAGES, MAX_PROMPT_IMAGE_BYTES, MAX_PROMPT_TOTAL_BYTES, PROMPT_IMAGE_TYPES, type PromptImage, type RemoteHostInfo } from '../lib/types.js'
+import { codexImageMediaType } from '../vendor/client-core/codex-client.js'
 
 export function draftHostScope(host: RemoteHostInfo) {
   return JSON.stringify([host.deviceId, host.membershipId, host.identityKey])
@@ -15,6 +16,8 @@ interface DraftValue {
 export class PromptDraft {
   private value: DraftValue = { text: '', images: [], reading: false, sending: false, imageError: '' }
   private listeners = new Set<() => void>()
+  private imports = Promise.resolve()
+  private pendingFiles = 0
   snapshot = () => this.value
   subscribe = (listener: () => void) => {
     this.listeners.add(listener)
@@ -25,15 +28,42 @@ export class PromptDraft {
     this.listeners.forEach(listener => listener())
   }
 
-  async addFiles(files: File[]) {
-    if (files.length === 0 || this.value.reading || this.value.sending) return
+  // Snapshot the clipboard during the paste event. Both lists can describe
+  // the same files, and some clipboard providers only populate items.
+  paste(clipboard: DataTransfer): boolean {
+    const listed = Array.from(clipboard.files)
+    const items = Array.from(clipboard.items).filter(item => item.kind === 'file')
+    const fromItems = items.flatMap(item => item.getAsFile() ?? [])
+    const files = fromItems.length > listed.length ? fromItems : listed
+    if (!files.length) {
+      if (!items.length && !/^file:\/\/.*\.(?:png|jpe?g|gif|webp)$/im.test(clipboard.getData('text/uri-list'))) return false
+      this.update({ imageError: '剪贴板未提供图片内容，请用「+」选择图片文件。' })
+      return true
+    }
+    void this.addFiles(files)
+    // Suppress file-manager labels and paths, but allow a real text caption
+    // to be pasted normally at the cursor. Never open a path from text.
+    const text = clipboard.getData('text/plain').trim()
+    return !text || text.split(/\r?\n/).every(line =>
+      /^file:\/\//i.test(line) || files.some(file => line.split(/[\\/]/).pop() === file.name))
+  }
+
+  addFiles(files: File[]) {
+    if (!files.length) return Promise.resolve()
+    if (this.value.images.length + this.pendingFiles + files.length > MAX_PROMPT_IMAGES) {
+      this.update({ imageError: `每条消息最多添加 ${MAX_PROMPT_IMAGES} 张图片` })
+      return Promise.resolve()
+    }
+    // Rapid pastes share the count/byte budget and retain their input order.
+    this.pendingFiles += files.length
     this.update({ reading: true, imageError: '' })
+    this.imports = this.imports.then(() => this.importFiles(files))
+    return this.imports
+  }
+
+  private async importFiles(files: File[]) {
     try {
       const existing = this.value.images
-      if (existing.length + files.length > MAX_PROMPT_IMAGES) throw new Error(`每条消息最多添加 ${MAX_PROMPT_IMAGES} 张图片`)
-      if (files.some(file => !(PROMPT_IMAGE_TYPES as readonly string[]).includes(file.type))) {
-        throw new Error('请选择 PNG、JPEG、WebP 或 GIF 图片')
-      }
       if (files.some(file => !file.size || file.size > MAX_PROMPT_IMAGE_BYTES)) {
         throw new Error(`请选择非空且不超过 ${MAX_PROMPT_IMAGE_BYTES / 1048576} MB 的图片`)
       }
@@ -46,19 +76,32 @@ export class PromptDraft {
     } catch (error) {
       this.update({ imageError: error instanceof Error ? error.message : '读取图片失败，请重新选择' })
     } finally {
-      this.update({ reading: false })
+      this.pendingFiles -= files.length
+      this.update({ reading: this.pendingFiles > 0 })
     }
   }
 }
 
 async function readImage(file: File): Promise<PromptImage> {
+  // Files from Finder and Explorer may have an empty or generic MIME type.
+  const mediaType = codexImageMediaType(new Uint8Array(await file.slice(0, 32).arrayBuffer()))
+  if (!mediaType || !(PROMPT_IMAGE_TYPES as readonly string[]).includes(mediaType)) {
+    throw new Error('请选择 PNG、JPEG、WebP 或 GIF 图片')
+  }
   const src = await new Promise<string>((resolve, reject) => {
     const reader = new FileReader()
     reader.onload = () => resolve(String(reader.result))
     reader.onerror = reader.onabort = () => reject(new Error('读取图片失败，请重新选择'))
-    reader.readAsDataURL(file)
+    reader.readAsDataURL(file.slice(0, file.size, mediaType))
   })
-  return { name: file.name || '粘贴的图片', mediaType: file.type, data: src.slice(src.indexOf(',') + 1) }
+  const preview = new Image()
+  preview.src = src
+  try {
+    await preview.decode()
+  } catch {
+    throw new Error('图片无法打开，请重新复制或选择其他图片。')
+  }
+  return { name: file.name || '粘贴的图片', mediaType, data: src.slice(src.indexOf(',') + 1) }
 }
 
 // One store per signed-in account. Files stay in memory only.

@@ -11,6 +11,8 @@
 import {
   AgentAcpClient,
   CodexRemoteClient,
+  codexClipboardDataUrl,
+  codexClipboardMediaType,
   codexObservedState,
   codexPermissionMode,
   codexUsageLimit,
@@ -1284,12 +1286,14 @@ export class RemoteConnection {
   }
 
   async clipboardImage(sessionId: string, name: string): Promise<string> {
-    const { nativeId } = splitAgentSessionId(sessionId)
+    const { nativeId, backend } = splitAgentSessionId(sessionId)
+    if (backend !== 'codex' || !codexClipboardMediaType(name)) throw new Error('图片不可用')
     const result = await new CodexRemoteClient(this.requireCore()).request('dsh/sessionAttachment', {
       threadId: nativeId, attachmentId: 'clipboard:' + name,
     })
-    if (!isRecord(result) || typeof result.data !== 'string') throw new Error('图片不可用')
-    return 'data:image/png;base64,' + result.data
+    const uri = codexClipboardDataUrl(name, result)
+    if (!uri) throw new Error('图片不可用')
+    return uri
   }
 
   async sessionImage(sessionId: string, reference: ImageReference): Promise<string> {

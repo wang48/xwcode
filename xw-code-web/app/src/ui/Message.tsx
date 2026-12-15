@@ -1,4 +1,5 @@
 import { memo, useEffect, useRef, useState } from 'react'
+import { codexClipboardMediaType } from '@dsh-remote/client-core'
 import { useFileContext } from './file-context'
 import { AttachmentPreview } from './file-preview'
 import type { ChatMessage, ImageReference } from '../lib/types.js'
@@ -319,7 +320,7 @@ export const Message = memo(function Message({ message, streaming = false }: Mes
         {message.attachments?.length ? <div className="msg-bubble msg-bubble-user user-message-stack">
           <div className="user-attachments">{message.attachments.map((file, index) => (
             <div key={index} className="user-attachment">
-              {file.uri ? <AttachmentPreview src={file.uri} name={file.name} /> : file.reference || /^codex-clipboard-[0-9a-f-]{36}\.png$/i.test(file.name) ? <AttachmentThumbnail name={file.name} reference={file.reference} /> : file.name}
+              {file.uri ? <AttachmentPreview src={file.uri} name={file.name} /> : file.reference || codexClipboardMediaType(file.name) ? <AttachmentThumbnail name={file.name} reference={file.reference} /> : file.name}
             </div>
           ))}</div>
           {content && <div className="msg-bubble msg-bubble-user user-attachment-caption">{content}</div>}

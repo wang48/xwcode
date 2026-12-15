@@ -4,7 +4,9 @@ import { spawn } from 'node:child_process'
 import { basename, dirname, join } from 'node:path'
 import { tmpdir, homedir } from 'node:os'
 import { z } from 'zod'
-import { codexPermissionMode, projectCodexHistoryView } from '@dsh-remote/client-core'
+import {
+  MAX_CODEX_CLIPBOARD_BYTES, codexClipboardMediaType, codexImageMediaType, codexPermissionMode, projectCodexHistoryView,
+} from '@dsh-remote/client-core'
 import { CodexRemoteDomain as UpstreamDomain, codexBinaryCandidates } from '../vendor/ds-harness-remote/dist/codex/domain.js'
 import { codexAppServerCandidates } from './util/proc.ts'
 import { CodexAppServerClient } from '../vendor/ds-harness-remote/dist/codex/app-server.js'
@@ -27,8 +29,6 @@ import {
   readThreadQueue, rememberQueueSteer, steerableInput,
 } from './codex-thread-queue.mjs'
 
-const clipboardName = /^codex-clipboard-[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}\.png$/i
-const pngHeader = Buffer.from([137, 80, 78, 71, 13, 10, 26, 10])
 const id = z.string().min(1).max(256)
 const serviceTier = z.string().trim().min(1).max(128).nullable()
 const tieredStartEnvelope = z.object({method: z.literal('turn/start'), params: z.unknown()}).strict()
@@ -79,7 +79,7 @@ function clipboardPaths(thread) {
     for (const item of turn.items ?? []) {
       if (item.type !== 'userMessage' || !Array.isArray(item.content)) continue
       for (const block of item.content) {
-        if (block.type === 'localImage' && typeof block.path === 'string' && clipboardName.test(basename(block.path))) {
+        if (block.type === 'localImage' && typeof block.path === 'string' && codexClipboardMediaType(basename(block.path))) {
           paths.set(basename(block.path), block.path)
         }
       }
@@ -1520,6 +1520,14 @@ export class CodexRemoteDomain extends UpstreamDomain {
     return preview
   }
 
+  #rememberClipboardPaths(threadId, thread) {
+    const paths = clipboardPaths(thread)
+    this.#threads.delete(threadId)
+    this.#threads.set(threadId, paths)
+    if (this.#threads.size > 8) this.#threads.delete(this.#threads.keys().next().value)
+    return paths
+  }
+
   async readThreadForHistory(connectionId, threadId) {
     try {
       return await super.readThreadForHistory(connectionId, threadId)
@@ -1772,9 +1780,7 @@ export class CodexRemoteDomain extends UpstreamDomain {
         }
         result.permissionPreset = codexPermissionMode(result) ?? await this.reportedPermission(threadId, result.thread)
         assertCurrent()
-        this.#threads.delete(threadId)
-        this.#threads.set(threadId, clipboardPaths(result.thread))
-        if (this.#threads.size > 8) this.#threads.delete(this.#threads.keys().next().value)
+        this.#rememberClipboardPaths(threadId, result.thread)
       }
       if (call.method === 'thread/resume' && call.params.permissionPreset) {
         // A compatibility response for an unpersisted draft can echo the request
@@ -1787,22 +1793,30 @@ export class CodexRemoteDomain extends UpstreamDomain {
     assertCurrent()
     const name = attachmentId.slice('clipboard:'.length)
     const unavailable = () => new RpcError('CODEX_ATTACHMENT_NOT_FOUND', '此会话的剪贴板原图不可用。')
-    if (!clipboardName.test(name)) throw unavailable()
+    const mediaType = codexClipboardMediaType(name)
+    if (!mediaType) throw unavailable()
     // Resolve only a typed attachment from the workspace-authorized thread.
     await this.readKnownThread(threadId)
-    const paths = this.#threads.get(threadId) ?? clipboardPaths(await this.readThreadForHistory(connectionId, threadId))
     assertCurrent()
-    const source = paths.get(name)
+    let source = this.#threads.get(threadId)?.get(name)
+    if (!source) {
+      // Live turns can add clipboard images after the last full thread/read.
+      const thread = await this.readThreadForHistory(connectionId, threadId)
+      assertCurrent()
+      if (thread.id !== threadId) throw unavailable()
+      source = this.#rememberClipboardPaths(threadId, thread).get(name)
+    }
     if (!source) throw unavailable()
     const file = await realpath(source).catch(() => null)
     if (!file || basename(file) !== name || dirname(file) !== await realpath(tmpdir())) throw unavailable()
     const handle = await open(file, 'r')
     try {
       const stat = await handle.stat()
-      if (!stat.isFile() || stat.size > 16 * 1024 * 1024) throw unavailable()
+      if (!stat.isFile() || stat.size > MAX_CODEX_CLIPBOARD_BYTES) throw unavailable()
       const data = await handle.readFile()
-      if (!data.subarray(0, 8).equals(pngHeader)) throw unavailable()
-      return { data: data.toString('base64') }
+      assertCurrent()
+      if (data.length > MAX_CODEX_CLIPBOARD_BYTES || codexImageMediaType(data) !== mediaType) throw unavailable()
+      return { mediaType, data: data.toString('base64') }
     } finally { await handle.close() }
   }
 }

@@ -192,6 +192,22 @@ const CODEX_MODEL_PAGE_LIMIT = 100
 const MAX_CODEX_MODEL_PAGES = 32
 const CODEX_IMAGE_MEDIA_TYPES = new Set(['image/png', 'image/jpeg', 'image/webp', 'image/gif'])
 const DATA_IMAGE_URL = /^data:(image\/(?:png|jpeg|webp|gif));base64,([A-Za-z0-9+/]+={0,2})$/u
+export const MAX_CODEX_CLIPBOARD_BYTES = 16 * 1024 * 1024
+
+export function codexClipboardMediaType(name: string): string | undefined {
+  const ext = /^codex-clipboard-[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}\.(png|jpe?g|gif|webp)$/i.exec(name)?.[1]?.toLowerCase()
+  return ext && 'image/' + (ext === 'jpg' ? 'jpeg' : ext)
+}
+
+export function codexClipboardDataUrl(name: string, result: unknown): string | undefined {
+  const mediaType = codexClipboardMediaType(name)
+  if (!mediaType || !isRecord(result) || typeof result.data !== 'string'
+    || result.data.length > Math.ceil(MAX_CODEX_CLIPBOARD_BYTES / 3) * 4
+    || !isCanonicalBase64(result.data) || sniffImageMediaType(result.data) !== mediaType) return undefined
+  // Older Hosts only served PNG and returned the bytes without a media type.
+  if ((result.mediaType ?? 'image/png') !== mediaType) return undefined
+  return 'data:' + mediaType + ';base64,' + result.data
+}
 
 // Opening a stream and committing a transfer allocate resources asynchronously
 // on the Host. Keep the acknowledgement for cleanup even after the UI leaves.
@@ -837,7 +853,7 @@ export function projectCodexItem(
     const clipboardFiles = Array.isArray(content) ? content.flatMap(block => {
       if (!isRecord(block) || block.type !== 'localImage' || typeof block.path !== 'string') return []
       const name = block.path.split(/[\\/]/).pop() ?? ''
-      return /^codex-clipboard-[0-9a-f-]{36}\.png$/i.test(name) ? [name] : []
+      return codexClipboardMediaType(name) ? [name] : []
     }) : []
     return {
       ...(clipboardFiles.length ? { clipboardFiles } : {}),
@@ -1109,7 +1125,10 @@ function isCanonicalBase64(value: string): boolean {
 }
 
 function sniffImageMediaType(data: string): string | undefined {
-  const bytes = base64PrefixBytes(data, 32)
+  return codexImageMediaType(base64PrefixBytes(data, 32))
+}
+
+export function codexImageMediaType(bytes: Uint8Array): string | undefined {
   if (bytes.length >= 8
     && bytes[0] === 0x89
     && bytes[1] === 0x50

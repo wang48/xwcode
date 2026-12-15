@@ -678,6 +678,44 @@ check('turn progress follows live work, including parallel tools and legacy DSH 
   }
 })
 
+await checkAsync('Codex clipboard images use verified media types in live and stored messages', async () => {
+  const connection = makeConnection()
+  const sessionId = 'codex:images'
+  const stem = 'codex-clipboard-aabbccdd-1234-5678-abcd-123456789012.'
+  const name = stem + 'JpEg'
+  const item = { id:'prompt', type:'userMessage', content:[
+    { type:'localImage', path:'C:\\Temp\\' + name },
+    { type:'localImage', path:'/tmp/' + stem + 'jpg' },
+    { type:'localImage', path:'/tmp/' + stem + 'svg' },
+    { type:'localImage', path:'/tmp/' + stem.replace('abcd-', 'a-bcd') + 'jpg' },
+    { type:'text', path:'/tmp/' + stem + 'gif', text:'Inspect these files' },
+  ] }
+  const history = projectCodexHistory({ id:'images', turns:[{ id:'turn', items:[item] }] })
+  const live = reduceCodexTimelineFrame(createCodexTimelineState({ id:'images', turns:[] }),
+    { method:'item/completed', params:{ turnId:'turn', item } })
+  for (const items of [history, live.items]) {
+    const [message] = codexItemsToMessages(items, sessionId)
+    assert.deepEqual(message.attachments, [{name}, {name:stem + 'jpg'}])
+  }
+  let response = {mediaType:'image/jpeg', data:'/9j/4A=='}
+  const calls = []
+  connection.core = {async rpc(method, params) {
+    if (method === 'codex.app.transfer.chunk') calls.push(JSON.parse(Buffer.from(params.data, 'base64').toString()))
+    if (method === 'codex.app.transfer.commit') return {kind:'inline', response}
+  }}
+  const read = file => connection.clipboardImage(sessionId, file)
+  assert.equal(await read(name), 'data:image/jpeg;base64,/9j/4A==')
+  await assert.rejects(read('../' + name), /图片不可用/)
+  assert.deepEqual(calls, [{method:'dsh/sessionAttachment', params:{threadId:'images', attachmentId:'clipboard:' + name}}])
+  await assert.rejects(read(stem + 'png'), /图片不可用/)
+  response = {mediaType:'image/jpeg', data:'iVBORw0KGgo='}
+  await assert.rejects(read(name), /图片不可用/)
+  response = {mediaType:'image/svg+xml', data:'/9j/4A=='}
+  await assert.rejects(read(name), /图片不可用/)
+  response = {data:'iVBORw0KGgo='}
+  assert.equal(await read(stem + 'PNG'), 'data:image/png;base64,iVBORw0KGgo=')
+})
+
 check('Codex question replies render from native history, live data and old plain-text previews', () => {
   const sessionId = 'codex:q'
   const replies = [{ question: '采用哪一种？', answer: '选项 B' }, { question: '还有补充吗？', answer: '第一行\n第二行 <原文>' }]

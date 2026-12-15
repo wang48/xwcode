@@ -14,6 +14,7 @@ import { verifyProjectActions } from './project-actions.mjs'
 import { verifyMobileKeyboard } from './mobile-keyboard.mjs'
 import { verifySessionStart } from './session-start.mjs'
 import { verifyComposerMenu } from './composer-menu.mjs'
+import { verifyImagePaste } from './composer-images.mjs'
 import { verifySessionNavigation, verifyStartDraft } from './session-navigation.mjs'
 import { verifySessionCreateRace } from './session-create-race.mjs'
 import { verifyQuestionInput } from './question-input.mjs'
@@ -1253,6 +1254,7 @@ try {
   await check('Web / first login opens the destination and discovers a new host', () => verifyFirstConnection(browser, url))
   await check('Desktop / recent sessions and new chat on the start screen', () => verifySessionStart(browser, prepare))
   await check('Desktop / unsent task follows creation only', () => verifyStartDraft(browser, prepare))
+  await check('Composer / copied files, screenshots and quick successive pastes survive creation and send', () => verifyImagePaste(browser, prepare))
   await check('Project / delayed creation preserves newer navigation and search', () => verifySessionCreateRace(browser, prepare, row))
   await check('Codex / custom answers, radio choices and IME composition', () => verifyQuestionInput(browser, prepare, row))
   await check('Desktop / late sends respect search focus and usage follows the session', () => verifyUsageSwitch(browser, prepare, row))

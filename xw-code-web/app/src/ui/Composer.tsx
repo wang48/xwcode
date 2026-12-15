@@ -293,7 +293,7 @@ export function Composer({
   const { text: value, images, reading, sending, imageError } = useSyncExternalStore(draft.subscribe, draft.snapshot)
   const setValue = (text: string) => draft.update({ text })
   const imageInput = useRef<HTMLInputElement>(null)
-  const canAttach = hasSession && !readOnly && (backend === 'codex' || backend === 'harness')
+  const canAttach = !readOnly && (hasSession ? backend === 'codex' || backend === 'harness' : canSend)
   const [menu, setMenu] = useState<Menu>(null)
   const [statsAtMenuOpen, setStatsAtMenuOpen] = useState<ComposerStats>()
   const menuTrigger = useRef<HTMLButtonElement | null>(null)
@@ -486,7 +486,7 @@ export function Composer({
   const harnessQueue = backend === 'harness'
   const goalDraft = hasSession && (backend === 'codex' || harnessQueue) && /^\/goal(?:\s|$)/.test(value.trimStart())
   const canSubmit = canSend && !busy && (startingSession
-    ? !newSessionBusy && Boolean(value.trim())
+    ? !newSessionBusy && Boolean(value.trim() || images.length)
     : goalDraft || automaticInput || (blockedInput !== 'acquire' && (!running || harnessQueue || !!onSteer)))
   const followUpDraft = Boolean((goalDraft || automaticInput || harnessQueue || onSteer) && (value.trim() || images.length))
   const stopUnavailable = observingTurn && !(writeControl?.canTakeOver && writeControl.turnId)
@@ -502,7 +502,7 @@ export function Composer({
     const text = current.text.trim()
     if (!canSubmit || current.reading || current.sending || (!text && !current.images.length)) return
     if (!hasSession) {
-      if (text) await handleNewSession()
+      await handleNewSession()
       return
     }
     setMenu(null)
@@ -1154,11 +1154,7 @@ export function Composer({
         onChange={event => setValue(event.target.value)}
         onKeyDown={handleKeyDown}
         onPaste={event => {
-          if (!canAttach) return
-          const files = Array.from(event.clipboardData.files)
-          if (!files.length) return
-          if (!event.clipboardData.getData('text/plain')) event.preventDefault()
-          void draft.addFiles(files)
+          if (canAttach && draft.paste(event.clipboardData)) event.preventDefault()
         }}
         autoComplete="off"
         enterKeyHint={startingSession ? 'next' : 'send'}
