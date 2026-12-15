@@ -25,7 +25,7 @@ await readFile(path.join(dist, 'index.html'))
 const mime = { '.html': 'text/html', '.js': 'text/javascript', '.css': 'text/css', '.svg': 'image/svg+xml' }
 const server = createServer(async (req, res) => {
   const url = new URL(req.url, 'http://localhost')
-  const file = url.pathname === '/' ? 'index.html' : url.pathname.slice(1)
+  const file = url.pathname === '/' ? 'index.html' : url.pathname.replace(/^\/(?:__dsh_console__\/)?/, '')
   if (!/^(index\.html|favicon\.svg|assets\/[\w.-]+\.(css|js))$/.test(file)) {
     res.writeHead(404).end()
     return
@@ -1711,9 +1711,13 @@ try {
         window.desktopClient = { status: async () => ({ defaultAddress: 'http://localhost' }) }
         window.desktopLoginServers = { list: async () => ['http://localhost', 'https://workspace.example.test'] }
       })
-      await home.goto(url)
+      await home.goto(new URL('/__dsh_console__/index.html?mock=1', url).href)
       const panel = '.server-connect-dropdown'
       await verifyRailPopover(home, panel, async () => {
+        assert.ok(await home.$eval(panel + ' .login-title-row img', async img => {
+          await img.decode()
+          return img.naturalWidth > 0 && img.currentSrc === location.origin + '/__dsh_console__/favicon.svg'
+        }), 'use the branded icon from the embedded console even when the remote root has its own favicon')
         await home.click('#login-server')
         const suggestions = panel + ' [role="listbox"]'
         await home.waitForSelector(suggestions, { visible: true })

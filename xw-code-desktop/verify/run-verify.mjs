@@ -738,6 +738,11 @@ async function main() {
     const remotePort = await getFreePort()
     await setup.evaluate("document.querySelector('[data-testid=host-menu]').click()")
     await setup.waitFor("Boolean(document.getElementById('login-server')?.value)", 15000, 'prefilled desktop server address')
+    const brand = "document.querySelector('dialog[open].server-connect-dropdown .login-title-row img')"
+    await setup.waitFor(brand + '?.complete', 5000, 'connection dialog logo loaded')
+    record('the signed-out connection dialog uses the bundled logo on file:', await setup.evaluate(
+      brand + ".naturalWidth > 0 && " + brand + ".currentSrc === new URL('./favicon.svg', location.href).href"
+    ))
     if (!process.env.DSH_DESKTOP_VERIFY_LAN) {
       const proposed = new URL(await setup.evaluate("document.getElementById('login-server').value"))
       record('first-run address uses the fixed daily Web port', proposed.origin === 'http://127.0.0.1:8080')

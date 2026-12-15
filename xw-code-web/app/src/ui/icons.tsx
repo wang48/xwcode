@@ -638,5 +638,6 @@ export function IconUsers(props: IconProps) {
 }
 
 export function BrandMark({ size = 28, className }: { size?: number; className?: string }) {
-  return <img src="/favicon.svg?v=xw-code" alt="" width={size} height={size} className={className} />
+  // Resolve next to index.html for file: and the embedded /__dsh_console__/ route.
+  return <img src="./favicon.svg" alt="" width={size} height={size} className={className} />
 }

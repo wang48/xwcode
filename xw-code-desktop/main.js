@@ -1387,7 +1387,7 @@ function normalizedSection(section) {
 }
 function sendSettingsVisibility() {
   if (mainWindow && !mainWindow.isDestroyed() && !mainWindow.webContents.isDestroyed()) {
-    mainWindow.webContents.send('desktop:settings-visibility', settingsView ? managerSection : null)
+    mainWindow.webContents.send('desktop:settings-visibility', settingsAttached ? managerSection : null)
   }
 }
 function sizeSettingsView() {
@@ -1437,7 +1437,8 @@ function showSettingsView() {
   } })
   view.setBackgroundColor(windowBackground(desktopTheme))
   settingsView = view
-  sendSettingsVisibility()
+  // Keep the workspace usable until the local settings page actually covers it.
+  // Announcing the switch during load leaves an empty sidebar on a stalled load.
   sizeSettingsView()
   const contents = view.webContents
   contents.on('will-frame-navigate', event => event.preventDefault())
@@ -1448,9 +1449,10 @@ function showSettingsView() {
   })
   contents.loadURL(settingsUrl).then(() => {
     if (settingsView !== view) return
+    mainWindow.contentView.addChildView(view)
     settingsAttached = true
     sizeSettingsView()
-    mainWindow.contentView.addChildView(view)
+    sendSettingsVisibility()
     contents.send('desktop:workspace-theme', desktopTheme)
     contents.send('desktop:settings-section', managerSection)
     contents.focus()
@@ -1504,7 +1506,7 @@ ipcMain.on('desktop:initial-settings-layout', event => {
     ? workspaceLayout : null
 })
 function currentSettingsSection(event) {
-  return isManagerFrame(event) || (isWorkspaceFrame(event) && settingsView) ? managerSection : null
+  return isManagerFrame(event) || (isWorkspaceFrame(event) && settingsAttached) ? managerSection : null
 }
 ipcMain.handle('desktop:current-settings', currentSettingsSection)
 // Keep older preloads usable if a running development window reloads during an update.
