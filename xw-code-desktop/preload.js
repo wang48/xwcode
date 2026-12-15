@@ -283,6 +283,7 @@ if (location.protocol === 'file:' || (!location.pathname.startsWith('/__dsh_cons
   getClientConnections: () => ipcRenderer.invoke('desktop:client-connections'),
   getAboutInfo: () => ipcRenderer.invoke('desktop:about'),
   ...(settingsDocument && process.isMainFrame ? {
+    setDshPaused: paused => ipcRenderer.invoke('desktop:set-dsh-paused', paused),
     getManagedHosts: () => ipcRenderer.invoke('desktop:managed-hosts'),
     removeManagedHost: target => ipcRenderer.invoke('desktop:remove-managed-host', target),
     getServerEndpoints: () => ipcRenderer.invoke('desktop:list-endpoints'),

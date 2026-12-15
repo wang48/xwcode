@@ -73,12 +73,16 @@
     <button type="button" id="endpoints-back" class="settings-back" hidden><svg viewBox="0 0 24 24" aria-hidden="true"><path d="m14 6-6 6 6 6"/></svg>返回服务器与主机</button>
     <h2 id="page-title">运行概览</h2><p id="page-description">状态每 5 秒自动更新。</p>
   </header>
-  <div data-panel="overview" data-description="状态每 5 秒自动更新。">
+  <div data-panel="overview" data-keywords="暂停 DSH 恢复 DSH" data-description="状态每 5 秒自动更新。">
     <section><div class="section-heading"><h3>连接状态</h3><button id="refresh">刷新状态</button></div>
       <div class="setting-row"><strong>本机 Web</strong><span class="status" id="web-health">检测中</span></div>
       <div class="setting-row"><strong>本机 Server</strong><span class="status" id="server-health">检测中</span></div>
       <div class="setting-row"><div><strong>工作区服务器</strong><p id="connection-target" hidden></p></div><span class="status" id="connection-health">检测中</span></div>
       <div class="setting-row"><strong>本机会话服务</strong><span class="status" id="host-health">检测中</span></div>
+      <div class="setting-row">
+        <div><strong>本机 DeepSeek Harness</strong><p id="dsh-status" role="status">正在检测 DSH…</p></div>
+        <button id="toggle-dsh" aria-describedby="dsh-status" aria-haspopup="dialog" disabled>暂停 DSH</button>
+      </div>
     </section>
     <section><h3>控制台</h3>
       <div class="setting-row"><div><strong>本机控制台</strong><p>访问此设备上的会话。</p></div><button id="console" aria-label="打开本机控制台" disabled>打开控制台</button></div>
@@ -511,6 +515,7 @@ async function refresh() {
   el('host-update').hidden = !info.updatePending
   el('retry-host').textContent = info.updatePending ? '重启会话服务' : '重试启动'
   el('host-health').dataset.state = info.hostOnline ? 'online' : 'idle'
+  renderDsh(info)
   indicator('web-health', health.web, '未启动')
   indicator('server-health', health.server, '未启动')
   const localState = health.localServer ?? (health.server === true ? 'online' : health.server === false ? 'error' : 'stopped')
@@ -698,6 +703,7 @@ async function poll() {
 <script src="../node_modules/jsqr/dist/jsQR.js"></script>
 <script src="pairing.js"></script>
 <script src="host-management.js"></script>
+<script src="settings-dsh.js"></script>
 <script src="settings-updates.js"></script>
 <script>
 document.querySelector('[data-page=pairing]').addEventListener('click', () => run(refresh))

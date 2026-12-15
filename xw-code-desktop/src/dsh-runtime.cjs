@@ -1,5 +1,6 @@
 const fs = require('node:fs')
 const path = require('node:path')
+const execFile = require('node:util').promisify(require('node:child_process').execFile)
 
 const executableName = 'DeepSeek Harness.exe'
 
@@ -17,7 +18,7 @@ function officialCli(modules, name, entry) {
   } catch { /* Incomplete or removed installation. */ }
 }
 
-function resolveWindowsDshRuntime({ readShortcutLink, desktop, home, env = process.env }) {
+function shortcutDirectories({ readShortcutLink, desktop, env = process.env }) {
   const installations = new Set()
   const startMenus = [env.APPDATA, env.ProgramData].filter(Boolean)
     .map(root => path.join(root, 'Microsoft', 'Windows', 'Start Menu', 'Programs'))
@@ -32,6 +33,12 @@ function resolveWindowsDshRuntime({ readShortcutLink, desktop, home, env = proce
     } catch { /* A shortcut can outlive the app. */ }
   }
 
+  return [...installations]
+}
+
+function resolveWindowsDshRuntime(options) {
+  const { home, env = process.env, shortcuts = shortcutDirectories(options) } = options
+  const installations = new Set(shortcuts)
   const pathDirs = (env.PATH || '').split(path.delimiter)
     .map(dir => dir.replace(/^"|"$/g, '')).filter(dir => path.isAbsolute(dir))
     .map(dir => path.resolve(dir))
@@ -81,4 +88,22 @@ function resolveMacDshRuntime({ applicationDirs, home, env = process.env }) {
   }
 }
 
-module.exports = { resolveWindowsDshRuntime, resolveMacDshRuntime }
+// Electron caches an open handle to every ASAR read via fs, which can prevent
+// Windows from replacing Harness even after the Host exits. Read the manifest
+// in a short-lived process so a resumed Host also sees the current archive.
+async function probeDshRuntime(options) {
+  const { executable = process.execPath, env = process.env, home, applicationDirs } = options
+  const shortcuts = process.platform === 'win32' ? shortcutDirectories(options) : undefined
+  const { stdout } = await execFile(executable, [__filename, JSON.stringify({ home, applicationDirs, shortcuts })], {
+    windowsHide: true, timeout: 10_000, env: { ...env, ELECTRON_RUN_AS_NODE: '1' },
+  })
+  return JSON.parse(stdout) ?? undefined
+}
+
+if (require.main === module) {
+  const options = JSON.parse(process.argv[2])
+  const runtime = process.platform === 'darwin' ? resolveMacDshRuntime(options) : resolveWindowsDshRuntime(options)
+  process.stdout.write(JSON.stringify(runtime ?? null))
+}
+
+module.exports = { resolveWindowsDshRuntime, resolveMacDshRuntime, probeDshRuntime }

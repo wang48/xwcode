@@ -3,7 +3,7 @@ const fs = require('node:fs')
 const os = require('node:os')
 const path = require('node:path')
 const test = require('node:test')
-const { resolveWindowsDshRuntime, resolveMacDshRuntime } = require('../src/dsh-runtime.cjs')
+const { resolveWindowsDshRuntime, resolveMacDshRuntime, probeDshRuntime } = require('../src/dsh-runtime.cjs')
 
 test('detects a relocated Harness installation through its shortcut or PATH after an update', t => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'remote-dsh-discovery-'))
@@ -54,4 +54,37 @@ test('finds a macOS Harness bundle and falls back to a compatible global npm CLI
   const bundleCli = addCli(path.join(contents, 'Resources', 'app.asar', 'dsh', 'node_modules'),
     'dsh-desktop-host', 'cli.js', '0.2.2-rc.5')
   assert.deepEqual(resolveMacDshRuntime(options), { executable, cli: bundleCli })
+})
+
+test('the Windows probe releases the application archive and reads the replacement', { skip: process.platform !== 'win32' }, async t => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'xw dsh 更新-'))
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }))
+  const app = path.join(root, 'Harness', 'DeepSeek Harness.exe')
+  const archive = path.join(path.dirname(app), 'resources', 'app.asar')
+  const modules = path.join('dsh', 'node_modules', '@deepseek-ai', 'dsh-desktop-host')
+  fs.mkdirSync(path.dirname(archive), { recursive: true })
+  fs.writeFileSync(app, '')
+  fs.writeFileSync(path.join(root, 'DeepSeek Harness.lnk'), '')
+  // CI installs dependencies with --ignore-scripts. Also exercise a real
+  // ASAR with Electron when its runtime is available in the checkout.
+  const electron = path.join(__dirname, '../node_modules/electron/dist/electron.exe')
+  const packaged = fs.existsSync(electron)
+  const options = {
+    desktop: root, readShortcutLink: () => ({ target: app }),
+    env: { SystemRoot: process.env.SystemRoot, PATH: '', TEMP: root, TMP: root },
+    executable: packaged ? electron : process.execPath,
+  }
+  async function install(version) {
+    const source = packaged ? path.join(root, version) : archive
+    const dir = path.join(source, modules)
+    fs.mkdirSync(path.join(dir, 'lib'), { recursive: true })
+    fs.writeFileSync(path.join(dir, 'package.json'), JSON.stringify({ name: '@deepseek-ai/dsh-desktop-host', version }))
+    fs.writeFileSync(path.join(dir, 'lib', 'cli.js'), '')
+    if (packaged) await require('@electron/asar').createPackage(source, archive)
+  }
+  await install('0.2.3')
+  assert.deepEqual(await probeDshRuntime(options), { executable: app, cli: path.join(archive, modules, 'lib', 'cli.js') })
+  fs.renameSync(archive, archive + '.previous')
+  await install('0.1.0')
+  assert.equal(await probeDshRuntime(options), undefined, 'a stale compatible manifest must not be reused')
 })

@@ -2,14 +2,14 @@
 // An old server's pending attempt must never start or clear a newer server's Host.
 function createHostStarter({ currentServer, stop, launch, onError }) {
   const attempts = new WeakMap()
-  return function start() {
+  return function start(options) {
     const owner = currentServer()
     if (!owner) return Promise.resolve({ ok: false, reason: 'server stopped' })
     if (attempts.has(owner)) return attempts.get(owner)
     const attempt = (async () => {
       await stop()
       if (owner !== currentServer()) return { ok: false, reason: 'server stopped' }
-      return launch()
+      return launch(options)
     })().catch(error => {
       if (owner === currentServer()) onError(error)
       return { error: error.message }

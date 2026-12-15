@@ -34,7 +34,8 @@ const { getMacUpdateTarget, applyMacUpdate } = require('./src/macos-update.cjs')
 const { getWindowsUpdateTarget, applyWindowsUpdate } = require('./src/windows-update.cjs')
 const os = require('node:os')
 const path = require('node:path')
-const { resolveWindowsDshRuntime, resolveMacDshRuntime } = require('./src/dsh-runtime.cjs')
+const { probeDshRuntime } = require('./src/dsh-runtime.cjs')
+const { createDshMaintenance } = require('./src/dsh-maintenance.cjs')
 const { sharedDshWindow } = require('./src/shared-dsh.cjs')
 
 if (process.platform === 'darwin') {
@@ -708,7 +709,21 @@ async function spawnHostProcess(serverPort, entry, mode, extra = {}) {
   }
 }
 
-async function startHost(serverPort) {
+async function detectDshRuntime() {
+  if (!['win32', 'darwin'].includes(process.platform) || !fs.existsSync(path.join(HOST_DIR, 'dsh-host.mjs'))) return
+  try {
+    return await probeDshRuntime({
+      home: process.env.DSH_HOME || path.join(os.homedir(), '.dsh'),
+      applicationDirs: [path.join(os.homedir(), 'Applications'), '/Applications'],
+      readShortcutLink: file => shell.readShortcutLink(file),
+      desktop: app.getPath('desktop'),
+    })
+  } catch (error) {
+    appLog('DSH runtime probe failed: ' + error.message)
+  }
+}
+
+async function startHost(serverPort, options) {
   // Test/advanced switch: keep the app running as Server+Web only, so an external
   // Host (e.g. an out-of-Electron debug host) can be pointed at the same embedded
   // Server for E2E verification. Never set in normal desktop use.
@@ -725,17 +740,10 @@ async function startHost(serverPort) {
     writeStatus({ hostStatus: 'missing', hostMode: 'missing', hostHealth: null, hostPid: 0, hostHealthPort: 0 })
     return { mode: 'missing' }
   }
-  if (resolved.mode === 'real' && (process.platform === 'win32' || process.platform === 'darwin')) {
-    const home = process.env.DSH_HOME || path.join(os.homedir(), '.dsh')
-    const dsh = process.platform === 'darwin' ? resolveMacDshRuntime({
-      applicationDirs: [path.join(os.homedir(), 'Applications'), '/Applications'],
-      home,
-    }) : resolveWindowsDshRuntime({
-      readShortcutLink: file => shell.readShortcutLink(file),
-      desktop: app.getPath('desktop'),
-      home,
-    })
-    if (dsh && fs.existsSync(path.join(path.dirname(resolved.entry), 'dsh-host.mjs'))) {
+  if (resolved.mode === 'real') {
+    const dsh = await dshMaintenance.runtimeForStart(options)
+    if (shuttingDown || owningServer !== serverProc) return { error: 'server stopped' }
+    if (dsh) {
       appLog('DSH runtime: ' + dsh.cli)
       const combined = await spawnHostProcess(serverPort, resolved.entry, 'real', { dsh })
       if (!combined.error || shuttingDown || !serverProc || owningServer !== serverProc) return combined
@@ -766,12 +774,23 @@ async function stopHost() {
 const startEmbeddedHost = createHostStarter({
   currentServer: () => !shuttingDown && state.phase === 'ready' ? serverProc : null,
   stop: stopHost,
-  launch: () => startHost(state.serverPort),
+  launch: options => startHost(state.serverPort, options),
   onError(error) {
     appLog(`embedded host startup failed: ${error.message}`)
     writeStatus({ hostStatus: 'error', hostPid: 0, hostHealth: null, hostHealthPort: 0,
       hostOnline: false, lastError: `host: ${error.message}` })
   },
+})
+
+const dshMaintenance = createDshMaintenance({
+  current: () => ({
+    server: serverProc, host: hostProc, active: Boolean(hostProc && sharedDsh),
+    ready: !shuttingDown && !networkSaving && !servicesStarting && state.phase === 'ready' &&
+      serverProc?.exitCode === null && (state.hostStatus === 'error' || (state.hostStatus === 'ready' && Boolean(hostProc))),
+  }),
+  confirm: options => dialog.showMessageBox(mainWindow, options),
+  probe: detectDshRuntime,
+  restart: startEmbeddedHost,
 })
 
 async function stopServices() {
@@ -1716,7 +1735,7 @@ ipcMain.handle('desktop:server-info', event => {
   requireManager(event)
   const addresses = localAddresses()
   return { url: state.url, urls: serviceUrls(addresses), instanceKind, phase: state.phase, error: state.lastError, account: credentials.account, passwordSet: Boolean(credentials.password), hostOnline: state.hostOnline, network: readNetworkConfig(), addresses,
-    updatePending: hostUpdatePending(), sharedTerminal: sharedCodex?.running ? sharedCodex.command : undefined, externalCodex: Boolean(process.env.XW_CODE_CODEX_ENDPOINT) }
+    dsh: dshMaintenance.snapshot(), updatePending: hostUpdatePending(), sharedTerminal: sharedCodex?.running ? sharedCodex.command : undefined, externalCodex: Boolean(process.env.XW_CODE_CODEX_ENDPOINT) }
 })
 ipcMain.handle('desktop:client-connections', async event => {
   requireManager(event)
@@ -1977,6 +1996,10 @@ ipcMain.handle('desktop:host-status', () => ({
   hostHealthPort: state.hostHealthPort,
 }))
 ipcMain.handle('desktop:host-retry', async () => ({ result: await startEmbeddedHost() }))
+ipcMain.handle('desktop:set-dsh-paused', (event, paused) => {
+  requireManager(event)
+  return dshMaintenance.setPaused(paused, () => requireManager(event))
+})
 ipcMain.handle('desktop:host-open-log', () => shell.openPath(path.join(state.userData, 'logs', 'host.log')))
 ipcMain.handle('desktop:show-window', event => { requireManager(event); showWindow() })
 ipcMain.handle('desktop:open-pairing', () => { openServerManager('pairing'); return true })
