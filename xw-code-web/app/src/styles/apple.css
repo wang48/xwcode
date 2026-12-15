@@ -514,6 +514,29 @@ select:focus-visible {
 .codex-queue button:disabled { opacity: .65; }
 .codex-queue-reason button { color: var(--accent); }
 .codex-queue-feedback { justify-content: space-between; overflow-wrap: anywhere; color: var(--text-secondary); }
+.codex-queue-editor textarea {
+  min-width: 0;
+  width: 100%;
+  height: clamp(90px, 32dvh, 280px);
+  max-height: 50dvh;
+  resize: vertical;
+  padding: 12px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-md);
+  background: var(--bg);
+  color: var(--text);
+  font: inherit;
+  font-size: 16px;
+  line-height: 1.5;
+}
+.codex-queue-editor-actions { display: flex; justify-content: flex-end; gap: 8px; }
+.codex-queue-editor-actions button { padding-inline: 18px; }
+@media (max-width: 380px) {
+  .codex-queue-item { grid-template-columns: minmax(0, 1fr) auto; }
+  .codex-queue-symbol { display: none; }
+  .codex-queue-reason { grid-column: 1 / -1; }
+  .codex-queue-preview { flex-wrap: wrap; gap: 0 6px; }
+}
 @media (pointer: coarse) {
   .codex-queue button { min-width: 44px; min-height: 44px; }
 }

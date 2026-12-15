@@ -432,6 +432,94 @@ test('Codex writer recovery respects the precise turn, authenticated device and 
     assert.deepEqual(await phone.call(action('remove',rows[1].id)), {deleted:false})
     assert.deepEqual(await phone.call(action('steer','gone')), {steered:false})
   })
+  await t.test('queued drafts edit in place with private attachments, full text and stale-write protection', async () => {
+    const threadId = 'queue-edit'
+    const thread = {id:threadId, status:{type:'idle'}, cwd:directory}
+    const domain = new CodexRemoteDomain({enabled:true,dataDir:directory}, {warn() {}})
+    domain.available = true
+    let allowed = true
+    domain.readKnownThread = async (id: string) => {
+      if (!allowed || id !== threadId) throw Object.assign(new Error('denied'), {code:'CODEX_THREAD_NOT_ALLOWED'})
+      return {thread, cwd:directory}
+    }
+    const text = '原文'.repeat(350) + '\n末尾  '
+    const local = {type:'localImage', path:'private.png'}
+    const image = {type:'image', fileId:'private-file', detail:'high'}
+    const native = {id:'draft', clientUserMessageId:'private-id', responsesapiClientMetadata:{origin:'private'},
+      input:[local, {type:'text',text,text_elements:[]}, image]}
+    const reply = '<send_user_message_question_reply>{"questionItemId":"q","question":"?","answer":"yes"}</send_user_message_question_reply>'
+    const unsupported = [
+      [local], [{type:'text',text:reply}], [{type:'text',text:'a',text_elements:[{placeholder:'a'}]}],
+      [{type:'text',text:'a'},{type:'text',text:'b'}], [{type:'mention',name:'file',path:'private'},{type:'text',text:'b'}],
+    ].map((input, i) => ({id:'unsupported-' + i,clientUserMessageId:'id-' + i,input}))
+    const changes: string[] = []
+    const writes: any[] = []
+    let removed = false
+    let wrongAck = false
+    domain.appServer = {
+      isReady: () => true,
+      async call(method: string, params: any) {
+        if (method === 'thread/resume') return {thread,model:'test'}
+        if (method === 'thread/queue/list') return params.cursor
+          ? {data:removed ? [] : [structuredClone(native)]}
+          : {data:unsupported,nextCursor:'second'}
+        writes.push({method, params})
+        if (method !== 'thread/queue/update') throw new Error('Unexpected ' + method)
+        if (wrongAck) return {queuedSubmission:{...native,id:'different'}}
+        native.input = params.input
+        return {queuedSubmission:structuredClone(native)}
+      },
+    }
+    const connect = (device:string) => domain.createPeer({connectionId:device,peerDeviceId:device}, async (_event:string, data:any) => {
+      if (data.frame?.method === 'dsh/threadQueue/changed') changes.push(device)
+    })
+    const desktop = connect('edit-desktop')
+    const phone = connect('edit-phone')
+    await desktop.openStream({streamId:'edit', threadId})
+    const read = (itemId = native.id) => phone.call({method:'dsh/threadQueue/readEdit',params:{threadId,itemId}})
+    const update = (revision:string, text:string, extra = {}) => ({
+      method:'dsh/threadQueue/update', params:{threadId,itemId:native.id,revision,text,...extra},
+    })
+    const {items} = await desktop.call({method:'dsh/threadQueue/list',params:{threadId}})
+    assert.equal(items.at(-1).text, text.slice(0,512))
+    assert.equal(items.at(-1).canEdit, true)
+    assert.ok(!JSON.stringify(items).includes('private'))
+    for (const row of items.slice(0,-1)) {
+      assert.equal(row.canEdit, false)
+      await assert.rejects(read(row.id), {code:'CODEX_QUEUE_UNAVAILABLE'})
+    }
+    const draft = await read()
+    assert.deepEqual(draft, {text,revision:draft.revision,imageCount:2})
+    allowed = false
+    await assert.rejects(read(), {code:'CODEX_THREAD_NOT_ALLOWED'})
+    await assert.rejects(phone.call(update(draft.revision,'change')), {code:'CODEX_THREAD_NOT_ALLOWED'})
+    allowed = true
+    for (const invalid of [update(draft.revision,'  '), update(draft.revision,reply), update(draft.revision,'x'.repeat(256*1024+1)),
+      update(draft.revision,'change',{input:[]}), update(draft.revision,'change',{responsesapiClientMetadata:{}})]) {
+      await assert.rejects(phone.call(invalid), {code:'INVALID_MESSAGE'})
+    }
+    native.responsesapiClientMetadata.origin = 'changed'
+    await assert.rejects(phone.call(update(draft.revision,'stale')), {code:'CODEX_QUEUE_CHANGED'})
+    const {revision} = await read()
+    const edited = '  新消息\n第二行 '
+    const [first, second] = await Promise.allSettled([
+      desktop.call(update(revision, edited)), phone.call(update(revision,'conflicting edit')),
+    ])
+    assert.deepEqual(first, {status:'fulfilled',value:{updated:true}})
+    assert.ok(second.status === 'rejected' && second.reason.code === 'CODEX_QUEUE_CHANGED')
+    assert.deepEqual(writes, [{method:'thread/queue/update', params:{threadId,queuedSubmissionId:native.id,
+      input:[local,{type:'text',text:edited,text_elements:[]},image]}}])
+    assert.deepEqual(changes, ['edit-desktop'])
+    const current = await read()
+    assert.equal(current.text, edited)
+    assert.notEqual(current.revision, revision)
+    wrongAck = true
+    await assert.rejects(phone.call(update(current.revision,'unconfirmed')), {code:'CODEX_INVALID_RESPONSE'})
+    removed = true
+    await assert.rejects(read(), {code:'CODEX_QUEUE_CHANGED'})
+    await assert.rejects(phone.call(update(current.revision,'gone')), {code:'CODEX_QUEUE_CHANGED'})
+    assert.equal(writes.length, 2)
+  })
   await t.test('shared CLI turns reach two subscribers and continue through explicit takeover', async () => {
     const shared = new CodexRemoteDomain({enabled: true, dataDir: directory}, {warn() {}})
     const threadId = 'shared-thread'

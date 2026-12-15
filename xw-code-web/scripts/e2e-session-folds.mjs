@@ -892,6 +892,7 @@ async function exerciseInputHandoff(page) {
     }
   })
   assert.deepEqual(layout, { visible: true, fits: true })
+  await exerciseQueueEditor(page, sessionId, input)
   await page.evaluate(() => { window.failQueueAction = true })
   await page.click('.codex-queue button[title="引导当前回复"]')
   await page.waitForSelector('.codex-queue [role="alert"]')
@@ -931,6 +932,68 @@ async function exerciseInputHandoff(page) {
     await away.close()
   }
   await page.evaluate(id => window.__dshClient.emit({ type: 'session/writeControl', sessionId: id, control: { canRelease: false } }), sessionId)
+}
+
+async function exerciseQueueEditor(page, sessionId, input) {
+  const viewport = page.viewport()
+  if (viewport?.isMobile) await page.setViewport({ ...viewport, width: 320 })
+  const edit = '.codex-queue-actions button[aria-label="编辑消息"]'
+  const editor = '.codex-queue-editor'
+  const save = editor + ' .btn-primary'
+  const fullText = '原窗口处理\n' + '长消息'.repeat(220) + '末尾'
+  assert.equal(await page.$(edit), null)
+  await page.evaluate((sessionId, original) => {
+    const client = window.__dshClient
+    window.queueEdits = []
+    window.queueItems[0] = {...window.queueItems[0], canEdit:true}
+    client.readCodexQueueEdit = async (id, itemId) => {
+      if (id !== sessionId || itemId !== 'q0') throw new Error('错误的排队消息')
+      return {text:original, imageCount:1, revision:window.queueEdits.length ? 'second' : 'first'}
+    }
+    client.updateCodexQueue = async (...args) => {
+      window.queueEdits.push(args)
+      if (window.queueEdits.length === 1) throw new Error('消息已在其他设备修改，请重新打开。')
+      await new Promise(resolve => { window.finishEdit = resolve })
+      window.queueItems[0] = {...window.queueItems[0], text:args[2]}
+    }
+    client.emit({type:'session/queueChanged', sessionId})
+  }, sessionId, fullText)
+  await page.waitForSelector(edit, {visible:true})
+  assert.equal(await page.$$eval(edit, buttons => buttons.length), 1, 'older queue items remain read-only')
+  assert.ok(await page.$eval('.codex-queue-list', el => el.scrollWidth <= el.clientWidth))
+  const openEditor = async () => {
+    await page.click(edit)
+    await page.waitForSelector(editor + ' textarea', {visible:true})
+    assert.equal(await page.$eval(editor + ' textarea', el => el.value), fullText)
+    assert.ok(await page.$eval(editor, el => el.scrollWidth <= el.clientWidth && el.textContent.includes('1 张图片')))
+    assert.equal(await page.$eval(save, button => button.disabled), true)
+    await page.$eval(editor + ' textarea', el => el.select())
+    await page.keyboard.press('Backspace')
+    assert.equal(await page.$eval(save, button => button.disabled), true)
+    await page.keyboard.type('edited')
+  }
+  await openEditor()
+  await page.click(editor + ' .btn-ghost')
+  await page.waitForSelector(editor, {hidden:true})
+  assert.deepEqual(await page.evaluate(() => window.queueEdits), [])
+  await openEditor()
+  await page.click(save)
+  await page.waitForSelector(editor + ' [role=alert]')
+  assert.equal(await page.$eval(editor + ' textarea', el => el.value), 'edited')
+  assert.equal(await page.$eval(save, button => button.disabled), true, 'a conflicting edit needs a fresh revision')
+  await page.keyboard.press('Escape')
+  await page.waitForSelector(editor, {hidden:true})
+  await openEditor()
+  await page.$eval(save, button => { button.click(); button.click() })
+  await page.waitForFunction(() => !!window.finishEdit)
+  await page.evaluate(() => window.finishEdit())
+  await page.waitForSelector(editor, {hidden:true})
+  await page.waitForFunction(() => document.querySelector('.codex-queue-text')?.textContent === 'edited')
+  assert.deepEqual(await page.evaluate(() => window.queueEdits), ['first','second'].map(version => [sessionId, 'q0', 'edited', version]))
+  assert.deepEqual(await page.evaluate(() => window.queueItems.map(item => [item.id,item.imageCount])), [['q0',1],['q1',1]])
+  assert.equal(await page.evaluate(() => window.externalQueue.length), 3)
+  assert.equal(await page.$eval(input, el => el.value), '下一条')
+  if (viewport?.isMobile) await page.setViewport(viewport)
 }
 
 async function checkUsageFooter(page, mobile) {
@@ -2851,7 +2914,8 @@ try {
         client.history = async () => history
         window.asyncReplies = []
         // Already waiting in the native queue before this page opened.
-        let queue = [{id:'prior-reply', questionIds:[questionId], text:'此前提交的回答', imageCount:0, canRemove:true, canSteer:false}]
+        let queue = [{id:'prior-reply', questionIds:[questionId], text:'此前提交的回答', imageCount:0, canRemove:true, canSteer:false, canEdit:true}]
+        client.readCodexQueueEdit = client.updateCodexQueue = async () => { throw new Error('不可编辑问题回复') }
         client.codexQueue = async () => ({supported:true, items:[...queue]})
         client.manageCodexQueue = async (sessionId, itemId) => {
           queue = queue.filter(item => item.id !== itemId)
@@ -2878,6 +2942,7 @@ try {
       const remove = '.codex-queue-actions button[aria-label="删除排队消息"]'
       await queued()
       assert.equal(await page.$(card), null, 'reopening a queued question must not offer to send it again')
+      assert.equal(await page.$('.codex-queue-actions button[aria-label="编辑消息"]'), null)
       await page.tap(remove)
       await page.waitForSelector(card, {visible:true})
       assert.equal(await page.$eval(status('old-question'), el => el.textContent), 'Codex 已收到回答')

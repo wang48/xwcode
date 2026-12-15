@@ -1,9 +1,10 @@
-import { useContext, useEffect, useRef, useState } from 'react'
+import { useContext, useEffect, useLayoutEffect, useRef, useState } from 'react'
+import { createPortal } from 'react-dom'
 import { parseReplies, replyPreview } from '../lib/codex-question-envelope'
 import { splitAgentSessionId } from '../lib/agent-backends'
-import type { CodexQueueSnapshot, RemoteClient } from '../lib/types'
+import type { CodexQueueEdit, CodexQueueItem, CodexQueueSnapshot, RemoteClient } from '../lib/types'
 import { errorMessage } from './errors'
-import { IconQueuedMessage, IconSteer, IconTrash, IconX } from './icons'
+import { IconPencil, IconQueuedMessage, IconSteer, IconTrash, IconX } from './icons'
 import { AsyncQuestionContext } from './CodexAsyncQuestions'
 
 interface Props {
@@ -12,7 +13,77 @@ interface Props {
   receipt: number
 }
 
-function unavailableDescription(item: CodexQueueSnapshot['items'][number]) {
+function canEdit(item: CodexQueueItem) {
+  return item.canEdit === true && !item.questionIds?.length && !parseReplies(item.text)
+}
+
+function QueueEditor({ client, sessionId, itemId, available, onClose }: {
+  client: RemoteClient
+  sessionId: string
+  itemId: string
+  available: boolean
+  onClose: () => void
+}) {
+  const dialog = useRef<HTMLDialogElement>(null)
+  const [original, setOriginal] = useState<CodexQueueEdit>()
+  const [text, setText] = useState('')
+  const [error, setError] = useState('')
+  const [saving, setSaving] = useState(false)
+  const inFlight = useRef(false)
+  useLayoutEffect(() => { dialog.current?.showModal() }, [])
+
+  useEffect(() => {
+    let active = true
+    // The queue list contains previews. Never use a preview as the editable source.
+    client.readCodexQueueEdit?.(sessionId, itemId).then(value => {
+      if (!active) return
+      setOriginal(value)
+      setText(value.text)
+    }).catch(error => {
+      if (active) setError(errorMessage(error, '未能读取排队消息，请重新打开。'))
+    })
+    return () => { active = false }
+  }, [client, sessionId, itemId])
+
+  const warning = error || (!available && !saving ? '这条消息已离开队列或无法再编辑。'
+    : text.length > 256 * 1024 ? '消息过长，请缩短后保存。'
+    : parseReplies(text) ? '不能把排队消息改成问题回复。' : '')
+  // A failed write may already have reached Codex. Require a fresh revision before another attempt.
+  const canSave = !!original && text !== original.text && !!text.trim() && !warning && !saving
+  async function save() {
+    if (!canSave || !original || inFlight.current || !client.updateCodexQueue) return
+    inFlight.current = true
+    setSaving(true)
+    try {
+      await client.updateCodexQueue(sessionId, itemId, text, original.revision)
+      dialog.current?.close()
+    } catch (error) {
+      setError(errorMessage(error, '保存失败，请重新打开排队消息。'))
+      setSaving(false)
+    }
+  }
+
+  return createPortal(<dialog className="about-dialog host-action-dialog codex-queue-editor" ref={dialog}
+    aria-label="编辑消息" onClose={onClose} onCancel={event => { if (saving) event.preventDefault() }}>
+    <article>
+      <header><h2>编辑消息</h2></header>
+      {original ? <>
+        <textarea aria-label="排队消息内容" autoFocus value={text} readOnly={saving || !!error || !available}
+          onChange={event => setText(event.currentTarget.value)} />
+        {original.imageCount > 0 && <p>保留原有的 {original.imageCount} 张图片</p>}
+      </> : !error && available && <p role="status">正在读取消息…</p>}
+      {warning && <p role="alert">{warning}</p>}
+      <div className="codex-queue-editor-actions">
+        <button type="button" className="btn-ghost" disabled={saving} onClick={() => dialog.current?.close()}>取消</button>
+        <button type="button" className="btn-primary" disabled={!canSave} onClick={() => void save()}>
+          {saving ? '保存中…' : '保存'}
+        </button>
+      </div>
+    </article>
+  </dialog>, document.body)
+}
+
+function unavailableDescription(item: CodexQueueItem) {
   switch (item.steerUnavailableReason) {
     case 'external': return '请在运行本轮的 Codex 窗口点「引导」，或等待这条消息按顺序发送。'
     case 'idle': return '当前没有正在生成的回复，这条消息会按顺序发送。'
@@ -31,6 +102,7 @@ export function CodexQueue({ client, sessionId, receipt }: Props) {
   const [showReasonFor, setShowReasonFor] = useState<string>()
   const [legacyReceipt, setLegacyReceipt] = useState(false)
   const [busyId, setBusyId] = useState<string>()
+  const [editor, setEditor] = useState<{ id: string; client: RemoteClient }>()
   const [revision, setRevision] = useState(0)
   const [localHostId, setLocalHostId] = useState<string>()
   const hostId = client.hostRuntimeCapabilities?.()?.hostDeviceId
@@ -154,7 +226,8 @@ export function CodexQueue({ client, sessionId, receipt }: Props) {
   }
 
   const showReadError = readError && (items.length > 0 || receipt > acknowledged.current)
-  if (!items.length && !legacyReceipt && !showReadError && !actionError) return null
+  const editId = editor?.client === client ? editor.id : undefined
+  if (!items.length && !legacyReceipt && !showReadError && !actionError && !editId) return null
   return (
     <section className="codex-queue" aria-label="待处理消息">
       {items.length > 0 && <ul className="codex-queue-list" aria-live="polite" aria-relevant="additions removals">
@@ -176,6 +249,15 @@ export function CodexQueue({ client, sessionId, receipt }: Props) {
                   onClick={() => void manage(item.id, 'steer', steerAvailable ? item.turnId : undefined)}>
                   <IconSteer size={15} />引导
                 </button>
+                {client.readCodexQueueEdit && client.updateCodexQueue && canEdit(item) &&
+                  <button type="button" title="编辑消息" aria-label="编辑消息" aria-haspopup="dialog"
+                    disabled={!!busyId || readError} onClick={() => {
+                      setActionError('')
+                      setShowReasonFor(undefined)
+                      setEditor({ id: item.id, client })
+                    }}>
+                    <IconPencil size={16} />
+                  </button>}
                 {client.manageCodexQueue && item.canRemove && <button type="button" title="删除排队消息" aria-label="删除排队消息" disabled={!!busyId || readError} onClick={() => void manage(item.id, 'remove')}>
                   <IconTrash size={16} />
                 </button>}
@@ -202,6 +284,9 @@ export function CodexQueue({ client, sessionId, receipt }: Props) {
         <span>{actionError}</span>
         <button type="button" aria-label="关闭队列错误" onClick={() => setActionError('')}><IconX size={14} /></button>
       </div>}
+      {editId && <QueueEditor key={editId} client={client} sessionId={sessionId} itemId={editId}
+        available={items.some(item => item.id === editId && canEdit(item))}
+        onClose={() => { setEditor(undefined); refresh() }} />}
     </section>
   )
 }

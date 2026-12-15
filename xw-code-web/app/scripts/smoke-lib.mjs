@@ -3979,6 +3979,8 @@ await checkAsync('Codex queue shows the selected thread, distinguishes old Hosts
     return respond()
   } }
   assert.deepEqual(await connection.codexQueue(session), {supported:true,items:[row]})
+  respond = () => ({supported:true,items:[{...row,canEdit:true},{...row,id:'q2',canEdit:'true'}]})
+  assert.deepEqual((await connection.codexQueue(session)).items.map(item => item.canEdit), [true, undefined])
   await assert.rejects(connection.codexQueue('codex:t2'), /会话已切换/)
   respond = () => { throw Object.assign(new Error('older Host'), {code:'METHOD_NOT_ALLOWED'}) }
   assert.deepEqual(await connection.codexQueue(session), {supported:false,items:[]})
@@ -3988,6 +3990,42 @@ await checkAsync('Codex queue shows the selected thread, distinguishes old Hosts
   await assert.rejects(connection.codexQueue(session), /无法识别/)
   respond = () => { connection.selectionGeneration++; return {supported:true,items:[row]} }
   await assert.rejects(connection.codexQueue(session), /会话已切换/)
+})
+
+await checkAsync('Codex queue edits read the complete text and update only that revision without retries', async () => {
+  const connection = makeConnection()
+  const session = 'codex:t1'
+  connection.currentSessionId = session
+  const original = {text:'原文'.repeat(500) + '\n末尾', revision:'v1', imageCount:2}
+  const updated = original.text + ' 已编辑'
+  const writes = []
+  let read = () => original
+  let write = () => ({updated:true})
+  connection.core = {async rpc(name, {method,params}) {
+    assert.equal(name, 'codex.app.call')
+    if (method === 'dsh/threadQueue/readEdit') {
+      assert.deepEqual(params, {threadId:'t1',itemId:'q1'})
+      return read()
+    }
+    assert.equal(method, 'dsh/threadQueue/update')
+    writes.push(params)
+    return write()
+  }}
+  assert.deepEqual(await connection.readCodexQueueEdit(session, 'q1'), original)
+  read = () => ({...original, revision:''})
+  await assert.rejects(connection.readCodexQueueEdit(session, 'q1'), /无法识别/)
+  read = () => { connection.selectionGeneration++; return original }
+  await assert.rejects(connection.readCodexQueueEdit(session, 'q1'), /会话已切换/)
+  const save = () => connection.updateCodexQueue(session, 'q1', updated, original.revision)
+  await assert.rejects(connection.updateCodexQueue('codex:t2', 'q1', updated, 'v1'), /会话已切换/)
+  await assert.rejects(connection.updateCodexQueue(session, 'q1', updated, ''), /重新打开/)
+  await save()
+  assert.deepEqual(writes, [{threadId:'t1',itemId:'q1',text:updated,revision:'v1'}])
+  write = () => ({updated:false})
+  await assert.rejects(save(), /未能确认/)
+  write = () => { throw Object.assign(new Error('lost response'), {code:'RPC_TIMEOUT'}) }
+  await assert.rejects(save(), /lost response/)
+  assert.equal(writes.length, 3)
 })
 
 await checkAsync('Codex queue changes use native item IDs and ambiguous mutations are never replayed', async () => {

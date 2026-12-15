@@ -1,3 +1,4 @@
+import { isDeepStrictEqual } from 'node:util'
 import { z } from 'zod'
 import { RpcError } from '../vendor/ds-harness-remote/dist/safe-error.js'
 import { parseCodexCall } from '../vendor/ds-harness-remote/dist/codex/method-policy.js'
@@ -7,8 +8,15 @@ import { parseReplies, replyPreview } from '../../xw-code-web/app/src/lib/codex-
 const id = z.string().min(1).max(256)
 const thread = z.object({threadId:id}).strict()
 const item = thread.extend({itemId:id}).strict()
+const maxEditLength = 256 * 1024
+const update = item.extend({
+  text:z.string().max(maxEditLength).refine(text => Boolean(text.trim()) && !parseReplies(text)),
+  revision:z.string().regex(/^[a-f0-9]{64}$/),
+}).strict()
 export const queueRequest = z.discriminatedUnion('method', [
   z.object({method:z.literal('dsh/threadQueue/list'), params:thread}).strict(),
+  z.object({method:z.literal('dsh/threadQueue/readEdit'), params:item}).strict(),
+  z.object({method:z.literal('dsh/threadQueue/update'), params:update}).strict(),
   z.object({method:z.literal('dsh/threadQueue/steer'), params:item.extend({expectedTurnId:id}).strict()}).strict(),
   z.object({method:z.literal('dsh/threadQueue/remove'), params:item}).strict(),
 ])
@@ -63,6 +71,21 @@ export function steerableInput(entry) {
   catch { return undefined }
 }
 
+// A single plain text block can be replaced without reordering attachments
+// or losing any spans. Image paths and metadata never leave the native queue.
+function editableBlock(entry) {
+  if (!id.safeParse(entry.clientUserMessageId).success || entry.input.length > 16) return
+  let text
+  for (const block of entry.input) {
+    if (block?.type === 'image' || block?.type === 'localImage') continue
+    if (text || block?.type !== 'text' || typeof block.text !== 'string' || block.text.length > maxEditLength ||
+        (block.text_elements !== undefined && (!Array.isArray(block.text_elements) || block.text_elements.length)) ||
+        parseReplies(block.text)) return
+    text = block
+  }
+  return text
+}
+
 export function queuePreview(entry, checkInput) {
   let text = ''
   let imageCount = 0
@@ -79,11 +102,49 @@ export function queuePreview(entry, checkInput) {
   const questionIds = replies && replies.length <= 16 && replies.every(reply => reply.questionItemId.length <= 512)
     ? replies.map(reply => reply.questionItemId) : undefined
   if (questionIds) text = replyPreview(replies).slice(0, 512)
-  return {id:entry.id, text, imageCount, canRemove:true, canSteer:Boolean(checkInput && steerableInput(entry)),
+  return {id:entry.id, text, imageCount, canRemove:true, canEdit:Boolean(editableBlock(entry)),
+    canSteer:Boolean(checkInput && steerableInput(entry)),
     ...(questionIds && {questionIds})}
 }
 
 export const queueItemDigest = entry => submissionHash([entry.clientUserMessageId, entry.input, entry.responsesapiClientMetadata])
+
+// Run under the same writer lock as steer/remove. Refetch immediately before
+// updating because another client may have edited or consumed the queued item.
+export async function editThreadQueue(domain, {method, params}, assertCurrent) {
+  const {threadId, itemId} = params
+  const entries = await readThreadQueue(domain, threadId, {assertCurrent, itemId})
+  if (entries === null) throw new RpcError('CODEX_QUEUE_UNAVAILABLE', '当前 Codex 版本不支持消息队列。')
+  const entry = entries[0]
+  if (!entry) throw new RpcError('CODEX_QUEUE_CHANGED', '这条消息已不在队列中，请重新查看队列。')
+  const block = editableBlock(entry)
+  if (!block) throw new RpcError('CODEX_QUEUE_UNAVAILABLE', '这条排队消息不支持编辑。')
+  const revision = submissionHash([threadId, itemId, queueItemDigest(entry)])
+  if (method === 'dsh/threadQueue/readEdit') return {text:block.text, revision, imageCount:entry.input.length - 1}
+  if (revision !== params.revision) throw new RpcError('CODEX_QUEUE_CHANGED', '这条消息已被修改，请重新打开编辑。')
+  const input = entry.input.map(part => part === block ? {...part, text:params.text} : part)
+  assertCurrent()
+  let result
+  try {
+    // Omitting responsesapiClientMetadata preserves it on the App Server.
+    result = await domain.callUpstream('thread/queue/update', {threadId, queuedSubmissionId:itemId, input})
+  } catch (error) {
+    if (['METHOD_NOT_FOUND','METHOD_NOT_ALLOWED'].includes(error.code)) {
+      throw new RpcError('CODEX_QUEUE_UNAVAILABLE', '当前 Codex 版本不支持编辑排队消息。')
+    }
+    if (['CODEX_UPSTREAM_ERROR','CODEX_REQUEST_TIMEOUT'].includes(error.code)) {
+      throw new RpcError('CODEX_QUEUE_UNCONFIRMED', '未能确认编辑结果，请重新查看队列。')
+    }
+    throw error
+  }
+  const saved = result?.queuedSubmission
+  if (saved?.id !== itemId || saved.clientUserMessageId !== entry.clientUserMessageId ||
+      !isDeepStrictEqual(saved.input, input) ||
+      !isDeepStrictEqual(saved.responsesapiClientMetadata ?? null, entry.responsesapiClientMetadata ?? null)) {
+    throw new RpcError('CODEX_INVALID_RESPONSE', '未能确认编辑结果，请重新查看队列。')
+  }
+  return {updated:true}
+}
 
 // Codex may acknowledge turn/steer after XW loses its RPC connection. Its
 // eventual userMessage has a server item id AND the original clientId.

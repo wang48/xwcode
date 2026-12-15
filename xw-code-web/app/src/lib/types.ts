@@ -371,7 +371,14 @@ export interface CodexQueueItem {
   imageCount: number
   canSteer: boolean
   canRemove: boolean
+  canEdit?: boolean
   steerUnavailableReason?: 'external' | 'idle' | 'waiting' | 'unsupportedInput' | 'unavailable'
+}
+
+export interface CodexQueueEdit {
+  text: string
+  revision: string
+  imageCount: number
 }
 
 export interface CodexQueueSnapshot {
@@ -469,6 +476,8 @@ export interface RemoteClient {
   submitCodexInput?(sessionId: string, text: string, images?: PromptImage[], followUpBehavior?: CodexFollowUpBehavior): Promise<CodexInputResult>
   queueExternalCodexTurn?(sessionId: string, text: string, images?: PromptImage[]): Promise<void>
   codexQueue?(sessionId: string): Promise<CodexQueueSnapshot>
+  readCodexQueueEdit?(sessionId: string, itemId: string): Promise<CodexQueueEdit>
+  updateCodexQueue?(sessionId: string, itemId: string, text: string, revision: string): Promise<void>
   codexQuestion?(sessionId: string): CodexQuestionRequest | undefined
   answerCodexQuestion?(sessionId: string, handle: string, answers: { id: string; value: string }[]): Promise<void>
   manageCodexQueue?(sessionId: string, itemId: string, action: CodexQueueAction, expectedTurnId?: string): Promise<boolean | void>

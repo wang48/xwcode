@@ -25,7 +25,7 @@ import { rateLimitsRequest, readCodexRateLimits } from './account-quota.mjs'
 import { isRpcUsageLimit } from './codex-usage-limit.mjs'
 import { submissionHash, submitWithReceipt, withQueueReceipts } from './codex-queue-receipts.mjs'
 import {
-  confirmQueueSteer, findSteerConfirmation, forgetQueueSteer, queueItemDigest, queuePreview, queueRequest,
+  confirmQueueSteer, editThreadQueue, findSteerConfirmation, forgetQueueSteer, queueItemDigest, queuePreview, queueRequest,
   readThreadQueue, rememberQueueSteer, steerableInput,
 } from './codex-thread-queue.mjs'
 
@@ -1010,6 +1010,15 @@ export class CodexRemoteDomain extends UpstreamDomain {
     const parsed = queueRequest.safeParse(input)
     if (!parsed.success) throw new RpcError('INVALID_MESSAGE', '无效的队列操作。')
     const {method, params:{threadId,itemId,expectedTurnId}} = parsed.data
+    if (method === 'dsh/threadQueue/readEdit' || method === 'dsh/threadQueue/update') {
+      return this.#withWriter(threadId, async () => {
+        assertCurrent()
+        await this.readKnownThread(threadId)
+        const result = await editThreadQueue(this, parsed.data, assertCurrent)
+        if (result.updated) await this.#publishQueueChanged(threadId)
+        return result
+      })
+    }
     const {thread} = await this.readKnownThread(threadId)
     assertCurrent()
     if (method === 'dsh/threadQueue/list') {

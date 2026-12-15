@@ -122,6 +122,14 @@ export function createExternalQueueFixture() {
   }
 
   async function verify({binary, env, threadId, owner, lines}) {
+    const hostRoot = resolve(import.meta.dirname, '../../xw-code-host')
+    const vendor = resolve(import.meta.dirname, '../../xw-code-web/app/src/vendor')
+    const {build} = createRequire(join(hostRoot,'package.json'))('esbuild')
+    const outfile = join(env.CODEX_HOME,'host-queue-domain.cjs')
+    await build({entryPoints:[join(hostRoot,'src/codex-domain.mjs')], bundle:true, outfile, platform:'node', format:'cjs', alias:{
+      '@dsh-remote/client-core':join(vendor,'client-core/codex-client.ts'), '@dsh-remote/protocol':join(vendor,'protocol/index.ts'),
+    }})
+    const {CodexRemoteDomain} = await import(pathToFileURL(outfile))
     await withNativeCodex(binary, async observer => {
       // Two OS processes share only a private test profile. The first one keeps
       // the already-completed, seeded thread open throughout all assertions.
@@ -144,7 +152,7 @@ export function createExternalQueueFixture() {
         await until(() => requests.some(request => request.prompt === activePrompt), 'active native turn')
         const submission = {
           clientUserMessageId:randomUUID(),
-          input:[...textInput(photoPrompt), {type:'image', url:'data:image/png;base64,' + photoBase64}],
+          input:[...textInput('Pending draft before editing'), {type:'image', url:'data:image/png;base64,' + photoBase64}],
         }
         const {queuedSubmission} = await queue(submission)
         assert.equal(queuedSubmission.clientUserMessageId, submission.clientUserMessageId)
@@ -168,6 +176,23 @@ export function createExternalQueueFixture() {
           await observer(5, 'thread/queue/delete', {threadId, queuedSubmissionId:duplicateId})
           console.log('Native queue/add accepted a duplicate clientUserMessageId as a separate message')
         }
+        // Edit through the second App Server while the first still owns the turn.
+        const editor = new CodexRemoteDomain({enabled:true,dataDir:env.CODEX_HOME}, {warn(){}})
+        editor.available = true
+        let sequence = 100
+        editor.appServer = {isReady:() => true, call:(method, params) => observer(sequence++, method, params)}
+        const peer = editor.createPeer({connectionId:'editor',peerDeviceId:'editor'}, async () => {})
+        const params = {threadId, itemId:queuedSubmission.id}
+        const draft = await peer.call({method:'dsh/threadQueue/readEdit', params})
+        assert.equal(draft.text, submission.input[0].text)
+        assert.equal(draft.imageCount, 1)
+        const update = {method:'dsh/threadQueue/update', params:{...params, text:photoPrompt, revision:draft.revision}}
+        assert.deepEqual(await peer.call(update), {updated:true})
+        await assert.rejects(peer.call(update), {code:'CODEX_QUEUE_CHANGED'})
+        const edited = (await list()).data
+        assert.deepEqual(edited.map(item => item.id), [queuedSubmission.id])
+        assert.equal(edited[0].clientUserMessageId, submission.clientUserMessageId)
+        assert.equal(edited[0].input[1].url, submission.input[1].url)
         assert.equal((await readTurns()).find(item => item.id === turn.id)?.status, 'inProgress')
         assert.equal(requests.some(request => request.prompt === photoPrompt), false)
         await withNativeCodex(binary, async stable => {
@@ -183,19 +208,12 @@ export function createExternalQueueFixture() {
         }, {env, experimentalApi:false})
       } finally { releaseModel() }
       await waitForCompletion(photoPrompt)
+      assert.equal(requests.some(request => request.prompt === 'Pending draft before editing'), false)
       assert.deepEqual(requests.filter(request => request.prompt === photoPrompt), [{prompt:photoPrompt, photo:true}])
       assert.equal((await list()).data.length, 0)
       await assert.rejects(observer(7, 'thread/resume', {threadId, excludeTurns:true}), /active writer/i)
       console.log('PASS  An independent native writer persisted the question reply and processed the queued photo on its original thread')
     }, {env})
-    const hostRoot = resolve(import.meta.dirname, '../../xw-code-host')
-    const vendor = resolve(import.meta.dirname, '../../xw-code-web/app/src/vendor')
-    const {build} = createRequire(join(hostRoot,'package.json'))('esbuild')
-    const outfile = join(env.CODEX_HOME,'host-queue-domain.cjs')
-    await build({entryPoints:[join(hostRoot,'src/codex-domain.mjs')], bundle:true, outfile, platform:'node', format:'cjs', alias:{
-      '@dsh-remote/client-core':join(vendor,'client-core/codex-client.ts'), '@dsh-remote/protocol':join(vendor,'protocol/index.ts'),
-    }})
-    const {CodexRemoteDomain} = await import(pathToFileURL(outfile))
     const domain = new CodexRemoteDomain({enabled:true,dataDir:env.CODEX_HOME}, {warn(){}})
     domain.available = true
     let steerCalls = 0

@@ -97,6 +97,7 @@ import type {
   CodexInputResult,
   CodexFollowUpBehavior,
   CodexQueueAction,
+  CodexQueueEdit,
   CodexQueueSnapshot,
   CodexWriteControlResult,
   CommandResult,
@@ -1491,9 +1492,32 @@ export class RemoteConnection {
         ...(Array.isArray(item.questionIds) && item.questionIds.length <= 16 &&
           item.questionIds.every(id => typeof id === 'string' && id.length > 0 && id.length <= 512) && {questionIds: item.questionIds}),
         canSteer: item.canSteer && !!turnId, canRemove: item.canRemove, ...(turnId && { turnId }),
+        ...(item.canEdit === true && { canEdit: true }),
         ...(steerUnavailableReason && { steerUnavailableReason }) }
     })
     return { supported: result.supported, items }
+  }
+
+  async readCodexQueueEdit(sessionId: string, itemId: string): Promise<CodexQueueEdit> {
+    const threadId = this.selectedCodexThread(sessionId)
+    if (!itemId) throw new Error('请选择有效的排队消息。')
+    const generation = this.selectionGeneration
+    const result = await new CodexRemoteClient(this.requireCore()).request('dsh/threadQueue/readEdit', { threadId, itemId })
+    if (generation !== this.selectionGeneration || sessionId !== this.currentSessionId) throw new Error('会话已切换。')
+    if (!isRecord(result) || typeof result.text !== 'string' || typeof result.revision !== 'string' || !result.revision ||
+        typeof result.imageCount !== 'number' || !Number.isSafeInteger(result.imageCount) || result.imageCount < 0) {
+      throw new Error('主机返回了无法识别的排队消息原文。')
+    }
+    return { text: result.text, revision: result.revision, imageCount: result.imageCount }
+  }
+
+  async updateCodexQueue(sessionId: string, itemId: string, text: string, revision: string): Promise<void> {
+    const threadId = this.selectedCodexThread(sessionId)
+    if (!itemId || !revision) throw new Error('请重新打开排队消息后编辑。')
+    const result = await new CodexRemoteClient(this.requireCore()).request('dsh/threadQueue/update', {
+      threadId, itemId, text, revision,
+    })
+    if (!isRecord(result) || result.updated !== true) throw new Error('未能确认修改结果，请重新打开排队消息查看。')
   }
 
   async manageCodexQueue(sessionId: string, itemId: string, action: CodexQueueAction, expectedTurnId?: string): Promise<boolean> {
