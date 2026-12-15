@@ -20,6 +20,7 @@ const { app, BrowserWindow, WebContentsView, MessageChannelMain, Tray, Menu, nat
 const { spawn } = require('node:child_process')
 const crypto = require('node:crypto')
 const fs = require('node:fs')
+const { createLog, diagnosticOutput } = require('./src/desktop-logs.cjs')
 const { attachUnreadBadge } = require('./src/unread-badge.cjs')
 const { probePort, checkWebPort, networkConfigReader, webOrigin, networkServiceUrls } = require('./src/web-port.cjs')
 const { serverOrigin, restoreWorkspace } = require('./src/server-endpoints.cjs')
@@ -71,7 +72,7 @@ const APP_USER_MODEL_ID = process.platform === 'win32' && !IS_PACKAGED
     .update(fs.readFileSync(path.join(__dirname, 'assets', 'icon.ico'))).digest('hex').slice(0, 16)
   : profileAppId
 const READY_TIMEOUT_MS = 45_000
-const LOG_MAX_BYTES = 2 * 1024 * 1024
+const diagnostic = diagnosticOutput(IS_PACKAGED)
 
 // Set both paths before the single-instance lock and Chromium session start.
 fs.mkdirSync(profile, { recursive: true })
@@ -138,30 +139,14 @@ let mainWindow = null
 let tray = null
 let shuttingDown = false
 let servicesStarting = false
-let logs = {}
-const childLogQueues = new Map()
+const logs = {}
 
 // ---------------------------------------------------------------------------
 // Logging
 // ---------------------------------------------------------------------------
 
-function rotateLog(file) {
-  try {
-    const st = fs.statSync(file)
-    if (st.size > LOG_MAX_BYTES) fs.renameSync(file, file.replace(/\.log$/u, '.1.log'))
-  } catch {
-    /* no previous log */
-  }
-}
-
 function openLog(name) {
-  const logsDir = path.join(state.userData, 'logs')
-  fs.mkdirSync(logsDir, { recursive: true })
-  const file = path.join(logsDir, `${name}.log`)
-  rotateLog(file)
-  const stream = fs.createWriteStream(file, { flags: 'a' })
-  logs[name] = stream
-  return stream
+  return logs[name] ??= createLog(path.join(state.userData, 'logs'), name)
 }
 
 function logLine(stream, line) {
@@ -171,28 +156,26 @@ function logLine(stream, line) {
 
 function appLog(message) {
   const line = `${new Date().toISOString()} [desktop] ${message}`
-  console.log(line)
+  diagnostic(line)
   logLine(logs.app, line)
 }
 
 function crashLog(kind, error) {
   const line = `${new Date().toISOString()} [desktop] ${kind}: ${error && error.stack ? error.stack : String(error)}`
-  console.error(line)
+  // Never write back to stderr from an uncaught exception (e.g. EPIPE).
   logLine(logs.app, line)
-  if (logs.app && typeof logs.app.write === 'function') logs.app.write('\n')
 }
 
 // Raw child output goes to its own log file and to stdout (useful for verification).
 function pipeChildOutput(child, name, stream) {
+  let queue = ''
   const forward = chunk => {
-    if (stream) stream.write(chunk)
+    stream.write(chunk)
+    if (IS_PACKAGED) return
     // Buffer to lines so the console output stays readable; never reorder.
-    const text = chunk.toString('utf8')
-    let queue = (childLogQueues.get(name) ?? '') + text
-    const lines = queue.split(/\r?\n/u)
-    queue = lines.pop() ?? ''
-    childLogQueues.set(name, queue)
-    for (const line of lines) if (line.trim() !== '') console.log(`[${name}] ${line}`)
+    const lines = (queue + chunk.toString('utf8')).split(/\r?\n/u)
+    queue = (lines.pop() ?? '').slice(-8192)
+    for (const line of lines) if (line.trim() !== '') diagnostic(`[${name}] ${line}`)
   }
   child.stdout?.on('data', forward)
   child.stderr?.on('data', forward)
@@ -299,7 +282,7 @@ function spawnEmbedded(name, entry, env, options = {}) {
   } else if (name === 'server') {
     connectionHistory().observe(child, options.relayLogLevel, line => {
       logLine(stream, line)
-      if (line.trim()) console.log('[server] ' + line)
+      if (line.trim()) diagnostic('[server] ' + line)
     })
   } else pipeChildOutput(child, name, stream)
   child.on('error', error => {
@@ -308,11 +291,6 @@ function spawnEmbedded(name, entry, env, options = {}) {
   // close follows exit after the child pipes drain, including final gateway events.
   child.once('close', (code, signal) => {
     logLine(stream, `${new Date().toISOString()} [${name}] exited code=${code} signal=${signal}`)
-    try {
-      stream.end()
-    } catch {
-      /* ignore */
-    }
   })
   child.on('exit', (code, signal) => {
     if (name === 'server' && child === serverProc) readRelayClients = null
@@ -1195,14 +1173,7 @@ async function shutdownAndExit(exitCode = 0) {
   mainWindow = null
   await stopServices().catch(error => appLog(`stopServices failed: ${error.message}`))
   writeStatus({ phase: 'stopped', url: '' })
-  for (const stream of Object.values(logs)) {
-    try {
-      stream.end()
-    } catch {
-      /* ignore */
-    }
-  }
-  logs = {}
+  await Promise.all(Object.values(logs).map(stream => stream.end()))
   app.exit(exitCode)
 }
 
@@ -2049,7 +2020,7 @@ process.on('unhandledRejection', error => crashLog('unhandledRejection', error))
 
 const gotLock = app.requestSingleInstanceLock()
 if (!gotLock) {
-  console.log(`${APP_TITLE}: another instance is already running; exiting.`)
+  diagnostic(`${APP_TITLE}: another instance is already running; exiting.`)
   app.exit(0)
 } else {
   app.on('second-instance', () => showWindow())
@@ -2068,9 +2039,7 @@ if (!gotLock) {
   app.on('activate', () => showWindow())
 
   app.whenReady().then(async () => {
-    logs = {
-      app: openLog('app'),
-    }
+    openLog('app')
     appLog(`app ready (electron ${process.versions.electron}, node ${process.versions.node}, packaged=${IS_PACKAGED})`)
     appLog(`userData: ${state.userData}`)
     appLog(`resources: ${RESOURCES_DIR}`)

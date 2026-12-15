@@ -12,7 +12,8 @@
  */
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http'
 import { existsSync } from 'node:fs'
-import { mkdir, appendFile } from 'node:fs/promises'
+import { mkdir } from 'node:fs/promises'
+import { createLog, diagnosticOutput } from '../../xw-code-desktop/src/desktop-logs.cjs'
 import { homedir, hostname } from 'node:os'
 import { dirname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
@@ -119,24 +120,21 @@ function defaultClaudeAdapter(): string {
   return candidates.find(candidate => existsSync(candidate)) ?? 'claude-agent-acp'
 }
 
-function createLogger(dataDir: string, level: LogLevel): SafeLogger {
-  const logs = join(dataDir, 'logs')
-  const sink = {
-    debug: (message: string) => { void writeLog(logs, 'debug', message) },
-    info: (message: string) => { void writeLog(logs, 'info', message) },
-    warn: (message: string) => { void writeLog(logs, 'warn', message) },
-    error: (message: string) => { void writeLog(logs, 'error', message) },
+function createLogger(dataDir: string, level: LogLevel) {
+  const file = createLog(join(dataDir, 'logs'), 'host')
+  const reportError = diagnosticOutput(false, process, 'stderr')
+  function writeLog(severity: string, message: string) {
+    const line = `${new Date().toISOString()} ${severity.toUpperCase()} ${message}`
+    file.write(line + '\n')
+    if (severity === 'error') reportError(line)
   }
-  return new SafeLogger(sink, level)
-}
-
-async function writeLog(logs: string, level: string, message: string): Promise<void> {
-  const line = `${new Date().toISOString()} ${level.toUpperCase()} ${message}\n`
-  try {
-    await mkdir(logs, { recursive: true })
-    await appendFile(join(logs, 'host.log'), line, { mode: 0o600 })
-  } catch { /* logging must never crash the daemon */ }
-  if (level === 'error') process.stderr.write(line)
+  const sink = {
+    debug: (message: string) => writeLog('debug', message),
+    info: (message: string) => writeLog('info', message),
+    warn: (message: string) => writeLog('warn', message),
+    error: (message: string) => writeLog('error', message),
+  }
+  return { logger: new SafeLogger(sink, level), closeLog: file.end, reportError }
 }
 
 function json(res: ServerResponse, status: number, value: unknown): void {
@@ -196,7 +194,7 @@ export async function startHost(localGateway?: import('../vendor/ds-harness-remo
     return
   }
   await mkdir(options.dataDir, { recursive: true })
-  const logger = createLogger(options.dataDir, options.logLevel)
+  const { logger, closeLog, reportError } = createLogger(options.dataDir, options.logLevel)
   const health: HealthState = {
     status: 'starting',
     online: false,
@@ -260,7 +258,7 @@ export async function startHost(localGateway?: import('../vendor/ds-harness-remo
     health.status = 'ready'
     const agents = await detectAgents().catch(() => [])
     health.backends = agents
-    process.stdout.write(`HOST_READY ${JSON.stringify({ healthPort: healthServer.port, deviceId: identity.deviceId, serverUrl: options.serverUrl })}\n`)
+    diagnosticOutput(false)(`HOST_READY ${JSON.stringify({ healthPort: healthServer.port, deviceId: identity.deviceId, serverUrl: options.serverUrl })}`)
 
     const refresh = setInterval(() => {
       const status = runtime?.hostStatus()
@@ -277,6 +275,7 @@ export async function startHost(localGateway?: import('../vendor/ds-harness-remo
         clearInterval(refresh)
         await healthServer?.close().catch(() => undefined)
         await runtime?.close().catch(() => undefined)
+        await closeLog()
         process.exit(0)
       })()
     }
@@ -297,7 +296,7 @@ export async function startHost(localGateway?: import('../vendor/ds-harness-remo
     logger.error(`standalone host failed: ${health.error}`)
     await healthServer?.close().catch(() => undefined)
     process.exitCode = 1
-    process.stderr.write(`HOST_FAILED ${JSON.stringify({ error: health.error })}\n`)
+    reportError(`HOST_FAILED ${JSON.stringify({ error: health.error })}`)
   }
 }
 

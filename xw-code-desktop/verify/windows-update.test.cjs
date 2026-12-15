@@ -29,6 +29,20 @@ test('Windows helper rejects a changed staged file before shutdown', windows, as
   assert.deepEqual(await fs.readdir(userData), ['candidate.exe'])
 })
 
+// A GUI app may have no console or a NUL device. A pipe would point at
+// the updater's short-lived broker and fail as soon as the app logs.
+const inspectStreams = `
+    [System.Runtime.InteropServices.DllImport("kernel32.dll")]
+    static extern IntPtr GetStdHandle(int id);
+    [System.Runtime.InteropServices.DllImport("kernel32.dll")]
+    static extern uint GetFileType(IntPtr handle);
+    static void RecordStreams(string dir, string label) {
+        File.WriteAllText(Path.Combine(dir, label), String.Join(",", new uint[] {
+            GetFileType(GetStdHandle(-10)), GetFileType(GetStdHandle(-11)), GetFileType(GetStdHandle(-12))
+        }));
+    }
+`
+
 // A small native process holds its executable open exactly as the NSIS
 // portable launcher does while its child (the application) is running.
 const launcherSource = `
@@ -36,9 +50,11 @@ using System;
 using System.IO;
 using System.Diagnostics;
 class Launcher {
+    ${inspectStreams}
     static int Main(string[] args) {
         string dir = Environment.GetEnvironmentVariable("XW_TEST_PROFILE");
         if (File.Exists(Path.Combine(dir, "armed"))) {
+            RecordStreams(dir, "stdio");
             File.WriteAllText(Path.Combine(dir, "relaunch"), "old");
             return 0;
         }
@@ -56,22 +72,61 @@ class Launcher {
 const upgradedSource = `
 using System;
 using System.IO;
+[assembly: System.Reflection.AssemblyFileVersion("1.0.1.0")]
 class Launcher {
+    ${inspectStreams}
     static void Main(string[] args) {
-        File.WriteAllText(Path.Combine(Environment.GetEnvironmentVariable("XW_TEST_PROFILE"), "relaunch"),
-            "new " + String.Join(" ", args));
+        string dir = Environment.GetEnvironmentVariable("XW_TEST_PROFILE");
+        if (String.Join(" ", args) == "/S --updated /currentuser") {
+            RecordStreams(dir, "setup-stdio");
+            return;
+        }
+        RecordStreams(dir, "stdio");
+        File.WriteAllText(Path.Combine(dir, "relaunch"), "new " + String.Join(" ", args));
     }
 }`
 
-test('portable restart swaps verified bytes, and restores the old launcher if starting the new file fails', windows, async t => {
-  const dir = await fs.mkdtemp(path.join(os.tmpdir(), "xw portable 空格 & '-"))
+async function compileFixtures(t, sources) {
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), "xw update 空格 & '-"))
   t.after(() => fs.rm(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 }))
   const csc = path.join(process.env.SystemRoot, 'Microsoft.NET', 'Framework64', 'v4.0.30319', 'csc.exe')
-  for (const [name, source] of [['old', launcherSource], ['new', upgradedSource]]) {
+  for (const [name, source] of Object.entries(sources)) {
     const input = path.join(dir, name + '.cs')
     await fs.writeFile(input, source)
     await run(csc, ['/nologo', '/target:winexe', '/out:' + path.join(dir, name + '.exe'), input], { windowsHide: true })
   }
+  return dir
+}
+
+async function checkRelaunch(dir, expected) {
+  let result
+  for (let i = 0; i < 100 && !result; i++) {
+    result = await fs.readFile(path.join(dir, 'relaunch'), 'utf8').catch(() => '')
+    if (!result) await delay(100)
+  }
+  assert.equal(result, expected)
+  assert.match(await fs.readFile(path.join(dir, 'stdio'), 'utf8'), /^[02],[02],[02]$/,
+    'stdin, stdout and stderr must not inherit a pipe from the exited update broker')
+}
+
+test('NSIS helper launches the installer and updated app without broker pipes', windows, async t => {
+  // Both executables are inert WinExe probes. Do not install or change registration.
+  const userData = await compileFixtures(t, { app: upgradedSource })
+  const executable = path.join(userData, 'app.exe')
+  const file = path.join(userData, 'setup.exe')
+  await fs.copyFile(executable, file)
+  const plan = { target: { kind: 'nsis', scope: 'currentuser', executable }, file, userData, version: '1.0.1.0',
+    sha256: createHash('sha256').update(await fs.readFile(file)).digest('hex') }
+  await run(process.execPath, ['-e', "require('./windows-update.cjs').applyWindowsUpdate(JSON.parse(process.env.XW_TEST_UPDATE))"], {
+    cwd: path.join(__dirname, '../src'), windowsHide: true, timeout: 30000,
+    env: { ...process.env, XW_TEST_UPDATE: JSON.stringify(plan), XW_TEST_PROFILE: userData },
+  })
+  await checkRelaunch(userData, 'new --updated')
+  assert.match(await fs.readFile(path.join(userData, 'setup-stdio'), 'utf8'), /^[02],[02],[02]$/)
+})
+
+test('portable restart swaps verified bytes, and restores the old launcher if starting the new file fails', windows, async t => {
+  const dir = await compileFixtures(t, { old: launcherSource, new: upgradedSource })
   for (const rollback of [false, true]) {
     const userData = path.join(dir, rollback ? 'rollback' : 'upgrade')
     await fs.mkdir(userData)
@@ -92,12 +147,7 @@ test('portable restart swaps verified bytes, and restores the old launcher if st
       launcher.once('error', reject)
       launcher.once('exit', code => code === 0 ? resolve() : reject(new Error('Launcher exit ' + code)))
     }).catch(async error => { throw new Error(await fs.readFile(path.join(userData, 'owner-error'), 'utf8').catch(() => error.message)) })
-    let result
-    for (let i = 0; i < 100 && !result; i++) {
-      result = await fs.readFile(path.join(userData, 'relaunch'), 'utf8').catch(() => '')
-      if (!result) await delay(100)
-    }
-    assert.equal(result, rollback ? 'old' : 'new --updated')
+    await checkRelaunch(userData, rollback ? 'old' : 'new --updated')
     assert.deepEqual(await fs.readFile(executable), rollback ? old : candidate)
     assert.equal(await fs.readFile(path.join(userData, 'settings.json'), 'utf8'), 'preserve this profile')
     assert.equal((await fs.readdir(userData)).includes('update-install-error.txt'), rollback)

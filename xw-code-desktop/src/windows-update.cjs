@@ -23,9 +23,6 @@ $start.FileName = (Get-Process -Id $PID).Path
 $start.Arguments = '-NoLogo -NoProfile -NonInteractive -Command "& ([ScriptBlock]::Create($env:XW_UPDATE_WORKER))"'
 $start.UseShellExecute = $false
 $start.CreateNoWindow = $true
-$start.RedirectStandardInput = $true
-$start.RedirectStandardOutput = $true
-$start.RedirectStandardError = $true
 $worker = [Diagnostics.Process]::Start($start)
 try {
   $clock = [Diagnostics.Stopwatch]::StartNew()
@@ -33,8 +30,7 @@ try {
   while (![IO.File]::Exists($ack)) {
     if ($worker.WaitForExit(50)) {
       if (![IO.File]::Exists($ack)) {
-        $reason = $worker.StandardError.ReadToEnd() + $worker.StandardOutput.ReadToEnd()
-        [IO.File]::WriteAllText($ack, ('Update helper exited (' + $worker.ExitCode + '). ' + $reason))
+        [IO.File]::WriteAllText($ack, ('Update helper exited before acknowledgement (' + $worker.ExitCode + ').'))
       }
       break
     }
@@ -97,18 +93,15 @@ async function applyWindowsUpdate({ target, file, version, sha256, userData }) {
   const plan = { ...target, file, version, sha256, userData, ownerPid: process.pid, ack }
   try {
     await new Promise((resolve, reject) => {
+      // Both the installer and the relaunched app inherit the worker's
+      // standard handles. Use NUL throughout: pipes to this application or
+      // the short-lived broker break before the new process can log.
       const broker = spawn(powershell(), argumentsFor(startWorker), {
-        windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'], cwd: userData,
+        windowsHide: true, stdio: 'ignore', cwd: userData,
         env: { ...process.env, XW_UPDATE_PLAN: JSON.stringify(plan), XW_UPDATE_WORKER: script },
       })
       broker.once('error', reject)
-      // The worker may inherit a pipe on Windows. Waiting for the broker's
-      // pipe closure would deadlock with the worker waiting for app shutdown.
-      broker.stdout.resume()
-      broker.stderr.resume()
       broker.once('exit', code => {
-        broker.stdout.destroy()
-        broker.stderr.destroy()
         code === 0 ? resolve() : reject(new Error('准备更新失败。'))
       })
     })
