@@ -50,7 +50,7 @@ export interface ChatViewProps {
 
 type DisplayGroup =
   | { kind: 'single'; id: string; message: ChatMessage }
-  | { kind: 'turn'; id: string; messages: ChatMessage[]; startedAt?: number }
+  | { kind: 'turn'; id: string; messages: ChatMessage[]; startedAt?: number; failed?: boolean }
 
 /**
  * Group consecutive non-user/notice messages into a single assistant turn so the
@@ -60,9 +60,17 @@ type DisplayGroup =
 function groupMessages(messages: ChatMessage[]): DisplayGroup[] {
   const groups: DisplayGroup[] = []
   let startedAt: number | undefined
+  let turn: Extract<DisplayGroup, {kind: 'turn'}> | undefined
   for (const message of messages) {
     if (message.role === 'user' || message.role === 'notice') {
-      if (message.role === 'user') startedAt = message.createdAt
+      if (message.role === 'user') {
+        startedAt = message.createdAt
+        turn = undefined
+      } else if (message.noticeKind === 'dsh-error' && turn) {
+        // Retain partial answers and tool details without labeling the turn as successful.
+        turn.failed = true
+        turn = undefined
+      }
       groups.push({ kind: 'single', id: `${message.role}-${message.id}`, message })
       continue
     }
@@ -70,7 +78,8 @@ function groupMessages(messages: ChatMessage[]): DisplayGroup[] {
     if (last !== undefined && last.kind === 'turn') {
       last.messages.push(message)
     } else {
-      groups.push({ kind: 'turn', id: `turn-${message.id}`, messages: [message], startedAt })
+      turn = { kind: 'turn', id: `turn-${message.id}`, messages: [message], startedAt }
+      groups.push(turn)
     }
   }
   return groups
@@ -242,7 +251,7 @@ export function ChatView({
       if (group.kind === 'turn') {
         const last = group.messages.at(-1)
         const settledAnswer = !outgoing && last?.role === 'assistant' && last.completedAt !== undefined && last.assistantPhase !== 'commentary'
-        return settledAnswer || group.messages.some(message => message.turnCompletedAt !== undefined) ? -1 : index
+        return group.failed || settledAnswer || group.messages.some(message => message.turnCompletedAt !== undefined) ? -1 : index
       }
       if (group.message.role === 'user') break
     }
@@ -449,6 +458,7 @@ export function ChatView({
                   sessionId={session?.sessionId}
                   usageSlot={group === usageTurn ? usageSlot : undefined}
                   messages={group.messages}
+                  failed={group.failed}
                   startedAt={group.startedAt}
                   statusLabel={index === lastTurnIndex ? statusLabel : undefined}
                   waitingForUser={index === lastTurnIndex && waitingForUser}

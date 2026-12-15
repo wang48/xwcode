@@ -206,10 +206,11 @@ export function TurnStatusRow({ children, usageSlot }: { children: ReactNode; us
 }
 
 function TurnStatus({
-  awaitingSync, running, statusLabel, waitingForUser, phase, collapsed, hasProcess, timing, onToggle, controls,
+  awaitingSync, running, failed, statusLabel, waitingForUser, phase, collapsed, hasProcess, timing, onToggle, controls,
 }: {
   awaitingSync?: boolean
   running: boolean
+  failed?: boolean
   statusLabel?: string
   waitingForUser: boolean
   phase?: ProgressKind
@@ -231,8 +232,8 @@ function TurnStatus({
   if (!active && !duration && !hasProcess) return null
   const props = {
     className: 'turn-status', 'data-testid': 'turn-status',
-    'data-state': waitingForUser ? 'waiting' : awaitingSync ? 'syncing' : active ? 'running' : 'done',
-    'data-phase': active ? phase ?? 'waiting' : 'done',
+    'data-state': failed ? 'failed' : waitingForUser ? 'waiting' : awaitingSync ? 'syncing' : active ? 'running' : 'done',
+    'data-phase': failed ? 'failed' : active ? phase ?? 'waiting' : 'done',
   }
   const content = <>
     <span className="turn-status-label">
@@ -320,6 +321,7 @@ function ActivityRow({
 
 export interface AssistantTurnProps {
   usageSlot?: ReactNode
+  failed?: boolean
   awaitingSync?: boolean
   statusLabel?: string
   waitingForUser?: boolean
@@ -342,7 +344,7 @@ function AnswerSegment({ message, streaming }: { message: ChatMessage; streaming
 }
 
 export const AssistantTurn = memo(function AssistantTurn({
-  awaitingSync, statusLabel, waitingForUser = false, startedAt, client, sessionId, messages, running, streamingId, usageSlot,
+  awaitingSync, statusLabel, waitingForUser = false, startedAt, client, sessionId, messages, running, failed, streamingId, usageSlot,
 }: AssistantTurnProps) {
   const [expanded, setExpanded] = useState<Record<string, boolean>>({})
   const [showProcess, setShowProcess] = useState<boolean>()
@@ -368,10 +370,11 @@ export const AssistantTurn = memo(function AssistantTurn({
   }, [messages, answers])
   const activity = active && !statusLabel ? currentTurnActivity(messages, streamingId) : undefined
   const processOnly = !active && answers.length === 0
+  const completedAt = failed ? undefined : timing.end
   const status = (
-    <TurnStatusRow key="status" usageSlot={active || (processOnly && timing.end === undefined) ? usageSlot : undefined}>
+    <TurnStatusRow key="status" usageSlot={active || (processOnly && completedAt === undefined) ? usageSlot : undefined}>
       <TurnStatus awaitingSync={awaitingSync} statusLabel={active ? statusLabel ?? activity?.label : undefined} waitingForUser={waitingForUser}
-        running={running} phase={activity?.kind} hasProcess={blocks.length > 0}
+        running={running} failed={failed} phase={activity?.kind} hasProcess={blocks.length > 0}
         collapsed={collapsed} timing={timing} controls={processId} onToggle={() => setShowProcess(collapsed)} />
     </TurnStatusRow>
   )
@@ -401,11 +404,11 @@ export const AssistantTurn = memo(function AssistantTurn({
         <div className="turn-body" data-testid="turn-answer">
           {answers.map(message => <AnswerSegment key={message.id} message={message} streaming={active && message.id === streamingId} />)}
         </div>
-        {!active && <MessageActions client={client} sessionId={sessionId} messages={messages} completedAt={timing.end} usageSlot={usageSlot}
+        {!active && <MessageActions client={client} sessionId={sessionId} messages={messages} completedAt={completedAt} usageSlot={usageSlot}
           replyId={answers.at(-1)?.id} text={answers.map(message => message.text).join('\n\n')} />}
       </div>}
-      {processOnly && timing.end !== undefined &&
-        <div className="message-actions">{usageSlot}<CompletionTime at={timing.end} /></div>}
+      {processOnly && completedAt !== undefined &&
+        <div className="message-actions">{usageSlot}<CompletionTime at={completedAt} /></div>}
     </Fragment>
   )
   return <div className="msg-group" role="group" aria-label="助手回复" data-testid="assistant-turn" data-collapsed={collapsed}>

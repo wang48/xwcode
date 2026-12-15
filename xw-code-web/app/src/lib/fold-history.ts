@@ -32,7 +32,7 @@
  *     row;
  *   - unknown event types are ignored.
  */
-import { projectedLimitNotice } from './codex-usage-limit.js'
+import { turnFailureNotice } from './turn-failure.js'
 import { codexAssistantContent } from './codex-question-reply.js'
 import type { HarnessHistoryEntry, HarnessSessionEvent } from '@dsh-remote/client-core'
 import {
@@ -57,6 +57,7 @@ import type { ChatMessage } from './types.js'
 export function foldHistory(entries: HarnessHistoryEntry[], sessionId = '', codexQuestionItems?: Record<string, unknown>,
   userText = dshUserMessageText): ChatMessage[] {
   const messages: ChatMessage[] = []
+  const failures = new Set<string>()
   const toolRows = new Map<string, number>()
   const idPrefix = sessionId.length > 0 ? `${sessionId}:` : ''
   let textStream = ''
@@ -111,8 +112,11 @@ export function foldHistory(entries: HarnessHistoryEntry[], sessionId = '', code
         if (createdAt.createdAt !== undefined) message.turnCompletedAt = createdAt.createdAt
         break
       }
-      const notice = projectedLimitNotice(sessionId, data.reason)
-      if (notice) messages.push({ ...notice, ...createdAt, turnCompletedAt: createdAt.createdAt })
+      const notice = turnFailureNotice(sessionId, event.seq, data.reason, event.time)
+      if (notice && !failures.has(notice.id)) {
+        failures.add(notice.id)
+        messages.push({ ...notice, ...createdAt, turnCompletedAt: createdAt.createdAt })
+      }
       turnStartedAt = undefined
       turnFirstRow = messages.length
       continue

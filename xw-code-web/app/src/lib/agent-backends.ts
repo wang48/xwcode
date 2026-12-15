@@ -67,15 +67,7 @@ const BACKEND_CAPABILITIES: Record<Exclude<AgentBackend, 'harness'>, string> = {
   hermes: 'agent.acp.hermes.v1',
 }
 
-const BACKEND_PREFIXES: readonly AgentBackend[] = [
-  'codex',
-  'cursor',
-  'claude',
-  'opencode',
-  'pi',
-  'antigravity',
-  'hermes',
-]
+export { sessionBackendFromId, splitAgentSessionId } from './session-id.js'
 
 /** Workspace-type readiness entry as advertised by the Host. */
 export interface WorkspaceTypeDescription {
@@ -128,29 +120,11 @@ export function agentBackendsFromFeatures(features: HostBackendFeatures): AgentB
   return statuses
 }
 
-/** Backend inferred from a session/workspace id prefix (`claude:` → `claude`). */
-export function sessionBackendFromId(sessionId: string): AgentBackend {
-  const backend = splitAgentSessionId(sessionId).backend
-  return backend ?? 'harness'
-}
-
 export function resolveCreateBackend({ backend, workspaceId }: CreateSessionOptions): NonNullable<CreateSessionOptions['backend']> {
   if (backend) return backend
   if (workspaceId?.startsWith('claude:')) return 'claude'
   if (workspaceId?.startsWith('codex:')) return 'codex'
   return 'harness'
-}
-
-/** Split `<backend>:<nativeId>`; native ids without a known prefix stay Harness. */
-export function splitAgentSessionId(sessionId: string): { backend?: AgentBackend; nativeId: string } {
-  for (const backend of BACKEND_PREFIXES) {
-    const prefix = `${backend}:`
-    if (sessionId.startsWith(prefix)) {
-      const nativeId = sessionId.slice(prefix.length)
-      if (nativeId.length > 0) return { backend, nativeId }
-    }
-  }
-  return { nativeId: sessionId }
 }
 
 /** Workspace id for a backend-owned directory (`claude:cwd:...`). */

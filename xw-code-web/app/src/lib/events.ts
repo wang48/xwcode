@@ -36,7 +36,7 @@
  * paginated history snapshot, which this app does not do while a session is
  * open.
  */
-import { projectedLimitNotice } from './codex-usage-limit.js'
+import { turnFailureNotice } from './turn-failure.js'
 import { isDshQuotaFailure } from './account-quota.js'
 import { harnessTitle } from './session-models.js'
 import { sessionBackendFromId } from './agent-backends.js'
@@ -149,7 +149,7 @@ export class MuxFrameMapper {
         this.clearStream(sessionId)
         const start = this.turnStarts.get(sessionId)
         this.turnStarts.delete(sessionId)
-        const notice = projectedLimitNotice(sessionId, data.reason)
+        const notice = turnFailureNotice(sessionId, event.seq, data.reason, event.time)
         const walletFailure = this.newWalletFailure(sessionId, event.seq, data.reason)
         return [
           ...(walletFailure ? [{ type: 'quota-invalidated' as const, backend: 'harness' as const }] : []),

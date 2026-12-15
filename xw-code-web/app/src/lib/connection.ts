@@ -33,6 +33,7 @@ import {
 import { AdaptiveTransport } from '@dsh-remote/webrtc'
 import appPackage from '../../package.json' with { type: 'json' }
 import { CODEX_QUOTA_REFRESH_MS, codexAccountQuota, dshAccountQuota, isDshQuotaFailure } from './account-quota.js'
+import { dshAdapterFailure } from './turn-failure.js'
 import { readHostRuntimeCapabilities } from './host-runtime-capabilities.js'
 import { isBackgroundBrowserTab } from './page-visibility.js'
 import {
@@ -1723,6 +1724,8 @@ export class RemoteConnection {
       receipt.clear()
     } catch (error) {
       if (this.alpha === alpha && !this.closedByUser && isDshQuotaFailure(error)) this.invalidateAccountQuota('harness')
+      const failure = dshAdapterFailure(error)
+      if (failure) throw new Error(failure)
       throw error
     } finally {
       this.harnessSubmissions.delete(sessionId)

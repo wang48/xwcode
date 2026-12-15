@@ -247,6 +247,9 @@ export const Message = memo(function Message({ message, streaming = false }: Mes
   }
 
   if (message.role === 'notice' && message.noticeKind === 'claude-permission') return <ClaudePermission message={message} />
+  if (message.role === 'notice' && message.noticeKind === 'dsh-error') {
+    return <p className="codex-turn-error" role="alert" data-testid="dsh-turn-error" data-message-id={message.id}>{message.text}</p>
+  }
   if (message.role === 'notice' && message.noticeKind === 'claude-error') {
     return <p className="codex-turn-error" role="alert" data-testid="claude-turn-error">{message.text}</p>
   }

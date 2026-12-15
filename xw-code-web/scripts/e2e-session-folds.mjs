@@ -2385,6 +2385,32 @@ try {
     } finally { await ctx.close() }
   })
   await check('Desktop / a failed Codex turn shows one quota notice and leaves stop mode', () => checkCodexLimitNotice(page))
+  await check('Desktop / failed DSH turns retain partial text without a success label or duplicate alert', async () => {
+    const { ctx, page, root } = await prepare(browser, false)
+    try {
+      await page.click(row(root, 'DSH', 's-1'))
+      await page.waitForSelector('[data-testid="composer-input"]', { visible: true })
+      await page.evaluate(() => {
+        const sessionId = 's-1'
+        const emit = event => window.__dshClient.emit({ sessionId, ...event })
+        emit({ type: 'session/updated', running: true })
+        emit({ type: 'message/added', message: { id: 'request', role: 'user', text: 'Testing', createdAt: 1000 } })
+        emit({ type: 'message/added', message: { id: 'partial', role: 'assistant', text: 'Partial output', completedAt: 1700 } })
+        const message = { id: 's-1:turn-error:5', role: 'notice', noticeKind: 'dsh-error', text: '本轮运行失败。NO_ADAPTER', turnCompletedAt: 1800 }
+        emit({ type: 'message/updated', message })
+        emit({ type: 'session/updated', running: false })
+        emit({ type: 'assistant/done', failed: true, turnStartedAt: 1000, turnCompletedAt: 1800 })
+        emit({ type: 'message/updated', message })
+      })
+      const alert = '[data-testid="dsh-turn-error"][role="alert"]'
+      await page.waitForSelector(alert, { visible: true })
+      assert.deepEqual(await page.$$eval(alert, nodes => nodes.map(node => node.textContent)), ['本轮运行失败。NO_ADAPTER'])
+      const partial = '[data-message-id="partial"]'
+      assert.match(await page.$eval(partial, node => node.textContent), /Partial output/)
+      assert.equal(await page.$eval(partial, node => !!node.closest('.msg-group').querySelector('[data-testid="message-time"]')), false)
+      await page.waitForSelector('[data-testid="composer-send"]', { visible: true })
+    } finally { await ctx.close() }
+  })
   await check('Desktop / cached histories on a host without previews stay readable while switching and refreshing', async () => {
     const { ctx, page, root } = await prepare(browser, false, 'ready', false, () => { window.__dshClient.previewHistory = undefined })
     try {

@@ -811,6 +811,34 @@ check('DSH keeps legacy multipart answers and omits unknown completion timing', 
   assert.deepEqual(turnTiming(ended,turnAnswers(ended)), {start:900,end:1900,duration:1000})
 })
 
+await checkAsync('DSH terminal failures survive history and replay without publishing provider diagnostics', async () => {
+  const sessionId = 's-1'
+  const error = { code: 'NO_ADAPTER', message: 'no adapter registered for provider "deepseek" https://private.example/sk-key', requestId: 'secret' }
+  const event = { type: 'turn/end', seq: 5, time: 1800, data: { turn: 1, reason: { kind: 'error', error } } }
+  const mapper = new MuxFrameMapper()
+  const live = () => mapper.map({ rpcId: '', payload: { type: 'session/event', sessionId, event } })
+  const mapped = live()
+  assert.equal(mapped.at(-1).failed, true)
+  assert.equal(mapped.at(-1).turnCompletedAt, 1800)
+  assert.equal(mapped.find(item => item.type === 'session/updated').running, false)
+  const notice = mapped.find(item => item.type === 'message/updated').message
+  assert.equal(notice.noticeKind, 'dsh-error')
+  assert.match(notice.text, /本轮运行失败.*deepseek.*NO_ADAPTER.*切换/)
+  assert.doesNotMatch(JSON.stringify(mapped), /private|sk-key|secret/)
+  assert.deepEqual(live()[0].message, notice)
+  assert.deepEqual(foldHistory([{ event }, { event }], sessionId), [notice])
+  const history = (reason, id = sessionId) => foldHistory([{ event: { ...event, data: { reason } } }], id)
+  assert.deepEqual(history({kind: 'error', error: { code: 'UNKNOWN', message: error.message }}), [notice])
+  assert.doesNotMatch(history({ kind: 'error', error: { code: 'secret', message: 'sk-key' } })[0].text, /sk-key|secret/)
+  assert.match(history({ kind: 'interrupted' })[0].text, /退出/)
+  assert.match(history({ kind: 'aborted', reason: { kind: 'hook', reason: 'deepseek-account\/signed-out' } })[0].text, /登录/)
+  for (const kind of ['completed', 'aborted', 'forked', 'max-tokens']) assert.deepEqual(history({ kind }), [])
+  for (const id of ['codex:thread', 'claude:session']) assert.deepEqual(history(event.data.reason, id), [])
+  const client = makeConnection()
+  client.alpha = { async sessionPrompt() { throw new RemoteGatewayError(error.code, error.message) } }
+  await assert.rejects(client.prompt(sessionId, 'test'), failure => /NO_ADAPTER/.test(failure.message) && !/private/.test(failure.message))
+})
+
 check('Codex quota produces one safe, durable notice across native and virtual history', () => {
   const sessionId = 'codex:thread'
   const error = { codexErrorInfo: 'usageLimitExceeded', message: 'You’ve hit your usage limit. Visit https://private.example/token or try again at Nov 26th, 2026 4:35 PM.' }
