@@ -183,7 +183,10 @@ if (process.isMainFrame && !settingsDocument && supportsWorkspaceSettings) {
       ipcRenderer.send('desktop:read-update-indicator')
       return () => ipcRenderer.removeListener('desktop:update-indicator', listener)
     },
-    requestUpdate: (phase, version) => ipcRenderer.invoke('desktop:request-update', phase, version),
+    requestUpdate: (phase, version) => {
+      if (!navigator.userActivation.isActive) return Promise.resolve()
+      return ipcRenderer.invoke('desktop:request-update', phase, version)
+    },
   }
   if (process.platform === 'win32') contextBridge.exposeInMainWorld('desktopChrome', {
     platform: 'win32',

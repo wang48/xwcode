@@ -585,6 +585,14 @@ export function IconDownload(props: IconProps) {
   )
 }
 
+export function IconDownloadCircleFilled(props: IconProps) {
+  return (
+    <Icon {...props} stroke="none">
+      <path fill="currentColor" fillRule="evenodd" d="M12 0a12 12 0 1 1 0 24 12 12 0 0 1 0-24ZM11.25 5.25a.75.75 0 0 1 1.5 0v6.44l2.47-2.47a.75.75 0 0 1 1.06 1.06l-3.75 3.75a.75.75 0 0 1-1.06 0l-3.75-3.75a.75.75 0 0 1 1.06-1.06l2.47 2.47ZM4.5 13a.75.75 0 0 1 1.5 0v3.5a1.25 1.25 0 0 0 1.25 1.25h9.5A1.25 1.25 0 0 0 18 16.5V13a.75.75 0 0 1 1.5 0v3.5a2.75 2.75 0 0 1-2.75 2.75h-9.5A2.75 2.75 0 0 1 4.5 16.5Z" />
+    </Icon>
+  )
+}
+
 export function IconList(props: IconProps) {
   return (
     <Icon {...props}>

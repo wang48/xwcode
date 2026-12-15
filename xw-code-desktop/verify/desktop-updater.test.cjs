@@ -61,29 +61,54 @@ function promptFixture(updater) {
   return Object.assign(f, prompts)
 }
 
-test('launch offers once in the foreground and keeps the rail usable after deferral', async t => {
-  const f = await fixture(t)
+test('click starts one download immediately, only a ready package prompts, deferring leaves restart available', async t => {
+  let p, reminder
+  const f = await fixture(t, { onChange: state => {
+    if (state.phase === 'ready') reminder = p.remind()
+  } })
   const updater = f.create()
-  const p = promptFixture(updater)
+  p = promptFixture(updater)
   await p.remind()
   await updater.check({ background: true })
+  await p.remind()
+  assert.equal(p.questions.length, 0)
+  assert.equal(f.requests.length, 0)
+  const transfer = p.request('available', version)
+  assert.equal(updater.snapshot().phase, 'downloading')
+  await p.request('available', version)
+  await p.remind()
+  assert.equal(p.questions.length, 0)
+  await transfer
+  await reminder
+  assert.equal(p.questions.length, 1)
+  assert.equal(p.questions[0].buttons[1], '重启并更新')
+  assert.equal(f.requests.length, 2)
+  assert.equal(f.applied.length, 0)
+  await p.remind()
+  assert.equal(p.questions.length, 1)
+  p.response = 1
+  await p.request('ready', version)
+  assert.equal(p.questions.length, 2)
+  assert.equal(f.applied.length, 1)
+})
+
+test('automatic downloads only prompt once the window is visible and focused', async t => {
+  const f = await fixture(t, { autoDownload: () => true })
+  const updater = f.create()
+  const p = promptFixture(updater)
   p.visible = false
+  await updater.check({ background: true })
   await p.remind()
   p.visible = true
   p.focused = false
   await p.remind()
   assert.equal(p.questions.length, 0)
   p.focused = true
-  await Promise.all([p.remind(), p.remind(), p.request('available', version)])
+  await Promise.all([p.remind(), p.remind(), p.request('ready', version)])
   await updater.check({ background: true })
   await p.remind()
   assert.equal(p.questions.length, 1)
-  assert.equal(p.questions[0].buttons[1], '下载更新')
-  assert.equal(f.requests.length, 0)
-  p.response = 1
-  await p.request('available', version)
-  await p.remind()
-  assert.equal(p.questions.length, 2)
+  assert.equal(p.questions[0].buttons[1], '重启并更新')
   assert.equal(updater.snapshot().phase, 'ready')
   assert.equal(f.applied.length, 0)
 })
@@ -120,22 +145,24 @@ test('a later release, shutdown or an invalid action cannot reuse an old confirm
   await p.request('ready', version)
   await p.request('available', '1.0.0')
   assert.equal(p.questions.length, 0)
+  latestVersion = '0.1.0-rc.11'
+  assert.equal((await updater.check({ background: true })).latestVersion, latestVersion)
+  await p.request('available', version)
+  p.quitting = true
+  await p.request('available', latestVersion)
+  assert.equal(f.requests.length, 0)
+  p.quitting = false
+  latestVersion = version
+  await updater.check()
+  await p.request('available', version)
   const answer = Promise.withResolvers()
   p.response = answer.promise
-  const dialog = p.request('available', version)
+  const dialog = p.request('ready', version)
   p.quitting = true
   answer.resolve(1)
   await dialog
-  assert.equal(f.requests.length, 0)
-  p.quitting = false
-  const next = Promise.withResolvers()
-  p.response = next.promise
-  const stale = p.request('available', version)
-  latestVersion = '0.1.0-rc.11'
-  assert.equal((await updater.check({ background: true })).latestVersion, latestVersion)
-  next.resolve(1)
-  await stale
-  assert.equal(f.requests.length, 0)
+  assert.equal(p.questions.length, 1)
+  assert.equal(f.applied.length, 0)
 })
 
 test('a later poll only updates the icon after a current result or a manual check', async t => {
@@ -146,15 +173,15 @@ test('a later poll only updates the icon after a current result or a manual chec
     })
     const updater = f.create()
     const p = promptFixture(updater)
-    if (manual) p.dismissStartup()
-    else {
-      await updater.check({ background: true })
-      await p.remind()
-    }
+    await updater.check({ background: !manual })
+    await p.remind()
     updateAvailable = true
     assert.equal((await updater.check({ background: true })).phase, 'available')
     await p.remind()
     assert.equal(p.questions.length, 0)
+    await p.request('available', version)
+    await p.remind()
+    assert.equal(p.questions.length, 1)
   }
 })
 

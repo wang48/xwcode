@@ -1,11 +1,10 @@
-// One reminder per process. Keep confirmation in the main process, including
-// the version check after the dialog: an offer can change while it is open.
+// A click starts the verified offer. Only restarting requires a dialog.
 function createUpdatePrompts({ updater, getWindow, isQuitting, showMessageBox, editState, showDetails, onInstalled }) {
-  let startupPending = true
+  let remindedVersion
   let prompting = false
 
   async function request(action, version) {
-    if (!['available', 'ready', 'manual'].includes(action)) return updater.snapshot()
+    if (action !== 'available' && action !== 'ready') return updater.snapshot()
     const win = getWindow()
     const matches = () => {
       const { phase, latestVersion, retryDownload } = updater.snapshot()
@@ -13,11 +12,14 @@ function createUpdatePrompts({ updater, getWindow, isQuitting, showMessageBox, e
         (action === 'available' && phase === 'error' && retryDownload))
     }
     if (prompting || !win || win.isDestroyed() || isQuitting() || !matches()) return updater.snapshot()
-    startupPending = false
+    // The updater publishes ready before the download promise settles.
+    // Don't hold the dialog guard while awaiting the transfer.
+    if (action === 'available') return updater.download(version)
     prompting = true
     try {
       const { drafts, shared } = editState()
-      const options = action === 'ready' ? {
+      const { response } = await showMessageBox(win, {
+        type: 'question', defaultId: 0, cancelId: 0,
         message: '重启并更新到 XW Code ' + version + '？',
         detail: [
           drafts && '工作区有尚未发送的草稿。',
@@ -25,22 +27,9 @@ function createUpdatePrompts({ updater, getWindow, isQuitting, showMessageBox, e
           '安装包已下载。选择稍后，下次启动时会再次提醒。',
         ].filter(Boolean).join('\n'),
         buttons: [drafts || shared ? '继续编辑' : '稍后', '重启并更新'],
-      } : action === 'manual' ? {
-        message: '发现 XW Code ' + version,
-        detail: '此安装需要手动更新，可在「关于」中查看详情。',
-        buttons: ['稍后', '查看详情'],
-      } : {
-        message: '下载 XW Code ' + version + '？',
-        detail: '下载期间可以继续工作。重启安装前会再次询问。',
-        buttons: ['稍后', '下载更新'],
-      }
-      const { response } = await showMessageBox(win, { type: 'question', ...options, defaultId: 0, cancelId: 0 })
+      })
+      remindedVersion = version
       if (response !== 1 || isQuitting() || win.isDestroyed() || getWindow() !== win || !matches()) {
-        return updater.snapshot()
-      }
-      if (action === 'available') return updater.download(version)
-      if (action === 'manual') {
-        showDetails()
         return updater.snapshot()
       }
       const result = await updater.install()
@@ -53,17 +42,13 @@ function createUpdatePrompts({ updater, getWindow, isQuitting, showMessageBox, e
   }
 
   async function remind() {
-    if (!startupPending) return
     const { phase, latestVersion } = updater.snapshot()
-    // An offline launch may still get its first result after reconnection.
-    // Later polling, tray restores and focus changes should only update the icon.
-    if (phase === 'current' || (phase === 'error' && latestVersion)) startupPending = false
-    if (!['available', 'ready', 'manual'].includes(phase)) return
+    if (phase !== 'ready' || latestVersion === remindedVersion) return
     const win = getWindow()
     if (win && !win.isDestroyed() && win.isVisible() && win.isFocused()) await request(phase, latestVersion)
   }
 
-  return { request, remind, dismissStartup() { startupPending = false } }
+  return { request, remind }
 }
 
 module.exports = { createUpdatePrompts }

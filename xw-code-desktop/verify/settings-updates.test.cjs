@@ -23,7 +23,7 @@ function loadSettings(handlers) {
   return { el, publish }
 }
 
-test('standalone settings rail requests the same versioned confirmations as About', async () => {
+test('standalone settings rail requests the same versioned actions as About', async () => {
   const calls = []
   const latestVersion = '0.1.0-rc.14'
   const { el, publish } = loadSettings({
@@ -37,16 +37,18 @@ test('standalone settings rail requests the same versioned confirmations as Abou
   publish({ phase: 'available', latestVersion })
   assert.equal(rail.hidden, false)
   assert.match(rail.ariaLabel, /下载更新/)
+  assert.equal(rail.ariaHasPopup, null)
   await rail.onclick()
   assert.equal(rail.hidden, true)
   publish({ phase: 'ready', latestVersion })
   assert.match(rail.ariaLabel, /重启并更新/)
+  assert.equal(rail.ariaHasPopup, 'dialog')
   await rail.onclick()
   assert.equal(rail.hidden, false)
   assert.deepEqual(calls, [['download', latestVersion], ['restart', latestVersion]])
 })
 
-test('About keeps the current phase while confirming a download, retry or restart and after cancellation', async () => {
+test('About suppresses double clicks during downloads, retries and restart confirmation', async () => {
   const latestVersion = '0.1.0-rc.13'
   const calls = []
   let answer
@@ -63,7 +65,7 @@ test('About keeps the current phase while confirming a download, retry or restar
     downloadUpdate: prompt('download'),
     installUpdate: prompt('install'),
   })
-  const cancel = async (id, snapshot) => {
+  const unchanged = async (id, snapshot) => {
     const button = el(id)
     const status = el('update-status').textContent
     const prior = calls.length
@@ -73,7 +75,7 @@ test('About keeps the current phase while confirming a download, retry or restar
     assert.equal(el('update-status').textContent, status)
     assert.equal(el('update-transfer').hidden, true)
     button.onclick()
-    assert.equal(calls.length, prior + 1, 'a repeated click must not open a second prompt')
+    assert.equal(calls.length, prior + 1, 'a repeated click must not trigger a second request')
     answer(snapshot)
     await pending
     assert.equal(button.disabled, false)
@@ -88,7 +90,7 @@ test('About keeps the current phase while confirming a download, retry or restar
   assert.equal(el('install-update').hidden, true)
   assert.equal(el('open-update').hidden, true)
   assert.deepEqual(calls, [])
-  await cancel('download-update', available)
+  await unchanged('download-update', available)
   const download = el('download-update').onclick()
   publish({ phase: 'downloading', latestVersion, downloadedBytes: 25, totalBytes: 100 })
   assert.equal(el('update-transfer').hidden, false)
@@ -98,13 +100,13 @@ test('About keeps the current phase while confirming a download, retry or restar
   await download
   assert.equal(el('download-update').textContent, '重试下载')
   assert.equal(el('update-status').textContent, '网络中断')
-  await cancel('download-update', retry)
+  await unchanged('download-update', retry)
   const retryDownload = el('download-update').onclick()
   publish(ready)
   answer(ready)
   await retryDownload
   assert.match(el('update-status').textContent, /已下载.*确认.*稍后/)
-  await cancel('install-update', ready)
+  await unchanged('install-update', ready)
   assert.equal(el('download-update').hidden, true)
   assert.deepEqual(calls, [
     ['download', latestVersion], ['download', latestVersion],
@@ -154,7 +156,28 @@ test('ready notification takes precedence over a late initial snapshot; restart 
   assert.equal(el('install-update').disabled, true)
 })
 
-test('settings preload forwards the displayed version for both confirmation dialogs', async () => {
+test('workspace update requests require a user gesture before invoking the native updater', async () => {
+  const requests = []
+  const exposed = {}
+  const userActivation = { isActive: false }
+  vm.runInNewContext(fs.readFileSync(require.resolve('../preload.js'), 'utf8'), {
+    require: () => ({
+      contextBridge: { exposeInMainWorld: (name, api) => { exposed[name] = api } },
+      ipcRenderer: { invoke: async (...args) => { requests.push(args) } },
+    }),
+    process: { argv: ['--dsh-workspace-settings', '--xw-mac-titlebar'], isMainFrame: true, platform: 'darwin' },
+    window: { addEventListener() {} },
+    navigator: { userActivation },
+    location: new URL('https://workspace.test/__dsh_console__/index.html'),
+  })
+  await exposed.desktopChrome.requestUpdate('available', '1.2.0')
+  assert.deepEqual(requests, [])
+  userActivation.isActive = true
+  await exposed.desktopChrome.requestUpdate('available', '1.2.0')
+  assert.deepEqual(requests, [['desktop:request-update', 'available', '1.2.0']])
+})
+
+test('settings preload forwards the displayed version for download and install', async () => {
   const requests = []
   const exposed = {}
   const electron = {

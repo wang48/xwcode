@@ -1,9 +1,9 @@
 import { useEffect, useState } from 'react'
-import { IconDownload, IconInfo, IconRefresh } from './icons'
+import { IconDownloadCircleFilled, IconInfo, IconRefresh } from './icons'
 
 export function DesktopUpdateButton({ onError }: { onError(error: unknown): void }) {
   const [state, setState] = useState<DesktopUpdateState>({ phase: 'idle' })
-  const [confirming, setConfirming] = useState<DesktopUpdateState['phase']>()
+  const [pending, setPending] = useState<DesktopUpdateState['phase']>()
   useEffect(() => window.desktopChrome?.onUpdate?.(setState), [])
 
   const { phase, latestVersion, percent } = state
@@ -20,14 +20,14 @@ export function DesktopUpdateButton({ onError }: { onError(error: unknown): void
     manual: '查看更新',
   }[phase]
   const Icon = phase === 'ready' || phase === 'installing' ? IconRefresh :
-    phase === 'error' || phase === 'manual' ? IconInfo : IconDownload
+    phase === 'error' || phase === 'manual' ? IconInfo : IconDownloadCircleFilled
   const details = !action && phase !== 'installing'
   const title = [label, progress, latestVersion && 'XW Code ' + latestVersion, details && '查看详情'].filter(Boolean).join(' · ')
 
   async function activate() {
     try {
       if (action && latestVersion && window.desktopChrome?.requestUpdate) {
-        setConfirming(phase)
+        setPending(phase)
         await window.desktopChrome.requestUpdate(phase, latestVersion)
       } else {
         await window.desktopSettings?.open('about')
@@ -35,14 +35,14 @@ export function DesktopUpdateButton({ onError }: { onError(error: unknown): void
     } catch (error) {
       onError(error)
     } finally {
-      setConfirming(undefined)
+      setPending(undefined)
     }
   }
   return (
     <button className="desktop-update rail-button"
       type="button" title={title} aria-label={title} data-phase={phase}
-      aria-haspopup={action ? 'dialog' : undefined}
-      disabled={phase === 'installing' || confirming === phase} onClick={() => void activate()}>
+      aria-haspopup={phase === 'ready' ? 'dialog' : undefined}
+      disabled={phase === 'installing' || pending === phase} onClick={() => void activate()}>
       {progress ? <span className="rail-update-progress">{progress}</span> : <Icon size={22}/>}
     </button>
   )

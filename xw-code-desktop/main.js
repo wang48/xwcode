@@ -974,10 +974,10 @@ function createWindow(url) {
   win.webContents.on('did-fail-load', (_event, code, _description, _url, isMainFrame) => {
     if (isMainFrame && code !== -3) appLog(`main page failed to load (code ${code})`)
   })
-  win.on('focus', remindOnStartup)
+  win.on('focus', remindWhenReady)
   win.once('ready-to-show', () => {
     win.show()
-    remindOnStartup()
+    remindWhenReady()
     appLog('window shown')
   })
   win.webContents.on('render-process-gone', (_event, details) => {
@@ -1775,7 +1775,7 @@ const updater = createDesktopUpdater({
     const menu = next.phase + ':' + next.latestVersion
     if (menu !== lastUpdateMenu && tray) buildTrayMenu()
     lastUpdateMenu = menu
-    if (next.phase !== 'downloading') remindOnStartup()
+    if (next.phase === 'ready') remindWhenReady()
   },
 })
 const updatePrompts = createUpdatePrompts({
@@ -1787,19 +1787,18 @@ const updatePrompts = createUpdatePrompts({
   showDetails: () => openServerManager('about'),
   onInstalled: () => shutdownAndExit(0),
 })
-function remindOnStartup() {
+function remindWhenReady() {
   if (canAutoUpdate && workspaceRestored && !shuttingDown) {
     void updatePrompts.remind().catch(error => appLog('Update reminder failed: ' + error.message))
   }
 }
 function checkUpdatesManually() {
-  updatePrompts.dismissStartup()
   return (updateSchedule ?? updater).check()
 }
 function updateMenuItem() {
   const { phase, latestVersion } = updater.snapshot()
   if (phase === 'ready' || phase === 'available') return {
-    label: phase === 'ready' ? '重启并更新…' : '下载更新 ' + latestVersion + '…',
+    label: phase === 'ready' ? '重启并更新…' : '下载更新 ' + latestVersion,
     click: () => {
       showWindow()
       void updatePrompts.request(phase, latestVersion).catch(error => appLog(error.message))
@@ -1812,7 +1811,7 @@ function updateMenuItem() {
     void checkUpdatesManually()
   } }
 }
-// The workspace can request confirmation only for an existing offer.
+// The workspace can only act on the current native offer.
 ipcMain.on('desktop:read-update-indicator', event => {
   if (isClientWorkspace(event)) event.reply('desktop:update-indicator', updateIndicator(updater.snapshot()))
 })
@@ -2112,7 +2111,7 @@ if (!gotLock) {
         }
       }
       workspaceRestored = true
-      remindOnStartup()
+      remindWhenReady()
     } catch (error) {
       crashLog('startup', error)
       dialog.showErrorBox(

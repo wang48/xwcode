@@ -93,8 +93,6 @@ svg { width: 17px; height: 17px; fill: none; stroke: currentColor; stroke-width:
 .workspace-rail svg { width: 22px; height: 22px; stroke-width: 1.75; }
 .workspace-rail button[aria-current="page"] svg { fill: currentColor; }
 #home { margin-bottom: auto; }
-#rail-update { color: var(--focus); }
-#rail-update[data-phase=ready] { color: var(--positive); }
 #rail-update[data-phase=ready] svg:first-child, #rail-update:not([data-phase=ready]) svg:last-child { display: none; }
 #rail-network { position: relative; anchor-name: --service-button; }
 #rail-service-info {

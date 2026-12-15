@@ -16,7 +16,7 @@
     const summaries = {
       idle: state.hint || '自动检查更新，安装前会请你确认。',
       checking: '正在检查更新…',
-      available: '发现新版本 ' + version + '，确认后开始下载。',
+      available: '发现新版本 ' + version + '，下载期间可以继续工作。',
       current: state.recentOnly ? '近期发布中没有发现更新版本。' :
         latestVersion ? '当前已是最新版本。' : '暂时没有适用于此版本的发布。',
       downloading: '正在下载 ' + version + '，可以继续使用。',
@@ -42,6 +42,7 @@
     rail.hidden = !latestVersion || (phase !== 'available' && phase !== 'ready')
     if (!rail.hidden) {
       rail.dataset.phase = phase
+      rail.ariaHasPopup = phase === 'ready' ? 'dialog' : null
       rail.title = rail.ariaLabel = (phase === 'ready' ? '重启并更新' : '下载更新') + ' · XW Code ' + version
     }
     el('open-update').hidden = phase !== 'manual' && phase !== 'error' && !(phase === 'current' && state.recentOnly)
@@ -71,8 +72,7 @@
     }
   }
 
-  // The native prompt can be cancelled. Only the updater can start a transfer or install.
-  async function confirmVersion(button, invoke) {
+  async function requestVersion(button, invoke) {
     if (button.hidden || button.disabled || !state.latestVersion) return
     const version = state.latestVersion
     button.disabled = true
@@ -86,9 +86,9 @@
     render({ ...state, phase: 'checking' })
     return request(bridge.checkForUpdates)
   }
-  download.onclick = () => confirmVersion(download, bridge.downloadUpdate)
+  download.onclick = () => requestVersion(download, bridge.downloadUpdate)
   automatic.onchange = () => request(() => bridge.setAutoDownload(automatic.checked))
-  install.onclick = () => confirmVersion(install, bridge.installUpdate)
+  install.onclick = () => requestVersion(install, bridge.installUpdate)
   rail.onclick = () => {
     if (rail.hidden) return
     if (state.phase === 'ready') return install.onclick()

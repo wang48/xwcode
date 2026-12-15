@@ -1490,17 +1490,37 @@ try {
       const actionIcon = () => page.$eval(button, (b, version) => {
         const icon = b.querySelector('svg')
         return icon && !b.textContent && b.title.includes(version) && b.title === b.getAttribute('aria-label') &&
-          b.getAttribute('aria-haspopup') === 'dialog' && getComputedStyle(b, '::after').content !== 'none' && icon.innerHTML
+          getComputedStyle(b, '::after').content === 'none' && icon.innerHTML
       }, version)
+      const theme = '.desktop-rail .theme-btn'
+      const surface = selector => page.$eval(selector, async el => {
+        await Promise.allSettled(el.getAnimations().map(animation => animation.finished))
+        const { backgroundColor, color, width, height } = getComputedStyle(el)
+        return { backgroundColor, color, width, height }
+      })
+      await page.mouse.move(0, 0)
+      const resting = await surface(button)
+      assert.equal(resting.backgroundColor, 'rgba(0, 0, 0, 0)')
+      assert.deepEqual(resting, await surface(theme), 'the update button uses the normal rail style')
+      await page.hover(theme)
+      const hover = await surface(theme)
+      await page.hover(button)
+      assert.deepEqual(await surface(button), hover, 'same hover treatment as the theme button')
       const download = await actionIcon()
       assert.ok(download)
+      assert.ok(await page.$eval(button, b => {
+        const path = b.querySelector('svg path')
+        return path && getComputedStyle(path).fill === getComputedStyle(b).color &&
+          getComputedStyle(path).stroke === 'none' && getComputedStyle(path).fillRule === 'evenodd'
+      }), 'a filled monochrome circle with a cut-out download arrow')
       assert.ok(await page.$eval(button, b => b.title.startsWith('下载更新')))
+      assert.equal(await page.$eval(button, b => b.hasAttribute('aria-haspopup')), false)
       assert.equal((await page.$$(button)).length, 1)
       assert.deepEqual(await page.evaluate(() => window.updateActions), [])
       await page.click(button)
       await page.waitForSelector(button + ':disabled')
       await page.click(button)
-      assert.deepEqual(await page.evaluate(() => window.updateActions), [['available', version]], 'one native confirmation at a time')
+      assert.deepEqual(await page.evaluate(() => window.updateActions), [['available', version]], 'one download request at a time')
       await page.evaluate(() => window.finishConfirmation())
       await page.waitForSelector(button + ':enabled')
       async function show(phase, label, percent) {
@@ -1527,8 +1547,11 @@ try {
       await show('downloading', '下载中 · 100%', 100)
       assert.ok(await page.$eval(rail, b => b.textContent === '100%' && b.scrollWidth <= b.clientWidth))
       await show('ready', '重启并更新')
+      assert.equal(await page.$eval(button, b => b.getAttribute('aria-haspopup')), 'dialog')
       const restart = await actionIcon()
-      assert.ok(restart && restart !== download, 'a distinct badged restart icon replaces the download icon')
+      assert.ok(restart && restart !== download, 'a distinct restart icon replaces the download icon')
+      await page.mouse.move(0, 0)
+      assert.deepEqual(await surface(button), await surface(theme), 'no tinted surface on the ready action')
       await page.click(toggle)
       await page.waitForSelector('.shell:not(.sidebar-collapsed) ' + rail, { visible: true })
       assert.deepEqual(await position(), pinned)

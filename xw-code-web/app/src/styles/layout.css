@@ -954,30 +954,8 @@
   margin-block-start: auto;
 }
 .desktop-rail .desktop-update {
-  --update-color: color-mix(in srgb, var(--accent) 62%, var(--text));
-  --rail-surface: color-mix(in srgb, var(--update-color) 13%, transparent);
-  position: relative;
-  color: var(--update-color);
   font-variant-numeric: tabular-nums;
   -webkit-app-region: no-drag;
-}
-.desktop-update:is([data-phase="ready"], [data-phase="installing"]) {
-  --update-color: var(--connection-ok);
-}
-.desktop-update:is([data-phase="manual"], [data-phase="error"]) { --update-color: var(--text-secondary); }
-.desktop-rail .desktop-update:hover:enabled {
-  --rail-surface: color-mix(in srgb, var(--update-color) 22%, transparent);
-  color: var(--update-color);
-}
-.desktop-update:is([data-phase="available"], [data-phase="ready"])::after {
-  content: '';
-  position: absolute;
-  inset: 1px 1px auto auto;
-  width: 7px;
-  height: 7px;
-  border-radius: 50%;
-  background: currentColor;
-  box-shadow: 0 0 0 2px var(--workspace-shell);
 }
 .rail-update-progress { font-size: 11px; font-weight: 600; }
 @media (min-width: 720px) and (max-height: 440px) {
