@@ -833,15 +833,27 @@ export class RemoteConnection {
         if (this.historyModel === modelAtStart) this.publishCodexModel(sessionId, view.session)
         if ('permissionPreset' in view && this.codexPermission === permissionAtStart) this.publishCodexPermission(sessionId, view.permissionPreset)
       }
-      // Older app-servers can omit a turn's separate error notification from
-      // thread/read. Keep its notice attached to that turn when polling.
+      const liveInputs = new Map<string, DisplayHistoryItem>()
       for (const item of liveItems) {
+        if (item.role === 'user' && item.nativeRef.itemId && (item.createdAt || (item.initialPrompt && item.turnStartedAt))) {
+          liveInputs.set(item.id, item)
+        }
+        // Older app-servers can omit a turn's separate error notification from
+        // thread/read. Keep its notice attached to that turn when polling.
         if (!item.usageLimit || view.items.some(row => row.id === item.id)) continue
         let index = view.items.length - 1
         while (index >= 0 && view.items[index].nativeRef.turnId !== item.nativeRef.turnId) index--
         // An immediate rejection can arrive before the turn has any
         // persisted items. Keep its notice visible across that empty read.
         view.items.splice(index >= 0 ? index + 1 : view.items.length, 0, item)
+      }
+      // A persisted item may omit the precise time already supplied by its
+      // live notification. Match stable IDs only, never repeated prompt text.
+      if (liveInputs.size) for (const item of view.items) {
+        if (item.role !== 'user' || item.createdAt !== undefined) continue
+        const live = liveInputs.get(item.id)
+        if (live?.createdAt) item.createdAt = live.createdAt
+        else if (item.initialPrompt && live?.initialPrompt) item.turnStartedAt ??= live.turnStartedAt
       }
       return { messages: this.withRejectedPrompt(sessionId, codexItemsToMessages(view.items, sessionId)), items: view.items,
         running: view.running, awaitingSync: view.awaitingSync, observedState: view.observedState, hasExplicitObservation: view.hasExplicitObservation }

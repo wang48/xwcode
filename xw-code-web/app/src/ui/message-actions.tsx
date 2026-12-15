@@ -23,21 +23,24 @@ function usageTokens(message: ChatMessage): number {
   return (usage.inputTokens ?? 0) + (usage.cacheReadTokens ?? 0) + (usage.outputTokens ?? 0)
 }
 
-export function CompletionTime({ at }: { at?: number }) {
-  if (at === undefined || !Number.isFinite(at)) return null
+function MessageTime({ at, sent = false }: { at?: number; sent?: boolean }) {
+  if (at === undefined || at <= 0 || !Number.isFinite(at)) return null
   const date = new Date(at)
+  if (!Number.isFinite(date.getTime())) return null
   const clock = date.toLocaleTimeString('zh-CN', {
     hour: '2-digit',
     minute: '2-digit',
     hour12: false,
   })
-  return <time className="message-time" data-testid="message-time" dateTime={date.toISOString()}
-    title={date.toLocaleString('zh-CN')} aria-label={`${clock} 完成`}>{clock}<span> 完成</span></time>
+  return <time className="message-time" data-testid={sent ? 'user-message-time' : 'message-time'} dateTime={date.toISOString()}
+    title={date.toLocaleString('zh-CN')} aria-label={`${clock} ${sent ? '发送' : '完成'}`}>{clock}{!sent && <span> 完成</span>}</time>
 }
 
-/** DSH-style copy / feedback / share bar under one completed assistant reply. */
-export function MessageActions({ client, sessionId, messages, text, completedAt, replyId, usageSlot }: MessageActionsProps) {
-  const [rating, setRating] = useState<FeedbackRating | undefined>(undefined)
+export function CompletionTime({ at }: { at?: number }) {
+  return <MessageTime at={at} />
+}
+
+function useMessageToast() {
   const [toast, setToast] = useState<string | undefined>(undefined)
   const toastTimer = useRef<ReturnType<typeof setTimeout> | null>(null)
 
@@ -47,6 +50,32 @@ export function MessageActions({ client, sessionId, messages, text, completedAt,
     }
   }, [])
 
+  const showToast = (message: string): void => {
+    setToast(message)
+    if (toastTimer.current !== null) clearTimeout(toastTimer.current)
+    toastTimer.current = setTimeout(() => setToast(undefined), 1_600)
+  }
+  const status = toast && <span className="message-action-toast" data-testid="message-action-toast" role="status">{toast}</span>
+  return { showToast, status }
+}
+
+export function UserMessageActions({ text, sentAt }: { text: string; sentAt?: number }) {
+  const { showToast, status } = useMessageToast()
+  return <div className="user-message-actions">
+    <MessageTime at={sentAt} sent />
+    {text.trim() !== '' && <button type="button" className="message-action-btn" title="复制消息"
+      data-testid="user-message-copy" aria-label="复制消息"
+      onClick={async () => showToast(await copyText(text) ? '已复制' : '复制失败')}>
+      <IconClipboard size={14} />
+    </button>}
+    {status}
+  </div>
+}
+
+/** DSH-style copy / feedback / share bar under one completed assistant reply. */
+export function MessageActions({ client, sessionId, messages, text, completedAt, replyId, usageSlot }: MessageActionsProps) {
+  const [rating, setRating] = useState<FeedbackRating | undefined>(undefined)
+  const { showToast, status } = useMessageToast()
   const assistantMessages = useMemo(
     () => messages.filter(message => message.role === 'assistant'),
     [messages],
@@ -55,12 +84,6 @@ export function MessageActions({ client, sessionId, messages, text, completedAt,
     () => assistantMessages.reduce((sum, message) => sum + usageTokens(message), 0),
     [assistantMessages],
   )
-
-  const showToast = (message: string): void => {
-    setToast(message)
-    if (toastTimer.current !== null) clearTimeout(toastTimer.current)
-    toastTimer.current = setTimeout(() => setToast(undefined), 1_600)
-  }
 
   const handleCopy = async (share: boolean): Promise<void> => {
     const copied = await copyText(text)
@@ -146,11 +169,7 @@ export function MessageActions({ client, sessionId, messages, text, completedAt,
         ) : null}
         <CompletionTime at={completedAt} />
       </div>
-      {toast !== undefined ? (
-        <span className="message-action-toast" data-testid="message-action-toast" role="status">
-          {toast}
-        </span>
-      ) : null}
+      {status}
     </div>
   )
 }

@@ -411,7 +411,7 @@ export function codexUserContent(text: string, images: DisplayHistoryItem['image
 export function codexItemsToMessages(items: readonly DisplayHistoryItem[], sessionId: string): ChatMessage[] {
   const messages: ChatMessage[] = []
   for (const item of items) {
-    const createdAt = timestamp(item.createdAt)
+    const createdAt = timestamp(item.createdAt) ?? (item.initialPrompt ? item.turnStartedAt : undefined)
     const timing = {
       ...(item.turnStartedAt === undefined ? {} : { turnStartedAt: item.turnStartedAt }),
       ...(item.turnCompletedAt === undefined ? {} : { turnCompletedAt: item.turnCompletedAt }),

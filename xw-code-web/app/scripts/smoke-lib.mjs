@@ -625,6 +625,43 @@ check('Codex live completion and history keep answer phase, elapsed time and fin
   }
 })
 
+await checkAsync('Codex sent times use the opening turn clock only for the initial prompt, never for later steers', async () => {
+  const sessionId = 'codex:t'
+  const prompt = { id: 'p', type: 'userMessage', content: [{ type: 'text', text: 'Hi' }] }
+  const steer = { id: 's', type: 'steeringUserMessage', status: 'accepted', input: [{ type: 'text', text: 'More' }] }
+  const items = [prompt, steer, { ...prompt, id: 'later' }, { ...steer, id: 'timed', createdAt: 1780000007123 }]
+  const turn = { id: 'turn', startedAt: 1780000005, items }
+  const history = input => codexItemsToMessages(projectCodexHistory({ id: 't', createdAt: 1780000000, turns: [input] }), sessionId)
+  const expected = [1780000005000, undefined, undefined, 1780000007123]
+  assert.deepEqual(history(turn).map(row => row.createdAt), expected)
+  assert.equal(history({ ...turn, items: [steer] })[0].createdAt, undefined)
+  assert.equal(history({ ...turn, startedAt: null })[0].createdAt, undefined)
+  assert.equal(history({ ...turn, items: [{ ...prompt, createdAt: 1780000006 }] })[0].createdAt, 1780000006000)
+  let live = createCodexTimelineState({ id: 't', turns: [] })
+  const emit = (method, params) => { live = reduceCodexTimelineFrame(live, { method, params }) }
+  emit('turn/started', { turn: { ...turn, items: [] } })
+  for (const [index, item] of items.entries()) {
+    emit('item/started', { turnId: turn.id, item })
+    emit('item/completed', { turnId: turn.id, item: { ...item, createdAt: undefined } })
+    // Live rendering receives just the changed item, not the entire timeline.
+    assert.equal(codexItemsToMessages([live.items.at(-1)], sessionId)[0].createdAt, expected[index])
+  }
+  emit('turn/completed', { turn: { ...turn, items: [items[2]], status: 'completed' } })
+  assert.deepEqual(codexItemsToMessages(live.items, sessionId).map(row => row.createdAt), expected)
+  const refreshed = await makeConnection().readCodexHistory({
+    async history() {
+      const untimed = items.map(item => ({ ...item, createdAt: undefined }))
+      return { items: projectCodexHistory({ id: 't', turns: [{ id: turn.id, items: untimed }] }), running: false }
+    },
+  }, 't', sessionId, 200, live.items)
+  assert.deepEqual(refreshed.messages.map(row => row.createdAt), expected)
+  const virtual = sentAt => codexHistoryMessages({ records: [{ event: { type: 'user/message', time: 1780000099000,
+    seq: 1, data: { sentAt, content: prompt.content } } }] }, sessionId)[0]
+  assert.equal(virtual(1780000005000).createdAt, 1780000005000)
+  assert.equal(virtual(0).createdAt, undefined)
+  assert.equal(virtual(undefined).createdAt, undefined)
+})
+
 check('Codex reports real activity boundaries for statusless items and clears them on completion', () => {
   let state = createCodexTimelineState({ id: 'thread', turns: [] })
   const sessionId = 'codex:thread'

@@ -885,6 +885,17 @@
   }
 }
 
+.msg-user { flex-direction: column; align-items: flex-end; }
+.user-message-actions {
+  position: relative;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 12px;
+  margin-top: 3px;
+  user-select: none;
+}
+.user-message-actions:empty { display: none; }
 .user-attachment { font-size: .85em; overflow-wrap: anywhere; }
 .codex-question-reply {
   display: grid;
@@ -904,7 +915,7 @@
 }
 
 @media (min-width: 720px) {
-  .msg-user:has(.user-message-stack) { flex-direction: column; align-items: flex-end; gap: 8px; }
+  .user-attachments:has(+ .user-attachment-caption) { margin-bottom: 8px; }
   .user-message-stack { display: contents; }
   .user-attachments {
     display: flex;

@@ -70,6 +70,16 @@ export { RpcError } from '../safe-error.js'`,
   const users = paginateCodexNativeHistory(steers, {}).records.filter((row: {event:{type:string}}) => row.event.type === 'user/message')
   assert.equal(users.length, 1)
   assert.equal(users[0].event.data.content[0].text, reply)
+  const sent = projectCodexNativeHistory({ id: 'thread', createdAt: 1780000000, turns: [
+    { id: 'q1', status: 'completed', startedAt: 1780000005, items: [
+      { id: 'prompt', type: 'userMessage', content: [{ type: 'text', text: 'Hi' }] },
+      { ...steer, id: 'untimed', status: 'accepted' },
+      { ...steer, id: 'timed', status: 'accepted', createdAt: 1780000007123 },
+    ] },
+    { id: 'q2', status: 'completed', items: [{ id: 'other', type: 'userMessage', content: [{ type: 'text', text: 'Next' }] }] },
+  ] }, 'codex:thread')
+  const sends = paginateCodexNativeHistory(sent, {}).records.filter((row: { event: { type: string } }) => row.event.type === 'user/message')
+  assert.deepEqual(sends.map((row: { event: { data: { sentAt: number } } }) => row.event.data.sentAt), [1780000005000, 0, 1780000007123, 0])
   const timed = { ...turn, error: { ...turn.error, message: 'You’ve hit your usage limit. ' + privateDetail + '. Try again at Nov 26th, 2026 9:32 PM.' } }
   const history = projectCodexNativeHistory({ ...thread, turns: [timed] }, 'codex:thread')
   const timedReason = paginateCodexNativeHistory(history, {}).records.at(-1).event.data.reason

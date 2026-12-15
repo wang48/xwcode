@@ -142,12 +142,15 @@ export function foldHistory(entries: HarnessHistoryEntry[], sessionId = '', code
       const attachments = messageAttachments(data)
       if (text.length > 0 || attachments.length > 0) {
         flushStream()
+        // A legacy Codex virtual event may be dated at the time the history
+        // was read. Only the explicit Host timestamp is reliable for a prompt.
+        const sentAt = sessionId.startsWith('codex:') ? data.sentAt : event.time
         messages.push({
           id: hostMessageId(data) ?? `${idPrefix}e${event.seq}`,
           role: 'user',
           text,
           ...(attachments.length ? {attachments} : {}),
-          ...createdAt,
+          ...(typeof sentAt === 'number' && sentAt > 0 && Number.isFinite(sentAt) ? { createdAt: sentAt } : {}),
         })
       }
       continue

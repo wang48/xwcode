@@ -15,6 +15,7 @@ import {
 } from './icons'
 import { Markdown } from './markdown'
 import { codexMessageText } from './codex-message-text'
+import { UserMessageActions } from './message-actions'
 import { ImageGallery, MessageImageGallery } from './local-files'
 
 const TOOL_STATE_LABEL: Record<NonNullable<ChatMessage['toolState']>, string> = {
@@ -301,13 +302,17 @@ export const Message = memo(function Message({ message, streaming = false }: Mes
 
   if (message.role === 'user') {
     const body = message.text.trimEnd()
-    const replies = codexQuestionReplies(sessionId, body)
+    const replies = codexQuestionReplies(sessionId, body)?.map(({ question, answer }) => ({
+      question: codexMessageText(question), answer: codexMessageText(answer),
+    }))
+    const visibleText = replies ? replies.map(({ question, answer }) => `${question}\n${answer}`).join('\n\n')
+      : sessionId?.startsWith('codex:') ? codexMessageText(body) : body
     const content = replies ? <dl className="codex-question-reply" aria-label="提问与回复">
       {replies.map(({ question, answer }, index) => <div key={index}>
-        <dt>{codexMessageText(question)}</dt>
-        <dd>{codexMessageText(answer)}</dd>
+        <dt>{question}</dt>
+        <dd>{answer}</dd>
       </div>)}
-    </dl> : body && <span className="user-message-text">{sessionId?.startsWith('codex:') ? codexMessageText(body) : body}</span>
+    </dl> : body && <span className="user-message-text">{visibleText}</span>
     return (
       <div
         className="msg msg-user"
@@ -325,6 +330,7 @@ export const Message = memo(function Message({ message, streaming = false }: Mes
           ))}</div>
           {content && <div className="msg-bubble msg-bubble-user user-attachment-caption">{content}</div>}
         </div> : <div className="msg-bubble msg-bubble-user">{content}</div>}
+        <UserMessageActions text={visibleText} sentAt={message.createdAt} />
       </div>
     )
   }

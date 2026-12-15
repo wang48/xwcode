@@ -55,6 +55,8 @@ export interface DisplayHistoryItem {
   turnStartedAt?: number
   turnCompletedAt?: number
   turnDurationMs?: number
+  /** Only the opening userMessage can use the turn start as its send time. */
+  initialPrompt?: true
   role?: 'user' | 'assistant'
   text?: string
   /** Kept separate from streaming text until projected into the transcript. */
@@ -669,6 +671,9 @@ function reduceCodexFrame(
     if (turnId === undefined) return state
     const projected = projectCodexItem(item, state.session.nativeId, turnId, state.session.id, state.items.length,
       frame.method === 'item/started' ? 'running' : 'completed')
+    if (isRecord(item) && item.type === 'userMessage' && !state.items.some(row => row.nativeRef.turnId === turnId)) {
+      projected.initialPrompt = true
+    }
     if (turnId === state.activeTurnId && state.activeTurnStartedAt) projected.turnStartedAt = state.activeTurnStartedAt
     return {
       ...state,
@@ -921,6 +926,7 @@ function projectTurn(turn: Record<string, unknown>, threadId: string): DisplayHi
   const items: DisplayHistoryItem[] = (Array.isArray(turn.items) ? turn.items : []).map((item, index) => ({
     ...projectCodexItem(item, threadId, turn.id as string, sessionId, index, terminal ? 'completed' : undefined), ...timing,
   }))
+  if (items[0] && Array.isArray(turn.items) && turn.items[0]?.type === 'userMessage') items[0].initialPrompt = true
   const limit = codexUsageLimit(turn.error)
   if (limit) items.push({ ...quotaItem(threadId, turn.id, limit), ...timing })
   return items
@@ -931,8 +937,22 @@ function upsertItems(current: DisplayHistoryItem[], incoming: DisplayHistoryItem
   const next = [...current]
   for (const item of incoming) {
     const index = next.findIndex(value => value.id === item.id)
-    if (index < 0) next.push(item)
-    else next[index] = item
+    if (index < 0) {
+      // A partial completion notification may only include a later input.
+      if (item.initialPrompt && next.some(row => row.nativeRef.turnId === item.nativeRef.turnId)) delete item.initialPrompt
+      next.push(item)
+    } else {
+      const previous = next[index]!
+      if (item.role === 'user' && previous.role === 'user') {
+        // item/completed may omit timestamps already supplied by item/started.
+        if (previous.createdAt !== undefined) item.createdAt ??= previous.createdAt
+        if (previous.initialPrompt) {
+          item.initialPrompt = true
+          if (previous.turnStartedAt !== undefined) item.turnStartedAt ??= previous.turnStartedAt
+        } else delete item.initialPrompt
+      }
+      next[index] = item
+    }
   }
   return next
 }

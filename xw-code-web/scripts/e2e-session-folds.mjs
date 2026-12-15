@@ -3625,6 +3625,14 @@ try {
       const message = id => `[data-message-id="${id}"] .user-message-text`
       await page.waitForSelector(message('entity-history'))
       assert.equal(await page.$eval(message('entity-history'), el => el.textContent), expected)
+      await page.evaluate(() => Object.defineProperty(navigator, 'clipboard', {
+        configurable: true, value: {writeText: async text => { window.copiedMessage = text }},
+      }))
+      const history = '[data-message-id="entity-history"]'
+      assert.equal(await page.$eval(history + ' time', el => el.dateTime), new Date(1).toISOString())
+      await page.click(history + ' button[aria-label="复制消息"]')
+      await page.waitForSelector(history + ' [role="status"]', { visible: true })
+      assert.equal(await page.evaluate(() => window.copiedMessage), expected)
       assert.equal(await page.$eval('[data-message-id="entity-answer"] .md p', el => el.textContent), '提示 正常，示例 &#x20;。')
       await page.evaluate(text => window.__dshClient.emit({
         type: 'message/updated', sessionId: 'codex:review-1',
@@ -3632,6 +3640,7 @@ try {
       }), source)
       await page.waitForSelector(message('entity-live'))
       assert.equal(await page.$eval(message('entity-live'), el => el.textContent), expected)
+      assert.equal(await page.$eval('[data-message-id="entity-live"] time', el => el.dateTime), new Date(3).toISOString())
     } finally { await ctx.close() }
   })
   await check('Mobile / saved Codex dialog replies show the question and answer inside the message', async () => {
@@ -3653,6 +3662,17 @@ try {
         fits:el.scrollWidth <= el.clientWidth && el.getBoundingClientRect().right <= innerWidth,
       }))
       assert.deepEqual(rendered, {question:'如何处理这次发送？', answer:'先排队\n下一轮继续。', fits:true})
+      const footer = '[data-message-id="dialog-reply"] .user-message-actions'
+      await page.evaluate(() => Object.defineProperty(navigator, 'clipboard', {
+        configurable: true, value: {writeText: async text => { window.copiedMessage = text }},
+      }))
+      await page.tap(footer + ' button')
+      assert.equal(await page.evaluate(() => window.copiedMessage), rendered.question + '\n' + rendered.answer)
+      assert.equal(await page.$eval(footer, el => {
+        const button = el.querySelector('button').getBoundingClientRect()
+        return el.querySelector('time').getBoundingClientRect().right < button.left && button.right <= innerWidth
+          && button.height >= 44 && button.top >= el.previousElementSibling.getBoundingClientRect().bottom
+      }), true)
     } finally { await ctx.close() }
   })
   await check('Mobile / scrolling loads history images and both file previews support touch dismissal', async () => {

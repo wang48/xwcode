@@ -1521,6 +1521,8 @@ export class CodexRemoteDomain extends UpstreamDomain {
     let bytesLeft = 48 * 1024 - Buffer.byteLength(JSON.stringify(preview))
     if (bytesLeft < 0) throw new RpcError('CODEX_TAIL_UNAVAILABLE', 'The thread metadata exceeds the inline preview limit.')
     for (let index = items.length - 1; index >= 0; index--) {
+      // The bounded preview can start mid-turn, after an omitted user prompt.
+      delete items[index].initialPrompt
       bytesLeft -= Buffer.byteLength(JSON.stringify(items[index])) + 1
       if (bytesLeft < 0) break
       preview.items.push(items[index])

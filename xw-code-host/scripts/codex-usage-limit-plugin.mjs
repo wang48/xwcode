@@ -23,6 +23,15 @@ export const codexUsageLimitPlugin = {
         // itemEvents is also used for settled messages in the live Harness projection.
         const originalText = 'const text = itemText(item);'
         const userMessage = "if (type === 'userMessage')"
+        const append = 'const eventSeq = append(event.type, event.data,'
+        if (!contents.includes(append)) throw new Error('Recheck native Codex sent times for the new Host version')
+        // Legacy event.time also falls back to the thread creation or read time.
+        // Keep ordering intact and expose only a trustworthy send time separately.
+        contents = contents.replace(append, `if (event.type === 'user/message') {
+                    event.data.sentAt = normalizeTime(item.createdAt) ||
+                        (itemIndex === 0 && item.type === 'userMessage' ? normalizeTime(turn.startedAt) : 0);
+                }
+                ${append}`)
         if (!contents.includes(originalText) || !contents.includes(userMessage)) throw new Error('Recheck native Codex question projection for the new Host version')
         contents = "import { codexAgentMessageText, isAcceptedCodexSteer } from '@dsh-remote/client-core';\n" +
           contents.replace(userMessage, "if (type === 'userMessage' || isAcceptedCodexSteer(item))").replace(originalText,
