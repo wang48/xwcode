@@ -1,3 +1,10 @@
+interface DesktopServiceInfo {
+  status: 'online' | 'stopped' | 'starting' | 'error'
+  webOnline?: boolean
+  hostOnline?: boolean
+  urls?: string[]
+}
+
 interface DesktopUpdateState {
   phase: 'idle' | 'available' | 'downloading' | 'ready' | 'installing' | 'error' | 'manual'
   latestVersion?: string
@@ -30,7 +37,8 @@ interface Window {
     onManagedHostRemoved?(callback: (target: {endpoint: string; account: string; deviceId: string}) => void): () => void
     reportPendingDrafts?(pending: boolean): void
     reportUnreadCount?(count: number): void
-    localServerState?(): Promise<'online' | 'stopped' | 'starting' | 'error'>
+    localServerState?(): Promise<DesktopServiceInfo['status']>
+    localServiceInfo?(): Promise<DesktopServiceInfo>
     open(section?: string): Promise<void>
     close(): Promise<void>
     onVisibilityChange?(callback: (section: string | null) => void): () => void

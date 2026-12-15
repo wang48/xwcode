@@ -5,6 +5,7 @@ import type { RemoteClient } from '../lib/types'
 import { HostAccountQuota, quotaPercent, quotaWindowDuration, type QuotaProvider } from './AccountQuotaSection'
 import { IconGauge } from './icons'
 import { useAccountQuota } from './useAccountQuota'
+import { useHostPopoverPosition } from './useHostPopoverPosition'
 import { useToolPopup } from './useToolPopup'
 
 export function HostQuotaButton({ client, hostName, beforeOpen }: {
@@ -17,7 +18,8 @@ export function HostQuotaButton({ client, hostName, beforeOpen }: {
   const trigger = useRef<HTMLButtonElement>(null)
   const panel = useRef<HTMLDivElement>(null)
   const panelId = useId()
-  useToolPopup(open, setOpen, true, trigger, panel)
+  useHostPopoverPosition(panel, open, trigger)
+  useToolPopup(open, setOpen, false, trigger, panel)
   const quota = useAccountQuota(client, hostName === undefined ? undefined : 'codex')
   const allowance = codexPlanWindow(quota.result)
   const percent = allowance?.remainingPercent

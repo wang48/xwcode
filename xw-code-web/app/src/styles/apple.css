@@ -750,6 +750,8 @@ select:focus-visible {
   overscroll-behavior: contain;
 }
 .rail-menu-panel .menu-account-sub { overflow-wrap: anywhere; }
+/* The general menu animation shifts the anchored bottom edge on first paint. */
+.rail-menu-panel[data-positioned] { animation: none; }
 .rail-account .avatar-btn > span {
   display: grid;
   place-items: center;
@@ -774,13 +776,31 @@ select:focus-visible {
 .rail-server-panel > .connection-indicator { display: flex; align-items: center; gap: 7px; }
 .rail-server-panel p { margin: 4px 0 0 14px; font-size: var(--type-caption); color: var(--text-secondary); overflow-wrap: anywhere; }
 .rail-server-panel .connection-retry { margin-top: 8px; }
+.rail-server-panel:has(> header) {
+  width: 304px;
+  padding: 10px;
+  font-size: var(--type-control);
+}
+.rail-server-panel header, .rail-server-panel header .connection-indicator {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+.rail-server-panel header { padding-left: 8px; }
+.rail-server-panel header strong { margin-right: auto; font-size: 14px; font-weight: 600; }
+.rail-server-panel header .connection-indicator { color: var(--text-secondary); font-size: var(--type-caption); }
+.rail-server-panel header + p, .rail-server-panel dl { margin: 6px 8px 10px; }
+.rail-server-panel dl > div { display: flex; gap: 12px; padding: 4px 0; }
+.rail-server-panel dt { flex: none; color: var(--text-secondary); }
+.rail-server-panel dd { margin: 0 0 0 auto; text-align: right; overflow-wrap: anywhere; }
+.rail-server-panel dd span { display: block; user-select: all; }
 .host-quota-button svg { fill: none; }
 .host-quota-button .host-quota-ring { width: 26px; height: 26px; }
 .host-quota-ring circle { stroke: currentColor; stroke-width: 2.5; }
 .host-quota-track { opacity: .25; }
 .host-quota-ring text { fill: currentColor; font-size: 11px; font-weight: 600; font-variant-numeric: tabular-nums; }
 .host-quota-button:disabled { opacity: .55; }
-.host-quota-popover { width: 304px; height: 16.5rem; padding: 12px 16px 16px; }
+.host-quota-popover { width: 304px; height: 16.5rem; padding: 12px 16px 16px; container: rail-quota / size; }
 .host-quota-popover .host-quota-details {
   display: grid;
   height: 100%;
@@ -793,6 +813,12 @@ select:focus-visible {
   overscroll-behavior: contain;
   scrollbar-width: thin;
   scrollbar-gutter: stable;
+}
+/* On very short windows scroll the whole panel so the tabs cannot squeeze
+   the balance list down to an empty, unreachable scroll area. */
+@container rail-quota (max-height: 9rem) {
+  .host-quota-popover .host-quota-details { display: block; height: auto; }
+  .host-quota-popover .stats-detail-rows { overflow: visible; }
 }
 
 .composer-pop,

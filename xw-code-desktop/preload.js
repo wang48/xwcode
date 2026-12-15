@@ -221,6 +221,7 @@ if (process.isMainFrame) contextBridge.exposeInMainWorld('desktopSettings', {
   ...(!settingsDocument && (process.platform === 'win32' || process.platform === 'darwin') && { reportUnreadCount }),
   close: () => ipcRenderer.invoke('desktop:close-settings'),
   localServerState: () => ipcRenderer.invoke('desktop:local-server-state'),
+  localServiceInfo: () => ipcRenderer.invoke('desktop:local-service-info'),
   onVisibilityChange: callback => {
     // A renderer may reload a new preload before its running main process is updated.
     if (!supportsWorkspaceSettings) { callback(null); return () => {} }

@@ -471,7 +471,10 @@ async function verifyRestoredStartup() {
 }
 
 async function clickRail(page, label) {
-  if (label === '服务') return clickControl(page, "document.querySelector('.desktop-rail [data-testid=server-menu]')")
+  if (label === '服务') {
+    await clickControl(page, "document.querySelector('.desktop-rail [data-testid=server-menu]')")
+    return clickControl(page, "document.querySelector('[data-testid=local-service-settings]')")
+  }
   if (label === '设置') {
     await clickControl(page, "document.querySelector('.desktop-rail [data-testid=account-menu]')")
     return clickControl(page, "document.querySelector('[role=menu] [data-testid=account-settings]')")
@@ -810,6 +813,8 @@ async function main() {
       record('remote Relay login with embedded services stopped', login === 200 && (await readJson(statusFile)).phase === 'stopped')
       await setup.waitFor("document.querySelector('[data-testid=server-menu] [data-testid=connection-state]')?.textContent === '本机服务未启动'", 7000, 'remote Relay online, local server stopped')
       record('remote connectivity cannot turn on the local Server indicator', true)
+      record('remote workspace sees only the stopped local service status',
+        await setup.evaluate("window.desktopSettings.localServiceInfo().then(info => info.status === 'stopped' && Object.keys(info).length === 1)"))
       await setup.evaluate(`(() => {
         const setValue = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set
         for (const [id, value] of [['login-email', 'verify@example.com'], ['login-password', ${JSON.stringify(remotePassword)}]]) {
@@ -1186,6 +1191,14 @@ async function main() {
       }
       record('local Host connects automatically', !await cdp.evaluate("!!document.querySelector('[data-testid=host-picker]')"))
       await cdp.waitFor("document.querySelector('[data-testid=server-menu] [data-testid=connection-state]')?.textContent === '本机服务已启动'", 7000, 'local Relay health indicator')
+      await clickControl(cdp, "document.querySelector('[data-testid=server-menu]')")
+      await cdp.waitFor(`(() => {
+        const panel = document.querySelector('[data-testid=server-popover]')
+        return panel?.innerText.includes(location.origin) && panel.innerText.includes('可访问') &&
+          !document.querySelector('.shell[data-settings-visible]')
+      })()`, 5000, 'local service address in anchored popover')
+      record('local service popover shows the console address without opening settings', true)
+      await clickControl(cdp, "document.querySelector('[data-testid=server-menu]')")
       record('native Codex chat links require the local Host and a bare thread UUID', await cdp.evaluate(`(async () => {
         const { hostDeviceId } = await window.desktopShell.getHostStatus()
         if (!hostDeviceId) return false

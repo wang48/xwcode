@@ -92,7 +92,21 @@ svg { width: 17px; height: 17px; fill: none; stroke: currentColor; stroke-width:
 .workspace-rail button:focus-visible { outline: 2px solid var(--rail-muted); outline-offset: -2px; }
 .workspace-rail svg { width: 22px; height: 22px; stroke-width: 1.75; }
 .workspace-rail button[aria-current="page"] svg { fill: currentColor; }
-#rail-network { position: relative; margin-top: auto; }
+#rail-network { position: relative; margin-top: auto; anchor-name: --service-button; }
+#rail-service-info {
+  position: fixed; position-anchor: --service-button;
+  inset: auto auto anchor(bottom) calc(anchor(right) + 14px);
+  width: min(304px, calc(100vw - 72px)); max-height: calc(100dvh - var(--caption-h, 0px) - 16px);
+  margin: 0; padding: 10px; border: 1px solid var(--control-line); border-radius: 14px;
+  background: var(--button); color: var(--ink); box-shadow: 0 10px 32px #0002;
+}
+#rail-service-info header, #rail-service-info dl div:not([hidden]) {
+  display: flex; justify-content: space-between; gap: 12px; padding: 4px 8px;
+}
+#rail-service-info dl { margin: 6px 0; color: var(--muted); font-size: 13px; }
+#rail-service-info dt { flex: none; }
+#rail-service-info dd { margin: 0; text-align: right; color: var(--ink); white-space: pre-line; overflow-wrap: anywhere; user-select: text; }
+#rail-service-settings { display: flex; align-items: center; gap: 8px; width: 100%; padding: 8px; }
 #rail-network::after {
   content: ''; position: absolute; right: 4px; bottom: 4px;
   width: 7px; height: 7px; border-radius: 50%; background: var(--muted);

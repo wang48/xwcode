@@ -33,8 +33,17 @@
 </svg>
 <nav class="workspace-rail" aria-label="工作区功能">
   <button id="home" title="返回会话" aria-label="返回会话"><svg aria-hidden="true"><use href="#i-chat"/></svg></button>
-  <button id="rail-network" title="本机服务" aria-label="本机服务"><svg aria-hidden="true"><use href="#i-server"/></svg></button>
+  <button id="rail-network" title="本机服务" aria-label="本机服务" popovertarget="rail-service-info" aria-haspopup="dialog"><svg aria-hidden="true"><use href="#i-server"/></svg></button>
 </nav>
+<div id="rail-service-info" popover role="dialog" aria-label="本机服务">
+  <header><strong>本机服务</strong><span class="status" id="rail-service-status" role="status">正在检查</span></header>
+  <dl>
+    <div><dt>Web 控制台</dt><dd id="rail-service-web"></dd></div>
+    <div><dt>本机 Host</dt><dd id="rail-service-host"></dd></div>
+    <div id="rail-service-urls" hidden><dt>访问地址</dt><dd id="rail-service-address"></dd></div>
+  </dl>
+  <button id="rail-service-settings"><svg aria-hidden="true"><use href="#i-tools"/></svg>本机服务设置</button>
+</div>
 <aside class="settings-sidebar">
   <h1>设置</h1>
   <label class="search-field"><svg aria-hidden="true"><use href="#i-search"/></svg><input id="settings-search" type="search" aria-label="搜索设置" aria-controls="categories" aria-keyshortcuts="Control+F Meta+F" placeholder="搜索设置"></label>
@@ -405,7 +414,13 @@ categoryButtons.forEach(button => button.onclick = () => {
 })
 el('manage-endpoints').onclick = () => { navigatePage('endpoints'); el('endpoints-back').focus() }
 el('endpoints-back').onclick = () => { navigatePage('hosts'); el('manage-endpoints').focus() }
-el('rail-network').onclick = () => navigatePage('network')
+el('rail-service-info').addEventListener('beforetoggle', event => {
+  if (event.newState === 'open') void poll()
+})
+el('rail-service-settings').onclick = () => {
+  el('rail-service-info').hidePopover()
+  navigatePage('network')
+}
 function indicator(id, value, empty) {
   const node = el(id)
   node.textContent = value === null ? empty : value ? '可访问' : '无法访问'
@@ -495,11 +510,20 @@ async function refresh() {
   indicator('web-health', health.web, '未启动')
   indicator('server-health', health.server, '未启动')
   const localState = health.localServer ?? (health.server === true ? 'online' : health.server === false ? 'error' : 'stopped')
-  const serverLabels = { online: '本机服务已启动', stopped: '本机服务未启动', starting: '本机服务正在启动', error: '本机服务异常' }
+  const serverLabels = { online: '已启动', stopped: '未启动', starting: '正在启动', error: '异常' }
   const serviceButton = el('rail-network')
   serviceButton.dataset.state = localState
-  serviceButton.title = serverLabels[localState]
-  serviceButton.setAttribute('aria-label', serviceButton.title + '，打开服务设置')
+  serviceButton.title = '本机服务' + serverLabels[localState]
+  serviceButton.setAttribute('aria-label', serviceButton.title + '，查看状态')
+  if (!settingsView?.embedded) {
+    el('rail-service-status').dataset.state = localState
+    el('rail-service-status').textContent = serverLabels[localState]
+    el('rail-service-web').textContent = el('web-health').textContent
+    el('rail-service-host').textContent = info.hostOnline ? '在线' : '离线'
+    const addresses = ready && health.web && localState === 'online' ? info.urls : []
+    el('rail-service-urls').hidden = !addresses.length
+    el('rail-service-address').textContent = addresses.join('\n')
+  }
   if (localState === 'starting') el('server-health').textContent = '正在启动'
   indicator('connection-health', health.connection, '尚未选择服务器')
   el('connection-target').textContent = health.target || ''
@@ -679,7 +703,7 @@ if (pendingSection) pendingSection.then(section => {
 })
 document.addEventListener('keydown', event => {
   if (event.isComposing || event.keyCode === 229 || event.defaultPrevented) return
-  if (document.querySelector('dialog[open]')) return
+  if (document.querySelector('dialog[open], :popover-open')) return
   if ((event.ctrlKey || event.metaKey) && !event.altKey && !event.shiftKey && event.key.toLowerCase() === 'f') {
     event.preventDefault()
     searchField.focus()

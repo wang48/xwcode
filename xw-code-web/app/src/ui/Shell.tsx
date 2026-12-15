@@ -54,7 +54,7 @@ import { ServerConnectionStatus } from './ServerConnectionStatus'
 import type { ServerHealth } from './useServerHealth'
 import { Topbar } from './Topbar'
 import { useMediaQuery } from './useMediaQuery.js'
-import { IconServer, IconMessageSquare } from './icons'
+import { IconMessageSquare } from './icons'
 import type { Theme } from './theme.js'
 
 import { draftHostScope, type PromptDrafts } from './prompt-draft'
@@ -1690,13 +1690,9 @@ export function Shell({
             <HostMenuButton placement="rail" label="主机" connection={host || onReconnectHost ? connection : 'idle'}
               description={host ? '切换主机，当前主机：' + host.name : account ? '选择主机' : '连接服务器'}
               open={pickerOpen && !settingsVisible} busy={switchingHostId !== undefined} onClick={() => void openHostPicker()} />
-            <ServerConnectionStatus health={serverHealth}
-              serviceSelected={settingsSection === 'network'} onOpenService={settings ? () => void settings.open('network') : undefined} />
           </>}
-          {isMobile && settings && <button type="button" className="rail-button" title="服务" aria-current={settingsSection === 'network' ? 'page' : undefined}
-            onClick={() => void settings.open('network')}>
-            <IconServer className="rail-server-glyph"/><span className="sr-only">服务</span>
-          </button>}
+          <ServerConnectionStatus health={serverHealth} serviceSelected={settingsSection === 'network'}
+            beforeOpen={settingsVisible ? closeSettings : undefined} />
           <AccountMenu placement="rail" client={client} account={account} theme={theme} host={host} isMock={isMock}
             settingsSelected={settingsVisible && settingsSection !== 'network'} beforeOpen={settingsVisible ? closeSettings : undefined}
             onOpenHostPicker={openHostPicker} onToggleTheme={onToggleTheme} onDisconnect={onDisconnect} onLogout={onLogout} />

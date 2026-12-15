@@ -1517,6 +1517,70 @@ try {
       assert.deepEqual(await page.evaluate(() => window.updateActions), [['available', version], 'about', ['ready', version], 'about', 'about'])
     } finally { await ctx.close() }
   })
+  await check('Desktop / quota and local service popovers follow their own rail buttons', async () => {
+    const { ctx, page } = await prepare(browser, false)
+    const server = '[data-testid=server-menu]'
+    const popover = '[data-testid=server-popover]'
+    const quota = '[data-testid=host-quota-button]'
+    const quotaPanel = '[data-testid=host-quota-popover]'
+    const aligned = (button, panel) => page.waitForFunction((button, panel) => {
+      const anchor = document.querySelector(button).getBoundingClientRect()
+      const box = document.querySelector(panel)?.getBoundingClientRect()
+      const rail = document.querySelector('.desktop-rail').getBoundingClientRect()
+      return box && Math.abs(box.left - rail.right - 8) <= 1 && Math.abs(box.bottom - anchor.bottom) <= 1
+    }, {}, button, panel)
+    try {
+      await page.click(server)
+      await aligned(server, popover)
+      assert.match(await page.$eval(popover, el => el.innerText), /服务器在线/)
+      assert.equal(await page.$('[data-testid=local-service-settings]'), null)
+      await page.click(quota)
+      await aligned(quota, quotaPanel)
+      assert.equal(await page.$(popover), null)
+      await page.keyboard.press('Escape')
+      await page.evaluate(() => {
+        window.localInfo = { status: 'stopped' }
+        window.visits = []
+        window.desktopSettings = {
+          open: async section => { window.visits.push(section); window.notifySection(section) },
+          close: async () => window.notifySection(null),
+          onVisibilityChange(callback) { window.notifySection = callback },
+          localServerState: async () => window.localInfo.status,
+          localServiceInfo: async () => window.localInfo,
+        }
+      })
+      await page.click('.desktop-rail .theme-btn')
+      await page.waitForFunction(() => typeof window.notifySection === 'function')
+      await page.click(server)
+      await aligned(server, popover)
+      assert.deepEqual(await page.evaluate(() => window.visits), [])
+      assert.match(await page.$eval(popover, el => el.innerText), /未启动/)
+      assert.doesNotMatch(await page.$eval(popover, el => el.innerText), /服务器在线|https?:/)
+      await page.evaluate(() => {
+        window.localInfo = { status: 'online', webOnline: true, hostOnline: false, urls: ['http://127.0.0.1:8080'] }
+      })
+      const refresh = popover + ' [aria-label="刷新本机服务状态"]'
+      await page.click(refresh)
+      await page.waitForFunction(selector => document.querySelector(selector).innerText.includes('127.0.0.1:8080'), {}, popover)
+      await aligned(server, popover)
+      assert.match(await page.$eval(popover, el => el.innerText), /可访问[\s\S]*离线/)
+      await page.evaluate(() => { window.localInfo = { status: 'error' } })
+      await page.click(refresh)
+      await page.waitForFunction(selector => document.querySelector(selector).innerText.includes('异常'), {}, popover)
+      assert.doesNotMatch(await page.$eval(popover, el => el.innerText), /127.0.0.1/)
+      await page.click('[data-testid=local-service-settings]')
+      await page.waitForSelector('.shell[data-settings-visible]')
+      assert.deepEqual(await page.evaluate(() => window.visits), ['network'])
+      await page.setViewport({ width: 560, height: 640 })
+      await page.click(server)
+      await aligned(server, popover)
+      assert.equal(await page.$('.shell[data-settings-visible]'), null)
+      assert.deepEqual(await page.evaluate(() => window.visits), ['network'], 'a narrow desktop also opens a popover')
+      await page.keyboard.press('Escape')
+      await page.waitForSelector(popover, { hidden: true })
+      assert.ok(await page.$eval(server, el => el === document.activeElement))
+    } finally { await ctx.close() }
+  })
   await check('Desktop / rail buttons share hover bounds and show filled icons for open controls', async () => {
     const { ctx, page } = await prepare(browser, false)
     try {
@@ -1819,6 +1883,15 @@ try {
     const ring = button + ' [role="progressbar"]'
     const waitForRemaining = value => page.waitForSelector(ring + '[aria-valuenow="' + value + '"]', { visible: true })
     const panel = '[data-testid="host-quota-popover"]'
+    // The viewport, rail and popover can each settle on a different frame.
+    const waitForAligned = height => page.waitForFunction((panel, button, height) => {
+      const box = document.querySelector(panel).getBoundingClientRect()
+      const anchor = document.querySelector(button).getBoundingClientRect()
+      const rail = document.querySelector('.desktop-rail').getBoundingClientRect()
+      return innerHeight === height && Math.abs(rail.bottom - height) <= 1 &&
+        box.top >= 8 && box.left >= 0 && box.bottom <= height && box.right <= innerWidth &&
+        Math.abs(box.bottom - anchor.bottom) <= 1
+    }, {}, panel, button, height)
     const layout = () => page.$eval(panel, async el => {
       await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)))
       const rect = node => {
@@ -1851,10 +1924,7 @@ try {
       await page.click(button)
       await waitForQuota('Studio plan')
       assert.match(await page.$eval(panel, el => el.innerText), /剩余 70%/)
-      await page.waitForFunction(selector => {
-        const { top, bottom, left, right } = document.querySelector(selector).getBoundingClientRect()
-        return top >= 0 && left >= 0 && bottom <= innerHeight && right <= innerWidth
-      }, {}, panel)
+      await waitForAligned(360)
       await page.evaluate(() => { window.studioWeeklyRemaining = 0 })
       await page.click(panel + ' [aria-label="刷新账户额度"]')
       await waitForRemaining(0)
@@ -1885,13 +1955,22 @@ try {
       assert.deepEqual(await layout(), codexLayout)
       assert.ok(await page.$eval(panel + ' [data-testid="choose-codex"]', el => el === document.activeElement))
       await page.setViewport({ width: 1024, height: 240 })
+      await waitForAligned(240)
       const shortLayout = await layout()
-      const [, top, , height] = shortLayout.panel
-      assert.ok(top >= 0 && top + height <= 240)
+      assert.ok(shortLayout.panel[3] < codexLayout.panel[3], 'short panel shrinks to stay anchored')
       await page.click(panel + ' [data-testid="choose-harness"]')
       await waitForQuota('8.75 CNY')
       assert.deepEqual(await layout(), shortLayout)
+      assert.ok(await page.$eval(panel, el => {
+        const last = el.querySelector('.stats-detail-row:last-of-type span:last-child')
+        el.scrollTop = el.scrollHeight
+        const box = last.getBoundingClientRect()
+        const bounds = el.getBoundingClientRect()
+        el.scrollTop = 0
+        return last.textContent === '20 CNY' && box.top >= bounds.top && box.bottom <= bounds.bottom + 1
+      }), 'the last wallet balance is reachable even when the entire panel must scroll')
       await page.setViewport({ width: 1024, height: 360 })
+      await waitForAligned(360)
       assert.deepEqual(await layout(), codexLayout)
       await page.click(panel + ' [aria-label="刷新账户额度"]')
       await page.waitForFunction(() => window.railQuotaReads.at(-1)?.[2] === true)

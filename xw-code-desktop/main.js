@@ -1647,13 +1647,35 @@ async function localServerState() {
   if (child !== serverProc) return serverProc ? 'starting' : 'stopped'
   return healthy && child.exitCode === null && child.signalCode === null ? 'online' : 'error'
 }
-ipcMain.handle('desktop:local-server-state', event => {
+function requireServiceWorkspace(event) {
   // An embedded settings view can stop the service behind its own workspace.
   // The original document remains on screen until the user leaves settings.
   const stoppedWorkspace = settingsView && managerOpenedFromLocal && isWorkspaceFrame(event) &&
     event.senderFrame.url.split('#')[0] === managerConnection + '/'
   if (!stoppedWorkspace && !isClientWorkspace(event)) throw new Error('仅限桌面工作区')
+}
+ipcMain.handle('desktop:local-server-state', event => {
+  requireServiceWorkspace(event)
   return localServerState()
+})
+ipcMain.handle('desktop:local-service-info', async event => {
+  requireServiceWorkspace(event)
+  const owner = serverProc
+  const [status, webOnline] = await Promise.all([
+    localServerState(),
+    reachable(webProc && state.phase === 'ready' && state.url, '/'),
+  ])
+  requireServiceWorkspace(event)
+  if (owner !== serverProc || (status === 'online' && state.phase !== 'ready')) {
+    return { status: await localServerState() }
+  }
+  if (status !== 'online') return { status }
+  // A client workspace can run on a remote origin. Keep local network
+  // addresses in trusted documents and account details in settings only.
+  return {
+    status, webOnline: Boolean(webOnline), hostOnline: state.hostOnline,
+    urls: webOnline && trustedLoginPage(event) ? serviceUrls() : undefined,
+  }
 })
 ipcMain.handle('desktop:service-health', async event => {
   requireManager(event)
