@@ -997,8 +997,11 @@ await checkAsync('Codex reuses an unchanged journal, backs off on transfer limit
   let pendingRead
   let closedTransfers = 0
   let streamId, onFrame, metadataPermission
-  const permissions = []
-  connection.options.onEvent = event => { if (event.type === 'session/permission') permissions.push(event.preset) }
+  const permissions = [], modelEvents = []
+  connection.options.onEvent = event => {
+    if (event.type === 'session/permission') permissions.push(event.preset)
+    if (event.type === 'session/model') modelEvents.push(event.current)
+  }
   connection.core = {
     onEvent(listener) { onFrame = listener; return () => {} },
     async rpc(method, payload, signal) {
@@ -1040,14 +1043,19 @@ await checkAsync('Codex reuses an unchanged journal, backs off on transfer limit
     const models = await connection.sessionModels(sessionId)
     assert.equal(models.current.model, 'from-turn')
     assert.equal(models.current.reasoningEffort, 'high')
+    assert.deepEqual(modelEvents, [models.current])
+    assert.deepEqual(connection.codexTurnModel('large'), {}, 'observed settings must not override future turns')
     assert.equal(models.permissionPreset, 'workspace-write')
     assert.equal(transfers, 1)
     const settings = threadId => ({ event: 'codex.app.frame', data: { streamId, frame: {
-      method: 'thread/settings/updated', params: { threadId, threadSettings: { approvalPolicy: 'never', sandboxPolicy: { type: 'dangerFullAccess' } } },
+      method: 'thread/settings/updated', params: { threadId, threadSettings: { model: 'external', effort: 'extended', approvalPolicy: 'never', sandboxPolicy: { type: 'dangerFullAccess' } } },
     } } })
     onFrame(settings('other'))
+    assert.equal(modelEvents.length, 1)
     assert.deepEqual(permissions, ['workspace-write'])
     onFrame(settings('large'))
+    assert.deepEqual(modelEvents.at(-1), { provider: 'codex', model: 'external', reasoningEffort: 'extended' })
+    assert.deepEqual((await connection.sessionModels(sessionId)).current, modelEvents.at(-1))
     assert.equal((await connection.sessionModels(sessionId)).permissionPreset, 'danger-full-access')
     metadataPermission = 'read-only'
     await poll(2500)
@@ -1369,6 +1377,58 @@ await checkAsync('Creating and forking detach a pending catalog read before refr
     assert.equal(connection.lastCatalogs.get('codex').sessions[0].sessionId, 'codex:new')
     assert.equal(connection.codexCatalogCache.catalog.sessions[0].sessionId, 'codex:new')
   }
+})
+
+await checkAsync('Codex picker warms once per authenticated connection and refreshes cached choices without reading history', async () => {
+  const first = makeConnection()
+  first.features = { capabilities: ['codex.appserver.v1'] }
+  let listCalls = 0, unexpectedReads = 0, release
+  first.core = { async rpc(_method, { method }) {
+    if (method === 'thread/list') return { data: [
+      { id: 'one', cwd: '/repo', model: 'external', reasoningEffort: 'extended', serviceTier: null },
+      { id: 'two', cwd: '/repo', model: 'standard' },
+    ] }
+    if (method === 'project/list') return { data: [] }
+    if (method === 'model/list') {
+      listCalls++
+      return new Promise(resolve => { release = model => resolve({ data: [{ model }] }) })
+    }
+    unexpectedReads++
+    throw new Error(method)
+  } }
+  await first.listBackendCatalog('codex')
+  assert.equal(listCalls, 1, 'preload as soon as Codex sessions are visible')
+  let snapshot
+  const options = { alongsideHistory: true, onSnapshot(value) { snapshot = value } }
+  const one = first.sessionModels('codex:one', options)
+  const expected = { provider: 'codex', model: 'external', reasoningEffort: 'extended', serviceTier: null }
+  assert.deepEqual(snapshot.current, expected, 'current model does not wait for model/list')
+  const two = first.sessionModels('codex:two', options)
+  assert.equal(snapshot.current.model, 'standard')
+  assert.equal(listCalls, 1)
+  release('standard')
+  assert.deepEqual((await one).current, expected)
+  assert.deepEqual((await two).current, { provider: 'codex', model: 'standard' })
+  assert.deepEqual((await first.sessionModels('codex:one', options)).groups[0].models.map(m => m.id), ['standard'])
+  assert.equal(listCalls, 1)
+  assert.deepEqual(first.codexTurnModel('one'), {})
+  first.codexModelCatalog.fetchedAt -= 61_000
+  const refresh = first.sessionModels('codex:one', options)
+  assert.equal(listCalls, 2)
+  assert.deepEqual(snapshot.groups[0].models.map(m => m.id), ['standard'])
+  const manual = { provider: 'codex', model: 'standard' }
+  await first.selectModel('codex:one', manual)
+  release('updated')
+  assert.deepEqual((await refresh).current, manual, 'in-flight refresh respects a new selection')
+  assert.deepEqual((await refresh).groups[0].models.map(m => m.id), ['updated'])
+  assert.equal(unexpectedReads, 0)
+
+  const other = makeConnection('https://other.example')
+  other.core = { async rpc() { return { data: [{ model: 'other-host' }] } } }
+  const isolated = await other.sessionModels('codex:one', options)
+  assert.deepEqual(snapshot.groups, [])
+  assert.equal(isolated.current.model, '')
+  assert.deepEqual(isolated.groups[0].models.map(m => m.id), ['other-host'])
 })
 
 await checkAsync('A newly created Codex session keeps its confirmed model and loads every picker option before its first turn', async () => {

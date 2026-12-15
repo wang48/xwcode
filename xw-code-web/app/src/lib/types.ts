@@ -82,6 +82,8 @@ export interface SessionInfo {
   updatedAt?: number
   /** Opaque Host history cursor; useful when multiple writes share a timestamp. */
   historyRevision?: string
+  /** Optional hint from thread/list, never a model override for the next turn. */
+  modelSelection?: ModelSelection
   running?: boolean
   /** DSH has the agent loaded in this process. Only meaningful on a fresh session/list. */
   agentAvailable?: boolean
@@ -119,12 +121,21 @@ export interface ModelGroup {
 }
 
 export interface SessionModels {
+  /** Earliest time to refresh this cached catalog on the next menu open. */
+  refreshAfter?: number
   permissionOptions?: Array<{ id: string; name?: string; description?: string }>
   permissionPreset?: string
   usesDefault?: boolean
   current: ModelSelection
   routable: boolean
   groups: ModelGroup[]
+}
+
+export interface SessionModelOptions {
+  /** openSession is already fetching thread metadata and will publish changes. */
+  alongsideHistory?: boolean
+  /** Show a known selection and any cached options before the catalog arrives. */
+  onSnapshot?: (snapshot: SessionModels) => void
 }
 
 export interface CreateSessionOptions {
@@ -378,6 +389,7 @@ export type ChatEvent =
   | { type: 'session/inputSubscription'; sessionId: string; connected: boolean }
   | { type: 'session/questionChanged'; sessionId: string }
   | { type: 'session/permission'; sessionId: string; preset: string | undefined }
+  | { type: 'session/model'; sessionId: string; current: ModelSelection }
   | { type: 'session/observed'; sessionId: string; state: import('@dsh-remote/client-core').CodexObservedState }
   | { type: 'assistant/delta'; sessionId: string; text: string; kind?: AssistantDeltaKind }
   | { type: 'assistant/done'; sessionId: string; failed?: true; turnStartedAt?: number; turnCompletedAt?: number }
@@ -464,7 +476,7 @@ export interface RemoteClient {
   createSession(options?: CreateSessionOptions): Promise<SessionInfo>
 
   /** Model catalog of one session (current selection + routable groups). */
-  sessionModels(sessionId: string): Promise<SessionModels>
+  sessionModels(sessionId: string, options?: SessionModelOptions): Promise<SessionModels>
   selectModel(sessionId: string, selection: ModelSelection): Promise<ModelSelection>
 
   /** Switch the Host-side permission preset for the session (e.g. workspace-write). */

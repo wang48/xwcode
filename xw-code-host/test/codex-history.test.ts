@@ -79,13 +79,20 @@ test('a listed Codex thread with unreadable native history uses its authorized l
     const readers = Array.from({length: 10}, (_, i) =>
       domain.createPeer({connectionId:'reader-' + i, peerDeviceId:'device-' + i}, async () => {}))
     const upstream = domain.appServer.call
-    const reads = {catalog:0, turns:0, items:0}
+    const reads = {catalog:0, models:0, turns:0, items:0}
     const transactions = t.mock.method(DatabaseSync.prototype, 'exec')
     let title = 'First'
     domain.appServer.call = async (method: string, params: any) => {
       if (method === 'thread/list') {
         reads.catalog++
-        return {data:[{...metadata('external'), name:title}]}
+        return {data:[
+          {...metadata('external'), name:title, model:title, reasoningEffort:'ultra', serviceTier:'priority', extra:'private'},
+          {...metadata('foreign'), cwd:tmpdir(), model:'other-model'},
+        ]}
+      }
+      if (method === 'model/list') {
+        reads.models++
+        return {data:[{model:title}], nextCursor:null}
       }
       if (method === 'thread/turns/list') {
         reads.turns++
@@ -99,19 +106,25 @@ test('a listed Codex thread with unreadable native history uses its authorized l
     }
     try {
       const list = {method:'thread/list', params:{limit:100}}
+      const models = {method:'model/list', params:{limit:100, includeHidden:false}}
       const tail = {method:'dsh/threadHistoryTail', params:{threadId:'external', maxTurns:2}}
       const pages = await Promise.all(readers.map(reader => reader.call(list)))
+      const catalogs = await Promise.all(readers.map(reader => reader.call(models)))
       const previews = await Promise.all(readers.map(reader => reader.call(tail)))
-      assert.ok(pages.every(page => page.data[0]?.name === title))
+      assert.ok(pages.every(page => page.data.length === 1 && page.data[0].name === title &&
+        page.data[0].model === title && page.data[0].reasoningEffort === 'ultra' &&
+        page.data[0].serviceTier === 'priority' && !('extra' in page.data[0])))
+      assert.ok(catalogs.every(result => result.data[0].model === title))
       assert.ok(previews.every(result => result.items.at(-1)?.text === title))
       const starts = transactions.mock.calls.filter(call => call.arguments[0] === 'BEGIN').length
       t.diagnostic(`10 simultaneous readers: ${JSON.stringify(reads)}, catalog transactions: ${starts}`)
       assert.equal(starts, 1)
-      assert.deepEqual(reads, {catalog:1, turns:1, items:1})
+      assert.deepEqual(reads, {catalog:1, models:1, turns:1, items:1})
       title = 'Updated'
-      assert.equal((await peer.call(list)).data[0].name, title)
+      assert.equal((await peer.call(list)).data[0].model, title)
+      assert.equal((await peer.call(models)).data[0].model, title)
       assert.equal((await peer.call(tail)).items.at(-1).text, title)
-      assert.deepEqual(reads, {catalog:2, turns:2, items:2})
+      assert.deepEqual(reads, {catalog:2, models:2, turns:2, items:2})
     } finally {
       domain.appServer.call = upstream
       await Promise.all(readers.map(reader => reader.closeAll()))

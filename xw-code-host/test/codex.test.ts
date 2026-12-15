@@ -1,10 +1,31 @@
 import assert from 'node:assert/strict'
 import { appendFile, mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
-import { join } from 'node:path'
+import { dirname, join } from 'node:path'
 import { test } from 'node:test'
 import { projectCodexProjects, projectCodexThreads } from '../src/agent-runtimes/codex.ts'
 import { codexAppServerCandidates } from '../src/util/proc.ts'
+
+test('Windows Host finds the registered desktop Codex before a stale CLI outside the app PATH', async t => {
+  const home = await mkdtemp(join(tmpdir(), 'xw-codex-store-'))
+  t.after(() => rm(home, {recursive:true, force:true}))
+  const env = { ProgramFiles: home, USERPROFILE: home, PATH: home }
+  const names = ['OpenAI.Codex_26.9.1.0_x64__2p2nqsd0c76g0', 'OpenAI.Codex_26.10.1.0_x64__2p2nqsd0c76g0',
+    'OpenAI.Codex_99.0.0.0_x64__otherpublisher', 'OpenAI.Codex_27.0.0.0_x64__2p2nqsd0c76g0']
+  const registry = () => names.map(name => 'HKEY_CURRENT_USER\\Packages\\' + name).join('\r\n')
+  const paths = names.map(name => join(home, 'WindowsApps', name, 'app', 'resources', 'codex.exe'))
+  for (const cli of paths.slice(0, 3)) {
+    await mkdir(dirname(cli), {recursive:true})
+    await writeFile(cli, '')
+  }
+  const old = join(home, 'codex.exe')
+  await writeFile(old, '')
+  assert.deepEqual(codexAppServerCandidates('codex', [old], env, 'win32', registry), [paths[1], paths[0], old, 'codex'])
+  assert.deepEqual(codexAppServerCandidates('codex', [], env, 'win32', () => ''), [old, 'codex'])
+  const unexpected = () => assert.fail('explicit configuration should not enumerate packages')
+  assert.deepEqual(codexAppServerCandidates(old, [], env, 'win32', unexpected), [old])
+  assert.deepEqual(codexAppServerCandidates('codex', [], {...env, CODEX_APP_RUNTIME_CLI_PATH:old}, 'win32', unexpected), [old, 'codex'])
+})
 
 test('Mac Host uses the installed Codex app before another CLI on PATH and honors explicit overrides', async t => {
   const home = await mkdtemp(join(tmpdir(), 'xw-codex-app-'))

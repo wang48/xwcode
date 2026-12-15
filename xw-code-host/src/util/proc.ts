@@ -6,7 +6,7 @@
  * cannot spawn a `.cmd` directly, so Windows commands run through `cmd.exe`
  * (shell) and each token is quoted. No shell is used on macOS/Linux.
  */
-import { spawn, type ChildProcess } from 'node:child_process'
+import { execFileSync, spawn, type ChildProcess } from 'node:child_process'
 import { accessSync, constants, existsSync, readFileSync, readdirSync, statSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { delimiter, isAbsolute, join } from 'node:path'
@@ -32,15 +32,41 @@ function executableFile(candidate: string, platform: NodeJS.Platform): boolean {
   }
 }
 
+// Explorer does not inherit Codex's private PATH. WindowsApps itself is often
+// not enumerable, but the current user's registered package names are readable.
+function registeredCodexPackages(env: NodeJS.ProcessEnv): string {
+  if (!env.SystemRoot || !isAbsolute(env.SystemRoot)) return ''
+  try {
+    return execFileSync(join(env.SystemRoot, 'System32', 'reg.exe'), [
+      'query', 'HKCU\\Software\\Classes\\Local Settings\\Software\\Microsoft\\Windows\\CurrentVersion\\AppModel\\Repository\\Packages',
+      '/f', 'OpenAI.Codex_*', '/k',
+    ], { encoding: 'utf8', windowsHide: true, timeout: 1000, stdio: ['ignore', 'pipe', 'ignore'] })
+  } catch {
+    return ''
+  }
+}
+
 // The app's and the shell's Codex installations can expose different models
 // and thread formats. Use the desktop runtime when it is available.
-export function codexAppServerCandidates(configured: string, bundled: string[], env = process.env, platform = process.platform): string[] {
+export function codexAppServerCandidates(configured: string, bundled: string[], env = process.env, platform = process.platform,
+  readPackages = registeredCodexPackages): string[] {
   if (configured !== 'codex') return [configured]
   const candidates = new Set<string>()
   const add = (candidate: string | undefined) => {
     if (candidate && isAbsolute(candidate) && executableFile(candidate, platform)) candidates.add(candidate)
   }
   add(env.CODEX_APP_RUNTIME_CLI_PATH)
+  if (platform === 'win32' && !candidates.size) {
+    // Only use the official package family under the protected installation
+    // directory. Never run an executable path supplied by a user registry key.
+    const programs = env.ProgramW6432 || env.ProgramFiles
+    if (programs && isAbsolute(programs)) {
+      const packages = readPackages(env).split(/\r?\n/).map(line => line.slice(line.lastIndexOf('\\') + 1))
+        .filter(name => /^OpenAI\.Codex_\d+\.\d+\.\d+\.\d+_(?:x64|arm64|x86|neutral)__2p2nqsd0c76g0$/i.test(name))
+        .sort((a, b) => b.localeCompare(a, 'en', { numeric: true }))
+      for (const name of packages) add(join(programs, 'WindowsApps', name, 'app', 'resources', 'codex.exe'))
+    }
+  }
   if (platform === 'darwin') {
     for (const base of [join(env.HOME || homedir(), 'Applications'), '/Applications']) {
       const resources = join(base, 'Codex.app', 'Contents', 'Resources')

@@ -71,6 +71,14 @@ Windows 上的官方 DSH `0.2.2-rc.5` 支持队列、观察与分支，公开会
 
 另用本地 Relay、原版插件 `0.6.4`、XW Code Host 和 Chrome 手机视口做了两次联调。原进程保持运行时，切回它的主机后手动发送；原进程在等待期间退出时，由当前主机自动续发。两次都使用本地模拟模型，核对了原会话 ID 和历史记录，每次只新增一条用户消息。
 
+## Codex 模型列表
+
+输入框显示当前会话使用的模型。可选项由所连主机的 Codex App Server 提供。若会话使用的型号暂未列在目录中，菜单会单独显示「当前会话」，避免误选其他型号。
+
+打开会话列表时，客户端会预先读取模型目录。同一连接在 60 秒内复用结果，过期后再次打开模型菜单时会在后台刷新。切换主机后会重新读取。
+
+如果列表和电脑上的 Codex 不一致，请先确认连接的是运行该会话的主机。Windows 主机会优先查找当前用户安装的商店版 Codex。独立部署时，可在 Host 目录运行 `node dist/standalone.mjs --print-codex-binary` 检查首选程序路径。通过 `--codex-binary` 或 `DSH_HOST_CODEX_BINARY` 指定的程序路径优先。更新 Codex 或更换路径后，请等任务结束再重启 Host。共用已有 App Server 时，模型列表由该服务提供。
+
 ## Codex 写入权
 
 手机网页和 XW Code 桌面连接同一台 Host 后，可以同时打开同一条 Codex 会话，各自编写草稿。空闲时发送会开始新一轮。对于 Host 能控制的活跃轮，发送会沿用主机 Codex 的后续消息偏好，缺省为「引导」。设为「排队」时，消息会等待当前轮结束。按 Ctrl+Enter（macOS 为 Cmd+Enter）可为这条消息反转默认行为，输入框的「＋」菜单也提供「排队发送」。[Codex 后续消息说明](https://learn.chatgpt.com/docs/prompting#steering-and-queuing)

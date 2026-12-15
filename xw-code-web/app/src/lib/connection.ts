@@ -23,6 +23,7 @@ import {
   RemoteClientCore,
   RemoteTypertGateway,
   probeRemoteHostFeatures,
+  projectCodexModel,
   projectCodexThread,
   type HarnessClientFrame,
   type HarnessHistoryEntry,
@@ -43,6 +44,7 @@ import {
   agentCwdWorkspaceId,
   agentCwdWorkspacePath,
   codexCatalog,
+  codexModelSelection,
   codexSessionInfo,
   codexHistoryMessages,
   codexItemsToMessages,
@@ -111,6 +113,8 @@ import type {
   SessionInfo,
   SessionCatalog,
   SessionModels,
+  SessionModelOptions,
+  ModelOption,
   WorkspaceEntry,
   WorkspaceInfo,
 } from './types.js'
@@ -120,6 +124,7 @@ import { MAX_PROMPT_IMAGE_BYTES, PROMPT_IMAGE_TYPES } from './types.js'
 const RPC_TIMEOUT_MS = 45_000
 const DEFAULT_HISTORY_LIMIT = 60
 const MAX_HISTORY_LIMIT = 500
+const CODEX_MODEL_CATALOG_TTL_MS = 60_000
 /** Paging for the on-demand context breakdown (unary `session/page` calls). */
 const CONTEXT_BREAKDOWN_PAGE_SIZE = 200
 const CONTEXT_BREAKDOWN_MAX_PAGES = 30
@@ -143,6 +148,8 @@ interface HistorySnapshot {
   limit: number
   /** Metadata of an idle Codex thread whose host supplied a journal revision. */
   idleCodexMetadata?: string
+  /** Restored with an unchanged idle transcript on older hosts without thread/list settings. */
+  codexModel?: ModelSelection
   /** Latest usage-chunk context size seen in this page (footer fallback). */
   contextTokens?: number
   /** Raw history events, kept so `historyStats()` can recompute without a stream. */
@@ -181,13 +188,17 @@ export class RemoteConnection {
   private lastClaudeFailure = new Map<string, ChatMessage>()
   private codexSubscriptionNotice?: ChatMessage
   private readonly codexModels = new Map<string, ModelSelection>()
+  // Options belong to this authenticated host connection. Never share thread
+  // selections, permission presets or service tier choices between sessions.
+  private codexModelCatalog?: { models: ModelOption[]; fetchedAt: number }
+  private codexModelRequest?: Promise<ModelOption[]>
   // An RPC can reject a prompt before Codex records a turn. Keep that
   // attempt's notice until a subsequent prompt is accepted on this host.
   private readonly rejectedCodexPrompts = new Map<string, ChatMessage>()
   private readonly newCodexThreads = new Set<string>()
   private selectionGeneration = 0
   private historyController?: AbortController
-  private historyModel?: { sessionId: string; model?: string; reasoningEffort?: string; serviceTier?: string | null }
+  private historyModel?: { sessionId: string; current?: ModelSelection }
   private codexPermission?: { sessionId: string; preset: string | undefined }
   private permissionNotification = 0
   private currentSessionId?: string
@@ -367,6 +378,9 @@ export class RemoteConnection {
     this.newCodexThreads.clear()
     this.rejectedCodexPrompts.clear()
     this.codexModels.clear()
+    this.codexModelCatalog = undefined
+    this.codexModelRequest = undefined
+    this.historyModel = undefined
     this.codexTurnByThread.clear()
     this.hiddenSessionIds.clear()
     this.mapper.reset()
@@ -627,6 +641,12 @@ export class RemoteConnection {
       })
       return {workspaces:[], sessions}
     }
+    // Warm the first picker in parallel with project discovery, off the
+    // sidebar's critical path. A failed prefetch is retried on first use.
+    if (!this.codexCatalogCache && core === this.core && version === this.codexCatalogVersion &&
+        this.features?.capabilities.includes('codex.appserver.v1')) {
+      void this.readCodexModels().catch(() => {})
+    }
     const head = JSON.stringify(first.rows)
     // Cursors can encode timestamps and change during a mere reorder. The
     // boundary matters when it appears/disappears or a thread crosses it.
@@ -777,13 +797,36 @@ export class RemoteConnection {
     if (!previous || previous.preset !== preset) this.options.onEvent({ type: 'session/permission', sessionId, preset })
   }
 
+  private codexModelHint(sessionId: string) {
+    return this.lastCatalogs.get('codex')?.sessions.find(row => row.sessionId === sessionId)?.modelSelection
+      ?? this.historyCache.get(sessionId)?.codexModel
+  }
+
+  private publishCodexModel(sessionId: string, observed: ReturnType<typeof projectCodexModel>) {
+    if (this.currentSessionId !== sessionId) return
+    const previous = this.historyModel?.current
+    const current = codexModelSelection(observed, previous ?? this.codexModelHint(sessionId))
+    if (!current) {
+      this.historyModel ??= { sessionId }
+      return
+    }
+    if (current.model === previous?.model && current.reasoningEffort === previous.reasoningEffort &&
+        current.serviceTier === previous.serviceTier) return
+    this.historyModel = { sessionId, current }
+    const cached = this.historyCache.get(sessionId)
+    if (cached) cached.codexModel = current
+    if (!this.codexModels.has(splitAgentSessionId(sessionId).nativeId)) {
+      this.options.onEvent({ type: 'session/model', sessionId, current })
+    }
+  }
+
   private async readCodexHistory(codex: CodexRemoteClient, nativeId: string, sessionId: string, limit: number, liveItems: DisplayHistoryItem[] = [], signal?: AbortSignal) {
     const permissionAtStart = this.codexPermission
+    const modelAtStart = this.historyModel
     try {
       const view = await codex.history(nativeId, signal)
       if (!signal?.aborted && view.session && sessionId === this.currentSessionId) {
-        const { model, reasoningEffort, serviceTier } = view.session
-        this.historyModel = { sessionId, model, reasoningEffort, serviceTier }
+        if (this.historyModel === modelAtStart) this.publishCodexModel(sessionId, view.session)
         if ('permissionPreset' in view && this.codexPermission === permissionAtStart) this.publishCodexPermission(sessionId, view.permissionPreset)
       }
       // Older app-servers can omit a turn's separate error notification from
@@ -823,7 +866,7 @@ export class RemoteConnection {
       const observedState = codexObservedState(page, legacyTurn ? 'active' : 'unknown')
       const running = observedState === 'active' || observedState === 'waitingApproval' || observedState === 'waitingInput'
       if (!signal?.aborted && isRecord(page) && sessionId === this.currentSessionId) {
-        this.historyModel = { sessionId }
+        if (this.historyModel === modelAtStart) this.publishCodexModel(sessionId, projectCodexModel(page))
         if ('permissionPreset' in page && this.codexPermission === permissionAtStart) this.publishCodexPermission(sessionId, codexPermissionMode(page))
       }
       const transcript = this.withRejectedPrompt(sessionId, messages)
@@ -934,6 +977,9 @@ export class RemoteConnection {
           return
         }
         if (frame.method === 'thread/settings/updated') {
+          if (isRecord(frame.params)) {
+            this.publishCodexModel(sessionId, projectCodexModel(frame.params.threadSettings ?? frame.params))
+          }
           ++this.permissionNotification
           this.publishCodexPermission(sessionId, codexPermissionMode(frame.params))
           return
@@ -1091,6 +1137,7 @@ export class RemoteConnection {
           let metadata = ''
           const controlVersion = this.writeControlVersion
           const permissionAtStart = this.codexPermission
+          const modelAtStart = this.historyModel
           const result = await codex.request('thread/read', { threadId: nativeId, includeTurns: false }, signal).catch(error => {
             if (signal.aborted || isRecord(error) && ['RATE_LIMITED', 'TRANSPORT_CLOSED', 'RPC_TIMEOUT'].includes(String(error.code))) throw error
             return undefined // Some old Hosts only implement the full read.
@@ -1105,6 +1152,7 @@ export class RemoteConnection {
           }
           if (before !== timeline) return
           if (isRecord(result) && isRecord(result.thread)) {
+            if (this.historyModel === modelAtStart) this.publishCodexModel(sessionId, projectCodexModel(result.thread))
             publishUsage(result.tokenUsage, false)
             metadataState = codexObservedState(result)
             if (metadataState !== 'unknown' || result.observedState === 'unknown') observe(metadataState)
@@ -1771,8 +1819,25 @@ export class RemoteConnection {
     })
   }
 
+  private readCodexModels(): Promise<ModelOption[]> {
+    const core = this.requireCore()
+    const cached = this.codexModelCatalog
+    if (cached && Date.now() - cached.fetchedAt < CODEX_MODEL_CATALOG_TTL_MS) return Promise.resolve(cached.models)
+    if (this.codexModelRequest) return this.codexModelRequest
+    const request = new CodexRemoteClient(core).models().then(catalog => {
+      if (core !== this.core) throw new Error('The remote connection changed.')
+      const models = toCodexModelOptions(catalog, this.hostRuntimeCapabilities()?.codexServiceTier === 'supported')
+      this.codexModelCatalog = models.length ? { models, fetchedAt: Date.now() } : undefined
+      return models
+    }).finally(() => {
+      if (this.codexModelRequest === request) this.codexModelRequest = undefined
+    })
+    this.codexModelRequest = request
+    return request
+  }
+
   /** Model catalog of one session; throws a readable error when unsupported. */
-  async sessionModels(sessionId: string): Promise<SessionModels> {
+  async sessionModels(sessionId: string, options?: SessionModelOptions): Promise<SessionModels> {
     const backend = sessionBackendFromId(sessionId)
     if (backend === 'claude' && this.canSendClaude()) {
       const { nativeId } = splitAgentSessionId(sessionId)
@@ -1786,25 +1851,33 @@ export class RemoteConnection {
       }
     }
     if (backend === 'codex') {
-      const {nativeId} = splitAgentSessionId(sessionId)
-      const codex = new CodexRemoteClient(this.requireCore())
-      const cached = this.currentSessionId === sessionId && this.historyModel?.sessionId === sessionId ? this.historyModel : undefined
-      const [thread, catalog] = await Promise.all([
-        cached ? { ...cached, permissionPreset: this.codexPermission?.preset } : codex.history(nativeId, undefined, this.currentSessionId !== sessionId && !this.newCodexThreads.has(nativeId))
-          .then(view => ({ ...view.session, permissionPreset: view.permissionPreset })).catch(() => undefined),
-        codex.models(),
+      const { nativeId } = splitAgentSessionId(sessionId)
+      const core = this.requireCore()
+      const snapshot = (models: ModelOption[], thread?: { current?: ModelSelection; permissionPreset?: string }): SessionModels => {
+        // Listing models must never silently pin a previous turn's settings.
+        const current = this.codexModels.get(nativeId)
+          ?? (this.historyModel?.sessionId === sessionId ? this.historyModel.current : undefined)
+          ?? thread?.current ?? this.codexModelHint(sessionId) ?? { provider: 'codex', model: '' }
+        const permissionPreset = this.codexPermission?.sessionId === sessionId ? this.codexPermission.preset : thread?.permissionPreset
+        return {
+          permissionPreset, current, routable: models.length > 0,
+          refreshAfter: this.codexModelCatalog ? this.codexModelCatalog.fetchedAt + CODEX_MODEL_CATALOG_TTL_MS : 0,
+          groups: models.length ? [{ id: 'codex', name: 'Codex', models }] : [],
+        }
+      }
+      const cached = this.codexModelCatalog?.models
+      options?.onSnapshot?.(snapshot(cached ?? []))
+      const [thread, models] = await Promise.all([
+        options?.alongsideHistory || this.historyModel?.sessionId === sessionId ? undefined
+          : new CodexRemoteClient(core).history(nativeId, undefined, false)
+            .then(view => ({ current: codexModelSelection(view.session), permissionPreset: view.permissionPreset })).catch(() => undefined),
+        this.readCodexModels().catch(error => {
+          if (cached && core === this.core) return cached
+          throw error
+        }),
       ])
-      let current = this.codexModels.get(nativeId)
-      if (!current && thread?.model) {
-        current = {provider:'codex',model:thread.model,...(thread.reasoningEffort ? {reasoningEffort:thread.reasoningEffort} : {})}
-        this.codexModels.set(nativeId,current)
-      }
-      if (current && current.serviceTier === undefined && thread?.model === current.model && thread.serviceTier !== undefined) {
-        current = {...current, serviceTier: thread.serviceTier}
-      }
-      const models = toCodexModelOptions(catalog, this.hostRuntimeCapabilities()?.codexServiceTier === 'supported')
-      const permissionPreset = this.codexPermission?.sessionId === sessionId ? this.codexPermission.preset : thread?.permissionPreset
-      return {permissionPreset,current:current ?? {provider:'codex',model:''},routable:models.length > 0,groups:[{id:'codex',name:'Codex',models}]}
+      if (core !== this.core) throw new Error('The remote connection changed.')
+      return snapshot(models, thread)
     }
     if (backend !== 'harness') throw new Error('当前后端未提供会话模型。')
     let raw
@@ -2218,6 +2291,7 @@ export class RemoteConnection {
   }
 
   private rememberHistory(sessionId: string, snapshot: HistorySnapshot): void {
+    if (this.historyModel?.sessionId === sessionId && this.historyModel.current) snapshot.codexModel = this.historyModel.current
     this.historyCache.delete(sessionId)
     this.historyCache.set(sessionId, snapshot)
     if (this.historyCache.size > 8) {
@@ -2435,6 +2509,9 @@ export class RemoteConnection {
     this.newCodexThreads.clear()
     this.rejectedCodexPrompts.clear()
     this.codexModels.clear()
+    this.codexModelCatalog = undefined
+    this.codexModelRequest = undefined
+    this.historyModel = undefined
     this.codexTurnByThread.clear()
     this.hiddenSessionIds.clear()
     if (this.closedByUser) return

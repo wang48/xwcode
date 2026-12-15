@@ -2757,6 +2757,80 @@ try {
     } finally { await ctx.close() }
   })
 
+  await check('Desktop / Codex shows an unlisted live model while history and the option catalog are still loading', async () => {
+    const { ctx, page, root } = await prepare(browser, false)
+    try {
+      await page.evaluate(() => {
+        const client = window.__dshClient
+        client.history = async () => new Promise(resolve => { window.finishLongHistory = () => resolve([]) })
+        const current = { provider: 'codex', model: 'runtime-only', reasoningEffort: 'extended' }
+        const ready = new Promise(resolve => { window.finishModelList = resolve })
+        client.sessionModels = async (_id, options) => {
+          options?.onSnapshot?.({ current, routable: false, groups: [] })
+          await ready
+          return { current, routable: true, groups: [{ id: 'codex', name: 'Codex', models: [{ id: 'listed', name: 'Listed' }] }] }
+        }
+      })
+      await page.click(row(root, 'Codex', 'codex:review-1'))
+      const trigger = '[data-testid="composer-model"]'
+      await page.waitForFunction(selector => document.querySelector(selector)?.textContent.includes('runtime-only') &&
+        typeof window.finishLongHistory === 'function', {}, trigger)
+      await page.click(trigger)
+      const current = '[data-testid="current-codex-model"]'
+      await page.waitForSelector(current, { visible: true })
+      assert.match(await page.$eval(current, el => el.textContent), /runtime-only.*extended/)
+      await page.evaluate(() => window.finishModelList())
+      await page.waitForSelector('[data-model-id="listed"]', { visible: true })
+      assert.equal(await page.$$eval('[data-testid="model-option"]', items => items.length), 1)
+      assert.equal(await page.$('[data-model-id="runtime-only"]'), null)
+      assert.equal(await page.$eval(current, el => el.closest('button')), null)
+      await page.evaluate(() => {
+        window.finishLongHistory()
+        window.__dshClient.emit({ type: 'session/model', sessionId: 'codex:review-1', current: { provider: 'codex', model: 'listed' } })
+      })
+      await page.waitForSelector(current, { hidden: true })
+      assert.equal(await page.$eval('[data-model-id="listed"]', el => el.getAttribute('aria-checked')), 'true')
+    } finally { await ctx.close() }
+  })
+
+  await check('Desktop / both Codex model menus refresh an expired catalog without clearing the options', async () => {
+    const { ctx, page, root } = await prepare(browser, false)
+    try {
+      await page.evaluate(() => {
+        let snapshot = {
+          current: { provider: 'codex', model: 'base' }, routable: true, refreshAfter: 0,
+          groups: [{ id: 'codex', name: 'Codex', models: [{ id: 'base', name: 'Base' }] }],
+        }
+        let first = true
+        window.__dshClient.sessionModels = async (_id, options) => {
+          options.onSnapshot(snapshot)
+          if (first) { first = false; return snapshot }
+          const id = await new Promise(resolve => { window.releaseCatalog = resolve })
+          delete window.releaseCatalog
+          const group = snapshot.groups[0]
+          snapshot = { ...snapshot, groups: [{ ...group, models: [...group.models, { id, name: id }] }] }
+          return snapshot
+        }
+      })
+      await page.click(row(root, 'Codex', 'codex:review-1'))
+      const button = '[data-testid="composer-model"]'
+      await page.waitForSelector(button + ' ::-p-text(Base)')
+      for (const [old, next] of [['base', 'updated'], ['updated', 'newest']]) {
+        if (old === 'base') await page.click(button)
+        else {
+          await page.click('[data-testid="composer-plus"]')
+          await page.click('[data-testid="menu-model"]')
+        }
+        await page.waitForFunction(() => typeof window.releaseCatalog === 'function')
+        await page.waitForSelector('[data-model-id="' + old + '"]', { visible: true })
+        await page.evaluate(id => window.releaseCatalog(id), next)
+        await page.waitForSelector('[data-model-id="' + next + '"]', { visible: true })
+        await page.keyboard.press('Escape')
+        await page.click('[data-testid="composer-input"]')
+      }
+    } finally { await ctx.close() }
+  })
+
   const modelPhone = await prepare(browser, true)
   await check('Mobile / a loading model catalog keeps its dismiss button in place and scrolls to the last option', async () => {
     const { page, root } = modelPhone

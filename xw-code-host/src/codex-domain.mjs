@@ -256,6 +256,7 @@ export class CodexRemoteDomain extends UpstreamDomain {
   #pendingPermissions = new Map()
   #writeQueue = new Map()
   #pendingReads = new Map()
+  #threadListModels = new WeakMap()
   #verifiedIdleTurns = new Map()
   #emptyThreads = new Set()
   #observedThreads = new Set()
@@ -734,8 +735,21 @@ export class CodexRemoteDomain extends UpstreamDomain {
   }
 
   async callUpstream(method, params) {
-    if (method === 'thread/list' || method === 'project/list') {
-      return this.#shareRead(JSON.stringify([method, params]), () => super.callUpstream(method, params))
+    if (method === 'thread/list' || method === 'project/list' || method === 'model/list') {
+      const result = await this.#shareRead(JSON.stringify([method, params]), () => super.callUpstream(method, params))
+      // The upstream list sanitizer predates model metadata. Keep the selection
+      // for this request only, and attach it after the workspace access check.
+      const models = this.#threadListModels.get(params)
+      if (models && Array.isArray(result?.data)) {
+        for (const row of result.data) {
+          if (typeof row?.id !== 'string' || typeof row.model !== 'string' || !row.model.trim() || row.model.length > 128) continue
+          const selection = { model: row.model }
+          if (typeof row.reasoningEffort === 'string' && row.reasoningEffort.length <= 32) selection.reasoningEffort = row.reasoningEffort
+          if (row.serviceTier === null || (typeof row.serviceTier === 'string' && row.serviceTier.length <= 128)) selection.serviceTier = row.serviceTier
+          models.set(row.id, selection)
+        }
+      }
+      return result
     }
     const id = params?.threadId
     // Explicitly switching back to the manual presets must also reset the reviewer.
@@ -1624,7 +1638,10 @@ export class CodexRemoteDomain extends UpstreamDomain {
       if (release) { await release.done; assertCurrent() }
     }
     if (call.method === 'thread/list') {
+      const models = new Map()
+      this.#threadListModels.set(call.params, models)
       const result = await super.callInternal(connectionId, call, assertCurrent)
+      for (const thread of result.data) Object.assign(thread, models.get(thread.id))
       const rows = result.data.map(thread => [thread.id, thread.status?.type === 'notLoaded'])
       const index = rows.length && await this.#shareRead(JSON.stringify(['indexed-catalog', rows]),
         () => readCodexIndex(db => indexedCatalog(db, rows)))

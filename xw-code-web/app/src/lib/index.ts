@@ -57,6 +57,7 @@ import type {
   RemoteUsage,
   SessionInfo,
   SessionModels,
+  SessionModelOptions,
   WorkspaceEntry,
   WorkspaceInfo,
 } from './types.js'
@@ -419,8 +420,8 @@ class BrowserRemoteClient implements RemoteClient {
     return this.guard(() => this.requireConnection().createSession(options ?? {}))
   }
 
-  async sessionModels(sessionId: string): Promise<SessionModels> {
-    return this.guard(() => this.requireConnection().sessionModels(sessionId))
+  async sessionModels(sessionId: string, options?: SessionModelOptions): Promise<SessionModels> {
+    return this.guard(() => this.requireConnection().sessionModels(sessionId, options))
   }
 
   async selectModel(sessionId: string, selection: ModelSelection): Promise<ModelSelection> {

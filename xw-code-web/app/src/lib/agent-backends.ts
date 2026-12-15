@@ -27,6 +27,7 @@ import type {
   AgentBackendStatus,
   ChatMessage,
   CreateSessionOptions,
+  ModelSelection,
   SessionInfo,
   WorkspaceInfo,
 } from './types.js'
@@ -231,13 +232,29 @@ export function codexCatalog(
   return { workspaces: [...workspaces.values()], sessions }
 }
 
+/** Include only settings known for the same model, never capabilities from another model. */
+export function codexModelSelection(
+  observed: Pick<DisplaySession, 'model' | 'reasoningEffort' | 'serviceTier'>,
+  previous?: ModelSelection,
+): ModelSelection | undefined {
+  if (!observed.model) return undefined
+  return {
+    ...(observed.model === previous?.model ? previous : undefined),
+    provider: 'codex', model: observed.model,
+    ...(observed.reasoningEffort ? { reasoningEffort: observed.reasoningEffort } : {}),
+    ...(observed.serviceTier !== undefined ? { serviceTier: observed.serviceTier } : {}),
+  }
+}
+
 /** Map one Codex thread projection onto `SessionInfo` (id already `codex:` prefixed). */
 export function codexSessionInfo(display: DisplaySession, workspaceId?: string): SessionInfo {
+  const modelSelection = codexModelSelection(display)
   return {
     sessionId: display.id,
     ...(workspaceId === undefined ? {} : { workspaceId }),
     ...(display.cwd === undefined ? {} : { cwd: display.cwd }),
     title: display.title ?? display.preview ?? display.nativeId,
+    ...(modelSelection && { modelSelection }),
     ...(display.updatedAt > 0 ? { updatedAt: display.updatedAt } : {}),
     running: display.status === 'running' || display.status === 'waiting',
     ...(display.pinned === undefined ? {} : {pinned:display.pinned}),

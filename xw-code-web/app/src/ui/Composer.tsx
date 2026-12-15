@@ -594,6 +594,13 @@ export function Composer({
     setMenu(current => (current === next ? null : next))
   }
 
+  function openModels(event?: ReactMouseEvent<HTMLButtonElement>) {
+    if (menu !== 'models' && backend === 'codex' && models?.refreshAfter !== undefined &&
+        Date.now() >= models.refreshAfter && !modelsLoading) onReloadModels()
+    if (event) toggleMenu('models', event)
+    else setMenu('models')
+  }
+
   const pickerHeading = (title: string) => (
     <div className="pop-head">
       {directMenu ? <span className="pop-head-spacer" /> :
@@ -706,6 +713,8 @@ export function Composer({
   const permissionLabel = permissionOptions.find(option => option.id === permission)?.label
     ?? PERMISSION_OPTIONS.find(option => option.id === permission)?.label ?? (permission === 'custom' ? '自定义' : permission || '权限未知')
   const modelLabel = modelLabelOf(models)
+  const unlistedCodexModel = models?.current.provider === 'codex' && models.current.model &&
+    !models.groups.some(group => group.id === 'codex' && group.models.some(option => option.id === models.current.model))
   const modelHint = models?.current.model
     ? ['选择模型', modelLabel.name, modelLabel.description].filter(Boolean).join(' · ')
     : '选择模型'
@@ -1197,7 +1206,7 @@ export function Composer({
             aria-haspopup="menu"
             aria-expanded={menu === 'models'}
             onKeyDown={openMenuWithArrows}
-            onClick={event => toggleMenu('models', event)}
+            onClick={openModels}
           >
             <span className="composer-model-label">{modelLabel.name}</span>
             {modelLabel.detail && <span className="composer-model-effort">{modelLabel.detail}</span>}
@@ -1574,7 +1583,7 @@ export function Composer({
                   testId="menu-model"
                   disabled={!hasSession}
                   chevron
-                  onClick={() => setMenu('models')}
+                  onClick={() => openModels()}
                 />)}
                 <CommandRow
                   icon={<IconDownload size={15} />}
@@ -1608,6 +1617,11 @@ export function Composer({
               {pickerHeading('选择模型' + (models && !modelsLoading && !modelsError
                 ? ` · ${models.groups.reduce((total, group) => total + group.models.length, 0)}` : ''))}
 
+              {unlistedCodexModel && (
+                <div className="pop-empty" data-testid="current-codex-model" role="status">
+                  <span className="pop-item-title">当前会话 · {[modelLabel.name, modelLabel.detail].filter(Boolean).join(' · ')}</span>
+                </div>
+              )}
               {modelsLoading ? (
                 <div className="pop-loading" role="status">
                   <span className="spinner" aria-hidden="true" />

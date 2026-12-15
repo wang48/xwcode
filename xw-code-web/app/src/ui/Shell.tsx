@@ -729,14 +729,9 @@ export function Shell({
   const selectedBackend = backendOf(selectedSession)
   const claudeWritable = client.hostRuntimeCapabilities?.()?.claudeInput === 'supported' && backendStatuses.some(item => item.backend === 'claude' && item.available)
   const supportsComposer = isHarnessBackend(selectedBackend) || selectedBackend === 'codex' || (selectedBackend === 'claude' && claudeWritable)
-  const waitingForCodexHistory = selectedBackend === 'codex' && historyLoading
   useEffect(() => {
-    if (connection !== 'connected') {
-      setModelsLoading(false)
-      return
-    }
-    setModels(undefined)
-    if (selectedSession === undefined || !supportsComposer) {
+    if (connection !== 'connected' || selectedSession === undefined || !supportsComposer) {
+      setModels(undefined)
       setModelsError(undefined)
       setModelsLoading(false)
       return
@@ -745,9 +740,17 @@ export function Shell({
     const sessionId = selectedSession.sessionId
     setModelsLoading(true)
     setModelsError(undefined)
-    if (waitingForCodexHistory) return
+    // Fetch options in parallel with openSession. Long transcripts must not
+    // delay the picker, and a refresh should leave cached choices usable.
     void client
-      .sessionModels(sessionId)
+      .sessionModels(sessionId, {
+        alongsideHistory: true,
+        onSnapshot(snapshot) {
+          if (cancelled || selectedRef.current !== sessionId) return
+          setModels(snapshot)
+          if (snapshot.groups.length) setModelsLoading(false)
+        },
+      })
       .then(result => {
         if (!cancelled && selectedRef.current === sessionId) {
           setModels(result)
@@ -755,8 +758,7 @@ export function Shell({
         }
       })
       .catch(error => {
-        if (!cancelled) {
-          setModels(undefined)
+        if (!cancelled && selectedRef.current === sessionId) {
           setModelsError(errorMessage(error, '无法读取模型列表'))
         }
       })
@@ -766,7 +768,7 @@ export function Shell({
     return () => {
       cancelled = true
     }
-  }, [client, connection, selectedSession?.sessionId, supportsComposer, modelReload, waitingForCodexHistory])
+  }, [client, connection, hostScope, selectedSession?.sessionId, supportsComposer, modelReload])
 
   // Polling is a fallback for hosts without live usage. Never let a stale
   // timer supersede an in-flight request for the newly selected session.
@@ -849,6 +851,12 @@ export function Shell({
           const turn = outgoingBySession.current.get(event.sessionId)
           if ((event.failed || turn?.started || turn?.acknowledged || turn?.echo) &&
               (event.sessionId.startsWith('codex:') || event.turnCompletedAt !== undefined)) finishOutgoing(event.sessionId)
+          break
+        }
+        case 'session/model': {
+          if (event.sessionId === selectedRef.current) {
+            setModels(previous => ({ ...(previous ?? { groups: [], routable: false }), current: event.current }))
+          }
           break
         }
         case 'session/permission': {
