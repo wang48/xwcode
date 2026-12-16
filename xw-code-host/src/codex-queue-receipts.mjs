@@ -25,7 +25,7 @@ export function submissionHash(parts) {
 
 // Claim before choosing a route: after reconnecting, a retry might see an idle
 // thread even though the same message already ran in the original window.
-export async function submitWithReceipt(directory, key, digest, route) {
+export async function submitWithReceipt(directory, key, digest, route, recover) {
   const run = operation => withQueueReceipts(directory, operation)
   const existing = await run(db => {
     db.exec(`CREATE TABLE IF NOT EXISTS input_receipts (
@@ -44,8 +44,13 @@ export async function submitWithReceipt(directory, key, digest, route) {
   const uncertain = () => new RpcError('CODEX_SUBMIT_UNCONFIRMED', '尚未确认是否送达，请先核对原会话中的消息。')
   if (existing) {
     if (existing.digest !== digest) throw new RpcError('REQUEST_CONFLICT', '同一消息标识已用于其他输入。')
-    if (existing.result === null) throw uncertain()
-    return JSON.parse(existing.result)
+    if (existing.result !== null) return JSON.parse(existing.result)
+    // Never rerun route here. A previous dispatch may already have executed.
+    const recovered = await recover?.()
+    if (!recovered) throw uncertain()
+    await run(db => db.prepare('UPDATE input_receipts SET result=? WHERE id=? AND digest=? AND result IS NULL')
+      .run(JSON.stringify(recovered), key, digest))
+    return recovered
   }
   let dispatched = false
   try {

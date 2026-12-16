@@ -34,6 +34,7 @@ export async function verifyUsageSwitch(browser, prepare, row) {
     await page.waitForFunction(() => document.querySelector('.composer-stats')?.textContent.includes('11K'))
     assert.equal(await page.$eval('.stat-context', el => el.textContent.trim()), '45%')
     await page.type(input, 'delayed')
+    await page.waitForSelector('[data-testid="composer-send"]:enabled')
     await page.keyboard.press('Enter')
     await page.waitForFunction(() => typeof window.deliver === 'function')
     await page.type(search, 'shared')

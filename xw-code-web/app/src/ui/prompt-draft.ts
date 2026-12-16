@@ -1,4 +1,5 @@
-import { MAX_PROMPT_IMAGES, MAX_PROMPT_IMAGE_BYTES, MAX_PROMPT_TOTAL_BYTES, PROMPT_IMAGE_TYPES, type PromptImage, type RemoteHostInfo } from '../lib/types.js'
+import { MAX_PROMPT_IMAGES, MAX_PROMPT_IMAGE_BYTES, MAX_PROMPT_TOTAL_BYTES, PROMPT_IMAGE_TYPES, type PromptImage, type RemoteHostInfo, type SessionInfo } from '../lib/types.js'
+import { randomUuid } from '../lib/identity.js'
 import { codexImageMediaType } from '../vendor/client-core/codex-client.js'
 
 export function draftHostScope(host: RemoteHostInfo) {
@@ -6,8 +7,10 @@ export function draftHostScope(host: RemoteHostInfo) {
 }
 
 interface DraftValue {
+  draftId?: string
   text: string
   images: PromptImage[]
+  queueEdit?: { itemId: string; revision: string; text: string }
   reading: boolean
   sending: boolean
   imageError: string
@@ -24,7 +27,12 @@ export class PromptDraft {
     return () => { this.listeners.delete(listener) }
   }
   update(change: Partial<DraftValue>) {
-    this.value = { ...this.value, ...change }
+    const previous = this.value
+    this.value = { ...previous, ...change }
+    // Explicitly clearing the last text or attachment ends an uncertain send.
+    if (!previous.sending && (previous.text || previous.images.length) && !this.value.text && !this.value.images.length) {
+      this.value.draftId = randomUuid()
+    }
     this.listeners.forEach(listener => listener())
   }
 
@@ -107,6 +115,7 @@ async function readImage(file: File): Promise<PromptImage> {
 // One store per signed-in account. Files stay in memory only.
 export class PromptDrafts {
   private drafts = new Map<string, PromptDraft>()
+  private unindexed = new Map<string, Map<string, SessionInfo>>()
   private pairings = new Map<string, string>()
   private pendingListener?: (pending: boolean) => void
   private reported?: boolean
@@ -119,6 +128,7 @@ export class PromptDrafts {
     const pairing = this.pairings.get(deviceId)
     if (pairing === undefined) return
     this.pairings.delete(deviceId)
+    this.unindexed.delete(pairing)
     // Retire only inaccessible drafts. Switching or disconnecting keeps the same pairing.
     const prefix = JSON.stringify([pairing]).slice(0, -1) + ','
     for (const key of this.drafts.keys()) if (key.startsWith(prefix)) this.drafts.delete(key)
@@ -133,8 +143,8 @@ export class PromptDrafts {
   private reportPending = () => {
     if (!this.pendingListener) return
     const pending = [...this.drafts.values()].some(draft => {
-      const { text, images, reading, sending } = draft.snapshot()
-      return Boolean(text || images.length || reading || sending)
+      const { text, images, reading, sending, queueEdit } = draft.snapshot()
+      return Boolean(text || images.length || reading || sending || queueEdit)
     })
     if (pending !== this.reported) {
       this.reported = pending
@@ -150,6 +160,16 @@ export class PromptDrafts {
       draft.subscribe(this.reportPending)
     }
     return draft
+  }
+  // Some hosts omit new threads until their first turn. Keep the sidebar
+  // entries for the same lifetime and pairing as the in-memory drafts.
+  unindexedSessions(scope: string) {
+    let rows = this.unindexed.get(scope)
+    if (!rows) {
+      rows = new Map()
+      this.unindexed.set(scope, rows)
+    }
+    return rows
   }
   // Prepare locally, then commit only after a fresh catalog confirms the original DSH agent.
   prepareHandoff(source: RemoteHostInfo, target: RemoteHostInfo, sessionId: string) {
@@ -173,17 +193,17 @@ export class PromptDrafts {
   }
   // A branch may take two network round trips. Only transfer the draft the
   // reader actually chose, never a later edit or a new submission.
-  prepareHarnessFork(host: RemoteHostInfo, source: string) {
+  prepareFork(host: RemoteHostInfo, source: string) {
     const scope = draftHostScope(host)
     const value = this.get(scope, source).snapshot()
-    if (value.reading || value.sending) throw new Error('还有附件或消息正在处理，请稍后再试。')
+    if (value.reading || value.sending || value.queueEdit) throw new Error('还有附件或消息正在处理，请稍后再试。')
     return (destination: string) => {
       if (!destination.trim() || destination === source) throw new Error('主机未返回新的分支，草稿已保留。')
       if (this.pairings.get(host.deviceId) !== scope || this.get(scope, source).snapshot() !== value) {
         throw new Error('分支已创建，但草稿或连接已变化，未移动草稿。')
       }
       const existing = this.get(scope, destination).snapshot()
-      if (existing.text || existing.images.length || existing.reading || existing.sending) {
+      if (existing.text || existing.images.length || existing.reading || existing.sending || existing.queueEdit) {
         throw new Error('目标分支已有草稿，已保留两边的内容。')
       }
       this.moveToSession(scope, source, destination)

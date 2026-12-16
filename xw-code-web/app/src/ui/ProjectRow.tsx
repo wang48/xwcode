@@ -30,6 +30,8 @@ export function ProjectRow({ group, query, open, unread, wide, showHost, onToggl
   const Folder = wide && open ? IconFolderOpen : IconFolder
   const createLabel = '在「' + group.workspaceTitle + '」中新建对话'
   const realProject = group.workspaceId !== '__orphan'
+  const atLimit = group.sessionListLimit !== undefined && group.sessions.length >= group.sessionListLimit
+  const limitHint = group.sessionListLimit ? `主机每个项目最多返回 ${group.sessionListLimit} 条会话` : undefined
 
   useToolPopup(menuOpen, setMenuOpen, 'trigger', trigger, panel)
   useEffect(() => {
@@ -51,7 +53,10 @@ export function ProjectRow({ group, query, open, unread, wide, showHost, onToggl
       {unread && <SessionIndicator state="unread" />}
       {pinned && <span className="project-pin-indicator" role="img" aria-label="已置顶"><IconPin size={12} /></span>}
       {showHost && <span className="session-group-host" title={group.hostName}>{group.hostName}</span>}
-      <span className="ws-count" aria-label={group.sessions.length + ' 个会话'}>{group.sessions.length}</span>
+      <span className="ws-count" title={limitHint}
+        aria-label={group.sessions.length + ' 个会话' + (limitHint ? '，' + limitHint : '')}>
+        {group.sessions.length}{atLimit && '+'}
+      </span>
     </button>
     {realProject && <div className="project-row-actions">
       <button type="button" className="project-action" data-testid="project-menu" ref={trigger}

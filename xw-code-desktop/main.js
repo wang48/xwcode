@@ -25,6 +25,8 @@ const { attachUnreadBadge } = require('./src/unread-badge.cjs')
 const { probePort, checkWebPort, networkConfigReader, webOrigin, networkServiceUrls } = require('./src/web-port.cjs')
 const { serverOrigin, restoreWorkspace } = require('./src/server-endpoints.cjs')
 const { createHostStarter, hostHealthPatch } = require('./src/host-lifecycle.cjs')
+const { serviceConfig } = require('./src/service-config.cjs')
+const { createServiceQueue, waitForHost } = require('./src/service-queue.cjs')
 const { trackHostFiles } = require('./src/host-update.cjs')
 const { checkForUpdates, requestRelease } = require('./src/release-updates.cjs')
 const { createDesktopUpdater } = require('./src/desktop-updater.cjs')
@@ -139,7 +141,8 @@ let hostMonitorTimer = null
 let mainWindow = null
 let tray = null
 let shuttingDown = false
-let servicesStarting = false
+const services = createServiceQueue()
+const savedConfig = serviceConfig(state.userData)
 const logs = {}
 
 // ---------------------------------------------------------------------------
@@ -234,10 +237,11 @@ function sleep(ms) {
   return new Promise(resolve => setTimeout(resolve, ms))
 }
 
-async function waitForHealthz(url, timeoutMs, child, label) {
+async function waitForHealthz(url, timeoutMs, child, label, signal) {
   const deadline = Date.now() + timeoutMs
   let lastError = ''
   while (Date.now() < deadline) {
+    signal?.throwIfAborted()
     if (child && child.exitCode !== null) throw new Error(`${label} exited during startup (code ${child.exitCode})`)
     try {
       const response = await fetch(url, { signal: AbortSignal.timeout(2000) })
@@ -785,7 +789,7 @@ const startEmbeddedHost = createHostStarter({
 const dshMaintenance = createDshMaintenance({
   current: () => ({
     server: serverProc, host: hostProc, active: Boolean(hostProc && sharedDsh),
-    ready: !shuttingDown && !networkSaving && !servicesStarting && state.phase === 'ready' &&
+    ready: !shuttingDown && !services.busy && state.phase === 'ready' &&
       serverProc?.exitCode === null && (state.hostStatus === 'error' || (state.hostStatus === 'ready' && Boolean(hostProc))),
   }),
   confirm: options => dialog.showMessageBox(mainWindow, options),
@@ -819,18 +823,18 @@ async function stopServices() {
   appLog('embedded services stopped (host, web, server)')
 }
 
-async function startServices() {
-  if (servicesStarting) throw new Error('services are already starting')
-  servicesStarting = true
+async function startServices(signal, network) {
+  signal.throwIfAborted()
   try {
     writeStatus({ phase: 'starting', lastError: '' })
     // Pick both loopback ports first: the Server needs the WEB origin as PUBLIC_URL.
-    const network = readNetworkConfig()
+    network ??= readNetworkConfig()
     const webPort = network.port
     const bindAddress = network.enabled ? network.address : '127.0.0.1'
     await checkWebPort(webPort, bindAddress)
     let serverPort = await getFreePort()
     while (serverPort === webPort) serverPort = await getFreePort()
+    signal.throwIfAborted()
     const publicUrl = webOrigin(bindAddress, webPort)
 
     appLog(`starting embedded Relay Server on 127.0.0.1:${serverPort} (public url ${publicUrl})`)
@@ -853,7 +857,8 @@ async function startServices() {
     }, { relayLogLevel })
     writeStatus({ serverPid: serverProc.pid ?? 0 })
     readRelayClients = accountDevicesReader(serverPort, credentials)
-    await waitForHealthz(`http://127.0.0.1:${serverPort}/healthz`, READY_TIMEOUT_MS, serverProc, 'server')
+    await waitForHealthz(`http://127.0.0.1:${serverPort}/healthz`, READY_TIMEOUT_MS, serverProc, 'server', signal)
+    signal.throwIfAborted()
     appLog('Relay Server ready')
 
     appLog(`starting embedded Web console on ${bindAddress}:${webPort}`)
@@ -867,14 +872,18 @@ async function startServices() {
       BACKEND: `http://127.0.0.1:${serverPort}`,
     })
     writeStatus({ webPid: webProc.pid ?? 0 })
-    await waitForHealthz(`${publicUrl}/healthz`, READY_TIMEOUT_MS, webProc, 'web console')
+    await waitForHealthz(`${publicUrl}/healthz`, READY_TIMEOUT_MS, webProc, 'web console', signal)
+    signal.throwIfAborted()
 
     if (network.sharedCodex && !process.env.XW_CODE_CODEX_ENDPOINT) {
       const binary = await resolveSharedCodexBinary(HOST_REAL_ENTRY)
-      sharedCodex = await startSharedCodex({ profile: state.userData, binary, port: await getFreePort(),
+      const port = await getFreePort()
+      signal.throwIfAborted()
+      sharedCodex = await startSharedCodex({ profile: state.userData, binary, port,
         cwd: hostWorkingDirectory(), onExit: () => {
           if (!shuttingDown) writeStatus({ lastError: '共享 Codex 服务已退出，请在设置中重启本机服务。' })
         } })
+      signal.throwIfAborted()
     }
 
     writeStatus({ phase: 'ready', url: publicUrl, startedAt: new Date().toISOString() })
@@ -889,9 +898,6 @@ async function startServices() {
     appLog(`startup failed: ${error.message}`)
     await stopServices()
     throw error
-  } finally {
-    servicesStarting = false
-    if (!shuttingDown) buildTrayMenu()
   }
 }
 
@@ -1011,10 +1017,11 @@ function createWindow(url) {
   win.on('close', event => {
     if (!shuttingDown) {
       event.preventDefault()
-      if (settingsView) closeSettings()
+      if (settingsView && !(reloadWorkspaceOnReturn && workspaceHasDrafts)) closeSettings()
       win.hide()
     }
   })
+  prepareWorkspace(url)
   win.loadURL(url).catch(error => appLog(`loadURL failed: ${error.message}`))
   return win
 }
@@ -1040,11 +1047,11 @@ function sharedDshItem() {
 
 function settingsItems() {
   return [
-      { label: '返回 XW Code 主页', click: () => settingsView ? closeSettings() : mainWindow.loadURL(workspaceUrl()) },
-      { label: '开启本机服务', type: 'checkbox', checked: state.phase === 'ready', enabled: !networkSaving && !servicesStarting,
-        click: item => toggleServer(item.checked).catch(error => dialog.showErrorBox('本机服务', error.message)).finally(buildTrayMenu) },
+      { label: '返回 XW Code 主页', click: () => settingsView ? closeSettings() : loadWorkspacePage(workspaceUrl()) },
+      { label: '开启本机服务', type: 'checkbox', checked: state.phase === 'ready', enabled: !services.busy || state.phase === 'ready',
+        click: item => toggleServer(item.checked).catch(error => dialog.showErrorBox('本机服务', error.message)) },
       { label: '切换服务器…', click: () => openServerManager('endpoints') },
-      { label: '打开控制台', enabled: state.phase === 'ready', click: openConsole },
+      { label: '打开控制台', enabled: state.phase === 'ready', click: () => openConsole() },
       ...(sharedDsh?.available() ? [sharedDshItem()] : []),
       { label: '复制访问地址', click: () => clipboard.writeText(serviceUrls()[0] || '') },
       { label: '本机服务设置…', click: () => openServerManager('network') },
@@ -1053,7 +1060,7 @@ function settingsItems() {
       { type: 'separator' },
       { label: '配对设备…', click: () => openServerManager('pairing') },
       { type: 'separator' },
-      { label: '重启服务', enabled: state.phase === 'ready', click: () => restartServices().catch(error => appLog(`restart failed: ${error.message}`)) },
+      { label: '重启服务', enabled: state.phase === 'ready' && !services.busy, click: () => restartServices().catch(error => appLog(`restart failed: ${error.message}`)) },
       { label: '打开日志目录', click: () => shell.openPath(path.join(state.userData, 'logs')) },
       { label: '打开数据目录', click: () => shell.openPath(state.userData) },
       { type: 'separator' },
@@ -1113,7 +1120,7 @@ function workspaceMenu(name, win) {
     }
     case 'help':
       return [
-        { label: '启动引导…', click: () => { clientUrl = homeUrl; loadWorkspacePage(homeUrl + '#setup') } },
+        { label: '启动引导…', click: () => loadWorkspacePage(homeUrl + '#setup') },
         updateMenuItem(),
         { label: '关于 ' + APP_TITLE, click: () => openServerManager('about') },
       ]
@@ -1159,18 +1166,33 @@ function createTray() {
   buildTrayMenu()
 }
 
-async function restartServices() {
-  const wasConsole = state.url && mainWindow?.webContents.getURL() === state.url + '/'
-  if (!serverProc && !networkSaving) throw new Error('请先在服务设置中启动服务')
+function changeServices(operation, stop = false) {
+  if (shuttingDown) return Promise.reject(new Error('桌面应用正在退出。'))
+  const result = stop ? services.stop(operation) : services.run(operation)
+  return result.finally(() => { if (!shuttingDown) buildTrayMenu() })
+}
+
+function restartServices() {
+  return changeServices(signal => {
+    if (!serverProc) throw new Error('请先在服务设置中启动服务')
+    return replaceServices(signal)
+  })
+}
+
+async function replaceServices(signal, network) {
+  const previous = state.url && state.url + '/'
+  const wasConsole = previous && mainWindow?.webContents.getURL() === previous
   appLog('restarting embedded services')
   if (mainWindow && !mainWindow.isDestroyed()) mainWindow.webContents.send?.('desktop:restarting')
   await stopServices()
-  const { url, hostReady } = await startServices()
+  signal.throwIfAborted()
+  const { url, hostReady } = await startServices(signal, network)
   // An explicit restart also waits for the Host startup attempt.
-  await hostReady
-  if (mainWindow && !mainWindow.isDestroyed() && wasConsole) {
+  await waitForHost(hostReady, signal)
+  signal.throwIfAborted()
+  if (mainWindow && !mainWindow.isDestroyed() && wasConsole && mainWindow.webContents.getURL() === previous) {
     if (settingsView) reloadWorkspaceOnReturn = true
-    else await mainWindow.loadURL(url)
+    else await loadWorkspacePage(url, { reload: true })
   }
   return url
 }
@@ -1190,7 +1212,7 @@ async function shutdownAndExit(exitCode = 0) {
   tray = null
   disposeSettingsView()
   mainWindow = null
-  await stopServices().catch(error => appLog(`stopServices failed: ${error.message}`))
+  await services.stop(stopServices).catch(error => appLog(`stopServices failed: ${error.message}`))
   writeStatus({ phase: 'stopped', url: '' })
   await Promise.all(Object.values(logs).map(stream => stream.end()))
   app.exit(exitCode)
@@ -1250,8 +1272,10 @@ async function connectEndpoint(event, address, discardDrafts, checkSender) {
   }
   const confirmDrafts = () => workspaceHasDrafts && !discardDrafts
   if (state.phase === 'ready' && target === state.url) {
-    if (confirmDrafts()) return { needsDraftConfirmation: true }
-    return openConsole()
+    if (confirmDrafts() && (reloadWorkspaceOnReturn || mainWindow.webContents.getURL() !== target + '/')) {
+      return { needsDraftConfirmation: true }
+    }
+    return openConsole(discardDrafts)
   }
   switchingEndpoint = true
   try {
@@ -1263,9 +1287,7 @@ async function connectEndpoint(event, address, discardDrafts, checkSender) {
     // The settings view can reopen as soon as navigation commits, before
     // loadURL resolves. Make the reachable origin available to its first read.
     saveResume({ endpoints: [target, ...resumeState.endpoints.filter(origin => origin !== target)] })
-    clientUrl = target + clientPrefix + 'index.html'
-    installClientRoutes()
-    await loadWorkspacePage(clientUrl)
+    await loadWorkspacePage(target + clientPrefix + 'index.html', { discardDrafts })
     saveResume({ destination: target })
   } finally {
     switchingEndpoint = false
@@ -1345,7 +1367,6 @@ ipcMain.handle('desktop:pick-login-server', async (event, left, bottom) => {
     throw new Error('无法切换到所选服务器，请检查连接后重试。')
   }
 })
-let networkSaving = false
 function localAddresses() {
   return [...new Set(Object.values(os.networkInterfaces()).flat().filter(item => item && item.family === 'IPv4' && !item.internal).map(item => item.address))]
 }
@@ -1363,18 +1384,21 @@ function saveResume(patch) {
 }
 function workspaceUrl() {
   if (resumeState.destination === 'local' && state.phase === 'ready') return state.url
-  if (/^https?:/.test(resumeState.destination)) {
-    const target = new URL(resumeState.destination)
-    if (target.origin === resumeState.destination) {
-      clientUrl = target.origin + clientPrefix + 'index.html'
-      installClientRoutes()
-      return clientUrl
-    }
-  }
-  return homeUrl
+  const target = serverOrigin(resumeState.destination)
+  return target ? target + clientPrefix + 'index.html' : homeUrl
 }
-const networkFile = path.join(state.userData, 'network.json')
-const readNetworkConfig = networkConfigReader(networkFile, instanceKind)
+function prepareWorkspace(url) {
+  if (url.split('#')[0] === homeUrl) clientUrl = homeUrl
+  else if (url.endsWith(clientPrefix + 'index.html')) {
+    clientUrl = url
+    installClientRoutes()
+  }
+}
+const readSavedNetwork = networkConfigReader(path.join(state.userData, 'network.json'), instanceKind)
+let pendingNetwork
+function readNetworkConfig() {
+  return pendingNetwork ?? readSavedNetwork()
+}
 let managerSection = 'overview'
 let managerConnection = ''
 let managerOpenedFromLocal = false
@@ -1433,14 +1457,33 @@ function disposeSettingsView() {
   if (!view.webContents.isDestroyed()) view.webContents.close()
   sendSettingsVisibility()
 }
-function loadWorkspacePage(url) {
+function confirmDraftLoss(action) {
+  if (!workspaceHasDrafts) return true
+  // Decide synchronously so a second menu click can't reuse consent from the
+  // previous document. A normal close-to-tray does not unload the workspace.
+  return dialog.showMessageBoxSync(mainWindow, {
+    type: 'warning', defaultId: 0, cancelId: 0,
+    message: action + '并放弃未发送的草稿？',
+    detail: '当前工作区未发送的文字和附件将丢失。',
+    buttons: ['保留草稿', '放弃并继续'],
+  }) === 1
+}
+function loadWorkspacePage(url, { reload = false, discardDrafts = false, onProceed } = {}) {
+  const navigate = reload || mainWindow.webContents.getURL() !== new URL(url).href
+  if (navigate && discardDrafts !== true && !confirmDraftLoss(reload ? '重新加载工作区' : '离开当前工作区')) return false
+  onProceed?.()
   disposeSettingsView()
+  if (!navigate) return mainWindow.webContents.focus()
+  prepareWorkspace(url)
   return mainWindow.loadURL(url)
 }
 function closeSettings() {
-  const navigate = reloadWorkspaceOnReturn
+  if (reloadWorkspaceOnReturn) {
+    const result = loadWorkspacePage(workspaceUrl(), { reload: true })
+    if (result !== false) return result
+    // On cancellation let the user return to the old document to save the draft.
+  }
   disposeSettingsView()
-  if (navigate) return mainWindow.loadURL(workspaceUrl())
   mainWindow?.webContents.focus()
 }
 function showSettingsView() {
@@ -1493,17 +1536,17 @@ function openServerManager(section = 'overview') {
   if (workspaceHasDrafts && !workspaceLayout) workspaceLayout = { left: 0, top: 0, sidebarWidth: 0 }
   if (!mainWindow || mainWindow.isDestroyed()) mainWindow = createWindow(settingsUrl)
   else if (workspaceLayout && current !== settingsUrl) showSettingsView()
-  else if (current !== settingsUrl) mainWindow.loadURL(settingsUrl)
+  else if (current !== settingsUrl) loadWorkspacePage(settingsUrl)
   else mainWindow.webContents.send('desktop:settings-section', managerSection)
   showWindow()
 }
-function openConsole() {
+function openConsole(discardDrafts = false) {
   if (state.phase !== 'ready') return
-  saveResume({ destination: 'local' })
   showWindow()
-  const reload = reloadWorkspaceOnReturn
-  disposeSettingsView()
-  if (reload || mainWindow.webContents.getURL() !== state.url + '/') mainWindow.loadURL(state.url)
+  return loadWorkspacePage(state.url, {
+    reload: reloadWorkspaceOnReturn, discardDrafts,
+    onProceed: () => saveResume({ destination: 'local' }),
+  })
 }
 function requireManager(event) {
   if (!isManagerFrame(event)) throw new Error('仅本机设置可执行此操作')
@@ -1684,13 +1727,12 @@ ipcMain.handle('desktop:service-health', async event => {
 })
 ipcMain.handle('desktop:setup-guide', event => {
   requireManager(event)
-  clientUrl = homeUrl
   return loadWorkspacePage(homeUrl + '#setup')
 })
 ipcMain.handle('desktop:return-home', event => {
   requireManager(event)
   if (settingsView) return closeSettings()
-  return mainWindow.loadURL(managerConnection || resumeState.destination === 'local' ? workspaceUrl() : homeUrl)
+  return loadWorkspacePage(managerConnection || resumeState.destination === 'local' ? workspaceUrl() : homeUrl)
 })
 ipcMain.handle('desktop:home-status', event => {
   requireHome(event)
@@ -1700,7 +1742,7 @@ ipcMain.handle('desktop:home-status', event => {
 })
 ipcMain.handle('desktop:home-console', event => {
   requireHome(event)
-  openConsole()
+  return openConsole()
 })
 function requireHome(event) {
   if (event.sender !== mainWindow?.webContents || event.senderFrame !== event.sender.mainFrame ||
@@ -1895,7 +1937,7 @@ ipcMain.handle('desktop:open-codex-thread', async (event, hostId, threadId) => {
 })
 ipcMain.handle('desktop:open-console', event => {
   requireManager(event)
-  openConsole()
+  return openConsole()
 })
 ipcMain.handle('desktop:server-password', event => {
   requireManager(event)
@@ -1905,29 +1947,33 @@ ipcMain.handle('desktop:server-configure', async (event, config) => {
   requireManager(event)
   return configureServer(config)
 })
-async function toggleServer(enabled) {
-  if (networkSaving || servicesStarting) throw new Error('服务状态正在切换')
-  if (enabled) return configureServer(readNetworkConfig())
-  networkSaving = true
-  try {
-    const wasLocalWorkspace = state.url && mainWindow?.webContents.getURL() === state.url + '/'
+function toggleServer(enabled) {
+  if (enabled) return configureServer()
+  return changeServices(async () => {
+    const previous = mainWindow?.webContents.getURL()
+    // A cancelled port change may already have replaced state.url. Remote
+    // consoles are served from clientPrefix, only the local one lives at /.
+    const wasLocalWorkspace = /^https?:/.test(previous) && new URL(previous).pathname === '/'
     await stopServices()
     writeStatus({ phase: 'stopped', url: '', lastError: '', hostOnline: false, hostStatus: 'stopped' })
     saveResume({ running: false, destination: resumeState.destination === 'local' ? 'home' : resumeState.destination })
-    if (settingsView && wasLocalWorkspace) reloadWorkspaceOnReturn = true
-    else if (!settingsView && mainWindow && ![homeUrl, settingsUrl, clientUrl].includes(mainWindow.webContents.getURL())) await mainWindow.loadURL(workspaceUrl())
-  } finally { networkSaving = false; buildTrayMenu() }
+    if (wasLocalWorkspace && mainWindow?.webContents.getURL() === previous) {
+      if (settingsView) reloadWorkspaceOnReturn = true
+      else if (mainWindow) await loadWorkspacePage(workspaceUrl())
+    }
+  }, true)
 }
 ipcMain.handle('desktop:toggle-server', (event, enabled) => {
   requireManager(event)
   return toggleServer(enabled === true)
 })
-async function configureServer(config) {
-  if (networkSaving || servicesStarting) throw new Error('服务正在重启，请稍后再试')
+function configureServer(config) {
+  return changeServices(signal => applyServerConfig(signal, config ?? readNetworkConfig()))
+}
+async function applyServerConfig(signal, config) {
   const port = Number(config.port)
   if (!Number.isInteger(port) || port < 1024 || port > 65535) throw new Error('端口须为 1024–65535')
   if (config.enabled && config.address !== '0.0.0.0' && !localAddresses().includes(config.address)) throw new Error('请选择本机当前的局域网地址')
-  const previous = fs.existsSync(networkFile) ? fs.readFileSync(networkFile, 'utf8') : null
   let account = credentials.account
   if (config.account !== undefined && config.account !== account) {
     account = typeof config.account === 'string' ? config.account.trim() : ''
@@ -1938,37 +1984,38 @@ async function configureServer(config) {
   if (typeof password !== 'string' || password.length < 12 || password.length > 1024) throw new Error('请设置 12–1024 位登录密码')
   const priorCredentials = credentials
   const wasRunning = state.phase === 'ready'
-  networkSaving = true
+  const network = { enabled: Boolean(config.enabled), address: config.address, port,
+    sharedCodex: config.sharedCodex === undefined ? Boolean(readNetworkConfig().sharedCodex) : config.sharedCodex === true }
+  pendingNetwork = network
+  credentials = { account, storeAccount: priorCredentials.storeAccount ?? priorCredentials.account, password, configured: true }
   try {
-    fs.writeFileSync(networkFile, JSON.stringify({ enabled: Boolean(config.enabled), address: config.address, port,
-      sharedCodex: config.sharedCodex === undefined ? Boolean(previous && JSON.parse(previous).sharedCodex) : config.sharedCodex === true }))
-    credentials = { account, storeAccount: priorCredentials.storeAccount ?? priorCredentials.account, password, configured: true }
-    try {
-      await restartServices()
-      const temp = state.credentialsFile + '.tmp'
-      fs.writeFileSync(temp, JSON.stringify(credentials), { mode: 0o600 })
-      fs.renameSync(temp, state.credentialsFile)
-    }
-    catch (error) {
-      if (previous === null) fs.rmSync(networkFile, { force: true })
-      else fs.writeFileSync(networkFile, previous)
-      credentials = priorCredentials
-      await stopServices()
-      writeStatus({ phase: 'stopped', url: '' })
-      if (wasRunning) await restartServices()
-      throw error
-    }
-    const currentPage = mainWindow?.webContents.getURL() || ''
-    const currentOrigin = currentPage === settingsUrl ? managerConnection : /^https?:/.test(currentPage) ? new URL(currentPage).origin : ''
-    const inSettings = settingsView || currentPage === settingsUrl
-    const chooseLocal = !currentOrigin || currentOrigin === state.url || resumeState.destination === 'local' || (inSettings && managerOpenedFromLocal)
-    saveResume({ running: true, destination: chooseLocal ? 'local' : resumeState.destination })
-    if (chooseLocal && mainWindow?.webContents.getURL().split('#')[0] === homeUrl) {
-      if (settingsView) reloadWorkspaceOnReturn = true
-      else openConsole()
-    }
-    return { ok: true }
-  } finally { networkSaving = false; buildTrayMenu() }
+    await replaceServices(signal, network)
+    signal.throwIfAborted()
+    savedConfig.save(network, credentials)
+  } catch (error) {
+    credentials = priorCredentials
+    pendingNetwork = undefined
+    // A superseding stop owns both cleanup and the next startup preference.
+    if (signal.aborted) throw error
+    await stopServices()
+    writeStatus({ phase: 'stopped', url: '' })
+    // A persistent I/O failure can interrupt even the rollback. Never restart
+    // from a partially restored pair while the recovery record remains.
+    savedConfig.recover()
+    if (wasRunning) await replaceServices(signal)
+    throw error
+  }
+  pendingNetwork = undefined
+  const currentPage = mainWindow?.webContents.getURL() || ''
+  const currentOrigin = currentPage === settingsUrl ? managerConnection : /^https?:/.test(currentPage) ? new URL(currentPage).origin : ''
+  const inSettings = settingsView || currentPage === settingsUrl
+  const chooseLocal = !currentOrigin || currentOrigin === state.url || resumeState.destination === 'local' || (inSettings && managerOpenedFromLocal)
+  saveResume({ running: true, destination: chooseLocal ? 'local' : resumeState.destination })
+  if (chooseLocal && mainWindow?.webContents.getURL().split('#')[0] === homeUrl) {
+    if (settingsView) reloadWorkspaceOnReturn = true
+    else openConsole()
+  }
+  return { ok: true }
 }
 
 ipcMain.handle('desktop:get-status', () => ({ ...state, credentialsFile: state.credentialsFile }))
@@ -2000,7 +2047,11 @@ ipcMain.handle('desktop:set-dsh-paused', (event, paused) => {
   requireManager(event)
   return dshMaintenance.setPaused(paused, () => requireManager(event))
 })
-ipcMain.handle('desktop:host-open-log', () => shell.openPath(path.join(state.userData, 'logs', 'host.log')))
+ipcMain.handle('desktop:host-open-log', (_event, processLog) => {
+  const hostLog = path.join(state.userData, 'host', 'logs', 'host.log')
+  const wrapperLog = path.join(state.userData, 'logs', 'host.log')
+  return shell.openPath(processLog !== true && fs.statSync(hostLog, { throwIfNoEntry: false })?.isFile() ? hostLog : wrapperLog)
+})
 ipcMain.handle('desktop:show-window', event => { requireManager(event); showWindow() })
 ipcMain.handle('desktop:open-pairing', () => { openServerManager('pairing'); return true })
 ipcMain.handle('desktop:pairing-qr', async (event, selected) => {
@@ -2052,7 +2103,7 @@ if (!gotLock) {
   app.on('before-quit', event => {
     if (!shuttingDown) {
       event.preventDefault()
-      if (updater.snapshot().phase !== 'installing') shutdownAndExit(0)
+      if (updater.snapshot().phase !== 'installing' && confirmDraftLoss('退出 XW Code')) shutdownAndExit(0)
     }
   })
 
@@ -2068,9 +2119,10 @@ if (!gotLock) {
     appLog(`userData: ${state.userData}`)
     appLog(`resources: ${RESOURCES_DIR}`)
     Menu.setApplicationMenu(null)
-    credentials = loadOrCreateCredentials()
-    writeStatus({ credentialsFile: state.credentialsFile, logsDir: path.join(state.userData, 'logs') })
     try {
+      savedConfig.recover()
+      credentials = loadOrCreateCredentials()
+      writeStatus({ credentialsFile: state.credentialsFile, logsDir: path.join(state.userData, 'logs') })
       if (canAutoUpdate && fs.existsSync(path.join(updateCache, 'pending.json'))) {
         // Restore the downloaded offer for offline use. Starting the app does
         // not authorize installation or closing the restored workspace.
@@ -2112,9 +2164,9 @@ if (!gotLock) {
       }
       if (hasResume) {
         try {
-          if (resumeState.running) {
+          if (resumeState.running && !services.busy && !serverProc && !shuttingDown) {
             try {
-              const { hostReady } = await startServices()
+              const { hostReady } = await changeServices(signal => startServices(signal))
               if (resumeState.destination === 'local') await hostReady
             } catch (error) {
               if (!serverOrigin(resumeState.destination)) throw error
@@ -2125,7 +2177,7 @@ if (!gotLock) {
             const url = workspaceUrl()
             if (url !== homeUrl) {
               if (settingsView) reloadWorkspaceOnReturn = true
-              else await mainWindow.loadURL(url)
+              else await loadWorkspacePage(url)
             }
           }
         } catch (error) {

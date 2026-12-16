@@ -180,7 +180,8 @@ export function codexCatalog(
     })
   }
   for (const workspace of fallbackWorkspaces) {
-    const workspaceId = `codex:cwd:${encodeURIComponent(workspace.path)}`
+    const workspaceId = codexCwdId(workspace.path)
+    if (workspaces.has(workspaceId)) continue
     workspaces.set(workspaceId, {
       workspaceId,
       title: workspace.name,
@@ -498,7 +499,7 @@ function codexThreadWorkspace(
       const workspaceId = projectById.get(match.project.id)
       if (workspaceId !== undefined) return workspaceId
     }
-    const fallbackId = `codex:cwd:${encodeURIComponent(display.cwd)}`
+    const fallbackId = codexCwdId(display.cwd)
     if (!workspaces.has(fallbackId)) {
       workspaces.set(fallbackId, {
         workspaceId: fallbackId,
@@ -526,12 +527,24 @@ function acpText(update: Record<string, unknown>): string | undefined {
   return undefined
 }
 
+// Only fold Windows paths for grouping. Keep the original Host path for
+// opening a thread, display and file operations. POSIX paths are case-sensitive.
+export function codexPathKey(path: string): string {
+  if (/^(?:[a-z]:[\\/]|\\\\|\/\/[^/])/i.test(path)) {
+    return path.replaceAll('/', '\\').toLowerCase().replace(/^[a-z]:/, drive => drive.toUpperCase()).replace(/\\+$/, '')
+  }
+  return path.replace(/\/+$/, '') || '/'
+}
+
+function codexCwdId(path: string): string {
+  return `codex:cwd:${encodeURIComponent(codexPathKey(path))}`
+}
+
 function containsPath(root: string, candidate: string): boolean {
-  const normalizedRoot = root.replace(/[\\/]+$/u, '') || root
-  const normalizedCandidate = candidate.replace(/[\\/]+$/u, '') || candidate
-  return normalizedCandidate === normalizedRoot
-    || normalizedCandidate.startsWith(`${normalizedRoot}/`)
-    || normalizedCandidate.startsWith(`${normalizedRoot}\\`)
+  const parent = codexPathKey(root)
+  const child = codexPathKey(candidate)
+  const separator = /^(?:[A-Z]:|\\\\)/.test(parent) ? '\\' : '/'
+  return child === parent || child.startsWith(parent === '/' ? '/' : parent + separator)
 }
 
 function basename(path: string): string {

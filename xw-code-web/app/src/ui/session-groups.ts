@@ -15,6 +15,7 @@ export interface SessionGroup {
   hostOnline: boolean
   workspaceId: string
   workspaceTitle: string
+  sessionListLimit?: number
   workspacePath: string
   backend: AgentBackend
   sessions: SessionInfo[]
@@ -112,6 +113,7 @@ export function buildSessionGroups(
           hostOnline: snapshot.host.online,
           workspaceId: workspace?.workspaceId ?? '__orphan',
           workspaceTitle: title,
+          sessionListLimit: workspace?.sessionListLimit,
           workspacePath: workspace?.path ?? '',
           backend,
           sessions: [],

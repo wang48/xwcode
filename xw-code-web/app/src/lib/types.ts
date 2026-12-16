@@ -68,6 +68,8 @@ export interface WorkspaceInfo {
   title: string
   path: string
   sessionIds: string[]
+  /** Present when a non-paginated catalog returned its maximum number of rows. */
+  sessionListLimit?: number
   /** Agent surface that owns this workspace (absent = native Harness). */
   backend?: AgentBackend
 }
@@ -283,6 +285,7 @@ export interface PromptImage {
 }
 
 export interface PromptOptions {
+  draftId?: string
   signal?: AbortSignal
   onWriterWait?: () => void
 }
@@ -473,8 +476,8 @@ export interface RemoteClient {
   sessionImage?(sessionId: string, reference: ImageReference): Promise<string>
   forkSession?(sessionId: string): Promise<string>
   steerCodexTurn?(sessionId: string, expectedTurnId: string, text: string, images?: PromptImage[]): Promise<void>
-  submitCodexInput?(sessionId: string, text: string, images?: PromptImage[], followUpBehavior?: CodexFollowUpBehavior): Promise<CodexInputResult>
-  queueExternalCodexTurn?(sessionId: string, text: string, images?: PromptImage[]): Promise<void>
+  submitCodexInput?(sessionId: string, text: string, images?: PromptImage[], followUpBehavior?: CodexFollowUpBehavior, draftId?: string): Promise<CodexInputResult>
+  queueExternalCodexTurn?(sessionId: string, text: string, images?: PromptImage[], draftId?: string): Promise<void>
   codexQueue?(sessionId: string): Promise<CodexQueueSnapshot>
   readCodexQueueEdit?(sessionId: string, itemId: string): Promise<CodexQueueEdit>
   updateCodexQueue?(sessionId: string, itemId: string, text: string, revision: string): Promise<void>

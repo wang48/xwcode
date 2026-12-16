@@ -48,6 +48,7 @@ import {
   agentCwdWorkspacePath,
   codexCatalog,
   codexModelSelection,
+  codexPathKey,
   codexSessionInfo,
   codexHistoryMessages,
   codexItemsToMessages,
@@ -68,6 +69,7 @@ import { foldHistory } from './fold-history.js'
 import { dshUserMessageText } from './message-fields.js'
 import { executeHostFileRead, executeHostListDir } from './host-files.js'
 import { foldHistoryStats, mergeSessionStats } from './history-stats.js'
+import { parseReplies } from './codex-question-envelope.js'
 import { randomUuid, type DeviceIdentity } from './identity.js'
 import { SessionPreferences } from './session-preferences.js'
 import { sha256 } from '@noble/hashes/sha256'
@@ -476,7 +478,8 @@ export class RemoteConnection {
         // The next catalog poll can fail. Its fallback must reflect the acknowledged write.
         const sessions = catalog.sessions.filter(item => item.sessionId !== sessionId)
         const restored = archived ? undefined : projectCodexThread(result.thread)
-        const workspace = restored && catalog.workspaces.find(item => item.path === restored.cwd)
+        const cwdKey = restored?.cwd ? codexPathKey(restored.cwd) : undefined
+        const workspace = cwdKey ? catalog.workspaces.find(item => codexPathKey(item.path) === cwdKey) : undefined
         if (restored) sessions.push(codexSessionInfo(restored, workspace?.workspaceId))
         const workspaces = catalog.workspaces.map(item => {
           const ids = item.sessionIds.filter(id => id !== sessionId)
@@ -688,19 +691,28 @@ export class RemoteConnection {
   }
 
   private async readAcpCatalog(backend: AcpAgentBackend): Promise<SessionCatalog> {
+    const core = this.requireCore()
     const acp = this.acpClient()
     const roots = await acp.listWorkspaces(backend, undefined, true)
     const previous = this.lastCatalogs.get(backend)
-    const workspaces: WorkspaceInfo[] = []
-    const sessions: SessionInfo[] = []
-    for (const root of roots.slice(0, 12)) {
-      const path = typeof root.path === 'string' ? root.path : ''
-      if (!path) continue
+    const limit = 100 // Maximum per directory in the pinned ACP protocol, without a cursor.
+    const valid = roots.filter(root => typeof root?.path === 'string' && root.path)
+    const results: {workspace: WorkspaceInfo; sessions: SessionInfo[]}[] = []
+    const pending = valid.entries()
+    const readNext = async () => {
+      for (const [index, root] of pending) {
+        if (core !== this.core) return
+        results[index] = await readWorkspace(root)
+      }
+    }
+    const readWorkspace = async ({ path, title: label }: typeof valid[number]) => {
       const workspaceId = agentCwdWorkspaceId(backend, path)
-      const title = typeof root.title === 'string' && root.title.length > 0 ? root.title : path.split(/[\\/]/).filter(Boolean).at(-1) ?? path
+      const title = typeof label === 'string' && label.length > 0 ? label : path.split(/[\\/]/).filter(Boolean).at(-1) ?? path
       let rows: SessionInfo[]
+      let sessionListLimit: number | undefined
       try {
-        const items = await acp.listSessions(path, backend, 100, undefined, true)
+        const items = await acp.listSessions(path, backend, limit, undefined, true)
+        if (items.length >= limit) sessionListLimit = limit
         rows = items.flatMap(item => {
           const session = acpSessionInfo(backend, item, path, workspaceId)
           return session ? [session] : []
@@ -708,11 +720,14 @@ export class RemoteConnection {
       } catch {
         // A single unreadable project should keep its last rows while its peers update.
         rows = previous?.sessions.filter(row => row.workspaceId === workspaceId) ?? []
+        sessionListLimit = previous?.workspaces.find(row => row.workspaceId === workspaceId)?.sessionListLimit
       }
-      workspaces.push({ workspaceId, title, path, sessionIds: rows.map(row => row.sessionId), backend })
-      sessions.push(...rows)
+      const workspace = { workspaceId, title, path, sessionIds: rows.map(row => row.sessionId), backend, sessionListLimit }
+      return { workspace, sessions: rows }
     }
-    return { workspaces, sessions }
+    // Bound the in-flight RPCs, not the number of projects visible to the user.
+    await Promise.all(Array.from({length: Math.min(4, valid.length)}, readNext))
+    return { workspaces: results.map(result => result.workspace), sessions: results.flatMap(result => result.sessions) }
   }
 
   private acpClient(): AgentAcpClient {
@@ -1423,35 +1438,72 @@ export class RemoteConnection {
     await Promise.all([alpha?.closeSessionFollow?.().catch(() => undefined), stream?.close(), releaseClaude])
   }
 
-  private inputReceipt(namespace: string, nativeId: string, text: string, images: PromptImage[]) {
+  private inputReceipt(namespace: string, nativeId: string, text: string, images: PromptImage[], draftId?: string) {
     const digest = sha256.create().update(sha256(text))
     for (const { mediaType, data } of images) digest.update(sha256(mediaType)).update(sha256(data))
-    const key = JSON.stringify([namespace, this.options.serverUrl, this.options.identity.deviceId,
-      this.options.host.membershipId, this.options.host.deviceId, nativeId, bytesToHex(digest.digest())])
-    let previous = this.pendingInputIds.get(key)
-    try { previous ??= globalThis.sessionStorage?.getItem(key) ?? undefined } catch { /* storage may be disabled */ }
-    const [route, priorId] = previous?.split(':') ?? []
-    const id = priorId || previous || randomUuid()
+    const scope = [namespace, this.options.serverUrl, this.options.identity.deviceId,
+      this.options.host.membershipId, this.options.host.deviceId, nativeId]
+    const key = JSON.stringify([...scope, bytesToHex(digest.digest())])
+    const prefix = JSON.stringify(scope).slice(0, -1) + ','
+    const pending = this.pendingInputIds
+    // Snapshot only this thread's pre-existing attempts. A late acknowledgement
+    // must not retire a draft submitted after it, including one with identical text.
+    const older = new Map<string, string>()
+    try {
+      const storage = globalThis.sessionStorage
+      for (let i = 0; i < storage?.length; i++) {
+        const name = storage.key(i)
+        if (!name?.startsWith(prefix)) continue
+        const value = storage.getItem(name)
+        if (value) older.set(name, value)
+      }
+    } catch { /* storage may be disabled */ }
+    for (const [name, value] of pending) if (name.startsWith(prefix)) older.set(name, value)
+    // Existing v1 values are "id", "legacy:id" or "queue:id". Only an explicit
+    // discard starts a new draft before acknowledgement. Reloads can still retry.
+    const [previous, previousDraft] = older.get(key)?.split('|') ?? []
+    older.delete(key)
+    const reply = namespace !== 'xwCode.harnessInput.v1' && !!parseReplies(text)
+    const tag = reply ? 'reply' : draftId ?? previousDraft
+    const retry = !!previous && (reply || !draftId || draftId === previousDraft)
+    const [route, priorId] = retry ? previous.split(':') : []
+    const id = retry ? priorId || previous : randomUuid()
+    let saved: string
     const persist = (value: string) => {
-      this.pendingInputIds.set(key, value)
-      try { globalThis.sessionStorage?.setItem(key, value) } catch { /* retain the in-memory ID */ }
+      saved = tag ? value + '|' + tag : value
+      pending.set(key, saved)
+      try { globalThis.sessionStorage?.setItem(key, saved) } catch { /* retain the in-memory ID */ }
     }
-    if (!previous) persist(id)
-    return { id, retry: Boolean(previous), route: priorId ? route : undefined,
-      markLegacy: (kind: 'legacy' | 'queue') => persist(kind + ':' + id), clear: () => {
-      this.pendingInputIds.delete(key)
-      try { globalThis.sessionStorage?.removeItem(key) } catch { /* storage may be disabled */ }
-    } }
+    persist(retry ? previous : id)
+    const remove = (name: string, value: string) => {
+      if (pending.get(name) === value) pending.delete(name)
+      try {
+        const storage = globalThis.sessionStorage
+        if (storage?.getItem(name) === value) storage.removeItem(name)
+      } catch { /* storage may be disabled */ }
+    }
+    return {
+      id, retry, route: priorId ? route : undefined,
+      markLegacy: (kind: 'legacy' | 'queue') => {
+        if (pending.get(key) === saved) persist(kind + ':' + id)
+      },
+      clear: () => remove(key, saved),
+      accepted: () => {
+        remove(key, saved)
+        // Question cards have their own send lifecycle, independent of the composer.
+        if (!reply) for (const [name, value] of older) if (!value.endsWith('|reply')) remove(name, value)
+      },
+    }
   }
 
-  async queueExternalCodexTurn(sessionId: string, text: string, images: PromptImage[] = []): Promise<void> {
+  async queueExternalCodexTurn(sessionId: string, text: string, images: PromptImage[] = [], draftId?: string): Promise<void> {
     if (!this.lastWriteControl?.canQueue || this.currentSessionId !== sessionId) throw new Error('会话状态已变化，请重新检查原窗口。')
     const { nativeId, backend } = splitAgentSessionId(sessionId)
     const input = codexPromptInput(text, images)
     if (backend !== 'codex' || !input.length) throw new Error('请添加要发送到原窗口的文字或图片。')
-    const receipt = this.inputReceipt('xwCode.queue.v1', nativeId, text, images)
+    const receipt = this.inputReceipt('xwCode.queue.v1', nativeId, text, images, draftId)
     await this.dispatchExternalQueue(nativeId, input, receipt.id)
-    receipt.clear()
+    receipt.accepted()
   }
 
   private selectedCodexThread(sessionId: string) {
@@ -1577,7 +1629,7 @@ export class RemoteConnection {
         ? {serviceTier: selection.serviceTier} : {}) }
   }
 
-  async submitCodexInput(sessionId: string, text: string, images: PromptImage[] = [], followUpBehavior?: CodexFollowUpBehavior): Promise<CodexInputResult> {
+  async submitCodexInput(sessionId: string, text: string, images: PromptImage[] = [], followUpBehavior?: CodexFollowUpBehavior, draftId?: string): Promise<CodexInputResult> {
     text = text.trim()
     const {nativeId, backend} = splitAgentSessionId(sessionId)
     if (backend !== 'codex' || this.currentSessionId !== sessionId) throw new Error('请选择要发送的 Codex 会话。')
@@ -1592,13 +1644,13 @@ export class RemoteConnection {
     if (!input.length) throw new Error('请添加文字或图片。')
     const generation = this.selectionGeneration
     const turnModel = this.codexTurnModel(nativeId)
-    const receipt = this.inputReceipt('xwCode.submit.v1', nativeId, text, images)
-    const unconfirmed = '尚未确认消息是否送达，请核对会话记录。草稿已保留。'
+    const receipt = this.inputReceipt('xwCode.submit.v1', nativeId, text, images, draftId)
+    const unconfirmed = '尚未确认消息是否送达，请核对会话记录和队列。草稿已保留。保留原稿可重试，清空后再输入将作为新消息发送。'
     if (receipt.route === 'legacy') throw new Error('旧版主机尚未确认上次发送的结果。请先核对原会话记录，避免重复发送。')
     const sendToLegacyQueue = async () => {
       receipt.markLegacy('queue')
       await this.dispatchExternalQueue(nativeId, input, receipt.id)
-      receipt.clear()
+      receipt.accepted()
       return 'queued' as const
     }
     if (receipt.route === 'queue') return sendToLegacyQueue()
@@ -1613,7 +1665,7 @@ export class RemoteConnection {
       try {
         if (control?.canSteer && control.turnId) {
           await this.steerCodexTurn(sessionId, control.turnId, text, images)
-          receipt.clear()
+          receipt.accepted()
           return 'steered'
         }
         await this.prompt(sessionId, text, images)
@@ -1623,7 +1675,7 @@ export class RemoteConnection {
             code === 'CODEX_CONTROL_CHANGED' || code === 'INVALID_MESSAGE' || code === 'CODEX_THREAD_NOT_ALLOWED') receipt.clear()
         throw cause
       }
-      receipt.clear()
+      receipt.accepted()
       return 'started'
     }
     if (this.hostRuntimeCapabilities()?.codexSubmit === 'unsupported') return sendWithLegacyControl()
@@ -1657,7 +1709,7 @@ export class RemoteConnection {
     }
     if (!isRecord(result) || result.clientUserMessageId !== receipt.id ||
         (result.status !== 'started' && result.status !== 'steered' && result.status !== 'queued')) throw new Error(unconfirmed)
-    receipt.clear()
+    receipt.accepted()
     if (result.status === 'started') this.newCodexThreads.delete(nativeId)
     if (this.rejectedCodexPrompts.delete(sessionId)) this.historyCache.delete(sessionId)
     const terminal = this.lastTerminalCodexTurn
@@ -1754,14 +1806,14 @@ export class RemoteConnection {
     const alpha = this.requireAlpha()
     if (this.harnessSubmissions.has(sessionId)) throw new Error('此会话已有一条消息正在提交。')
     const controller = new AbortController()
-    const receipt = this.inputReceipt('xwCode.harnessInput.v1', sessionId, text, images)
+    const receipt = this.inputReceipt('xwCode.harnessInput.v1', sessionId, text, images, options.draftId)
     const abort = () => controller.abort()
     this.harnessSubmissions.set(sessionId, controller)
     if (options.signal?.aborted) abort()
     else options.signal?.addEventListener('abort', abort, { once: true })
     try {
       await sendHarnessInput(() => alpha.sessionPrompt(sessionId, text, receipt.id, images), controller.signal, options.onWriterWait)
-      receipt.clear()
+      receipt.accepted()
     } catch (error) {
       if (this.alpha === alpha && !this.closedByUser && isDshQuotaFailure(error)) this.invalidateAccountQuota('harness')
       const failure = dshAdapterFailure(error)
@@ -1859,6 +1911,7 @@ export class RemoteConnection {
           // Older gateways may expose only workspace/follow. Keep cwd-only creation
           // for genuinely unregistered directories on those hosts.
           if (!isRecord(error) || !['METHOD_NOT_ALLOWED', 'METHOD_NOT_FOUND', 'FEATURE_NOT_SUPPORTED',
+            'gateway/method-unavailable', 'gateway/definition-unavailable', 'gateway/invocation-unavailable',
             'ENDPOINT_NOT_ALLOWED', 'TYPERT_ENDPOINT_NOT_ALLOWED'].includes(String(error.code))) throw error
           const { items } = await alpha.workspaceList()
           nativeWorkspaceId = items.find(item => item.path && harnessPathKey(item.path) === harnessPathKey(harnessCwd))?.workspaceId

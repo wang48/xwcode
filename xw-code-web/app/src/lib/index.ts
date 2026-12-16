@@ -384,12 +384,12 @@ class BrowserRemoteClient implements RemoteClient {
     return this.guard(() => this.requireConnection().forkSession(sessionId))
   }
 
-  async queueExternalCodexTurn(sessionId: string, text: string, images?: PromptImage[]): Promise<void> {
-    return this.guard(() => this.requireConnection().queueExternalCodexTurn(sessionId, text, images))
+  async queueExternalCodexTurn(sessionId: string, text: string, images?: PromptImage[], draftId?: string): Promise<void> {
+    return this.guard(() => this.requireConnection().queueExternalCodexTurn(sessionId, text, images, draftId))
   }
 
-  async submitCodexInput(sessionId: string, text: string, images?: PromptImage[], followUpBehavior?: CodexFollowUpBehavior) {
-    return this.guard(() => this.requireConnection().submitCodexInput(sessionId, text, images, followUpBehavior))
+  async submitCodexInput(sessionId: string, text: string, images?: PromptImage[], followUpBehavior?: CodexFollowUpBehavior, draftId?: string) {
+    return this.guard(() => this.requireConnection().submitCodexInput(sessionId, text, images, followUpBehavior, draftId))
   }
 
   async codexQueue(sessionId: string) {

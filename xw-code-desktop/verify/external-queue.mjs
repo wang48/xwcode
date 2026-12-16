@@ -73,7 +73,7 @@ export function createExternalQueueFixture() {
       await Promise.all([domain.start(), terminal.start()])
       assert.ok(domain.isAvailable(), JSON.stringify(domain.status()))
       const desktop = domain.createPeer({connectionId:'moved-desktop',peerDeviceId:'moved-desktop'}, async () => {})
-      let threadId, queuedId
+      let threadId, firstId, queuedId
       const list = async () => (await desktop.call({method:'dsh/threadQueue/list',params:{threadId}})).items
       const loadedHere = async () => (await domain.appServer.call('thread/loaded/list',{limit:256})).data.includes(threadId)
       await withNativeCodex(binary, async native => {
@@ -84,7 +84,8 @@ export function createExternalQueueFixture() {
         await desktop.openStream({streamId:'same-stream',threadId})
         assert.ok((await native(4, 'thread/loaded/list', {})).data.includes(threadId))
         assert.equal(await loadedHere(), false)
-        await native(5,'thread/queue/add',{threadId,clientUserMessageId:randomUUID(),input:textInput(afterMove)})
+        const first = await native(5,'thread/queue/add',{threadId,clientUserMessageId:randomUUID(),input:textInput(afterMove)})
+        firstId = first.queuedSubmission.id
         const queued = await native(6,'thread/queue/add',{threadId,clientUserMessageId:randomUUID(),input:textInput(movedSteer)})
         queuedId = queued.queuedSubmission.id
         const item = (await list()).find(entry => entry.id === queuedId)
@@ -98,6 +99,17 @@ export function createExternalQueueFixture() {
         catch (error) { if (!/active writer/i.test(error.message)) throw error; return false }
       }, 'shared terminal to resume the released thread')
       assert.equal(await loadedHere(), true)
+      // Some native versions pause the queue after an interrupted turn.
+      // Act as the terminal user only for that state and the original first ID.
+      const latest = (await terminal.call('thread/read',{threadId,includeTurns:true})).thread
+      if (latest.status.type === 'idle' && latest.turns.at(-1)?.status === 'interrupted') {
+        const {data} = await terminal.call('thread/queue/list',{threadId})
+        if (data[0]?.id === firstId) {
+          assert.equal(data[1]?.id, queuedId)
+          await terminal.call('thread/queue/start', {threadId, queuedSubmissionId:firstId})
+          console.log('Native terminal resumed the paused queue after its previous writer was interrupted')
+        }
+      }
       await until(() => requests.some(r => r.prompt === afterMove), 'first transferred queue entry to start on the shared server')
       const {data:[live]} = await terminal.call('thread/turns/list',{threadId,limit:1,sortDirection:'desc',itemsView:'summary'})
       assert.equal(live.status, 'inProgress')
@@ -111,6 +123,7 @@ export function createExternalQueueFixture() {
       await until(async () => (await turns()).some(turn => turn.id === live.id && turn.status === 'completed'), 'shared turn to finish')
       assert.deepEqual((await turns()).flatMap(turn => turn.items.filter(i => i.type === 'userMessage' &&
         i.content.some(part => part.text === movedSteer)).map(() => turn.id)), [live.id])
+      assert.equal(requests.filter(r => r.prompt === afterMove).length, 1)
       assert.equal(requests.filter(r => r.prompt === movedSteer).length, 1)
       assert.deepEqual(await list(), [])
       console.log('PASS  The same XW stream followed the native queue onto the shared server and steered its pending message into the active turn exactly once')
@@ -227,9 +240,15 @@ export function createExternalQueueFixture() {
     }}
     const phone = domain.createPeer({connectionId:'phone',peerDeviceId:'phone'}, async () => {})
     const completed = new Set()
+    const owners = new Map()
     const observe = line => {
       const event = JSON.parse(line)
       if (event.id !== undefined || event.params?.threadId !== threadId || !event.method) return
+      // Native idle status clears ownership before turn/completed. Observe the
+      // actual route after the native user item arrives, while the turn is active.
+      if (event.method === 'item/completed' && event.params.item?.type === 'userMessage') {
+        owners.set(event.params.turnId, domain.turnOwners.get(threadId))
+      }
       if (event.method === 'turn/completed') completed.add(event.params.turn.id)
       void domain.handleInbound({...event,kind:'notification'})
     }
@@ -264,7 +283,10 @@ export function createExternalQueueFixture() {
       assert.equal((await list()).items.length,0)
       const turns = (await owner('thread/read',{threadId,includeTurns:true})).thread.turns
       assert.ok(turns.find(t => t.id === item.turnId)?.items.some(i => i.type === 'userMessage' && i.content.some(b => b.text === steerPrompt)))
-      console.log('PASS  XW steered a queued message once in the original turn and received completion of the following queued turn')
+      const queued = turns.find(t => t.items.some(i => i.type === 'userMessage' && i.content.some(b => b.text === followUp)))
+      assert.ok(queued)
+      assert.deepEqual(owners.get(queued.id), {connectionId:'phone',peerDeviceId:'phone',turnId:queued.id})
+      console.log('PASS  XW steered once and routed the auto-started follow-up to its submitting phone')
       await verifyMovedThread(binary, env, CodexRemoteDomain)
     } finally {
       releaseHost()

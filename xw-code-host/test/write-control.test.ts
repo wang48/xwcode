@@ -432,6 +432,115 @@ test('Codex writer recovery respects the precise turn, authenticated device and 
     assert.deepEqual(await phone.call(action('remove',rows[1].id)), {deleted:false})
     assert.deepEqual(await phone.call(action('steer','gone')), {steered:false})
   })
+  for (const shared of [false, true]) await t.test(`queued approvals follow the proven sender, shared=${shared}`, async () => {
+    const threadId = 'queue-approval-' + shared
+    const domain = new CodexRemoteDomain({enabled:true, dataDir:directory}, {warn() {}})
+    const thread = {id:threadId, cwd:directory, status:{type:'idle'}}
+    const queue: {id:string; clientUserMessageId:string; input:unknown[]}[] = []
+    const approvals: {connectionId:string; requestHandle:string}[] = []
+    const responses: unknown[] = []
+    domain.sharedAppServer = shared
+    domain.available = true
+    domain.readKnownThread = async () => ({thread, cwd:directory})
+    domain.appServer = {
+      isReady: () => true,
+      async respond(id:number, response:unknown) { responses.push([id, response]) },
+      async call(method:string, params:any) {
+        if (method === 'thread/resume') return {thread, model:'test'}
+        if (method === 'turn/start') {
+          thread.status.type = 'active'
+          return {turn:{id:'initial'}}
+        }
+        if (method === 'thread/queue/list') return {data:queue}
+        if (method === 'thread/queue/add') {
+          const queuedSubmission = {id:randomUUID(), clientUserMessageId:params.clientUserMessageId, input:params.input}
+          queue.push(queuedSubmission)
+          return {queuedSubmission}
+        }
+        if (method === 'thread/queue/update') {
+          const queuedSubmission = queue.find(entry => entry.id === params.queuedSubmissionId)!
+          queuedSubmission.input = params.input
+          return {queuedSubmission}
+        }
+        throw new Error(method)
+      },
+    }
+    const connect = async (connectionId:string, peerDeviceId:string) => {
+      const peer = domain.createPeer({connectionId, peerDeviceId}, async (_event:string, data:any) => {
+        if (data.frame?.params.requestHandle) approvals.push({connectionId, requestHandle:data.frame.params.requestHandle})
+      })
+      await peer.openStream({threadId, streamId:connectionId})
+      return peer
+    }
+    const send = (text:string) => ({method:'dsh/submitInput', params:{
+      threadId, input:[{type:'text', text}], clientUserMessageId:randomUUID(), followUpBehavior:'queue',
+    }})
+    const notify = (method:string, params:object) => domain.handleInbound({kind:'notification',method,params:{threadId,...params}})
+    const finish = async (id:string) => {
+      thread.status.type = 'idle'
+      await notify('turn/completed', {turn:{id,status:'completed'}})
+    }
+    const request = (turnId:string, id:number) => domain.handleInbound({kind:'request', id,
+      method:'item/fileChange/requestApproval', params:{threadId, turnId, itemId:'file'}})
+    const desktop = await connect('desktop','desk')
+    const phone = await connect('mobile','phone')
+    assert.equal((await desktop.call(send('start'))).status, 'started')
+    assert.equal((await phone.call(send('same'))).status, 'queued')
+    assert.equal((await desktop.call(send('same'))).status, 'queued')
+    const collision = send('ambiguous')
+    await phone.call(collision)
+    await desktop.call(collision)
+    const edit = {threadId, itemId:queue[0]!.id}
+    const {revision} = await phone.call({method:'dsh/threadQueue/readEdit', params:edit})
+    await phone.call({method:'dsh/threadQueue/update', params:{...edit, revision, text:'edited'}})
+    await domain.detachPeer('mobile')
+    const replacement = await connect('reconnected','phone')
+    await finish('initial')
+
+    // Another native turn cannot inherit an approval route from queue order,
+    // a colliding client ID with different content, or a later steer.
+    thread.status.type = 'active'
+    const clientId = queue[0]!.clientUserMessageId
+    await notify('turn/started', {turn:{id:'native'}})
+    await notify('item/started', {turnId:'native',item:{type:'userMessage',clientId,content:[{type:'text',text:'other'}]}})
+    await notify('item/started', {turnId:'native',item:{type:'userMessage',clientId,content:queue[0]!.input}})
+    assert.equal(domain.turnOwners.has(threadId), false)
+    await request('native', 10)
+    assert.deepEqual(approvals.slice(), [])
+    assert.deepEqual(responses.splice(0), shared ? [] : [[10, {decision:'decline'}]])
+    await finish('native')
+
+    for (const [index, connectionId] of ['reconnected','desktop'].entries()) {
+      const next = queue.shift()!
+      const id = 'queued-' + index
+      thread.status.type = 'active'
+      const item = {type:'userMessage', clientId:next.clientUserMessageId, content:next.input}
+      await notify('turn/started', {turn:{id, items:index ? [item] : []}})
+      if (!index) await notify('item/started', {turnId:id, item})
+      await request('initial', 42)
+      assert.deepEqual(approvals.slice(), [])
+      assert.deepEqual(responses.splice(0), shared ? [] : [[42, {decision:'decline'}]])
+      await request(id, index)
+      assert.equal(approvals.length, 1)
+      const delivered = approvals.shift()!
+      assert.equal(delivered.connectionId, connectionId)
+      assert.deepEqual(responses, [])
+      const answer = {requestHandle:delivered.requestHandle, decision:'decline'}
+      await assert.rejects((index ? replacement : desktop).respond(answer), {code:'CODEX_APPROVAL_NOT_FOUND'})
+      await (index ? desktop : replacement).respond(answer)
+      assert.deepEqual(responses.splice(0), [[index, {decision:'decline'}]])
+      await finish(id)
+    }
+    const ambiguous = queue.shift()!
+    thread.status.type = 'active'
+    await notify('turn/started', {turn:{id:'ambiguous',items:[
+      {type:'userMessage',clientId:ambiguous.clientUserMessageId,content:ambiguous.input},
+    ]}})
+    assert.equal(domain.turnOwners.has(threadId), false)
+    await request('ambiguous', 12)
+    assert.deepEqual(approvals, [])
+    assert.deepEqual(responses, shared ? [] : [[12, {decision:'decline'}]])
+  })
   await t.test('queued drafts edit in place with private attachments, full text and stale-write protection', async () => {
     const threadId = 'queue-edit'
     const thread = {id:threadId, status:{type:'idle'}, cwd:directory}
@@ -760,9 +869,33 @@ test('Codex writer recovery respects the precise turn, authenticated device and 
     queueSupported = false
     assert.deepEqual(await host().call(auto), automatic)
     assert.equal(dispatched, 4)
+    // A new Host process can repair both layers of a lost automatic queue
+    // receipt, without routing the retry through a now idle writer.
+    queueSupported = true
+    loseResponse = true
+    const pending = {...auto, params:{...auto.params, clientUserMessageId:randomUUID()}}
+    const uncertain = {code:'CODEX_SUBMIT_UNCONFIRMED'}
+    await assert.rejects(host().call(pending), uncertain)
+    const nativeInput = lastNativeInput
+    threadStatus = 'idle'
+    await assert.rejects(host().call(pending), uncertain)
+    recoveredMessageId = randomUUID()
+    await assert.rejects(host().call(pending), uncertain)
+    recoveredMessageId = pending.params.clientUserMessageId
+    lastNativeInput = [{type:'image',url:'data:image/png;base64,AQIE'}]
+    await assert.rejects(host().call(pending), uncertain)
+    lastNativeInput = nativeInput
+    const confirmed = {status:'queued',clientUserMessageId:recoveredMessageId}
+    assert.deepEqual(await host().call(pending), confirmed)
+    recoveredMessageId = undefined
+    queueSupported = false
+    assert.deepEqual(await host().call(pending), confirmed)
+    assert.deepEqual(await host().call({...pending,method:'dsh/queueExternalTurn'}), confirmed)
+    await assert.rejects(host().call({...pending,params:{...pending.params,input:submit.params.input}}), {code:'REQUEST_CONFLICT'})
+    assert.equal(dispatched, 5)
     allowed = false
     await assert.rejects(phone.call(submit), {code:'CODEX_THREAD_NOT_ALLOWED'})
-    assert.equal(dispatched, 4)
+    assert.equal(dispatched, 5)
   })
   const domain = new CodexRemoteDomain({enabled: true}, {warn() {}})
   let status = 'idle'

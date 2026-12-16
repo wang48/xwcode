@@ -17,6 +17,7 @@ import { verifyComposerMenu } from './composer-menu.mjs'
 import { verifyImagePaste } from './composer-images.mjs'
 import { verifySessionNavigation, verifyStartDraft } from './session-navigation.mjs'
 import { verifySessionCreateRace } from './session-create-race.mjs'
+import { verifyDelayedFork, verifyQueueEditReconnect, verifyUnindexedDraft } from './session-drafts.mjs'
 import { verifyQuestionInput } from './question-input.mjs'
 import { verifyUsageRotation, verifyUsageSwitch } from './usage-interactions.mjs'
 
@@ -1321,6 +1322,9 @@ try {
   await check('Desktop / unsent task follows creation only', () => verifyStartDraft(browser, prepare))
   await check('Composer / copied files, screenshots and quick successive pastes survive creation and send', () => verifyImagePaste(browser, prepare))
   await check('Project / delayed creation preserves newer navigation and search', () => verifySessionCreateRace(browser, prepare, row))
+  await check('Desktop / keep unindexed drafts across refresh and reconnect', () => verifyUnindexedDraft(browser, prepare, row))
+  await check('Mobile / Codex fork respects later navigation and edits', () => verifyDelayedFork(browser, prepare, row))
+  await check('Mobile / queue edits survive reconnect and detect conflicts', () => verifyQueueEditReconnect(browser, prepare, row))
   await check('Codex / custom answers, radio choices and IME composition', () => verifyQuestionInput(browser, prepare, row))
   await check('Desktop / late sends respect search focus and usage follows the session', () => verifyUsageSwitch(browser, prepare, row))
   await check('Mobile / live usage, rotation and process-only replies', () => verifyUsageRotation(browser, prepare, row))

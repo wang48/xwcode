@@ -297,7 +297,8 @@ export function Shell({
   const organizingRef = useRef(false)
   const hostGeneration = useRef(0)
   const creatingOnGeneration = useRef<number | undefined>(undefined)
-  const unindexedProjectSessions = useRef(new Set<string>())
+  const unindexed = useMemo(() => hostScope ? drafts.unindexedSessions(hostScope) : new Map<string, SessionInfo>(),
+    [drafts, hostScope])
   const projectNavigation = useRef(0)
   // A project shortcut doesn't block navigation while the Host creates the thread.
   // Track changes, including a trip away and back to the same view.
@@ -310,7 +311,6 @@ export function Shell({
     setArchiveOpen(false)
     return () => {
       hostGeneration.current++
-      unindexedProjectSessions.current.clear()
     }
   }, [host?.deviceId, connection])
 
@@ -421,18 +421,16 @@ export function Shell({
         setWorkspaces(previous => replaceCatalogSource(previous, source, catalog.workspaces))
         // Stop retaining a local thread as soon as the Host indexes it. A later
         // omission then reflects an archive or removal on another device.
-        const unindexed = unindexedProjectSessions.current
-        if (unindexed.size) {
-          for (const item of catalog.sessions) unindexed.delete(item.sessionId)
-        }
-        const pendingIds = unindexed.size ? new Set(unindexed) : undefined
+        if (unindexed.size) for (const item of catalog.sessions) unindexed.delete(item.sessionId)
+        const local = [...unindexed.values()].filter(item => backendOf(item) === source)
         setSessions(previous => {
           const current = previous.find(item => item.sessionId === selectedRef.current && backendOf(item) === source)
           const incoming = reconcileSessionActivity(previous, catalog.sessions, liveUpdates)
           if (current && !incoming.some(item => item.sessionId === current.sessionId)) incoming.push(current)
-          if (pendingIds) {
-            for (const item of previous) {
-              if (item !== current && pendingIds.has(item.sessionId) && backendOf(item) === source) incoming.push(item)
+          if (local.length) {
+            const prior = new Map(previous.map(item => [item.sessionId, item]))
+            for (const item of local) {
+              if (item.sessionId !== current?.sessionId) incoming.push(prior.get(item.sessionId) ?? item)
             }
           }
           return replaceCatalogSource(previous, source, incoming)
@@ -475,7 +473,7 @@ export function Shell({
       window.removeEventListener('pageshow', syncVisible)
       document.removeEventListener('visibilitychange', syncVisible)
     }
-  }, [activity, preview, backendStatuses, client, connection, host, switchingHostId, visibleSources])
+  }, [activity, preview, backendStatuses, client, connection, host, switchingHostId, unindexed, visibleSources])
 
   // Agent capabilities of the connected Host (native Harness + Codex/ACP).
   useEffect(() => {
@@ -1161,7 +1159,7 @@ export function Shell({
         if (indexed.running || indexed.blank !== undefined) return previous
         return previous.map(item => item === indexed ? { ...item, blank: true } : item)
       })
-      if (project) unindexedProjectSessions.current.add(created.sessionId)
+      unindexed.set(created.sessionId, { ...created, blank: true })
       if (!project || navigation === projectNavigation.current) {
         if (project) {
           changeQuery('')
@@ -1247,10 +1245,11 @@ export function Shell({
       setWriteConflict(undefined)
       setSendError(undefined)
       try {
+        const { draftId } = drafts.get(hostScope, sessionId).snapshot()
         const result = automatic
-          ? await client.submitCodexInput!(sessionId, text, images, followUpBehavior)
+          ? await client.submitCodexInput!(sessionId, text, images, followUpBehavior, draftId)
           : await client.prompt(sessionId, text, images, backend === 'harness' ? {
-            signal: options?.signal,
+            draftId, signal: options?.signal,
             onWriterWait: () => {
               // The writer rejected this prompt before acceptance. Keep only the draft while waiting.
               if (pending && outgoingBySession.current.get(sessionId)?.user.id === pending.user.id) publishOutgoing(sessionId, undefined)
@@ -1293,7 +1292,7 @@ export function Shell({
         return false
       }
     },
-    [client, selectedId, inputReady, messages, running, writeControl, publishOutgoing, confirmFirstTurn, interrupt],
+    [client, drafts, hostScope, selectedId, inputReady, messages, running, writeControl, publishOutgoing, confirmFirstTurn, interrupt],
   )
 
   const handleCancel = useCallback(async (): Promise<void> => {
@@ -1444,7 +1443,7 @@ export function Shell({
     onQueueExternal: writeControl?.canQueue && client.queueExternalCodexTurn && selectedId
       ? async (text, images) => {
         if (selectedRef.current !== selectedId) throw new Error('请选择原会话。')
-        await client.queueExternalCodexTurn!(selectedId, text, images)
+        await client.queueExternalCodexTurn!(selectedId, text, images, drafts.get(hostScope, selectedId).snapshot().draftId)
         if (selectedRef.current === selectedId) setSendError(undefined)
       } : undefined,
     observingTurn: selectedBackend === 'codex' && running && (writeControl?.canTakeOver === true || (!sending && !writeControl?.canRelease)),
@@ -1505,20 +1504,19 @@ export function Shell({
       const selection = requestRef.current
       if (!source || source !== selectedId || !client.forkSession) return
       const backend = sessionBackendFromId(source)
-      if (backend === 'harness' && (!host || switchingHostId || client.getState() !== 'connected')) return
-      const moveDraft = backend === 'harness' && host ? drafts.prepareHarnessFork(host, source) : undefined
+      if (!host || switchingHostId || client.getState() !== 'connected') return
+      const moveDraft = drafts.prepareFork(host, source)
       // Back to the mobile list and back into this same chat keeps the original
       // subscription, but cancels the earlier intent to move to a branch.
       const navigation = projectNavigation.current
-      const current = () => requestRef.current === selection && (!moveDraft ||
-        (navigation === projectNavigation.current && selectedRef.current === source && client.getState() === 'connected'))
+      const current = () => requestRef.current === selection && navigation === projectNavigation.current &&
+        selectedRef.current === source && client.getState() === 'connected'
       const fork = await client.forkSession(source)
       if (!current()) return
-      if (moveDraft && sessionBackendFromId(fork) !== backend) throw new Error('主机返回的分支不属于 DSH，草稿已保留。')
+      if (sessionBackendFromId(fork) !== backend) throw new Error('主机返回的分支与当前服务不符，草稿已保留。')
       await refreshCatalog.current?.(backend)
       if (current()) {
-        if (moveDraft) moveDraft(fork)
-        else drafts.moveToSession(hostScope, source, fork)
+        moveDraft(fork)
         // The fork can exist before the next catalog snapshot includes it.
         if (selectedSession) setSessions(previous => previous.some(item => item.sessionId === fork) ? previous : [
           { ...selectedSession, sessionId: fork, running: false, updatedAt: Date.now() }, ...previous,
@@ -1577,7 +1575,7 @@ export function Shell({
       else await client.setSessionArchived(id, action === 'archive')
       if (hostGeneration.current !== generation) return
       if (action === 'archive') {
-        unindexedProjectSessions.current.delete(id)
+        unindexed.delete(id)
         activity.read(host.deviceId, id)
         if (selectedRef.current === id) clearSession()
       }

@@ -1767,7 +1767,7 @@ export function Composer({
       {stopUnavailable && !followUpDraft && !hint.warn && connected &&
         <div className="composer-hint" role="status">{stopReason}</div>}
       {backend === 'codex' && hasSession && sessionId && connected && (
-        <CodexQueue key={sessionId} client={client} sessionId={sessionId} receipt={queueReceipt} />
+        <CodexQueue key={sessionId} client={client} sessionId={sessionId} receipt={queueReceipt} draft={draft} ready={canSend} />
       )}
       {inputForm}
       {hasStats && mobileUsageAnchor && createPortal(

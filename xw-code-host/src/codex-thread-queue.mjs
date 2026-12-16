@@ -71,6 +71,19 @@ export function steerableInput(entry) {
   catch { return undefined }
 }
 
+export function nativeQueueInput(input) {
+  return input.map(block => block.type === 'image'
+    ? {type:'image', url:'data:' + block.mediaType + ';base64,' + block.data}
+    : block)
+}
+
+// Ignore native defaults (e.g. empty text_elements) but never infer a match
+// from a preview, the client's UUID alone, or a subset of the attachments.
+export function queueInputDigest(entry) {
+  const input = steerableInput(entry)
+  if (input) return submissionHash(nativeQueueInput(input))
+}
+
 // A single plain text block can be replaced without reordering attachments
 // or losing any spans. Image paths and metadata never leave the native queue.
 function editableBlock(entry) {
@@ -111,7 +124,7 @@ export const queueItemDigest = entry => submissionHash([entry.clientUserMessageI
 
 // Run under the same writer lock as steer/remove. Refetch immediately before
 // updating because another client may have edited or consumed the queued item.
-export async function editThreadQueue(domain, {method, params}, assertCurrent) {
+export async function editThreadQueue(domain, {method, params}, assertCurrent, onUpdated) {
   const {threadId, itemId} = params
   const entries = await readThreadQueue(domain, threadId, {assertCurrent, itemId})
   if (entries === null) throw new RpcError('CODEX_QUEUE_UNAVAILABLE', '当前 Codex 版本不支持消息队列。')
@@ -143,6 +156,7 @@ export async function editThreadQueue(domain, {method, params}, assertCurrent) {
       !isDeepStrictEqual(saved.responsesapiClientMetadata ?? null, entry.responsesapiClientMetadata ?? null)) {
     throw new RpcError('CODEX_INVALID_RESPONSE', '未能确认编辑结果，请重新查看队列。')
   }
+  onUpdated?.(saved)
   return {updated:true}
 }
 

@@ -327,6 +327,7 @@ if (location.protocol === 'file:' || (!location.pathname.startsWith('/__dsh_cons
   retryHost: () => ipcRenderer.invoke('desktop:host-retry'),
   /** Open the embedded Host log file. */
   openHostLog: () => ipcRenderer.invoke('desktop:host-open-log'),
+  openHostProcessLog: () => ipcRenderer.invoke('desktop:host-open-log', true),
   openPairingWindow: () => ipcRenderer.invoke('desktop:open-pairing'),
   pairingQr: address => ipcRenderer.invoke('desktop:pairing-qr', address),
   connectAddress: (address, discardDrafts) => ipcRenderer.invoke('desktop:connect-remote', address, discardDrafts === true),

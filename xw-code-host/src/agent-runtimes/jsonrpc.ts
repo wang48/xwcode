@@ -27,9 +27,10 @@ export class JsonRpcPeer {
     private readonly child: ChildProcess,
     private readonly options: JsonRpcPeerOptions,
   ) {
-    child.stdout?.on('data', (chunk: Buffer) => this.consume(chunk.toString('utf8')))
-    child.stderr?.on('data', (chunk: Buffer) => {
-      const text = chunk.toString('utf8').trim()
+    // A pipe can split a UTF-8 character between two reads.
+    child.stdout?.setEncoding('utf8').on('data', (chunk: string) => this.consume(chunk))
+    child.stderr?.setEncoding('utf8').on('data', (chunk: string) => {
+      const text = chunk.trim()
       if (text.length > 0) {
         this.stderrTail.push(text.slice(0, 1_000))
         if (this.stderrTail.length > 20) this.stderrTail.shift()
@@ -114,24 +115,22 @@ export class JsonRpcPeer {
 
   private handleMessage(message: unknown): void {
     if (!isRecord(message)) return
-    if (isRecord(message.error) && typeof message.id === 'number') {
+    // Each direction allocates its own request IDs. A call from the adapter
+    // can have exactly the same ID as a request we are still waiting for.
+    if (typeof message.method !== 'string') {
+      if (typeof message.id !== 'number' || (!isRecord(message.error) && !('result' in message))) return
       const pending = this.pending.get(message.id)
       if (pending === undefined) return
       this.pending.delete(message.id)
       clearTimeout(pending.timer)
-      const errorMessage = typeof message.error.message === 'string' ? message.error.message : JSON.stringify(message.error)
-      pending.reject(new Error(`${this.options.label} error: ${errorMessage}`))
+      if (isRecord(message.error)) {
+        const errorMessage = typeof message.error.message === 'string' ? message.error.message : JSON.stringify(message.error)
+        pending.reject(new Error(`${this.options.label} error: ${errorMessage}`))
+      } else {
+        pending.resolve(message.result)
+      }
       return
     }
-    if (typeof message.id === 'number') {
-      const pending = this.pending.get(message.id)
-      if (pending === undefined) return
-      this.pending.delete(message.id)
-      clearTimeout(pending.timer)
-      pending.resolve(message.result)
-      return
-    }
-    if (typeof message.method !== 'string') return
     if (isRecord(message.params) && message.params.__request === true) {
       const response = this.options.onRequest?.(message.method, message.params)
       if (typeof message.id === 'number' || typeof message.id === 'string') {

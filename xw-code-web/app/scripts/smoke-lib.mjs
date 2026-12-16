@@ -372,7 +372,7 @@ check('DSH fork only takes the chosen draft into a distinct empty branch', () =>
   drafts.bindHost(host.deviceId, scope)
   const draft = drafts.get(scope, 'original')
   const target = drafts.get(scope, 'fork')
-  const prepare = () => drafts.prepareHarnessFork(host, 'original')
+  const prepare = () => drafts.prepareFork(host, 'original')
   const image = { name:'note.png', mediaType:'image/png', data:'AA==' }
   draft.update({text:'first', images:[image]})
   for (const id of ['original', '', ' ']) assert.throws(() => prepare()(id), /未返回新的分支/)
@@ -1450,6 +1450,44 @@ await checkAsync('DSH reopens cwd-only sessions in their directory and never sen
   await connection.createSession({ backend:'harness', workspaceId:'codex:shared' })
   assert.deepEqual(calls, [[undefined,directory.path],[undefined,directory.path],['official',undefined],['official',undefined],[undefined,undefined],
     ['claude:shared',undefined],['codex:shared',undefined]])
+})
+
+await checkAsync('DSH falls back to the workspace baseline only for explicit missing gateway methods', async () => {
+  const { HarnessAlphaClient } = await import(new URL('../vendor/client-core/harness-alpha-client.ts', lib))
+  const connection = makeConnection()
+  connection.core = {}
+  const alpha = connection.alpha = new HarnessAlphaClient(connection.core)
+  const calls = []
+  let code
+  alpha.gateway = {
+    async call(endpoint, {args}) {
+      calls.push([endpoint, args.request])
+      if (endpoint === 'workspace/create') return {ok:false, error:{code, message:'workspace request failed'}}
+      if (endpoint === 'session/create') return {ok:true, value:{sessionId:'created'}}
+      throw new Error(endpoint)
+    },
+    async *open(endpoint) {
+      calls.push([endpoint])
+      yield {type:'baseline', value:{items:[{path:'D:\\Project', workspaceId:'known'}]}}
+    },
+  }
+  const create = cwd => connection.createSession({backend:'harness', cwd})
+  for (code of ['METHOD_NOT_FOUND', 'gateway/method-unavailable', 'gateway/definition-unavailable',
+    'gateway/invocation-unavailable', 'ENDPOINT_NOT_ALLOWED', 'TYPERT_ENDPOINT_NOT_ALLOWED']) {
+    const session = await create('d:/project/')
+    assert.equal(session.workspaceId, 'known', code)
+    assert.deepEqual(calls.splice(0), [
+      ['workspace/create', {path:'d:/project/'}], ['workspace/follow'], ['session/create', {workspaceId:'known'}],
+    ])
+  }
+  await create('/unregistered')
+  assert.deepEqual(calls.splice(0), [
+    ['workspace/create', {path:'/unregistered'}], ['workspace/follow'], ['session/create', {cwd:'/unregistered'}],
+  ])
+  for (code of ['PERMISSION_DENIED', 'RPC_TIMEOUT', 'internal']) {
+    await assert.rejects(create('/unregistered'))
+    assert.deepEqual(calls.splice(0), [['workspace/create', {path:'/unregistered'}]], code)
+  }
 })
 
 await checkAsync('DSH links chosen directories to native workspaces before creating a session and never retries a failed creation', async () => {
@@ -3832,6 +3870,78 @@ check('codexCatalog maps projects/threads onto unified workspace/session shapes'
   assert.equal(sessions.get('codex:t2')?.workspaceId, `codex:cwd:${encodeURIComponent('D:\\other')}`)
 })
 
+check('Codex groups Windows drive and UNC variants while preserving original paths and POSIX case', () => {
+  const paths = [
+    'C:\\work\\proj\\sub', 'c:/WORK/Proj/sub/', 'C:\\work\\project',
+    '\\\\Server\\Share\\App\\Src', '//server/share/app/src/',
+    '/repo/App/src', '/repo/app/src', '/repo/Application',
+  ]
+  const threads = paths.map((cwd, i) => ({id:String(i), cwd, name:'thread ' + i, status:{type:'idle'}}))
+  const projects = ['C:\\work\\proj\\', '\\\\Server\\Share\\App', '/repo/App'].map((path, i) =>
+    ({id:'p' + i, name:'project ' + i, roots:[{path}]}))
+  const {sessions} = codexCatalog(threads, projects)
+  assert.deepEqual(sessions.map(row => row.cwd), paths)
+  assert.deepEqual(sessions.map(row => row.workspaceId), [
+    'codex:project:p0', 'codex:project:p0', 'codex:cwd:' + encodeURIComponent('C:\\work\\project'),
+    'codex:project:p1', 'codex:project:p1',
+    'codex:project:p2', 'codex:cwd:' + encodeURIComponent('/repo/app/src'), 'codex:cwd:' + encodeURIComponent('/repo/Application'),
+  ])
+  const fallback = codexCatalog(threads, [])
+  assert.equal(fallback.workspaces.length, 6)
+  assert.deepEqual(fallback.workspaces.find(group => group.path === paths[0]).sessionIds, ['codex:0','codex:1'])
+  assert.deepEqual(fallback.workspaces.find(group => group.path === paths[3]).sessionIds, ['codex:3','codex:4'])
+  assert.notEqual(fallback.sessions[5].workspaceId, fallback.sessions[6].workspaceId)
+})
+
+await checkAsync('ACP reads all projects with at most four concurrent calls and keeps limits through partial failures', async () => {
+  const connection = makeConnection()
+  connection.core = {}
+  const paths = Array.from({length:17}, (_, i) => '/project-' + (i + 1))
+  const calls = []
+  let running = 0, peak = 0, round = 0
+  connection.acpClient = () => ({
+    async listWorkspaces() { return [...paths.map(path => ({path})), {}, {path:''}] },
+    async listSessions(path, backend, limit) {
+      calls.push([path, backend, limit])
+      peak = Math.max(peak, ++running)
+      // Yield while the other workers start. Let the first directory finish out of order.
+      await Promise.resolve()
+      if (path === paths[0]) await Promise.resolve()
+      running--
+      if (round === 1 && path === paths[12]) throw new Error('directory unavailable')
+      const count = path === paths[12] && round === 0 ? 100 : 1
+      return Array.from({length:count}, (_, i) => ({
+        conversationId:path.slice(1) + '-' + i, title:'Round ' + round + ' message ' + i, updatedAt:i,
+      }))
+    },
+  })
+  const read = () => connection.listBackendCatalog('claude')
+  const first = await read()
+  assert.equal(peak, 4)
+  assert.deepEqual(calls, paths.map(path => [path, 'claude', 100]))
+  assert.deepEqual(first.workspaces.map(row => row.path), paths)
+  assert.equal(first.sessions.length, 116)
+  assert.equal(first.workspaces[12].sessionIds.length, 100)
+  assert.equal(first.workspaces[12].sessionListLimit, 100)
+  assert.equal(first.workspaces[16].sessionListLimit, undefined)
+  const host = {deviceId:'pc', name:'Computer', online:true}
+  const groups = buildSessionGroups({pc:{...first, host}}, 'pc', 'project-13', 'pc')
+  assert.equal(groups.length, 1)
+  assert.equal(groups[0].sessionListLimit, 100)
+  assert.ok(groups[0].sessions.some(row => row.sessionId === 'claude:project-13-99'))
+  round++
+  const partial = await read()
+  assert.deepEqual(partial.workspaces[12], first.workspaces[12])
+  assert.equal(partial.sessions.find(row => row.sessionId === 'claude:project-13-99').title, 'Round 0 message 99')
+  assert.equal(partial.sessions.find(row => row.sessionId === 'claude:project-17-0').title, 'Round 1 message 0')
+  round++
+  const recovered = await read()
+  assert.equal(recovered.sessions.length, paths.length)
+  assert.equal(recovered.workspaces[12].sessionListLimit, undefined)
+  assert.deepEqual(recovered.workspaces[12].sessionIds, ['claude:project-13-0'])
+  assert.equal(peak, 4)
+})
+
 check('ACP workspaces/sessions merge with native Harness lists without touching native ids', () => {
   const nativeWorkspace = { workspaceId: 'w1', title: 'Harness', path: '/repo', sessionIds: ['s1'] }
   const nativeSession = { sessionId: 's1', workspaceId: 'w1', title: 'Harness chat', backend: 'harness' }
@@ -4192,6 +4302,73 @@ await checkAsync('automatic Codex submit keeps its ID on an ambiguous receipt an
   assert.equal(new Set(calls).size, 1)
   assert.equal(await connection.submitCodexInput(session, 'same draft'), 'queued')
   assert.notEqual(calls[0], calls.at(-1))
+})
+
+await checkAsync('a retry survives reload, but a later accepted draft or explicit discard starts a fresh submission', async () => {
+  const original = globalThis.sessionStorage
+  const storage = new Map()
+  globalThis.sessionStorage = {
+    get length() { return storage.size }, key: index => [...storage.keys()][index],
+    getItem: key => storage.get(key) ?? null, setItem: (key, value) => storage.set(key, value),
+    removeItem: key => storage.delete(key),
+  }
+  const ids = []
+  const send = async (text, lost, draftId, session = 'codex:t1') => {
+    const client = makeConnection()
+    client.currentSessionId = session
+    client.codexStream = {}
+    client.state = 'connected'
+    client.features = { capabilities: ['xw.codex.submit-input.v1'] }
+    client.core = { rpc: async (_, { params }) => {
+      ids.push(params.clientUserMessageId)
+      if (lost) throw Object.assign(new Error('lost'), { code: 'RPC_TIMEOUT' })
+      return { clientUserMessageId: params.clientUserMessageId, status: 'started' }
+    } }
+    const result = client.submitCodexInput(session, text, [], undefined, draftId)
+    if (lost) await assert.rejects(result, /核对会话记录/)
+    else assert.equal(await result, 'started')
+    return ids.at(-1)
+  }
+  try {
+    const first = await send('继续', true)
+    const other = await send('继续', true, undefined, 'codex:other')
+    const answer = encodeCodexQuestionReplies([{ id: 'q', title: 'how?', answer: 'A' }])
+    await send(answer, false)
+    assert.equal(await send('继续', true), first)
+    const lostAnswer = await send(answer, true)
+    await send('先做 B', false)
+    assert.notEqual(await send('继续', false), first)
+    assert.equal(await send(answer, false), lostAnswer)
+    assert.equal(await send('继续', false, undefined, 'codex:other'), other)
+
+    const draft = new PromptDrafts().get('host', 'codex:t1')
+    draft.update({ text: '继续' })
+    const abandoned = await send('继续', true, draft.snapshot().draftId)
+    draft.update({ text: '' })
+    draft.update({ text: '继续' })
+    const replacement = await send('继续', true, draft.snapshot().draftId)
+    assert.notEqual(replacement, abandoned)
+    assert.equal(await send('继续', false, draft.snapshot().draftId), replacement)
+    assert.equal(storage.size, 0)
+  } finally {
+    if (original === undefined) delete globalThis.sessionStorage
+    else globalThis.sessionStorage = original
+  }
+})
+
+check('late acknowledgements and rejected intervening messages preserve newer uncertain attempts without storage', () => {
+  const client = makeConnection()
+  const next = (text, draft) => client.inputReceipt('xwCode.submit.v1', 't1', text, [], draft)
+  const earlier = next('继续')
+  next('another').clear()
+  assert.equal(next('继续').id, earlier.id)
+  const replacement = next('继续', 'fresh')
+  earlier.accepted()
+  assert.equal(next('继续', 'fresh').id, replacement.id)
+  next('B', 'fresh').accepted()
+  const another = next('继续', 'fresh')
+  assert.notEqual(another.id, replacement.id)
+  another.accepted()
 })
 
 await checkAsync('automatic submit on last-generation Host takes over and steers once on Send, then queues to independent native window', async () => {

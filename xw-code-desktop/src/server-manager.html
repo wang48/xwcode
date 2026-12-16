@@ -180,7 +180,7 @@
     <section><h3>服务维护</h3>
       <div class="setting-row"><strong>服务日志</strong><button id="logs">打开日志目录</button></div>
       <div class="setting-row"><strong>服务数据</strong><button id="data">打开数据目录</button></div>
-      <div class="setting-row"><div><strong>本机会话服务</strong><p id="host-update" hidden>新版本已就绪，请在本机任务结束后重启会话服务。</p></div><div class="actions"><button id="host-log">查看日志</button><button id="retry-host">重试启动</button></div></div>
+      <div class="setting-row"><div><strong>本机会话服务</strong><p id="host-update" hidden>新版本已就绪，请在本机任务结束后重启会话服务。</p></div><div class="actions"><button id="host-log">查看日志</button><button id="host-process-log">进程日志</button><button id="retry-host">重试启动</button></div></div>
       <div class="setting-row"><strong>本机服务</strong><button id="restart">重启服务</button></div>
       <div class="setting-row"><div><strong>退出桌面服务</strong><p>退出后，已连接的设备将断开。</p></div><button id="quit">退出</button></div>
     </section>
@@ -681,6 +681,7 @@ el('open-clients').onclick = () => navigatePage('clients')
 el('refresh-clients').onclick = refreshClients
 action('retry-host', async () => { await bridge.retryHost(); await refresh() })
 action('host-log', () => openPath(bridge.openHostLog))
+action('host-process-log', () => openPath(bridge.openHostProcessLog))
 action('logs', () => openPath(bridge.openLogsFolder))
 action('data', () => openPath(bridge.openDataFolder))
 action('restart', async () => { await bridge.restartServices(); await refresh() })
