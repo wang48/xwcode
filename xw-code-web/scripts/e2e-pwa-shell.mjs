@@ -100,7 +100,19 @@ async function checkMobileInstall(browser, origin) {
     await ios.waitForSelector('#login-password', { visible: true })
     assert.equal(await ios.$(loginInstall), null)
 
+    console.log('iOS browser installation prompts and standalone launch passed.')
     const mobileShell = await context.newPage()
+    // The native WebViews consume these commands. Headless Chrome must not
+    // hand a real touch gesture to the operating system's protocol handler.
+    await mobileShell.evaluateOnNewDocument(() => {
+      window.appearanceCommands = []
+      navigation.addEventListener('navigate', event => {
+        if (!event.destination.url.startsWith('xwcode:')) return
+        event.preventDefault()
+        window.appearanceCommands.push(event.destination.url)
+      })
+    })
+    const commands = () => mobileShell.evaluate(() => window.appearanceCommands)
     await mobileShell.setUserAgent('Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15 Mobile/15E148 XWCodeMobile/1.0')
     await mobileShell.setViewport({ width: 390, height: 844, isMobile: true, hasTouch: true })
     const systemScheme = value => mobileShell.emulateMediaFeatures([{ name: 'prefers-color-scheme', value }])
@@ -122,6 +134,7 @@ async function checkMobileInstall(browser, origin) {
     const appearance = 'select[aria-label="外观"]'
     await mobileShell.select(appearance, 'light')
     await assertPalette('light', 'light')
+    assert.deepEqual(await commands(), ['xwcode://appearance?value=light'])
     await mobileShell.reload()
     await mobileShell.waitForSelector('#login-password', { visible: true })
     await assertPalette('light', 'light')
@@ -141,11 +154,16 @@ async function checkMobileInstall(browser, origin) {
     await mobileShell.waitForSelector('[data-testid="host-picker"]', { visible: true })
     assert.equal(await mobileShell.$(notice), null)
     await mobileShell.tap('[aria-label="关闭主机列表"]')
+    await mobileShell.waitForSelector('[data-testid="host-picker"]', { hidden: true })
     await mobileShell.tap('[data-testid="account-menu"]')
+    await mobileShell.waitForSelector('[data-testid="theme-dark"]', { visible: true })
     assert.equal(await mobileShell.$('[data-testid="pwa-settings"]'), null)
     assert.equal(await mobileShell.$('[data-testid^="pwa-install-"]'), null)
     await mobileShell.tap('[data-testid="theme-dark"]')
     await assertPalette('dark', 'dark')
+    assert.deepEqual(await commands(), [
+      'xwcode://appearance?value=dark', 'xwcode://appearance?value=system', 'xwcode://appearance?value=dark',
+    ])
     // The wrapper restores the explicit app choice when entering another origin.
     await mobileShell.evaluate(() => localStorage.setItem('dsh.theme', 'light'))
     await mobileShell.evaluateOnNewDocument(() => { window.xwNativeThemePreference = 'dark' })
@@ -158,6 +176,7 @@ async function checkMobileInstall(browser, origin) {
       window.dispatchEvent(new Event('xw-native-preference'))
     })
     await assertPalette('system', 'light')
+    console.log('Mobile shell appearance commands and theme restoration passed.')
   } finally {
     await context.close()
   }
