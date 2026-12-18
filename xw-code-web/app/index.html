@@ -10,14 +10,16 @@
     <meta name="theme-color" content="#1b1c1d" />
     <script>
       (() => {
-        const valid = value => ['dark', 'light', 'system'].includes(value)
+        const desktop = window.desktopAppearance
+        const valid = value => value === 'light' || value === 'dark' || (!desktop && value === 'system')
         const shell = /(?:^|\s)XWCodeMobile\/\d+(?:\.\d+)*(?:\s|$)/.test(navigator.userAgent)
         let choice = shell ? window.xwNativeThemePreference : undefined
         if (!valid(choice)) choice = new URLSearchParams(location.search).get('theme')
+        if (!valid(choice)) choice = desktop?.theme
         if (!valid(choice)) {
           try { choice = localStorage.getItem('dsh.theme') } catch {}
         }
-        if (!valid(choice)) choice = window.desktopAppearance?.theme ?? 'system'
+        if (!valid(choice)) choice = desktop ? 'dark' : 'system'
         const light = choice === 'system' ? !matchMedia('(prefers-color-scheme: dark)').matches : choice === 'light'
         const root = document.documentElement
         root.dataset.xwThemePreference = choice

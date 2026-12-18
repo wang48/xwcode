@@ -11,7 +11,7 @@ import { isDialogBackdrop } from './dialog-backdrop'
 import { useEffect, useLayoutEffect, useMemo, useRef, useState, type FormEvent } from 'react'
 import type { AccountInfo, LoginInput } from '../lib/types.js'
 import { requiresServerPage } from '../lib/server-api'
-import { themeLabels, type ThemeController, type ThemePreference } from './theme'
+import { themeChoices, themeLabels, type ThemeController, type ThemePreference } from './theme'
 import {
   BrandMark,
   IconAlertCircle,
@@ -232,7 +232,7 @@ export function LoginScreen({
     <label className="login-theme-choice">
       外观
       <select aria-label="外观" value={theme.preference} onChange={event => theme.setPreference(event.target.value as ThemePreference)}>
-        {Object.entries(themeLabels).map(([value, label]) => <option key={value} value={value}>{label}</option>)}
+        {themeChoices.map(value => <option key={value} value={value}>{themeLabels[value]}</option>)}
       </select>
     </label>
   )

@@ -1,7 +1,7 @@
 import { useId, useRef, useState, type Ref } from 'react'
 import { createPortal } from 'react-dom'
 import type { AccountInfo, RemoteClient, RemoteHostInfo } from '../lib/types'
-import { themeLabels, type ThemeController, type ThemePreference } from './theme'
+import { themeChoices, themeLabels, type ThemeController } from './theme'
 import { nativeMobileShell } from './pwa'
 import { AboutDialog } from './AboutDialog'
 import { PwaDialog } from './PwaDialog'
@@ -95,7 +95,7 @@ export function AccountMenu({ client, placement, account, theme, host, isMock, s
       </button>}
       <div className="menu-label">外观</div>
       <div role="group" aria-label="外观">
-        {(Object.keys(themeLabels) as ThemePreference[]).map(choice => (
+        {themeChoices.map(choice => (
           <button key={choice} type="button" className="menu-item" role="menuitemradio"
             data-testid={'theme-' + choice} aria-checked={choice === theme.preference}
             onClick={() => {
