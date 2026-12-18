@@ -99,6 +99,65 @@ async function checkMobileInstall(browser, origin) {
     await ios.reload()
     await ios.waitForSelector('#login-password', { visible: true })
     assert.equal(await ios.$(loginInstall), null)
+
+    const mobileShell = await context.newPage()
+    await mobileShell.setUserAgent('Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15 Mobile/15E148 XWCodeMobile/1.0')
+    await mobileShell.setViewport({ width: 390, height: 844, isMobile: true, hasTouch: true })
+    const systemScheme = value => mobileShell.emulateMediaFeatures([{ name: 'prefers-color-scheme', value }])
+    const assertPalette = async (choice, palette) => {
+      await mobileShell.waitForFunction((choice, palette) => {
+        const root = document.documentElement
+        return root.dataset.xwThemePreference === choice && root.dataset.theme === palette
+      }, {}, choice, palette)
+    }
+    await systemScheme('light')
+    await mobileShell.goto(origin)
+    await mobileShell.waitForSelector('#login-password', { visible: true })
+    assert.equal(await mobileShell.$(loginInstall), null)
+    assert.equal(await mobileShell.$(notice), null)
+    assert.equal(await mobileShell.evaluate(() => document.documentElement.hasAttribute('data-ios-standalone')), true)
+    await assertPalette('system', 'light')
+    await systemScheme('dark')
+    await assertPalette('system', 'dark')
+    const appearance = 'select[aria-label="外观"]'
+    await mobileShell.select(appearance, 'light')
+    await assertPalette('light', 'light')
+    await mobileShell.reload()
+    await mobileShell.waitForSelector('#login-password', { visible: true })
+    await assertPalette('light', 'light')
+    await mobileShell.select(appearance, 'dark')
+    await systemScheme('light')
+    await assertPalette('dark', 'dark')
+    await mobileShell.select(appearance, 'system')
+    await assertPalette('system', 'light')
+
+    await mobileShell.evaluate(() => {
+      window.__dshClient.login = async () => ({ account: 'reader@example.test', serverUrl: location.origin })
+      window.__dshClient.listHosts = async () => []
+    })
+    await mobileShell.locator('#login-email').fill('reader@example.test')
+    await mobileShell.type('#login-password', 'local-fixture')
+    await mobileShell.tap('[data-testid="login-submit"]')
+    await mobileShell.waitForSelector('[data-testid="host-picker"]', { visible: true })
+    assert.equal(await mobileShell.$(notice), null)
+    await mobileShell.tap('[aria-label="关闭主机列表"]')
+    await mobileShell.tap('[data-testid="account-menu"]')
+    assert.equal(await mobileShell.$('[data-testid="pwa-settings"]'), null)
+    assert.equal(await mobileShell.$('[data-testid^="pwa-install-"]'), null)
+    await mobileShell.tap('[data-testid="theme-dark"]')
+    await assertPalette('dark', 'dark')
+    // The wrapper restores the explicit app choice when entering another origin.
+    await mobileShell.evaluate(() => localStorage.setItem('dsh.theme', 'light'))
+    await mobileShell.evaluateOnNewDocument(() => { window.xwNativeThemePreference = 'dark' })
+    await mobileShell.goto(origin + '/?theme=light')
+    await mobileShell.waitForSelector('#login-password', { visible: true })
+    await assertPalette('dark', 'dark')
+    // Android may supply the saved preference after the page commits.
+    await mobileShell.evaluate(() => {
+      window.xwNativeThemePreference = 'system'
+      window.dispatchEvent(new Event('xw-native-preference'))
+    })
+    await assertPalette('system', 'light')
   } finally {
     await context.close()
   }

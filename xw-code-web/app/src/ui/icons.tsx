@@ -1,4 +1,5 @@
 import type { SVGProps } from 'react'
+import brandMarkUrl from '/favicon.svg?inline'
 
 export interface IconProps extends SVGProps<SVGSVGElement> {
   size?: number
@@ -646,6 +647,7 @@ export function IconUsers(props: IconProps) {
 }
 
 export function BrandMark({ size = 28, className }: { size?: number; className?: string }) {
-  // Resolve next to index.html for file: and the embedded /__dsh_console__/ route.
-  return <img src="./favicon.svg" alt="" width={size} height={size} className={className} />
+  // Only the standalone connection page ships without a sibling favicon.svg.
+  const src = import.meta.env.MODE === 'mobile-connect' ? brandMarkUrl : './favicon.svg'
+  return <img src={src} alt="" width={size} height={size} className={className} />
 }

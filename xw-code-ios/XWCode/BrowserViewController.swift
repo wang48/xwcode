@@ -1,0 +1,221 @@
+import UIKit
+import WebKit
+
+final class BrowserViewController: UIViewController, WKNavigationDelegate {
+    var startWithPicker = false
+    private let addressKey = "serverOrigin"
+    private let appearanceKey = "appearancePreference"
+    private let pickerFile = Bundle.main.url(forResource: "connect", withExtension: "html")!
+    private var browser: WKWebView?
+    private var serverOrigin: URL?
+    private var retryURL: URL?
+    private var colorObservers: [NSKeyValueObservation] = []
+    private var statusBarStyle: UIStatusBarStyle = .default
+
+    override var preferredStatusBarStyle: UIStatusBarStyle { statusBarStyle }
+
+    override func viewDidLoad() {
+        super.viewDidLoad()
+        view.backgroundColor = .systemBackground
+        if !startWithPicker, let saved = savedServer {
+            open(saved)
+        } else {
+            showServers()
+        }
+    }
+
+    private var savedServer: ServerAddress? {
+        UserDefaults.standard.string(forKey: addressKey).flatMap { ServerAddress($0) }
+    }
+
+    private func newBrowser(remote: Bool) -> WKWebView {
+        browser?.navigationDelegate = nil
+        browser?.stopLoading()
+        browser?.removeFromSuperview()
+        colorObservers.removeAll()
+
+        let configuration = WKWebViewConfiguration()
+        configuration.websiteDataStore = .default()
+        configuration.applicationNameForUserAgent = "XWCodeMobile/1.0"
+        configureScripts(configuration.userContentController, remote: remote)
+
+        let web = WKWebView(frame: view.bounds, configuration: configuration)
+        web.autoresizingMask = [.flexibleWidth, .flexibleHeight]
+        // The page uses viewport-fit=cover and CSS safe-area insets. WebKit
+        // reports keyboard changes through visualViewport to the existing web UI.
+        web.scrollView.contentInsetAdjustmentBehavior = .never
+        web.allowsBackForwardNavigationGestures = remote
+        web.isOpaque = false
+        web.backgroundColor = .clear
+        web.scrollView.backgroundColor = .clear
+        web.navigationDelegate = self
+        browser = web
+        view.addSubview(web)
+        colorObservers = [
+            web.observe(\.themeColor) { [weak self] web, _ in
+                Task { @MainActor in self?.updateAppearance(web) }
+            },
+            web.observe(\.underPageBackgroundColor) { [weak self] web, _ in
+                Task { @MainActor in self?.updateAppearance(web) }
+            }
+        ]
+        return web
+    }
+
+    private func configureScripts(_ content: WKUserContentController, remote: Bool) {
+        content.removeAllUserScripts()
+        if let preference = UserDefaults.standard.string(forKey: appearanceKey),
+           ["system", "dark", "light"].contains(preference) {
+            content.addUserScript(WKUserScript(source: preferenceScript(preference),
+                injectionTime: .atDocumentStart, forMainFrameOnly: true))
+        }
+        if remote, let file = Bundle.main.url(forResource: "shell", withExtension: "js"),
+           let source = try? String(contentsOf: file, encoding: .utf8) {
+            content.addUserScript(WKUserScript(source: source, injectionTime: .atDocumentEnd, forMainFrameOnly: true))
+        }
+    }
+
+    private func preferenceScript(_ choice: String) -> String {
+        "window.xwNativeThemePreference='\(choice)';window.dispatchEvent(new Event('xw-native-preference'));"
+    }
+
+    private func updateAppearance(_ web: WKWebView) {
+        guard web === browser, web.url != nil else { return }
+        let color = web.themeColor ?? web.underPageBackgroundColor ?? .systemBackground
+        view.backgroundColor = color
+        var red: CGFloat = 0, green: CGFloat = 0, blue: CGFloat = 0, alpha: CGFloat = 0
+        if color.resolvedColor(with: traitCollection).getRed(&red, green: &green, blue: &blue, alpha: &alpha),
+           alpha > 0.5 {
+            statusBarStyle = red * 0.299 + green * 0.587 + blue * 0.114 > 0.5 ? .darkContent : .lightContent
+        } else {
+            statusBarStyle = .default
+        }
+        setNeedsStatusBarAppearanceUpdate()
+    }
+
+    private func open(_ server: ServerAddress) {
+        serverOrigin = server.origin
+        retryURL = server.url
+        UserDefaults.standard.set(server.origin.absoluteString, forKey: addressKey)
+        newBrowser(remote: true).load(URLRequest(url: server.url))
+    }
+
+    func showServers(address: String? = nil, error: String? = nil) {
+        serverOrigin = nil
+        if error == nil { retryURL = nil }
+        var parameters = URLComponents()
+        parameters.queryItems = [
+            URLQueryItem(name: "address", value: address ?? savedServer?.origin.absoluteString ?? ""),
+            URLQueryItem(name: "error", value: error ?? "")
+        ]
+        var page = URLComponents(url: pickerFile, resolvingAgainstBaseURL: false)!
+        page.percentEncodedFragment = parameters.percentEncodedQuery?.replacingOccurrences(of: "+", with: "%2B")
+        newBrowser(remote: false).loadFileURL(page.url!, allowingReadAccessTo: pickerFile)
+    }
+
+    private func isPicker(_ url: URL?) -> Bool {
+        guard let url, url.isFileURL else { return false }
+        return url.standardizedFileURL.path == pickerFile.standardizedFileURL.path
+    }
+
+    private func handleCommand(_ url: URL, source: WKFrameInfo) {
+        guard source.isMainFrame, let components = URLComponents(url: url, resolvingAgainstBaseURL: false) else { return }
+        let items = components.queryItems ?? []
+        let local = serverOrigin == nil && isPicker(source.request.url)
+        let remote = serverOrigin != nil && source.request.url.flatMap { ServerAddress($0.absoluteString) }?.origin == serverOrigin
+        guard local || remote else { return }
+        if url.host == "appearance",
+           let choice = items.first(where: { $0.name == "value" })?.value,
+           ["system", "dark", "light"].contains(choice), let browser {
+            UserDefaults.standard.set(choice, forKey: appearanceKey)
+            configureScripts(browser.configuration.userContentController, remote: remote)
+            browser.evaluateJavaScript(preferenceScript(choice))
+        } else if local {
+            switch url.host {
+            case "connect":
+                let address = items.first { $0.name == "url" }?.value ?? ""
+                if let server = ServerAddress(address) { open(server) }
+                else { showServers(error: "请输入完整的 HTTP 或 HTTPS 服务器地址。") }
+            case "retry":
+                if let retryURL, let server = ServerAddress(retryURL.absoluteString) { open(server) }
+                else { showServers() }
+            default: break
+            }
+        } else if url.host == "servers" {
+            showServers(address: items.first { $0.name == "address" }?.value)
+        }
+    }
+
+    func webView(_ webView: WKWebView, decidePolicyFor action: WKNavigationAction,
+                 decisionHandler: @escaping (WKNavigationActionPolicy) -> Void) {
+        guard webView === browser, let url = action.request.url else { return decisionHandler(.cancel) }
+        if url.scheme?.lowercased() == "xwcode" {
+            decisionHandler(.cancel)
+            if action.targetFrame?.isMainFrame == true { handleCommand(url, source: action.sourceFrame) }
+            return
+        }
+        if serverOrigin == nil {
+            return decisionHandler(isPicker(url) && action.targetFrame?.isMainFrame == true ? .allow : .cancel)
+        }
+        if action.targetFrame?.isMainFrame == false { return decisionHandler(.allow) }
+        if let address = ServerAddress(url.absoluteString), address.origin == serverOrigin {
+            if action.targetFrame == nil {
+                decisionHandler(.cancel)
+                webView.load(action.request)
+            } else {
+                retryURL = url
+                decisionHandler(.allow)
+            }
+            return
+        }
+        decisionHandler(.cancel)
+        if action.navigationType == .linkActivated,
+           ["http", "https", "mailto", "tel"].contains(url.scheme?.lowercased() ?? "") {
+            UIApplication.shared.open(url)
+        } else if action.targetFrame?.isMainFrame == true {
+            showServers(error: "此链接指向其他服务器，请确认服务器地址。")
+        }
+    }
+
+    func webView(_ webView: WKWebView, decidePolicyFor response: WKNavigationResponse,
+                 decisionHandler: @escaping (WKNavigationResponsePolicy) -> Void) {
+        guard webView === browser else { return decisionHandler(.cancel) }
+        if response.isForMainFrame, let http = response.response as? HTTPURLResponse {
+            guard let origin = serverOrigin, let url = http.url, ServerAddress(url.absoluteString)?.origin == origin else {
+                decisionHandler(.cancel)
+                showServers(error: "服务器地址已变更，请确认目标地址。")
+                return
+            }
+            if http.statusCode >= 400 {
+                decisionHandler(.cancel)
+                showServers(error: "服务器返回 HTTP \(http.statusCode)。")
+                return
+            }
+        }
+        decisionHandler(.allow)
+    }
+
+    func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
+        updateAppearance(webView)
+    }
+
+    private func handleFailure(_ web: WKWebView, _ error: Error) {
+        guard web === browser, serverOrigin != nil else { return }
+        let failure = error as NSError
+        guard !(failure.domain == NSURLErrorDomain && failure.code == NSURLErrorCancelled) else { return }
+        showServers(error: "网页加载失败。\n" + failure.localizedDescription)
+    }
+
+    func webView(_ webView: WKWebView, didFail navigation: WKNavigation!, withError error: Error) {
+        handleFailure(webView, error)
+    }
+
+    func webView(_ webView: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!, withError error: Error) {
+        handleFailure(webView, error)
+    }
+
+    func webViewWebContentProcessDidTerminate(_ webView: WKWebView) {
+        guard webView === browser else { return }
+        showServers(error: serverOrigin == nil ? nil : "网页已关闭，请重新连接。")
+    }
+}

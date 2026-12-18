@@ -56,7 +56,7 @@ import type { ServerHealth } from './useServerHealth'
 import { Topbar } from './Topbar'
 import { useMediaQuery } from './useMediaQuery.js'
 import { IconMessageSquare } from './icons'
-import type { Theme } from './theme.js'
+import type { ThemeController } from './theme.js'
 
 import { draftHostScope, type PromptDrafts } from './prompt-draft'
 import { historyPreview, type SessionHistoryCache } from './session-history-cache.js'
@@ -77,7 +77,7 @@ export interface ShellProps {
   serverHealth: ServerHealth
   onReconnectHost: (() => void) | undefined
   reconnectError: string | null
-  theme: Theme
+  theme: ThemeController
   isMock: boolean
   visibleSources: import('../lib/types.js').AgentBackend[]
   catalogs: Record<string, CatalogSnapshot>
@@ -85,7 +85,6 @@ export interface ShellProps {
   switchingHostId: string | undefined
   switchError: string | undefined
   pendingSessionId: string | undefined
-  onToggleTheme: () => void
   onOpenSessionOnHost: (host: RemoteHostInfo, sessionId: string) => void
   onHandoffHarness: (host: RemoteHostInfo, session: SessionInfo) => void
   onCatalogLoaded: (snapshot: CatalogSnapshot) => void
@@ -171,7 +170,6 @@ export function Shell({
   switchingHostId,
   switchError,
   pendingSessionId,
-  onToggleTheme,
   onOpenSessionOnHost,
   onHandoffHarness,
   onCatalogLoaded,
@@ -1687,7 +1685,7 @@ export function Shell({
         <div className="rail-bottom">
           {window.desktopChrome?.onUpdate && <DesktopUpdateButton onError={error => setShellError(errorMessage(error))} />}
           {!isMobile && <>
-            <ThemeToggle placement="rail" theme={theme} onToggleTheme={onToggleTheme} />
+            <ThemeToggle placement="rail" theme={theme} />
             <HostQuotaButton key={JSON.stringify([account?.serverUrl, account?.account, quotaHost?.deviceId])}
               client={client} hostName={quotaHost?.name} beforeOpen={settingsVisible ? closeSettings : undefined} />
             <HostMenuButton placement="rail" label="主机" connection={host || onReconnectHost ? connection : 'idle'}
@@ -1698,7 +1696,7 @@ export function Shell({
             beforeOpen={settingsVisible ? closeSettings : undefined} />
           <AccountMenu placement="rail" client={client} account={account} theme={theme} host={host} isMock={isMock}
             settingsSelected={settingsVisible && settingsSection !== 'network'} beforeOpen={settingsVisible ? closeSettings : undefined}
-            onOpenHostPicker={openHostPicker} onToggleTheme={onToggleTheme} onDisconnect={onDisconnect} onLogout={onLogout} />
+            onOpenHostPicker={openHostPicker} onDisconnect={onDisconnect} onLogout={onLogout} />
         </div>
       </nav>}
       {sidebar}
@@ -1746,7 +1744,6 @@ export function Shell({
             }}
             scopeLabel={hostFilter === 'all' ? '全部主机' : host?.name}
             onOpenHostPicker={openHostPicker}
-            onToggleTheme={onToggleTheme}
             onDisconnect={onDisconnect}
             onLogout={onLogout}
           />

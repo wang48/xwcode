@@ -1746,6 +1746,20 @@ dialog.server-login {
 }
 .login-footer .link-btn { min-height: 34px; }
 .login-footer .link-btn:hover { color: var(--text); }
+.login-theme-choice {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-size: var(--type-control);
+  color: var(--text-secondary);
+}
+.login-theme-choice select {
+  min-height: var(--mobile-target, 34px);
+  border: 0;
+  background: var(--workspace-shell);
+  color: var(--text);
+  font: inherit;
+}
 
 
 .server-connect-dropdown, .host-picker-dropdown { position: fixed; z-index: 100; top: calc(var(--topbar-h) + 6px); left: 8px; width: min(340px, calc(100vw - 16px)); max-height: min(70dvh, 480px); overflow: auto; padding: 10px; background: var(--bg-elevated); color: var(--text); border: 0; border-radius: var(--radius-lg); box-shadow: var(--shadow-lg); }
