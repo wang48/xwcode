@@ -1481,6 +1481,35 @@ try {
   await check('Desktop / running rings, unread completions and taskbar count stay in sync', () => checkCompletionBadges(browser, false))
   await check('Mobile / opening a finished chat clears only its unread dot', () => checkCompletionBadges(browser, true))
   await check('Mobile / moving conversation sources updates the drawer and persists across a reload', () => checkSourceOrder(browser, true))
+  await check('Desktop / the shared theme wins over a stale server preference only at launch', async () => {
+    const ctx = await browser.createBrowserContext()
+    try {
+      const page = await ctx.newPage()
+      await page.setViewport({ width: 1280, height: 800 })
+      await page.evaluateOnNewDocument(() => {
+        window.desktopAppearance = { theme: 'dark' }
+        localStorage.setItem('dsh.theme', 'light')
+      })
+      await page.goto(url)
+      const appearance = 'select[aria-label="外观"]'
+      await page.waitForSelector(appearance)
+      const palette = () => page.evaluate(() => document.documentElement.dataset.theme)
+      assert.equal(await palette(), 'dark')
+      assert.deepEqual(await page.$$eval(appearance + ' option', list => list.map(item => item.value)), ['light', 'dark'])
+      await page.select(appearance, 'light')
+      await page.evaluate(() => window.dispatchEvent(new PageTransitionEvent('pageshow', { persisted: true })))
+      await page.type('[data-testid="login-email"]', 'reader@example.test')
+      await page.type('[data-testid="login-password"]', 'local-fixture')
+      await page.click('[data-testid="login-submit"]')
+      await page.locator('[data-testid="host-item"][data-host-id="host-studio"]').click()
+      await page.locator('.desktop-rail [data-testid="account-menu"]').click()
+      await page.waitForSelector('[data-testid="theme-light"]', { visible: true })
+      assert.equal(await palette(), 'light')
+      assert.equal(await page.$('[data-testid="theme-system"]'), null)
+      await page.click('[data-testid="theme-dark"]')
+      await page.waitForFunction(() => document.documentElement.dataset.theme === 'dark')
+    } finally { await ctx.close() }
+  })
   await check('Mac title strip follows the workspace theme, clears the traffic lights and folds the sidebar', async () => {
     const { ctx, page } = await prepare(browser, false)
     try {

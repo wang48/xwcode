@@ -10,25 +10,28 @@ declare global {
 }
 
 export const themeLabels = { system: '跟随系统', light: '浅色', dark: '深色' } as const
+// Electron pins nativeTheme to an explicit palette shared across server origins.
+export const themeChoices: readonly ThemePreference[] = window.desktopAppearance
+  ? ['light', 'dark'] : ['system', 'light', 'dark']
 const STORAGE_KEY = 'dsh.theme'
 const DARK_SCHEME = '(prefers-color-scheme: dark)'
 
 function isPreference(value: unknown): value is ThemePreference {
-  return value === 'light' || value === 'dark' || value === 'system'
+  return themeChoices.some(choice => choice === value)
 }
 
-function savedPreference(): ThemePreference {
+function savedPreference(): ThemePreference | undefined {
   try {
     const stored = localStorage.getItem(STORAGE_KEY)
     if (isPreference(stored)) return stored
   } catch { /* Storage can be unavailable in private browsing. */ }
-  return window.desktopAppearance?.theme ?? 'system'
 }
 
 export function readThemePreference(): ThemePreference {
   if (nativeMobileShell() && isPreference(window.xwNativeThemePreference)) return window.xwNativeThemePreference
   const requested = new URLSearchParams(location.search).get('theme')
-  return isPreference(requested) ? requested : savedPreference()
+  if (isPreference(requested)) return requested
+  return window.desktopAppearance?.theme ?? savedPreference() ?? (window.desktopAppearance ? 'dark' : 'system')
 }
 
 export function resolveTheme(choice: ThemePreference, prefersDark: boolean): Theme {
@@ -72,11 +75,16 @@ export function useTheme(): ThemeController {
     function syncNativeChoice() {
       if (nativeMobileShell() && isPreference(window.xwNativeThemePreference)) setChoice(window.xwNativeThemePreference)
     }
+    function syncStoredChoice() {
+      // desktopAppearance is a launch snapshot. Never replay it after a user change.
+      const choice = window.desktopAppearance ? savedPreference() : readThemePreference()
+      if (choice) setChoice(choice)
+    }
     function onStorage(event: StorageEvent) {
-      if (event.storageArea === localStorage && (event.key === STORAGE_KEY || event.key === null)) setChoice(readThemePreference())
+      if (event.storageArea === localStorage && (event.key === STORAGE_KEY || event.key === null)) syncStoredChoice()
     }
     function onPageShow(event: PageTransitionEvent) {
-      if (event.persisted) setChoice(readThemePreference())
+      if (event.persisted) syncStoredChoice()
     }
     window.addEventListener('storage', onStorage)
     window.addEventListener('pageshow', onPageShow)
