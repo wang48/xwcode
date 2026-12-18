@@ -564,6 +564,46 @@ async function checkCompletionBadges(browser, mobile) {
   } finally { await ctx.close() }
 }
 
+async function checkReadBeforeCatalog(browser) {
+  const { ctx, page, root } = await prepare(browser, false, 'ready', false, () => {
+    const client = window.__dshClient
+    const list = client.listSessions.bind(client)
+    let cursor = 'r1', stamp = 100
+    client.listSessions = async () => (await list()).map(s => s.sessionId === 'codex:other'
+      ? { ...s, title: 'Directory ' + cursor + ' at ' + stamp, historyRevision: cursor, updatedAt: stamp, running: false } : s)
+    client.openSession = async () => {}
+    client.history = async sessionId => {
+      if (sessionId === 'codex:other') {
+        client.emit({ type: 'session/historyRevision', sessionId, revision: 'r2' })
+        return [{ id: 'seen-answer', role: 'assistant', text: 'Already displayed' }]
+      }
+      return [{ id: 'another-answer', role: 'assistant', text: 'Other conversation' }]
+    }
+    window.refreshDirectory = (version, updated) => {
+      cursor = version
+      stamp = updated
+      client.emit({ type: 'catalog/changed', backend: 'codex' })
+    }
+  })
+  const first = row(root, 'Codex', 'codex:other')
+  const second = row(root, 'Codex', 'codex:review-1')
+  const refresh = async (version, stamp, expected) => {
+    await page.evaluate((version, stamp) => window.refreshDirectory(version, stamp), version, stamp)
+    await page.waitForFunction((selector, title) => document.querySelector(selector)?.textContent.includes(title),
+      {}, first, 'Directory ' + version + ' at ' + stamp)
+    assert.equal(await page.$eval(first, item => item.dataset.state), expected)
+  }
+  try {
+    await page.click(first)
+    await page.waitForSelector('[data-message-id="seen-answer"]')
+    await page.click(second)
+    await page.waitForSelector('[data-message-id="another-answer"]')
+    await refresh('r2', 101, 'idle')
+    await refresh('r2', 102, 'idle')
+    await refresh('r3', 102, 'unread')
+  } finally { await ctx.close() }
+}
+
 async function checkSyncIndicator(browser) {
   const { ctx, page, root } = await prepare(browser, false)
   try {
@@ -1589,6 +1629,7 @@ try {
   await check('Desktop / long project lists load on scroll and search includes every project', () => checkLongDirectory(browser))
   await check('Desktop / quick history polls avoid repainting, slow polls and retry states remain visible', () => checkSyncIndicator(browser))
   await check('Desktop / running rings, unread completions and taskbar count stay in sync', () => checkCompletionBadges(browser, false))
+  await check('Desktop / a late catalog cannot relight a read reply but the next revision does', () => checkReadBeforeCatalog(browser))
   await check('Mobile / opening a finished chat clears only its unread dot', () => checkCompletionBadges(browser, true))
   await check('Mobile / moving conversation sources updates the drawer and persists across a reload', () => checkSourceOrder(browser, true))
   await check('Desktop / the shared theme wins over a stale server preference only at launch', async () => {
@@ -2848,6 +2889,62 @@ try {
       await page.$eval('[data-testid="earlier-history"]', button => button.click())
       await page.waitForSelector('[data-message-id="ask-0"]')
       assert.equal((await ids()).length, 8)
+    } finally { await ctx.close() }
+  })
+  await check('Desktop / unread clears when resizing or folding reveals the end without a scroll event', async () => {
+    const { ctx, page, root } = await prepare(browser, false)
+    const id = 'codex:review-1'
+    const item = row(root, 'Codex', id)
+    try {
+      await page.evaluate(sessionId => {
+        const client = window.__dshClient
+        const transcript = count => [
+          { id: 'work', role: 'assistant', text: 'Checking.\n\n'.repeat(50), assistantPhase: 'commentary' },
+          { id: 'tool', role: 'tool', text: 'Inspect', toolState: 'completed' },
+          { id: 'final', role: 'assistant', text: 'Answer.\n\n'.repeat(count), assistantPhase: 'final_answer', completedAt: Date.now() },
+        ]
+        client.openSession = async () => {}
+        client.history = async () => transcript(70)
+        window.resizeReply = count => client.emit({ type: 'session/transcript', sessionId, messages: transcript(count), awaitingSync: false })
+      }, id)
+      const readEarlier = async () => {
+        await page.$eval('.chat-scroll', pane => { pane.scrollTop = pane.scrollHeight })
+        await page.waitForFunction(() => document.querySelector('.chat-scroll').scrollTop > 100)
+        await page.$eval('.chat-scroll', pane => { pane.scrollTop = 0 })
+        await page.waitForSelector('.scroll-bottom-btn', { visible: true })
+        await page.evaluate(sessionId => {
+          for (const running of [true, false]) window.__dshClient.emit({ type: 'session/updated', sessionId, running })
+        }, id)
+        await page.waitForSelector('.scroll-bottom-btn[data-unread]', { visible: true })
+      }
+      const checkRead = async () => {
+        await page.waitForSelector('.scroll-bottom-btn', { hidden: true })
+        await page.waitForSelector(item + '[data-state="idle"]')
+        assert.equal(await page.$eval('.chat-scroll', pane => pane.scrollTop), 0)
+      }
+      await page.click(item)
+      await page.waitForSelector('[data-message-id="final"]')
+      await readEarlier()
+      await page.evaluate(() => window.resizeReply(40))
+      await page.waitForFunction(() => document.querySelectorAll('[data-message-id="final"] p').length === 40)
+      assert.ok(await page.$('.scroll-bottom-btn[data-unread]'))
+      assert.equal(await page.$eval('.chat-scroll', pane => pane.scrollTop), 0)
+      await page.evaluate(() => window.resizeReply(1))
+      await checkRead()
+
+      const toggle = 'button[data-testid="turn-status"]'
+      await page.click(toggle)
+      await page.waitForSelector('[data-testid="turn-activity-item"]')
+      await readEarlier()
+      await page.click(toggle)
+      await checkRead()
+
+      await page.evaluate(() => window.resizeReply(40))
+      await page.waitForFunction(() => document.querySelectorAll('[data-message-id="final"] p').length === 40)
+      await readEarlier()
+      const extra = await page.$eval('.chat-scroll', pane => pane.scrollHeight - pane.clientHeight)
+      await page.setViewport({ width: 1440, height: 900 + extra + 40 })
+      await checkRead()
     } finally { await ctx.close() }
   })
   await check('Mobile / long histories mount on demand and keep the reader anchored while filling in', async () => {

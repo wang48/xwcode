@@ -205,6 +205,7 @@ export function Shell({
   const [historyError, setHistoryError] = useState<string>()
   const [cachedPreview, setCachedPreview] = useState(false)
   const loadedHistory = useRef<string | undefined>(undefined)
+  const [historyRevision, setHistoryRevision] = useState<string>()
   const transcriptVersion = useRef(0)
   const openingHistoryVersion = useRef(0)
   const openingBaseline = useRef<Set<ChatMessage> | undefined>(undefined)
@@ -539,6 +540,7 @@ export function Shell({
       }
       setCachedPreview(previous => hasSnapshot || (same && previous))
       loadedHistory.current = undefined
+      setHistoryRevision(undefined)
       setAwaitingSync(false)
       setHistoryLoading(true)
       setHistorySync('current')
@@ -906,6 +908,9 @@ export function Shell({
         case 'session/historySync':
           if (event.sessionId === selectedRef.current) setHistorySync(event.phase)
           break
+        case 'session/historyRevision':
+          if (event.sessionId === selectedRef.current) setHistoryRevision(event.revision)
+          break
         case 'session/observed': {
           if (event.sessionId === selectedRef.current) setObservedState(event.state)
           const turn = outgoingBySession.current.get(event.sessionId)
@@ -945,6 +950,7 @@ export function Shell({
           break
         }
         case 'session/updated': {
+          if (event.sessionId === selectedRef.current && event.historyRevision) setHistoryRevision(event.historyRevision)
           const unconfirmed = event.observedState === 'unknown'
           if (deviceId && event.running !== undefined && !unconfirmed) {
             activity.observe(deviceId, event.sessionId, event.running,
@@ -1106,10 +1112,15 @@ export function Shell({
     settingsSection === null && !historyLoading && !historyError && historySync === 'current' && connection === 'connected' &&
     loadedHistory.current === selectedId ? selectedId : undefined
   readingSession.current = displayedSession
+  const selectedUnread = !!deviceId && !!selectedId && unreadSessions.has(sessionActivityKey(deviceId, selectedId))
+  const readRevision = historyRevision ?? selectedSession?.historyRevision
+  const readTimestamp = selectedSession?.updatedAt
   useEffect(() => {
     if (!deviceId || !displayedSession) return
     const markRead = () => {
-      if (!document.hidden && document.hasFocus()) activity.read(deviceId, displayedSession)
+      if (!document.hidden && document.hasFocus()) {
+        activity.read(deviceId, displayedSession, { historyRevision: readRevision, updatedAt: readTimestamp })
+      }
     }
     markRead()
     window.addEventListener('focus', markRead)
@@ -1118,7 +1129,7 @@ export function Shell({
       window.removeEventListener('focus', markRead)
       document.removeEventListener('visibilitychange', markRead)
     }
-  }, [activity, deviceId, displayedSession])
+  }, [activity, deviceId, displayedSession, selectedUnread, readRevision, readTimestamp])
 
   // Background sessions can finish between subscriptions. Reconcile their latest
   // known running state with the Host catalog, ignoring cached startup previews.
@@ -1840,7 +1851,7 @@ export function Shell({
               key={deviceId}
               atBottom={followingLatest}
               setAtBottom={setFollowingLatest}
-              unread={!!deviceId && !!selectedId && unreadSessions.has(sessionActivityKey(deviceId, selectedId))}
+              unread={selectedUnread}
               recentSessions={recentSessions}
               onOpenRecent={id => {
                 const session = recentSessions.find(row => row.sessionId === id)

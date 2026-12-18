@@ -99,6 +99,11 @@ interface HistoryListProps {
 type ReadingAnchor = { id: string; offset: number }
 type ReadingPosition = ReadingAnchor[] | { distanceFromEnd: number }
 
+// scrollTop may be fractional while the two heights are rounded.
+function reachedEnd(element: HTMLElement) {
+  return element.clientHeight > 0 && element.scrollHeight - element.scrollTop - element.clientHeight <= 1
+}
+
 // Start with the newest complete groups. In long conversations keep the
 // rest as data until the reader scrolls up or asks to search the full DOM.
 // A group keeps the answer, its tool calls and all its actions together.
@@ -357,9 +362,9 @@ export function ChatView({
     if (element === null) return
     userScrollUntil.current = 0
     element.scrollTo({ top: element.scrollHeight, behavior })
-    // A smooth jump can be interrupted. Let onScroll confirm arrival before
-    // consuming an unread reply.
-    if (behavior === 'smooth') return
+    // An interrupted smooth jump must not consume a reply. A jump with no
+    // distance left, however, won't dispatch a scroll event.
+    if (behavior === 'smooth' && !reachedEnd(element)) return
     // A render can already have followed this resize before the observer runs.
     if (paneSize.current) {
       paneSize.current.width = element.clientWidth
@@ -430,6 +435,22 @@ export function ChatView({
   }
 
   const empty = messages.length === 0 && !pendingLabel
+  // A shorter transcript, a collapsed tool or a taller pane can expose the
+  // end without moving scrollTop. Only resume following at the actual end.
+  useLayoutEffect(() => {
+    const pane = scrollRef.current
+    const content = pane?.firstElementChild
+    if (atBottom || empty || !pane || !content) return
+    const observer = new ResizeObserver(() => {
+      if (atBottomRef.current || (window.visualViewport?.scale ?? 1) !== 1 || !reachedEnd(pane)) return
+      atBottomRef.current = true
+      setAtBottom(true)
+    })
+    observer.observe(pane)
+    observer.observe(content)
+    return () => observer.disconnect()
+  }, [atBottom, empty, session?.sessionId, setAtBottom])
+
   const waitingForFirstHistory = empty && historyLoading && !cachedPreview
   const agent = backendLabel(backend)
   const readOnly = composer.readOnly === true

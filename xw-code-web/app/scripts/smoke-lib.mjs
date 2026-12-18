@@ -325,6 +325,47 @@ check('unread uses host revisions for background completions and preserves activ
   activity.forgetHost('second')
   assert.equal(activity.snapshot().size, 0)
 })
+check('read positions ignore a delayed directory, timestamp touches and temporary omissions, not the next reply', () => {
+  const activity = new SessionActivity(undefined, false)
+  const sessionId = 'codex:example'
+  const row = (historyRevision, updatedAt) => ({ sessionId, title: 'Test', historyRevision, updatedAt })
+  const catalog = (...rows) => activity.observeCatalog('host', 'codex', rows)
+  activity.bindHost('host', 'pair-one')
+  catalog(row('a', 1))
+  activity.observe('host', sessionId, true, false)
+  activity.observe('host', sessionId, false, false)
+  assert.equal(activity.snapshot().size, 1)
+  activity.read('host', sessionId, row('b', 2))
+  catalog(row('b', 2))
+  catalog(row('b', 3))
+  catalog()
+  catalog(row('b', 4))
+  assert.equal(activity.snapshot().size, 0)
+  catalog(row('c', 4))
+  assert.equal(activity.snapshot().size, 1)
+  activity.read('host', sessionId, row('c', 4))
+  catalog(row('c', 5))
+  assert.equal(activity.snapshot().size, 0)
+  activity.bindHost('host', 'pair-two')
+  catalog(row('a', 1))
+  catalog(row('c', 5))
+  assert.equal(activity.snapshot().size, 1, 'another pairing can reuse the same cursor')
+})
+check('old Hosts keep timestamp-based unread detection when a read row disappears temporarily', () => {
+  const activity = new SessionActivity(undefined, false)
+  const sessionId = 'old'
+  const row = { sessionId, title: 'Older host', updatedAt: 100 }
+  const catalog = (...rows) => activity.observeCatalog('host', 'harness', rows)
+  catalog({ ...row, updatedAt: 99 })
+  catalog(row)
+  assert.equal(activity.snapshot().size, 1)
+  activity.read('host', sessionId, row)
+  catalog()
+  catalog(row)
+  assert.equal(activity.snapshot().size, 0)
+  catalog({ ...row, updatedAt: 101 })
+  assert.equal(activity.snapshot().size, 1)
+})
 check('reconnecting keeps badges, replacing one pairing clears only its running state, unread and baseline', () => {
   const original = globalThis.sessionStorage
   const data = new Map()
@@ -680,6 +721,7 @@ check('MuxFrameMapper streams deltas then reconciles the final message', () => {
   events.push(...mapper.map({ rpcId: '', payload: { type: 'session/event', sessionId: 's1', event: { type: 'assistant/message', seq: 3, time: 3, data: { message: { content: [{ type: 'text', text: 'Hi' }] } } } } }))
   events.push(...mapper.map({ rpcId: '', payload: { type: 'session/event', sessionId: 's1', event: { type: 'turn/end', seq: 4, time: 4, data: {} } } }))
   assert.deepEqual(events.map(e => e.type), ['session/updated', 'assistant/delta', 'assistant/done', 'session/updated', 'assistant/done'])
+  assert.equal(events[3].historyRevision, '4')
   assert.equal(events[0].running, true)
   assert.equal(events[1].kind, 'text')
   assert.equal(events[3].running, false)
@@ -2322,6 +2364,7 @@ await checkAsync('Codex reconciles a missed terminal event without reviving an o
   try {
     await connection.openSession('codex:peer')
     assert.equal(event('session/transcript').awaitingSync, 'pending')
+    assert.equal(event('session/historyRevision'), undefined)
     assert.equal(event('session/updated').observedState, 'unknown')
     const send = (method, params) => notify({ event:'codex.app.frame', data:{streamId, frame:{method, params:{threadId:'peer', ...params}}} })
     send('turn/started', {turn})
@@ -2343,6 +2386,7 @@ await checkAsync('Codex reconciles a missed terminal event without reviving an o
     await runPoll()
     assert.equal(event('session/updated').observedState, 'idle')
     assert.equal(event('session/transcript').messages.at(-1).text, 'Finished')
+    assert.equal(event('session/historyRevision').revision, 'row-2')
   } finally {
     globalThis.setTimeout = timeout
     if (oldDocument === undefined) delete globalThis.document
