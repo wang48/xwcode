@@ -2,6 +2,7 @@ import { useEffect, useId, useState } from 'react'
 import { IconArrowUpRight, IconServer, IconTrash } from './icons'
 import { changeBookmark, readBookmarks, serverOrigin, subscribeLoginHistory } from './login-history'
 import { nativeMobileShell } from './pwa'
+import { openNativeServers } from './native-navigation'
 
 // Each Web installation owns its bookmarks. Opening another origin separately
 // preserves the active chat and lets the destination use its own login.
@@ -64,7 +65,7 @@ export function ServerEndpoints({ current }: { current?: string }) {
       <button type="button" className="link-btn" aria-expanded={settings || native ? undefined : expanded}
         aria-controls={settings || native || !expanded ? undefined : editor}
         onClick={async () => {
-          if (native) { location.assign('xwcode://servers'); return }
+          if (native) { openNativeServers(); return }
           if (!settings) { setExpanded(!expanded); return }
           try { setFailed(false); await settings.open('endpoints') } catch { setFailed(true) }
         }}>{current ? '切换服务器' : '管理服务器'}</button>

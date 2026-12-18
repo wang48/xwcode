@@ -26,6 +26,7 @@ export class ClaudeSession {
   private foreground = true
   running = false
   private controller = new AbortController()
+  private closed = false
   private connecting?: Promise<void>
   private retiring?: Promise<void>
 
@@ -34,22 +35,31 @@ export class ClaudeSession {
 
   async connect(): Promise<void> {
     await this.retiring
+    if (this.closed) throw this.controller.signal.reason
     if (this.stream) return
     if (!this.connecting) this.connecting = this.open().finally(() => { this.connecting = undefined })
     return this.connecting
   }
 
   private async open(): Promise<void> {
-    const signal = this.controller.signal
-    signal.throwIfAborted()
+    // A remote stream can end while its Host connection and selection survive.
+    // Retire only this stream. A subsequent explicit prompt gets a fresh signal.
+    this.controller = new AbortController()
+    const { signal } = this.controller
+    const current = () => !signal.aborted && this.controller.signal === signal
     const stream = await this.acp.openStream(this.nativeId, event => {
-      if (!signal.aborted) this.frame(event)
+      if (current()) this.frame(event)
     }, () => {
-      if (signal.aborted) return
-      void this.close()
+      if (!current()) return
+      this.controller.abort()
+      for (const handle of this.pending.keys()) void this.acp.respond(handle, 'cancel').catch(() => {})
       if (this.running) {
         this.failedNotice('Claude 的实时连接已断开，请重新打开会话查看进度。')
         this.ended(true)
+      } else {
+        this.pending.clear()
+        this.rejectOnce.clear()
+        void this.stopListening()
       }
     }, signal)
     if (signal.aborted) { await stream.close(); signal.throwIfAborted() }
@@ -64,13 +74,14 @@ export class ClaudeSession {
     // This mobile surface only supports explicit, one-time reviews. A preset left by
     // another client must never cause the gateway to silently approve this turn.
     await this.acp.selectPermission(this.nativeId, 'claude', 'workspace-write', signal)
+    signal.throwIfAborted()
     this.running = true
     this.emit({ type: 'session/updated', sessionId: this.id, running: true })
     try {
       const result = await this.acp.prompt(this.nativeId, text, signal, [], 'claude')
-      if (record(result) && result.accepted === false) this.ended(false)
+      if (record(result) && result.accepted === false) throw new Error('Claude 未接收这条消息，草稿已保留。')
     } catch (error) {
-      if (!signal.aborted) this.ended(true)
+      if (!signal.aborted && this.controller.signal === signal && this.running) this.ended(true)
       throw error
     }
   }
@@ -97,6 +108,7 @@ export class ClaudeSession {
   }
 
   async close(): Promise<void> {
+    this.closed = true
     this.controller.abort()
     const handles = [...this.pending.keys()]
     this.pending.clear()

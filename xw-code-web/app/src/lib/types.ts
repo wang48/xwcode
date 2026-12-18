@@ -291,6 +291,7 @@ export interface PromptOptions {
   draftId?: string
   signal?: AbortSignal
   onWriterWait?: () => void
+  onCodexStarted?: (turnId: string) => void
 }
 
 export interface ImageReference {
@@ -408,7 +409,7 @@ export type ChatEvent =
   | { type: 'assistant/done'; sessionId: string; failed?: true; turnStartedAt?: number; turnCompletedAt?: number }
   | { type: 'session/transcript'; sessionId: string; messages: ChatMessage[]; awaitingSync: false | 'pending' | 'active'; openingHistory?: true }
   /** The displayed transcript's cursor in the same namespace as the directory. */
-  | { type: 'session/historyRevision'; sessionId: string; revision: string }
+  | { type: 'session/historyRevision'; sessionId: string; revision?: string; updatedAt?: number }
   | { type: 'message/added'; sessionId: string; message: ChatMessage }
   | { type: 'message/updated'; sessionId: string; message: ChatMessage }
   | { type: 'session/updated'; sessionId: string; title?: string; titleSeq?: number; running?: boolean; updatedAt?: number; historyRevision?: string; observedState?: import('@dsh-remote/client-core').CodexObservedState }
@@ -481,7 +482,8 @@ export interface RemoteClient {
   sessionImage?(sessionId: string, reference: ImageReference): Promise<string>
   forkSession?(sessionId: string): Promise<string>
   steerCodexTurn?(sessionId: string, expectedTurnId: string, text: string, images?: PromptImage[]): Promise<void>
-  submitCodexInput?(sessionId: string, text: string, images?: PromptImage[], followUpBehavior?: CodexFollowUpBehavior, draftId?: string): Promise<CodexInputResult>
+  submitCodexInput?(sessionId: string, text: string, images?: PromptImage[], followUpBehavior?: CodexFollowUpBehavior,
+    draftId?: string, onStarted?: (turnId: string) => void): Promise<CodexInputResult>
   queueExternalCodexTurn?(sessionId: string, text: string, images?: PromptImage[], draftId?: string): Promise<void>
   codexQueue?(sessionId: string): Promise<CodexQueueSnapshot>
   readCodexQueueEdit?(sessionId: string, itemId: string): Promise<CodexQueueEdit>

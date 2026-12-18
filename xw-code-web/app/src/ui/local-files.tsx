@@ -23,14 +23,15 @@ interface LocalImageProps {
 
 type ImageState =
   | { status: 'loading' }
-  | { status: 'ready'; url: string; external: boolean }
+  | { status: 'ready'; url: string; external: true }
+  | { status: 'ready'; url: string; external: false; resolvedPath: string }
   | { status: 'error'; message: string }
 
 const IMAGE_TIMEOUT_MS = 15_000
 
 /** Inline image rendered from the Host file reader as a Blob URL. */
 export function LocalImage({ path, alt, variant = 'inline', preferredPaths }: LocalImageProps) {
-  const { client, sessionId, workspacePath, cwd } = useFileContext()
+  const fileContext = useFileContext()
   const { openPreview } = useFilePreview()
   const [state, setState] = useState<ImageState>({ status: 'loading' })
   const [attempt, setAttempt] = useState(0)
@@ -55,11 +56,8 @@ export function LocalImage({ path, alt, variant = 'inline', preferredPaths }: Lo
   }, [])
 
   useEffect(() => {
-    let cancelled = false
-    let objectUrl: string | undefined
-    let timeout: number | undefined
-
     if (!nearViewport) return
+    const { client, sessionId, workspacePath, cwd } = fileContext
     if (isExternalUrl(path)) {
       setState({ status: 'ready', url: path, external: true })
       return undefined
@@ -70,43 +68,43 @@ export function LocalImage({ path, alt, variant = 'inline', preferredPaths }: Lo
       return undefined
     }
 
+    const controller = new AbortController()
+    const { signal } = controller
+    let objectUrl: string | undefined
     setState({ status: 'loading' })
-    timeout = window.setTimeout(() => {
-      if (!cancelled) setState({ status: 'error', message: '图片加载超时' })
+    const timeout = window.setTimeout(() => {
+      controller.abort()
+      setState({ status: 'error', message: '图片加载超时' })
     }, IMAGE_TIMEOUT_MS)
     const run = async (): Promise<void> => {
       try {
-        const { file } = await readFileWithCandidates(client, sessionId, path, {
+        const { file, path: resolvedPath } = await readFileWithCandidates(client, sessionId, path, {
           workspacePath,
           cwd,
           preferredPaths,
-        })
-        if (cancelled) return
+          cacheScope: fileContext,
+        }, { signal })
+        if (signal.aborted) return
         const preview = /^image\/(png|jpeg)$/.test(file.content.type)
-          ? await imageThumbnail(file.content, variant === 'thumb' ? 384 : variant === 'body' ? 768 : 1536, () => cancelled)
+          ? await imageThumbnail(file.content, variant === 'thumb' ? 384 : variant === 'body' ? 768 : 1536, () => signal.aborted)
               .catch(() => undefined)
           : undefined
-        if (cancelled) return
-        const url = URL.createObjectURL(preview ?? file.content)
-        objectUrl = url
-        if (!cancelled) {
-          if (timeout !== undefined) window.clearTimeout(timeout)
-          setState({ status: 'ready', url, external: false })
-        }
+        if (signal.aborted) return
+        objectUrl = URL.createObjectURL(preview ?? file.content)
+        setState({ status: 'ready', url: objectUrl, external: false, resolvedPath })
       } catch (error) {
-        if (!cancelled) {
-          if (timeout !== undefined) window.clearTimeout(timeout)
-          setState({ status: 'error', message: error instanceof Error ? error.message : '无法加载图片' })
-        }
+        if (!signal.aborted) setState({ status: 'error', message: error instanceof Error ? error.message : '无法加载图片' })
+      } finally {
+        window.clearTimeout(timeout)
       }
     }
     void run()
     return () => {
-      cancelled = true
-      if (timeout !== undefined) window.clearTimeout(timeout)
+      controller.abort()
+      window.clearTimeout(timeout)
       if (objectUrl !== undefined) URL.revokeObjectURL(objectUrl)
     }
-  }, [attempt, client, cwd, nearViewport, path, preferredKey, sessionId, variant, workspacePath])
+  }, [attempt, fileContext, nearViewport, path, preferredKey, variant])
 
   const variantClass = variant === 'inline' ? '' : ` local-image-${variant}`
 
@@ -150,8 +148,8 @@ export function LocalImage({ path, alt, variant = 'inline', preferredPaths }: Lo
       className={`local-image local-image-ready${variantClass}`}
       data-testid="local-image"
       data-path={path}
-      title={`预览图片 · ${path}`}
-      onClick={() => openPreview(path)}
+      title={`预览图片 · ${state.resolvedPath}`}
+      onClick={() => openPreview(state.resolvedPath)}
     >
       <img src={state.url} alt={alt ?? fileName(path)} loading="lazy" />
     </button>

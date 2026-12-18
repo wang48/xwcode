@@ -11,6 +11,8 @@ export interface FileResolveContext {
   cwd?: string
   /** Extra paths tried before the normal candidates (e.g. sibling directories). */
   preferredPaths?: string[]
+  /** The memoized file context belongs to one host's ChatView, even when the client reconnects elsewhere. */
+  cacheScope?: object
 }
 
 interface CachedCandidate {
@@ -22,8 +24,24 @@ const CANDIDATE_TTL_MS = 60_000
 const TOP_LEVEL_TTL_MS = 5 * 60_000
 /** Host `workspaceFiles/readBytes` rejects requests above this cap. */
 const HOST_READ_CHUNK_BYTES = 2 * 1024 * 1024
-const candidateCache = new Map<string, CachedCandidate>()
-const topLevelCache = new Map<string, { entries: WorkspaceEntry[]; expiresAt: number }>()
+
+class FileCache {
+  readonly candidates = new Map<string, CachedCandidate>()
+  readonly directories = new Map<string, { entries: WorkspaceEntry[]; expiresAt: number }>()
+  readonly inflight = new Map<string, Promise<TopLevelResult>>()
+}
+
+const fileCaches = new WeakMap<object, FileCache>()
+
+function cacheFor(scope: object): FileCache {
+  let cache = fileCaches.get(scope)
+  if (!cache) {
+    cache = new FileCache()
+    fileCaches.set(scope, cache)
+  }
+  return cache
+}
+
 // Expiry checks on reads alone leave stale directory listings reachable
 // forever when the user keeps switching to new sessions.
 function cacheResult<T extends { expiresAt: number }>(cache: Map<string, T>, key: string, value: T, limit: number) {
@@ -33,8 +51,6 @@ function cacheResult<T extends { expiresAt: number }>(cache: Map<string, T>, key
   if (cache.size >= limit) cache.delete(cache.keys().next().value!)
   cache.set(key, value)
 }
-
-const topLevelInflight = new Map<string, Promise<TopLevelResult>>()
 
 interface TopLevelResult {
   entries: WorkspaceEntry[]
@@ -188,9 +204,8 @@ export function extractImagePathsFromBody(text: string, extraExcludes: string[] 
     [...markdownSources, ...extraExcludes].map(source => normalizeLocalPath(source)).filter(Boolean),
   )
   const paths: string[] = []
-  for (const [match] of text.matchAll(BODY_IMAGE_RE)) {
-    let candidate = match.trim().replace(/^[([{]+/, '').replace(/[)\],.;:!?]+$/, '')
-    if (candidate === '' || candidate.length > 500) continue
+  for (const [, candidate] of text.matchAll(BODY_IMAGE_RE)) {
+    if (!candidate || candidate.length > 500) continue
     if (isExternalUrl(candidate)) continue
     const normalized = normalizeLocalPath(candidate)
     if (normalized === '' || excluded.has(normalized)) continue
@@ -254,6 +269,8 @@ export interface ReadFileResult {
   path: string
 }
 
+type PreviewReadOptions = ReadFileOptions & { signal?: AbortSignal }
+
 /**
  * Keep only the current base64 range. Blob parts can be joined without
  * building a second contiguous buffer or re-encoding the whole file.
@@ -262,14 +279,17 @@ async function readWholeFile(
   client: RemoteClient,
   sessionId: string,
   path: string,
-  options?: ReadFileOptions,
+  options?: PreviewReadOptions,
 ): Promise<ReadFileResult['file']> {
+  const signal = options?.signal
   const range = options?.offset !== undefined || options?.length !== undefined
   const chunks: Blob[] = []
   let offset = options?.offset ?? 0
   const length = Math.min(options?.length ?? HOST_READ_CHUNK_BYTES, HOST_READ_CHUNK_BYTES)
   for (let index = 0; index < 64; index += 1) {
+    signal?.throwIfAborted()
     const { data, bytes, absolutePath, eof } = await client.readFile(sessionId, path, { offset, length })
+    signal?.throwIfAborted()
     const chunk = new Blob([decodeChunk(data)])
     chunks.push(chunk)
     offset += chunk.size
@@ -324,10 +344,10 @@ function fallbackRelatives(rawPath: string, context: FileResolveContext): string
 }
 
 /** Top-level workspace directories, cached for 5 minutes; one listDir per session. */
-async function topLevelDirectories(client: RemoteClient, sessionId: string): Promise<TopLevelResult> {
-  const cached = topLevelCache.get(sessionId)
+async function topLevelDirectories(client: RemoteClient, sessionId: string, cache: FileCache): Promise<TopLevelResult> {
+  const cached = cache.directories.get(sessionId)
   if (cached !== undefined && cached.expiresAt > Date.now()) return { entries: cached.entries }
-  const inflight = topLevelInflight.get(sessionId)
+  const inflight = cache.inflight.get(sessionId)
   if (inflight !== undefined) return inflight
   const promise = (async (): Promise<TopLevelResult> => {
     if (typeof client.listDir !== 'function') {
@@ -340,11 +360,11 @@ async function topLevelDirectories(client: RemoteClient, sessionId: string): Pro
       return { entries: [], error: errorMessage(error) }
     }
   })()
-  topLevelInflight.set(sessionId, promise)
+  cache.inflight.set(sessionId, promise)
   const result = await promise
-  topLevelInflight.delete(sessionId)
+  cache.inflight.delete(sessionId)
   if (result.entries.length > 0) {
-    cacheResult(topLevelCache, sessionId, { entries: result.entries, expiresAt: Date.now() + TOP_LEVEL_TTL_MS }, 8)
+    cacheResult(cache.directories, sessionId, { entries: result.entries, expiresAt: Date.now() + TOP_LEVEL_TTL_MS }, 8)
   }
   return result
 }
@@ -371,15 +391,12 @@ export async function readFileWithCandidates(
   sessionId: string,
   rawPath: string,
   context: FileResolveContext,
-  options?: ReadFileOptions,
+  options?: PreviewReadOptions,
 ): Promise<ReadFileResult> {
-  const key = [
-    sessionId,
-    rawPath,
-    context.workspacePath ?? '',
-    context.cwd ?? '',
-    (context.preferredPaths ?? []).join(','),
-  ].join('|')
+  const signal = options?.signal
+  signal?.throwIfAborted()
+  const cache = cacheFor(context.cacheScope ?? client)
+  const key = JSON.stringify([sessionId, rawPath, context.workspacePath, context.cwd, context.preferredPaths])
   const errors: unknown[] = []
   const debug: FileDebugEntry = {
     at: Date.now(),
@@ -389,38 +406,40 @@ export async function readFileWithCandidates(
     candidates: fileCandidates(rawPath, context),
     candidateErrors: [],
   }
-  const cached = candidateCache.get(key)
-  if (cached !== undefined && cached.expiresAt > Date.now()) {
+  const tryCandidate = async (path: string, cached = false): Promise<ReadFileResult | undefined> => {
     try {
-      const file = await readWholeFile(client, sessionId, cached.path, options)
-      debug.resolvedPath = cached.path
+      const file = await readWholeFile(client, sessionId, path, options)
+      signal?.throwIfAborted()
+      if (!cached) cacheResult(cache.candidates, key, { path, expiresAt: Date.now() + CANDIDATE_TTL_MS }, 256)
+      debug.resolvedPath = path
       recordDebug(debug)
-      return { file, path: cached.path }
+      return { file, path }
     } catch (error) {
+      // A cancelled preview says nothing about whether this candidate exists.
+      signal?.throwIfAborted()
+      if (cached) cache.candidates.delete(key)
       errors.push(error)
-      debug.candidateErrors.push({ candidate: cached.path, message: errorMessage(error) })
-      candidateCache.delete(key)
+      debug.candidateErrors.push({ candidate: path, message: errorMessage(error) })
     }
+  }
+  const cached = cache.candidates.get(key)
+  if (cached !== undefined && cached.expiresAt > Date.now()) {
+    const result = await tryCandidate(cached.path, true)
+    if (result) return result
   }
 
   for (const candidate of debug.candidates) {
-    try {
-      const file = await readWholeFile(client, sessionId, candidate, options)
-      cacheResult(candidateCache, key, { path: candidate, expiresAt: Date.now() + CANDIDATE_TTL_MS }, 256)
-      debug.resolvedPath = candidate
-      recordDebug(debug)
-      return { file, path: candidate }
-    } catch (error) {
-      errors.push(error)
-      debug.candidateErrors.push({ candidate, message: errorMessage(error) })
-    }
+    const result = await tryCandidate(candidate)
+    if (result) return result
   }
 
   // Last resort: the Host workspace can contain another top-level folder (for
   // example xw-code-web/) while markdown mentions paths relative to it.
   const relatives = fallbackRelatives(rawPath, context)
   if (relatives.length > 0) {
-    const topLevel = await topLevelDirectories(client, sessionId)
+    signal?.throwIfAborted()
+    const topLevel = await topLevelDirectories(client, sessionId, cache)
+    signal?.throwIfAborted()
     debug.topLevelCount = topLevel.entries.length
     debug.topLevelPaths = topLevel.entries.slice(0, 3).map(entry => entry.path)
     debug.listDirError = topLevel.error
@@ -432,16 +451,8 @@ export async function readFileWithCandidates(
     )
     debug.fallbackCandidates = fallbackCandidates
     for (const candidate of fallbackCandidates) {
-      try {
-        const file = await readWholeFile(client, sessionId, candidate, options)
-        cacheResult(candidateCache, key, { path: candidate, expiresAt: Date.now() + CANDIDATE_TTL_MS }, 256)
-        debug.resolvedPath = candidate
-        recordDebug(debug)
-        return { file, path: candidate }
-      } catch (error) {
-        errors.push(error)
-        debug.candidateErrors.push({ candidate, message: errorMessage(error) })
-      }
+      const result = await tryCandidate(candidate)
+      if (result) return result
     }
   } else {
     debug.listDirError = 'relativeForFallback returned undefined'
@@ -456,8 +467,11 @@ export async function readFileWithCandidates(
 // Try once per path token, plus Windows drives anywhere in the text. Starting
 // again at every character of a long log line made failed matches quadratic.
 const IMAGE_PATH_RE = /(?:([a-z]:[\\/])|^|[^\w@.\\/-])([\w@.\\/-]*[\w-]\.(?:png|jpe?g|webp|gif)\b)/gi
+// Capture the first image, or consume the whole failed drive/path token so
+// its suffixes are never rescanned. Leave a drive letter in `prefixD:/...`
+// for the next match. A successful match can still be followed by `/b.gif`.
 const BODY_IMAGE_RE =
-  /(?:[A-Za-z]:[\\/][^\s"'`<>|]*?|(?:\.{1,2}\/)?[\w@.\\/-]*?[\w-])\.(?:png|jpe?g|gif|webp|svg|bmp|ico|avif)\b/gi
+  /((?:[a-z]:[\\/][^\s"'`<>|]*?|[\w@.\\/-]*?[\w-])\.(?:png|jpe?g|gif|webp|svg|bmp|ico|avif)\b)|[a-z]:[\\/][^\s"'`<>|]*|[\w@.\\/-]+(?!:[\\/])/gi
 
 function* imagePathsIn(value: unknown, depth = 0): Iterable<string> {
   if (depth > 6) return

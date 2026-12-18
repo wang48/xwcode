@@ -3,7 +3,7 @@
   "private": true,
   "type": "module",
   "scripts": {
-    "verify": "node scripts/e2e-session-folds.mjs",
+    "verify": "node scripts/e2e-session-folds.mjs && node scripts/mobile-native.mjs",
     "e2e": "node scripts/e2e-app.mjs"
   },
   "dependencies": {

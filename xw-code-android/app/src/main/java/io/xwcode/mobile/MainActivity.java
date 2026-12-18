@@ -1,6 +1,7 @@
 package io.xwcode.mobile;
 
 import android.app.Activity;
+import android.app.AlertDialog;
 import android.content.ActivityNotFoundException;
 import android.content.ClipData;
 import android.content.Intent;
@@ -28,6 +29,7 @@ import java.io.IOException;
 import java.io.InputStreamReader;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
+import java.util.Objects;
 
 public final class MainActivity extends Activity {
     private static final int PICK_IMAGES = 1;
@@ -35,6 +37,9 @@ public final class MainActivity extends Activity {
     private WebView page;
     private ServerAddress server;
     private ValueCallback<Uri[]> pendingFiles;
+    private boolean hasRemoteDocument;
+    private boolean checkingLeave;
+    private AlertDialog leaveDialog;
 
     private String barsScript;
     private String remoteScript;
@@ -71,13 +76,21 @@ public final class MainActivity extends Activity {
         return true;
     }
 
+    private boolean systemDark() {
+        return (getResources().getConfiguration().uiMode & Configuration.UI_MODE_NIGHT_MASK)
+                == Configuration.UI_MODE_NIGHT_YES;
+    }
+
     private void configureDocument(WebView view, String script) {
         String choice = getPreferences(MODE_PRIVATE).getString("theme", null);
-        if (validPreference(choice)) {
-            script = "window.xwNativeThemePreference='" + choice + "';"
-                    + "window.dispatchEvent(new Event('xw-native-preference'));\n" + script;
-        }
-        view.evaluateJavascript(script, null);
+        view.evaluateJavascript("window.xwNativeSystemDark=" + systemDark() + ";"
+                + (validPreference(choice) ? "window.xwNativeThemePreference='" + choice + "';" : "")
+                + "window.dispatchEvent(new Event('xw-native-preference'));\n" + script, null);
+    }
+
+    @Override public void onConfigurationChanged(Configuration configuration) {
+        super.onConfigurationChanged(configuration);
+        if (page != null && (server == null || sameOrigin(page.getUrl()))) configureDocument(page, "");
     }
 
     private void applySurface(WebView view, int color) {
@@ -99,6 +112,7 @@ public final class MainActivity extends Activity {
     private WebView replacePage(ServerAddress target) {
         WebView previous = page;
         server = target;
+        hasRemoteDocument = false;
         WebView view = new WebView(this);
         page = view;
         WebSettings settings = view.getSettings();
@@ -115,9 +129,9 @@ public final class MainActivity extends Activity {
                 runOnUiThread(() -> { if (view == page) applySurface(view, Color.parseColor(css)); });
             }
         }, "XWSystemBars");
-        boolean night = (getResources().getConfiguration().uiMode & Configuration.UI_MODE_NIGHT_MASK)
-                == Configuration.UI_MODE_NIGHT_YES;
-        applySurface(view, night ? 0xff1b1c1d : 0xfff5f5f4);
+        applySurface(view, systemDark() ? 0xff1b1c1d : 0xfff5f5f4);
+        checkingLeave = false;
+        if (leaveDialog != null) leaveDialog.dismiss();
         if (previous != null) {
             getSystemService(InputMethodManager.class).hideSoftInputFromWindow(previous.getWindowToken(), 0);
         }
@@ -180,7 +194,7 @@ public final class MainActivity extends Activity {
                 if ("xwcode".equals(link.getScheme()) && "servers".equals(link.getHost())) {
                     ServerAddress proposed = ServerAddress.parse(link.getQueryParameter("address"));
                     String initial = proposed != null ? proposed.url : target.origin;
-                    view.post(() -> { if (view == page) showAddresses(initial, null, null); });
+                    view.post(() -> requestLeave(view, false, () -> showAddresses(initial, null, null)));
                     return true;
                 }
                 ServerAddress destination = ServerAddress.parse(link.toString());
@@ -207,17 +221,16 @@ public final class MainActivity extends Activity {
             }
 
             @Override public void onPageCommitVisible(WebView view, String url) {
-                if (view == page && sameOrigin(url)) configureDocument(view, remoteScript);
-            }
-
-            private boolean sameOrigin(String url) {
-                ServerAddress loaded = ServerAddress.parse(url);
-                return loaded != null && target.origin.equals(loaded.origin);
+                if (view == page && sameOrigin(url)) {
+                    hasRemoteDocument = true;
+                    configureDocument(view, remoteScript);
+                }
             }
 
             @Override public void onPageFinished(WebView view, String url) {
                 if (view == page && sameOrigin(url)) {
                     getPreferences(MODE_PRIVATE).edit().putString("origin", target.origin).apply();
+                    hasRemoteDocument = true;
                     configureDocument(view, remoteScript);
                 }
             }
@@ -241,8 +254,13 @@ public final class MainActivity extends Activity {
     }
 
     private void failed(WebView view, String message) {
+        // A blocked redirect can leave the original document fully usable.
+        boolean guard = hasRemoteDocument;
         view.post(() -> {
-            if (view == page) showAddresses(server.url, message, server);
+            if (view != page) return;
+            Runnable show = () -> showAddresses(server.url, message, server);
+            if (guard) requestLeave(view, false, show);
+            else show.run();
         });
     }
 
@@ -269,13 +287,50 @@ public final class MainActivity extends Activity {
         }
     }
 
+    private boolean sameOrigin(String url) {
+        ServerAddress loaded = ServerAddress.parse(url);
+        return server != null && loaded != null && server.origin.equals(loaded.origin);
+    }
+
+    private void requestLeave(WebView view, boolean back, Runnable leave) {
+        if (view != page || checkingLeave || leaveDialog != null || isFinishing() || isDestroyed()) return;
+        String url = view.getUrl();
+        checkingLeave = true;
+        // The result is JSON, not a Java string. Only an explicit clean report
+        // permits replacement; old pages and script errors require consent.
+        ValueCallback<String> checked = result -> {
+            if (view != page || isFinishing() || isDestroyed()) return;
+            checkingLeave = false;
+            if (!Objects.equals(url, view.getUrl()) || "\"handled\"".equals(result)) return;
+            if ("\"clean\"".equals(result)) {
+                leave.run();
+                return;
+            }
+            leaveDialog = new AlertDialog.Builder(this)
+                    .setTitle("离开当前页面？")
+                    .setMessage("离开会丢失未发送的文字、图片和其他草稿。")
+                    .setNegativeButton("取消", null)
+                    .setPositiveButton("离开", (dialog, which) -> {
+                        if (view == page && Objects.equals(url, view.getUrl())) leave.run();
+                    })
+                    .setOnDismissListener(dialog -> leaveDialog = null)
+                    .show();
+        };
+        if (sameOrigin(url)) view.evaluateJavascript("window.xwNativeNavigation?.(" + back + ")", checked);
+        else checked.onReceiveValue(null);
+    }
+
     @Override public void onBackPressed() {
         if (server == null) super.onBackPressed();
-        else if (page.canGoBack()) page.goBack();
-        else showAddresses(server.origin, null, null);
+        else if (!hasRemoteDocument) showAddresses(server.origin, null, null);
+        else requestLeave(page, true, () -> {
+            if (page.canGoBack()) page.goBack();
+            else showAddresses(server.origin, null, null);
+        });
     }
 
     @Override protected void onDestroy() {
+        if (leaveDialog != null) leaveDialog.dismiss();
         finishFiles(null);
         super.onDestroy();
     }

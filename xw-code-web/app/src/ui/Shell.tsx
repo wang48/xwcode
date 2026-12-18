@@ -30,7 +30,7 @@ import { saveResume, standalone } from './pwa'
 import { readCatalogPreview, saveCatalogPreview } from './catalog-preview'
 import { useHistoryPrefetch } from './useHistoryPrefetch'
 import type { LiveSessionStatus, ProjectActions } from './SessionList'
-import { sessionActivityKey, type SessionActivity } from './session-activity.js'
+import { sessionActivityKey, type ReadPosition, type SessionActivity } from './session-activity.js'
 import { echoesPrompt, observeOutgoing, outgoingTurn, reconcileOutgoingSnapshot, trimOutgoing, withOutgoingUser, type OutgoingTurn } from './outgoing-turn'
 import { DesktopMenuBar } from './DesktopMenuBar'
 import { DesktopUpdateButton } from './DesktopUpdateButton'
@@ -205,7 +205,7 @@ export function Shell({
   const [historyError, setHistoryError] = useState<string>()
   const [cachedPreview, setCachedPreview] = useState(false)
   const loadedHistory = useRef<string | undefined>(undefined)
-  const [historyRevision, setHistoryRevision] = useState<string>()
+  const [historyPosition, setHistoryPosition] = useState<ReadPosition>({})
   const transcriptVersion = useRef(0)
   const openingHistoryVersion = useRef(0)
   const openingBaseline = useRef<Set<ChatMessage> | undefined>(undefined)
@@ -422,7 +422,6 @@ export function Shell({
         if (!currentRead()) return
         if (visible) {
           activity.observeCatalog(host.deviceId, source, catalog.sessions,
-            !document.hidden && document.hasFocus() ? readingSession.current : undefined,
             preview?.sessions.filter(row => backendOf(row) === source), preview?.savedAt)
           setLoadedSources(previous => previous.includes(source) ? previous : [...previous, source])
         }
@@ -540,7 +539,9 @@ export function Shell({
       }
       setCachedPreview(previous => hasSnapshot || (same && previous))
       loadedHistory.current = undefined
-      setHistoryRevision(undefined)
+      // Older adapters without transcript cursors can only confirm the directory
+      // known at the start of this read, never a row arriving while it is in flight.
+      setHistoryPosition(deviceId ? activity.catalogPosition(deviceId, sessionBackendFromId(sessionId), sessionId) : {})
       setAwaitingSync(false)
       setHistoryLoading(true)
       setHistorySync('current')
@@ -603,7 +604,7 @@ export function Shell({
         }
       }
     },
-    [client, hostScope, historyCache, observeMessages],
+    [client, hostScope, historyCache, observeMessages, activity, deviceId],
   )
 
   useEffect(() => {
@@ -909,7 +910,9 @@ export function Shell({
           if (event.sessionId === selectedRef.current) setHistorySync(event.phase)
           break
         case 'session/historyRevision':
-          if (event.sessionId === selectedRef.current) setHistoryRevision(event.revision)
+          if (event.sessionId === selectedRef.current) setHistoryPosition(previous => ({
+            historyRevision: event.revision, updatedAt: event.updatedAt ?? previous.updatedAt,
+          }))
           break
         case 'session/observed': {
           if (event.sessionId === selectedRef.current) setObservedState(event.state)
@@ -950,7 +953,9 @@ export function Shell({
           break
         }
         case 'session/updated': {
-          if (event.sessionId === selectedRef.current && event.historyRevision) setHistoryRevision(event.historyRevision)
+          if (event.sessionId === selectedRef.current && event.historyRevision) setHistoryPosition(previous => ({
+            historyRevision: event.historyRevision, updatedAt: event.updatedAt ?? previous.updatedAt,
+          }))
           const unconfirmed = event.observedState === 'unknown'
           if (deviceId && event.running !== undefined && !unconfirmed) {
             activity.observe(deviceId, event.sessionId, event.running,
@@ -1113,8 +1118,7 @@ export function Shell({
     loadedHistory.current === selectedId ? selectedId : undefined
   readingSession.current = displayedSession
   const selectedUnread = !!deviceId && !!selectedId && unreadSessions.has(sessionActivityKey(deviceId, selectedId))
-  const readRevision = historyRevision ?? selectedSession?.historyRevision
-  const readTimestamp = selectedSession?.updatedAt
+  const { historyRevision: readRevision, updatedAt: readTimestamp } = historyPosition
   useEffect(() => {
     if (!deviceId || !displayedSession) return
     const markRead = () => {
@@ -1281,8 +1285,9 @@ export function Shell({
       setSendError(undefined)
       try {
         const { draftId } = drafts.get(hostScope, sessionId).snapshot()
+        let submittedTurnId: string | undefined
         const result = automatic
-          ? await client.submitCodexInput!(sessionId, text, images, followUpBehavior, draftId)
+          ? await client.submitCodexInput!(sessionId, text, images, followUpBehavior, draftId, id => { submittedTurnId = id })
           : await client.prompt(sessionId, text, images, backend === 'harness' ? {
             draftId, signal: options?.signal,
             onWriterWait: () => {
@@ -1300,8 +1305,13 @@ export function Shell({
         if (pending && current?.user.id === pending.user.id) {
           if (result === 'queued' || result === 'steered') publishOutgoing(sessionId, undefined)
           else {
-            publishOutgoing(sessionId, { ...current, acknowledged: true })
-            if (!current.finished && current.stopping) void interrupt(sessionId, current.user.id)
+            // A delayed stop belongs to the submitted turn, not whichever turn
+            // another device happens to control when the receipt arrives.
+            const deferredStop = !current.finished && current.stopping
+            const canStop = !automatic || (!!submittedTurnId && selection === requestRef.current)
+            publishOutgoing(sessionId, { ...current, acknowledged: true, stopping: deferredStop && canStop })
+            if (deferredStop && canStop) void interrupt(sessionId, current.user.id, submittedTurnId)
+            else if (deferredStop && selectedRef.current === sessionId) setSendError('尚未确认原轮次，请核对运行状态后再停止。')
           }
         }
         return result === 'queued' ? 'queued' : true

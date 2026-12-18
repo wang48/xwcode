@@ -7,6 +7,31 @@
   style.textContent = '.pwa-install-notice,.pwa-install-action,[data-testid="pwa-settings"]{display:none!important}'
   document.head.append(style)
 
+  // Native callers evaluate this synchronously in the main frame. A missing
+  // draft report (older server) is never permission to discard the page.
+  window.xwNativeNavigation = back => {
+    if (back) {
+      const dialogs = document.querySelectorAll('dialog[open]')
+      const dialog = document.activeElement?.closest('dialog[open]') || dialogs[dialogs.length - 1]
+      if (dialog) {
+        // Closing this editor discards its draft. Leave that to its own buttons.
+        if (dialog.matches('.codex-queue-editor') && window.xwNativePendingDrafts !== false) return 'handled'
+        if (dialog.requestClose) dialog.requestClose()
+        else if (dialog.dispatchEvent(new Event('cancel', { cancelable: true }))) dialog.close()
+        return 'handled'
+      }
+      const popup = document.querySelector('[role="menu"], .host-picker-dropdown, .stats-detail-close')
+      if (popup) {
+        popup.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }))
+        return 'handled'
+      }
+      const button = document.querySelector('.drawer-open .scrim')
+        || document.querySelector('.mobile-session-search [aria-label="关闭搜索"], [data-testid="back-button"]')
+      if (button) { button.click(); return 'handled' }
+    }
+    return window.xwNativePendingDrafts === false ? 'clean' : 'confirm'
+  }
+
   const appearance = matchMedia('(prefers-color-scheme: dark)')
   const ios = /iPhone|iPad|iPod/.test(navigator.userAgent)
     || (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1)
@@ -23,7 +48,7 @@
   function sync() {
     if (!modern()) {
       const choice = legacyChoice()
-      const theme = choice !== 'system' ? choice : appearance.matches ? 'dark' : 'light'
+      const theme = choice !== 'system' ? choice : (window.xwNativeSystemDark ?? appearance.matches) ? 'dark' : 'light'
       if (root.dataset.theme !== theme) root.dataset.theme = theme
       if (ios && !root.hasAttribute('data-ios-standalone')) root.setAttribute('data-ios-standalone', '')
     }

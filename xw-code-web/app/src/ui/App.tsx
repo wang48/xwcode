@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react'
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react'
 import type {
   AccountInfo,
   ConnectionState,
@@ -17,6 +17,7 @@ import { IconAlertCircle } from './icons'
 import { LoginScreen } from './LoginScreen'
 import { rememberLoginAccount } from './login-history'
 import { draftHostScope, PromptDrafts } from './prompt-draft'
+import { watchNativeDrafts } from './native-navigation'
 import { Shell } from './Shell'
 import { SessionHistoryCache } from './session-history-cache.js'
 import { SessionActivity } from './session-activity.js'
@@ -89,6 +90,9 @@ export function App({ client, isMock }: AppProps) {
   }, [knownAccount, isMock])
   const drafts = useMemo(() => new PromptDrafts(), [knownAccount?.serverUrl, knownAccount?.account])
   useEffect(() => settings?.reportPendingDrafts && drafts.watchPending(settings.reportPendingDrafts), [settings, drafts])
+  useLayoutEffect(() => {
+    if (!settings) return watchNativeDrafts(drafts, isMock)
+  }, [settings, drafts, isMock])
   const historyCache = useMemo(() => account ? new SessionHistoryCache(account, isMock) : undefined,
     [account?.serverUrl, account?.account, isMock])
   const [connection, setConnection] = useState<ConnectionState>(() => client.getState())

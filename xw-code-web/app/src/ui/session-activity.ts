@@ -2,11 +2,18 @@ import type { AccountInfo, AgentBackend, SessionInfo } from '../lib/types.js'
 
 export const sessionActivityKey = (hostId: string, sessionId: string) => JSON.stringify([hostId, sessionId])
 
-type ReadPosition = Pick<SessionInfo, 'historyRevision' | 'updatedAt'>
+export type ReadPosition = Pick<SessionInfo, 'historyRevision' | 'updatedAt'>
 
-function alreadyRead(row: SessionInfo, read: ReadPosition | undefined) {
+function alreadyRead(row: ReadPosition, read: ReadPosition | undefined) {
   if (!read) return false
-  if (row.historyRevision && read.historyRevision) return row.historyRevision === read.historyRevision
+  if (row.historyRevision && read.historyRevision) {
+    // DSH sequence numbers and desktop item ordinals are monotonic within a
+    // pairing. Opaque revisions from other Hosts only support equality.
+    const revision = row.historyRevision, seen = read.historyRevision
+    if (revision === seen) return true
+    return /^(0|[1-9]\d*)$/.test(revision) && /^(0|[1-9]\d*)$/.test(seen) &&
+      Number.isSafeInteger(Number(revision)) && Number.isSafeInteger(Number(seen)) && Number(revision) < Number(seen)
+  }
   return row.updatedAt !== undefined && read.updatedAt !== undefined && row.updatedAt <= read.updatedAt
 }
 
@@ -19,6 +26,9 @@ export class SessionActivity {
   // Directory reads can lag behind a displayed transcript or temporarily omit
   // a row. Retain only recent cursors, never the messages or entire directory.
   private readonly readPositions = new Map<string, ReadPosition>()
+  // A directory update may precede the transcript it describes. Neither a
+  // focus event nor a running → idle transition proves that update was seen.
+  private readonly pendingPositions = new Map<string, ReadPosition>()
   private readonly listeners = new Set<() => void>()
   private readonly storageKey?: string
 
@@ -68,13 +78,13 @@ export class SessionActivity {
     if (this.running.has(key) === running) return
     if (running) this.running.add(key)
     else this.running.delete(key)
-    if (!running) this.setUnread(key, !reading)
+    if (!running) this.setUnread(key, !reading || this.pendingPositions.has(key))
     this.save()
   }
 
   // A whole turn can begin and finish between catalog reads. The journal
   // revision (or old Hosts' updatedAt) still advances in that interval.
-  observeCatalog(host: string, source: AgentBackend, rows: SessionInfo[], reading?: string, baseline?: SessionInfo[], savedAt?: number) {
+  observeCatalog(host: string, source: AgentBackend, rows: SessionInfo[], baseline?: SessionInfo[], savedAt?: number) {
     const key = JSON.stringify([host, source])
     const known = this.catalogs.get(key)
     const previous = known ?? (baseline
@@ -84,7 +94,7 @@ export class SessionActivity {
     const cutoff = savedAt ? Math.floor(savedAt / 1000) * 1000 : this.startedAt
     let changed = false
     for (const row of rows) {
-      if (row.blank || row.sessionId === reading) continue
+      if (row.blank) continue
       const prior = previous.get(row.sessionId)
       // Opening a thread, renaming it or updating its settings may touch the
       // timestamp without appending anything to the journal.
@@ -96,11 +106,14 @@ export class SessionActivity {
       const added = !prior && (known !== undefined || (row.updatedAt ?? 0) >= cutoff)
       if (advanced || added) {
         const id = sessionActivityKey(host, row.sessionId)
-        if (!this.unread.has(id) && !alreadyRead(row, this.readPositions.get(id))) {
-          if (!changed) this.unread = new Set(this.unread)
-          this.unread.add(id)
-          changed = true
+        if (alreadyRead(row, this.readPositions.get(id))) continue
+        if ((row.historyRevision || row.updatedAt !== undefined) && !alreadyRead(row, this.pendingPositions.get(id))) {
+          this.pendingPositions.set(id, { historyRevision: row.historyRevision, updatedAt: row.updatedAt })
         }
+        if (this.unread.has(id)) continue
+        if (!changed) this.unread = new Set(this.unread)
+        this.unread.add(id)
+        changed = true
       }
     }
     if (changed) {
@@ -111,9 +124,17 @@ export class SessionActivity {
 
   private readonly startedAt = Math.floor(Date.now() / 1000) * 1000
 
+  catalogPosition(host: string, source: AgentBackend, sessionId: string): ReadPosition {
+    const row = this.catalogs.get(JSON.stringify([host, source]))?.get(sessionId)
+    return { historyRevision: row?.historyRevision, updatedAt: row?.updatedAt }
+  }
+
   read(hostId: string, sessionId: string, position?: ReadPosition) {
     const id = sessionActivityKey(hostId, sessionId)
-    if (position && (position.historyRevision || position.updatedAt !== undefined)) {
+    const pending = this.pendingPositions.get(id)
+    if (pending && position && !alreadyRead(pending, position)) return
+    this.pendingPositions.delete(id)
+    if (position && (position.historyRevision || position.updatedAt !== undefined) && !alreadyRead(position, this.readPositions.get(id))) {
       this.readPositions.delete(id)
       this.readPositions.set(id, { historyRevision: position.historyRevision, updatedAt: position.updatedAt })
       if (this.readPositions.size > 128) this.readPositions.delete(this.readPositions.keys().next().value!)
@@ -125,6 +146,7 @@ export class SessionActivity {
     this.pairings.clear()
     this.catalogs.clear()
     this.readPositions.clear()
+    this.pendingPositions.clear()
     this.running.clear()
     this.unread = new Set()
     this.save()
@@ -137,6 +159,7 @@ export class SessionActivity {
     for (const key of this.catalogs.keys()) if (key.startsWith(prefix)) this.catalogs.delete(key)
     for (const key of this.running) if (key.startsWith(prefix)) this.running.delete(key)
     for (const key of this.readPositions.keys()) if (key.startsWith(prefix)) this.readPositions.delete(key)
+    for (const key of this.pendingPositions.keys()) if (key.startsWith(prefix)) this.pendingPositions.delete(key)
     this.unread = new Set([...this.unread].filter(key => !key.startsWith(prefix)))
     this.save()
     this.listeners.forEach(listener => listener())

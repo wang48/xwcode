@@ -317,10 +317,11 @@ check('unread uses host revisions for background completions and preserves activ
   assert.equal(activity.snapshot().size, 0)
   activity.observeCatalog('host', 'codex', [{...base, historyRevision:'2'}])
   assert.deepEqual([...activity.snapshot()], [id])
-  activity.read('host', base.sessionId)
-  activity.observeCatalog('host', 'codex', [{...base, historyRevision:'3'}], base.sessionId)
+  activity.read('host', base.sessionId, {...base, historyRevision:'2'})
+  activity.read('host', base.sessionId, {...base, historyRevision:'3'})
+  activity.observeCatalog('host', 'codex', [{...base, historyRevision:'3'}])
   assert.equal(activity.snapshot().size, 0)
-  activity.observeCatalog('second', 'codex', [base], undefined, [], base.updatedAt - 2000)
+  activity.observeCatalog('second', 'codex', [base], [], base.updatedAt - 2000)
   assert.deepEqual([...activity.snapshot()], [sessionActivityKey('second', base.sessionId)])
   activity.forgetHost('second')
   assert.equal(activity.snapshot().size, 0)
@@ -350,6 +351,38 @@ check('read positions ignore a delayed directory, timestamp touches and temporar
   catalog(row('a', 1))
   catalog(row('c', 5))
   assert.equal(activity.snapshot().size, 1, 'another pairing can reuse the same cursor')
+})
+check('numeric read positions cover intermediate catalogs and older snapshots cannot consume a newer reply', () => {
+  for (const [source, sessionId] of [['codex', 'codex:t'], ['harness', 'h']]) {
+    const activity = new SessionActivity(undefined, false)
+    const row = n => ({sessionId, title:'Chat', updatedAt:n, historyRevision:String(n)})
+    const catalog = n => activity.observeCatalog('host', source, [row(n)])
+    catalog(10)
+    activity.read('host', sessionId, row(12))
+    catalog(11)
+    catalog(12)
+    assert.equal(activity.snapshot().size, 0)
+    catalog(13)
+    activity.read('host', sessionId, row(12))
+    assert.equal(activity.snapshot().size, 1)
+    activity.read('host', sessionId, row(13))
+    assert.equal(activity.snapshot().size, 0)
+  }
+})
+check('a focus or idle callback cannot acknowledge a newer timestamp-only directory', () => {
+  const activity = new SessionActivity(undefined, false)
+  const row = {sessionId:'codex:legacy', title:'Example', updatedAt:100}
+  const catalog = stamp => activity.observeCatalog('h', 'codex', [{ ...row, updatedAt: stamp }])
+  const position = () => activity.catalogPosition('h', 'codex', row.sessionId)
+  catalog(100)
+  const opening = position()
+  activity.observe('h', row.sessionId, true, true)
+  catalog(101)
+  activity.observe('h', row.sessionId, false, true)
+  activity.read('h', row.sessionId, opening)
+  assert.equal(activity.snapshot().size, 1)
+  activity.read('h', row.sessionId, position())
+  assert.equal(activity.snapshot().size, 0)
 })
 check('old Hosts keep timestamp-based unread detection when a read row disappears temporarily', () => {
   const activity = new SessionActivity(undefined, false)
@@ -1171,6 +1204,63 @@ await checkAsync('Codex goal commands read and update the native goal without se
   await assert.rejects(connection.executeCommand('codex:session', '/goal'), /当前会话目标/)
 })
 
+await checkAsync('Codex fallback pins the first cursor and folds tool calls split across pages only once', async () => {
+  const connection = makeConnection()
+  const requests = []
+  const record = (seq, type, data) => ({ event: { seq, type, data } })
+  const message = text => ({content:[{type:'text', text}]})
+  const codex = {
+    async history() { throw new Error('legacy host') },
+    async request(method, params) {
+      assert.equal(method, 'dsh/sessionHistory')
+      requests.push(params)
+      if (params.beforeSeq === undefined) return {cursor:4, records:[
+        record(3, 'tool/result', {callId:'c1', message:message('ok')}),
+        record(4, 'assistant/message', {message:message('done')}),
+      ], hasMore:true, observedState:'idle'}
+      if (params.beforeSeq === 3) return {cursor:5, records:[record(2, 'tool/call', {callId:'c1', name:'shell', arguments:{cmd:'ls'}})], hasMore:true}
+      return {cursor:5, records:[record(1, 'user/message', {message:message('begin')})], hasMore:false}
+    },
+  }
+  const snapshot = await connection.readCodexHistory(codex, 't', 'codex:t', 500)
+  assert.deepEqual(requests, [{threadId:'t', maxMessages:200}, ...[3, 2].map(beforeSeq => ({threadId:'t', maxMessages:200, beforeSeq, throughSeq:4}))])
+  assert.deepEqual(snapshot.messages.map(row => row.role), ['user', 'tool', 'assistant'])
+  assert.equal(snapshot.messages[1].toolOutput, 'ok')
+  assert.equal(snapshot.observedState, 'idle')
+})
+await checkAsync('Codex fallback refuses stalled or cancelled pagination without caching a partial transcript', async () => {
+  for (const cancel of [false, true]) {
+    const controller = new AbortController()
+    let reads = 0
+    const codex = {
+      async history() { throw new Error('legacy host') },
+      async request() {
+        if (++reads > 2) throw new Error('pagination loop')
+        if (cancel) controller.abort()
+        return {cursor:1, records:[{event:{seq:1, type:'user/message', data:{}}}], hasMore:true}
+      },
+    }
+    await assert.rejects(makeConnection().readCodexHistory(codex, 't', 'codex:t', 200, [], controller.signal),
+      cancel ? {name:'AbortError'} : /分页/)
+    assert.equal(reads, cancel ? 1 : 2)
+  }
+})
+await checkAsync('ACP transfer errors do not replace history with an empty success and retry reads the Host', async () => {
+  const connection = makeConnection()
+  let calls = 0
+  connection.acpClient = () => ({ async transferCall() {
+    if (++calls === 1) throw new Error('timeout')
+    if (calls === 2) return {}
+    return {events:[{ type:'user/message', seq:1, data:{message:{content:[{type:'text', text:'kept'}]}} }]}
+  } })
+  const id = 'cursor:thread'
+  await assert.rejects(connection.openSession(id), /timeout/)
+  assert.equal(connection.historyCache.has(id), false)
+  await assert.rejects(connection.history(id), /格式/)
+  assert.equal((await connection.history(id))[0].text, 'kept')
+  assert.equal(calls, 3)
+})
+
 await checkAsync('Codex paged-history fallback retains a live quota notice', async () => {
   const connection = makeConnection()
   const item = { id: 'codex:thread:turn:usage-limit', sessionId: 'codex:thread', backend: 'codex', kind: 'error',
@@ -1442,7 +1532,9 @@ for (const modern of [false, true]) await checkAsync(
         await poll()
         assert.equal(observed.at(-1), 'idle')
         // A send receipt can precede the first live turn/started notification.
-        assert.equal(await connection.submitCodexInput(sessionId, 'next'), 'started')
+        const receipts = []
+        assert.equal(await connection.submitCodexInput(sessionId, 'next', [], undefined, undefined, id => receipts.push(id)), 'started')
+        assert.deepEqual(receipts, ['new-turn'])
         await poll()
         assert.equal(fullReads, 8)
       }
@@ -3198,6 +3290,40 @@ await checkAsync('Claude mobile requires an advertised writer and routes creatio
   assert.deepEqual([session.sessionId, session.backend, session.cwd], ['claude:native-1', 'claude', '/work'])
   assert.deepEqual(await client.history(session.sessionId), [])
   assert.equal((await client.sessionModels('claude:another-device')).routable, false)
+})
+
+await checkAsync('Claude reconnects after stream loss, ignores old frames and rejects unaccepted prompts', async () => {
+  const { ClaudeSession } = await import(new URL('claude-session.ts', lib))
+  const events = [], streams = []
+  let releases = 0, accepted = true
+  const session = new ClaudeSession('claude:c', 'c', {
+    async call() { releases++ },
+    async openStream(id, frame, closed, signal) {
+      streams.push({ frame, closed, signal })
+      return { async close() {} }
+    },
+    async selectPermission() {},
+    async prompt() { return { accepted } },
+  }, event => events.push(event))
+  await session.prompt('first')
+  streams[0].closed()
+  assert.equal(session.running, false)
+  await session.prompt('second')
+  assert.equal(releases, 1)
+  assert.equal(streams.length, 2)
+  assert.ok(streams[0].signal.aborted && !streams[1].signal.aborted)
+  const complete = { frame:{method:'session/update', params:{sessionId:'c', update:{sessionUpdate:'prompt_completed'}}} }
+  streams[0].frame(complete)
+  streams[0].closed()
+  assert.equal(session.running, true)
+  streams[1].frame(complete)
+  assert.equal(session.running, false)
+  accepted = false
+  await assert.rejects(session.prompt('not dispatched'), /未接收/)
+  assert.equal(session.running, false)
+  await session.close()
+  await assert.rejects(session.prompt('disposed'), { name: 'AbortError' })
+  assert.equal(streams.length, 3)
 })
 
 await checkAsync('Claude streams text, resolves only the current explicit approval, and ends failed or cancelled turns', async () => {

@@ -604,6 +604,71 @@ async function checkReadBeforeCatalog(browser) {
   } finally { await ctx.close() }
 }
 
+async function checkCatalogBeforeRead(browser) {
+  const { ctx, page, root } = await prepare(browser, false, 'ready', false, () => {
+    const client = window.__dshClient
+    const list = client.listSessions.bind(client)
+    let stamp = 100
+    client.listSessions = async () => (await list()).map(s => s.sessionId === 'codex:other'
+      ? { ...s, title:'Legacy', updatedAt:stamp, running:false } : s)
+    client.openSession = async () => {}
+    client.history = async () => [{id:'opening', role:'assistant', text:'Opening transcript'}]
+    window.refreshLegacy = updated => {
+      stamp = updated
+      client.emit({type:'catalog/changed', backend:'codex'})
+    }
+  })
+  try {
+    const sessionId = 'codex:other'
+    const item = row(root, 'Codex', sessionId)
+    await page.click(item)
+    await page.waitForSelector('[data-message-id="opening"]')
+    await page.evaluate(() => window.refreshLegacy(101))
+    await page.waitForSelector(item + '[data-state="unread"]')
+    await page.evaluate(() => window.dispatchEvent(new Event('focus')))
+    await page.click(row(root, 'Codex', 'codex:review-1'))
+    await page.waitForSelector(item + '[data-state="unread"]')
+    await page.click(item)
+    await page.waitForSelector(item + '[data-state="idle"]')
+    await page.evaluate(() => window.refreshLegacy(102))
+    await page.waitForSelector(item + '[data-state="unread"]')
+    await page.evaluate(sessionId => {
+      const client = window.__dshClient
+      client.emit({type:'session/transcript', sessionId, awaitingSync:false, messages:[{id:'fresh', role:'assistant', text:'New reply'}]})
+      client.emit({type:'session/historyRevision', sessionId, updatedAt:102})
+    }, sessionId)
+    await page.waitForSelector('[data-message-id="fresh"]')
+    await page.waitForSelector(item + '[data-state="idle"]')
+  } finally { await ctx.close() }
+}
+
+async function checkDelayedStop(browser) {
+  const { ctx, page, root } = await prepare(browser, false, 'ready', false, () => {
+    const client = window.__dshClient
+    client.openSession = async () => {}
+    client.history = async () => []
+    client.cancel = async (id, turnId) => { window.stopRequest = {id, turnId} }
+    client.submitCodexInput = (sessionId, text, images, behavior, draftId, onStarted) => new Promise(resolve => {
+      window.acknowledge = () => {
+        client.emit({type:'session/writeControl', sessionId, control:{canRelease:true, turnId:'other'}})
+        onStarted('original')
+        resolve('started')
+      }
+    })
+  })
+  try {
+    await page.click(row(root, 'Codex', 'codex:other'))
+    await page.type('[data-testid="composer-input"]', 'delayed')
+    await page.waitForSelector('[data-testid="composer-send"]:enabled')
+    await page.click('[data-testid="composer-send"]')
+    await page.waitForSelector('[data-testid="composer-stop"]:enabled')
+    await page.click('[data-testid="composer-stop"]')
+    await page.evaluate(() => window.acknowledge())
+    await page.waitForFunction(() => window.stopRequest)
+    assert.deepEqual(await page.evaluate(() => window.stopRequest), {id:'codex:other', turnId:'original'})
+  } finally { await ctx.close() }
+}
+
 async function checkSyncIndicator(browser) {
   const { ctx, page, root } = await prepare(browser, false)
   try {
@@ -1630,6 +1695,8 @@ try {
   await check('Desktop / quick history polls avoid repainting, slow polls and retry states remain visible', () => checkSyncIndicator(browser))
   await check('Desktop / running rings, unread completions and taskbar count stay in sync', () => checkCompletionBadges(browser, false))
   await check('Desktop / a late catalog cannot relight a read reply but the next revision does', () => checkReadBeforeCatalog(browser))
+  await check('Desktop / an early directory cannot mark an unseen reply read', () => checkCatalogBeforeRead(browser))
+  await check('Desktop / a deferred stop targets the acknowledged turn only', () => checkDelayedStop(browser))
   await check('Mobile / opening a finished chat clears only its unread dot', () => checkCompletionBadges(browser, true))
   await check('Mobile / moving conversation sources updates the drawer and persists across a reload', () => checkSourceOrder(browser, true))
   await check('Desktop / the shared theme wins over a stale server preference only at launch', async () => {
@@ -2925,6 +2992,13 @@ try {
       await page.click(item)
       await page.waitForSelector('[data-message-id="final"]')
       await readEarlier()
+      await page.$eval('.chat-scroll', pane => { pane.scrollTop = pane.scrollHeight - pane.clientHeight - 48 })
+      await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))))
+      assert.ok(await page.$('.scroll-bottom-btn[data-unread]'), 'the last 48px are still outside the viewport')
+      await page.$eval('.chat-scroll', pane => new Promise(resolve => {
+        pane.addEventListener('scroll', () => resolve(), {once:true})
+        pane.scrollTop = 0
+      }))
       await page.evaluate(() => window.resizeReply(40))
       await page.waitForFunction(() => document.querySelectorAll('[data-message-id="final"] p').length === 40)
       assert.ok(await page.$('.scroll-bottom-btn[data-unread]'))
