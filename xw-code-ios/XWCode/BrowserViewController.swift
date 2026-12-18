@@ -9,6 +9,8 @@ final class BrowserViewController: UIViewController, WKNavigationDelegate {
     private var browser: WKWebView?
     private var serverOrigin: URL?
     private var retryURL: URL?
+    private var checkingLeave = false
+    private var hasRemoteDocument = false
     private var colorObservers: [NSKeyValueObservation] = []
     private var statusBarStyle: UIStatusBarStyle = .default
 
@@ -29,6 +31,8 @@ final class BrowserViewController: UIViewController, WKNavigationDelegate {
     }
 
     private func newBrowser(remote: Bool) -> WKWebView {
+        checkingLeave = false
+        hasRemoteDocument = false
         browser?.navigationDelegate = nil
         browser?.stopLoading()
         browser?.removeFromSuperview()
@@ -96,11 +100,43 @@ final class BrowserViewController: UIViewController, WKNavigationDelegate {
     private func open(_ server: ServerAddress) {
         serverOrigin = server.origin
         retryURL = server.url
-        UserDefaults.standard.set(server.origin.absoluteString, forKey: addressKey)
         newBrowser(remote: true).load(URLRequest(url: server.url))
     }
 
+    // Both the main-frame command and the home-screen shortcut come here.
+    // WKWebView has no default JS confirm UI, and older pages have no report.
     func showServers(address: String? = nil, error: String? = nil) {
+        guard hasRemoteDocument, let web = browser, let origin = serverOrigin else {
+            loadPicker(address: address, error: error)
+            return
+        }
+        guard !checkingLeave, presentedViewController == nil else { return }
+        checkingLeave = true
+        let url = web.url
+        let checked = { [weak self, weak web] (result: Any?, _: Error?) in
+            guard let self, let web, web === self.browser else { return }
+            self.checkingLeave = false
+            guard web.url == url, self.presentedViewController == nil else { return }
+            if result as? String == "clean" {
+                self.loadPicker(address: address, error: error)
+                return
+            }
+            let alert = UIAlertController(title: "离开当前页面？", message: "离开会丢失未发送的文字、图片和其他草稿。", preferredStyle: .alert)
+            alert.addAction(UIAlertAction(title: "取消", style: .cancel))
+            alert.addAction(UIAlertAction(title: "离开", style: .destructive) { [weak self, weak web] _ in
+                guard let self, let web, web === self.browser, web.url == url else { return }
+                self.loadPicker(address: address, error: error)
+            })
+            self.present(alert, animated: true)
+        }
+        if url.flatMap({ ServerAddress($0.absoluteString) })?.origin == origin {
+            web.evaluateJavaScript("window.xwNativeNavigation?.(false)", completionHandler: checked)
+        } else {
+            checked(nil, nil)
+        }
+    }
+
+    private func loadPicker(address: String? = nil, error: String? = nil) {
         serverOrigin = nil
         if error == nil { retryURL = nil }
         var parameters = URLComponents()
@@ -186,7 +222,7 @@ final class BrowserViewController: UIViewController, WKNavigationDelegate {
                 showServers(error: "服务器地址已变更，请确认目标地址。")
                 return
             }
-            if http.statusCode >= 400 {
+            if !(200...299).contains(http.statusCode) || [204, 205].contains(http.statusCode) || !response.canShowMIMEType {
                 decisionHandler(.cancel)
                 showServers(error: "服务器返回 HTTP \(http.statusCode)。")
                 return
@@ -195,8 +231,17 @@ final class BrowserViewController: UIViewController, WKNavigationDelegate {
         decisionHandler(.allow)
     }
 
+    func webView(_ webView: WKWebView, didCommit navigation: WKNavigation!) {
+        if webView === browser, serverOrigin != nil { hasRemoteDocument = true }
+    }
+
     func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
         updateAppearance(webView)
+        // Only the main-frame navigation that made it through response policy
+        // may replace the last working server. Never persist pairing parameters.
+        guard webView === browser, hasRemoteDocument, let origin = serverOrigin,
+              let url = webView.url, ServerAddress(url.absoluteString)?.origin == origin else { return }
+        UserDefaults.standard.set(origin.absoluteString, forKey: addressKey)
     }
 
     private func handleFailure(_ web: WKWebView, _ error: Error) {
@@ -216,6 +261,6 @@ final class BrowserViewController: UIViewController, WKNavigationDelegate {
 
     func webViewWebContentProcessDidTerminate(_ webView: WKWebView) {
         guard webView === browser else { return }
-        showServers(error: serverOrigin == nil ? nil : "网页已关闭，请重新连接。")
+        loadPicker(error: serverOrigin == nil ? nil : "网页已关闭，请重新连接。")
     }
 }

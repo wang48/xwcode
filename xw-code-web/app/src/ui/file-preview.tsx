@@ -81,7 +81,7 @@ export function AttachmentPreview({ name, src, testId, original }: {
 }
 
 export function FilePreviewModal({ path, imageUrl, onClose }: { path: string; imageUrl?: string; onClose: () => void }) {
-  const { client, sessionId, workspacePath, cwd } = useFileContext()
+  const fileContext = useFileContext()
   const [state, setState] = useState<PreviewState>({ status: 'loading' })
   const dialog = useRef<HTMLDialogElement>(null)
 
@@ -90,7 +90,9 @@ export function FilePreviewModal({ path, imageUrl, onClose }: { path: string; im
       setState({ status: 'ready', imageUrl })
       return
     }
-    let cancelled = false
+    const { client, sessionId, workspacePath, cwd } = fileContext
+    const controller = new AbortController()
+    const { signal } = controller
     let objectUrl: string | undefined
     setState({ status: 'loading' })
     const run = async (): Promise<void> => {
@@ -99,26 +101,22 @@ export function FilePreviewModal({ path, imageUrl, onClose }: { path: string; im
         return
       }
       try {
-        if (isImagePath(path)) {
-          const { file } = await readFileWithCandidates(client, sessionId, path, {
-            workspacePath,
-            cwd,
-          })
-          if (cancelled) return
-          const url = URL.createObjectURL(file.content)
-          objectUrl = url
-          setState({ status: 'ready', imageUrl: url, bytes: file.bytes })
-          return
-        }
+        const image = isImagePath(path)
         const { file } = await readFileWithCandidates(
           client,
           sessionId,
           path,
-          { workspacePath, cwd },
-          { offset: 0, length: TEXT_PREVIEW_LIMIT },
+          { workspacePath, cwd, cacheScope: fileContext },
+          image ? { signal } : { signal, offset: 0, length: TEXT_PREVIEW_LIMIT },
         )
+        if (signal.aborted) return
+        if (image) {
+          objectUrl = URL.createObjectURL(file.content)
+          setState({ status: 'ready', imageUrl: objectUrl, bytes: file.bytes })
+          return
+        }
         const text = await file.content.text()
-        if (!cancelled) {
+        if (!signal.aborted) {
           setState({
             status: 'ready',
             text,
@@ -127,7 +125,7 @@ export function FilePreviewModal({ path, imageUrl, onClose }: { path: string; im
           })
         }
       } catch (cause) {
-        if (!cancelled) {
+        if (!signal.aborted) {
           setState({
             status: 'error',
             error: cause instanceof Error ? cause.message : '无法读取文件',
@@ -137,10 +135,10 @@ export function FilePreviewModal({ path, imageUrl, onClose }: { path: string; im
     }
     void run()
     return () => {
-      cancelled = true
+      controller.abort()
       if (objectUrl !== undefined) URL.revokeObjectURL(objectUrl)
     }
-  }, [client, cwd, path, imageUrl, sessionId, workspacePath])
+  }, [fileContext, path, imageUrl])
 
   useEffect(() => {
     const element = dialog.current

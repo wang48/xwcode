@@ -900,7 +900,7 @@ export class RemoteConnection {
       if (isRecord(nativeError) && ['FORBIDDEN', 'UNAUTHORIZED', 'ACCESS_DENIED', 'CODEX_THREAD_NOT_ALLOWED',
         'RATE_LIMITED', 'TRANSPORT_CLOSED'].includes(String(nativeError.code))) throw nativeError
       const quota = codexUsageLimit(nativeError)
-      const page = await codex.request('dsh/sessionHistory', { threadId: nativeId, maxMessages: limit }, signal).catch(fallbackError => {
+      const page = await readCodexPages(codex, nativeId, limit, signal).catch(fallbackError => {
         // A legacy fallback may report a generic read failure after the
         // native request already identified the actionable quota error.
         if ((quota || isSessionUnavailable(nativeError)) && isRecord(fallbackError) && fallbackError.code === 'CODEX_UPSTREAM_ERROR') throw nativeError
@@ -944,23 +944,19 @@ export class RemoteConnection {
     const { nativeId } = splitAgentSessionId(sessionId)
     if (nativeId.length === 0 || (backend === 'codex' && this.newCodexThreads.has(nativeId))) return this.withRejectedPrompt(sessionId, [])
     if (backend === 'claude' && this.newClaudeSessions.has(nativeId)) return []
-    let messages: ChatMessage[] = []
+    const signal = sessionId === this.currentSessionId ? this.historyController?.signal : undefined
+    let messages: ChatMessage[]
     if (backend === 'codex') {
       const codex = new CodexRemoteClient(this.requireCore())
-      const signal = sessionId === this.currentSessionId ? this.historyController?.signal : undefined
       const snapshot = await this.readCodexHistory(codex, nativeId, sessionId, limit, [], signal)
       signal?.throwIfAborted()
       messages = snapshot.messages
     } else {
-      const acp = this.acpClient()
-      try {
-        const result = await acp.transferCall('dsh/sessionHistory', { sessionId: nativeId, backend })
-        messages = foldAgentHistory(acpHistoryEntries(result), sessionId)
-        if (messages.length === 0) messages = acpEventsToMessages(result, sessionId)
-      } catch (error) {
-        if (backend === 'claude') throw error
-        messages = []
-      }
+      const result = await this.acpClient().transferCall('dsh/sessionHistory', { sessionId: nativeId, backend }, signal)
+      signal?.throwIfAborted()
+      if (!isRecord(result) || !Array.isArray(result.events)) throw new Error('ACP 会话历史格式无效，请重试。')
+      messages = foldAgentHistory(acpHistoryEntries(result), sessionId)
+      if (messages.length === 0) messages = acpEventsToMessages(result, sessionId)
     }
     const failure = this.lastClaudeFailure.get(sessionId)
     if (backend === 'claude' && failure) messages.push(failure)
@@ -1197,6 +1193,9 @@ export class RemoteConnection {
           // Native Codex windows use a separate App Server. Its writes do not
           // arrive on this subscription, but are visible through thread/read.
           let metadata = ''
+          // Legacy Hosts may not provide a transcript cursor. Capture the directory
+          // *before* this read; a later directory response may describe unseen data.
+          const catalog = this.lastCatalogs.get('codex')?.sessions.find(row => row.sessionId === sessionId)
           const controlVersion = this.writeControlVersion
           const permissionAtStart = this.codexPermission
           const modelAtStart = this.historyModel
@@ -1234,9 +1233,12 @@ export class RemoteConnection {
           // thread/list uses the desktop item cursor, not the rollout file's
           // historyRevision. Publish only after the transcript is confirmed.
           const publishRevision = () => {
-            if (isRecord(result) && isRecord(result.thread) && result.thread.id === nativeId &&
-                typeof result.desktopHistoryRevision === 'string' && result.desktopHistoryRevision) {
-              this.options.onEvent({ type: 'session/historyRevision', sessionId, revision: result.desktopHistoryRevision })
+            const valid = isRecord(result) && isRecord(result.thread) && result.thread.id === nativeId
+            const revision = valid && typeof result.desktopHistoryRevision === 'string' && result.desktopHistoryRevision
+              ? result.desktopHistoryRevision : catalog?.historyRevision
+            const updatedAt = valid && projectCodexThread(result.thread)?.updatedAt || catalog?.updatedAt
+            if (revision || updatedAt !== undefined) {
+              this.options.onEvent({ type: 'session/historyRevision', sessionId, revision, updatedAt })
             }
           }
           // A fresh subscription and metadata read recheck access and writability.
@@ -1266,7 +1268,8 @@ export class RemoteConnection {
             const settled = hasRevision && lastSnapshotState === 'idle' && metadataState === 'idle' && !awaitingSync
             if (active && (lastRunning || awaitingSync === 'active') && elapsed < 8000 ||
                 metadata === lastMetadata && (checkingUnloadedIdle || publishedActivity === (active ? 'active' : metadataState))
-                  && (!changed || hasRevision) && (settled || elapsed < (active || lastSnapshotState !== metadataState ? 10000 : 60000))) {
+                  && (!changed || hasRevision && isRecord(result) && !!result.desktopHistoryRevision)
+                  && (settled || elapsed < (active || lastSnapshotState !== metadataState ? 10000 : 60000))) {
               retryDelay = 2500
               publishSync(metadata && metadata !== lastMetadata ? 'updating' : 'current')
               return
@@ -1333,8 +1336,9 @@ export class RemoteConnection {
       return
     }
     if (backend !== 'harness') {
+      this.historyController = new AbortController()
+      this.historyCache.delete(sessionId)
       if (backend === 'claude') {
-        this.historyCache.delete(sessionId)
         if (this.canSendClaude()) {
           this.claudeSession = this.claudeBackground.get(sessionId) ?? new ClaudeSession(sessionId, splitAgentSessionId(sessionId).nativeId,
             this.acpClient(), event => {
@@ -1355,7 +1359,12 @@ export class RemoteConnection {
         // submission opens the owner stream before sending any prompt.
         return
       }
-      await this.agentHistory(sessionId, backend, clampHistoryLimit(options?.limit)).catch(() => undefined)
+      try {
+        await this.agentHistory(sessionId, backend, clampHistoryLimit(options?.limit))
+      } catch (error) {
+        if (generation === this.selectionGeneration) this.currentSessionId = undefined
+        throw error
+      }
       return
     }
     // A new Harness follow supplies both history and live permissions.
@@ -1687,7 +1696,8 @@ export class RemoteConnection {
         ? {serviceTier: selection.serviceTier} : {}) }
   }
 
-  async submitCodexInput(sessionId: string, text: string, images: PromptImage[] = [], followUpBehavior?: CodexFollowUpBehavior, draftId?: string): Promise<CodexInputResult> {
+  async submitCodexInput(sessionId: string, text: string, images: PromptImage[] = [], followUpBehavior?: CodexFollowUpBehavior,
+    draftId?: string, onStarted?: (turnId: string) => void): Promise<CodexInputResult> {
     text = text.trim()
     const {nativeId, backend} = splitAgentSessionId(sessionId)
     if (backend !== 'codex' || this.currentSessionId !== sessionId) throw new Error('请选择要发送的 Codex 会话。')
@@ -1726,7 +1736,7 @@ export class RemoteConnection {
           receipt.accepted()
           return 'steered'
         }
-        await this.prompt(sessionId, text, images)
+        await this.prompt(sessionId, text, images, { onCodexStarted: onStarted })
       } catch (cause) {
         const code = isRecord(cause) ? cause.code : undefined
         if (cause instanceof CodexPromptLimitError || sessionWriteConflict(cause) ||
@@ -1768,7 +1778,10 @@ export class RemoteConnection {
     if (!isRecord(result) || result.clientUserMessageId !== receipt.id ||
         (result.status !== 'started' && result.status !== 'steered' && result.status !== 'queued')) throw new Error(unconfirmed)
     receipt.accepted()
-    if (result.status === 'started') this.newCodexThreads.delete(nativeId)
+    if (result.status === 'started') {
+      this.newCodexThreads.delete(nativeId)
+      if (typeof result.turnId === 'string' && result.turnId) onStarted?.(result.turnId)
+    }
     if (this.rejectedCodexPrompts.delete(sessionId)) this.historyCache.delete(sessionId)
     const terminal = this.lastTerminalCodexTurn
     if (typeof result.turnId === 'string' && this.currentSessionId === sessionId && this.selectionGeneration === generation &&
@@ -1851,8 +1864,12 @@ export class RemoteConnection {
       }
       if (this.rejectedCodexPrompts.delete(sessionId)) this.historyCache.delete(sessionId)
       const terminal = this.lastTerminalCodexTurn
-      if (typeof turn?.id === 'string' && this.currentSessionId === sessionId
-        && !(terminal?.sessionId === sessionId && terminal.turnId === turn.id)) this.codexTurnByThread.set(nativeId, turn.id)
+      if (typeof turn?.id === 'string' && turn.id) {
+        options.onCodexStarted?.(turn.id)
+        if (this.currentSessionId === sessionId && !(terminal?.sessionId === sessionId && terminal.turnId === turn.id)) {
+          this.codexTurnByThread.set(nativeId, turn.id)
+        }
+      }
       return
     }
     if (backend !== 'harness') {
@@ -2682,6 +2699,42 @@ function toSessionInfo(session: HarnessRemoteSession, workspaceId: string | unde
 function clampHistoryLimit(limit: number | undefined): number {
   if (limit === undefined || !Number.isSafeInteger(limit) || limit <= 0) return DEFAULT_HISTORY_LIMIT
   return Math.min(limit, MAX_HISTORY_LIMIT)
+}
+
+/** Legacy Codex pages can split a tool call from its result. Fold the complete
+ * event stream once, keeping the first page's observation and upper bound. */
+async function readCodexPages(codex: CodexRemoteClient, threadId: string, limit: number, signal?: AbortSignal) {
+  const params = { threadId, maxMessages: Math.min(200, limit) }
+  const first = await codex.request('dsh/sessionHistory', params, signal)
+  signal?.throwIfAborted()
+  if (!isRecord(first) || !Array.isArray(first.records)) throw new Error('Codex 历史记录格式无效。')
+  if (first.hasMore !== true) return first
+  const throughSeq = first.cursor
+  const invalid = () => new Error('Codex 历史分页不完整，请重试。')
+  if (typeof throughSeq !== 'number' || !Number.isSafeInteger(throughSeq) || throughSeq < 0) throw invalid()
+  const pages: unknown[][] = []
+  const questionItems = Object.create(null) as Record<string, unknown>
+  let page: unknown = first
+  let beforeSeq = throughSeq + 1
+  while (true) {
+    signal?.throwIfAborted()
+    if (!isRecord(page) || !Array.isArray(page.records) || !page.records.length) throw invalid()
+    let previous = -1
+    for (const record of page.records) {
+      const seq = record?.event?.seq
+      if (!Number.isSafeInteger(seq) || seq <= previous || seq >= beforeSeq) throw invalid()
+      previous = seq
+    }
+    pages.push(page.records)
+    if (isRecord(page.questionItems)) Object.assign(questionItems, page.questionItems)
+    if (page.hasMore === false) break
+    // Bound repeated full-thread projections on broken or incompatible Hosts.
+    // Never advertise a partial transcript as complete when this limit is hit.
+    beforeSeq = page.records[0].event.seq
+    if (page.hasMore !== true || beforeSeq === 0 || pages.length >= 256) throw invalid()
+    page = await codex.request('dsh/sessionHistory', { ...params, beforeSeq, throughSeq }, signal)
+  }
+  return { ...first, records: pages.reverse().flat(), questionItems, hasMore: false }
 }
 
 function earliestEventSeq(entries: HarnessHistoryEntry[]): number | undefined {

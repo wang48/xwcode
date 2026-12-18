@@ -210,6 +210,39 @@ export async function startHost(localGateway?: import('../vendor/ds-harness-remo
   }
   let runtime: HostPluginRuntime | undefined
   let healthServer: { port: number; close: () => Promise<void> } | undefined
+  let refresh: NodeJS.Timeout | undefined
+  let closing: Promise<void> | undefined
+  let pendingSignal: NodeJS.Signals | undefined
+
+  function cleanup(): Promise<void> {
+    // Publish the promise before calling any closer. A second signal must wait
+    // for the same shutdown, and a close failure must not mask a startup error.
+    return closing ??= Promise.resolve().then(async () => {
+      clearInterval(refresh)
+      try { await healthServer?.close() } catch {}
+      try { await runtime?.close() } catch {}
+      try { await closeLog() } catch {}
+      process.off('SIGTERM', shutdown)
+      process.off('SIGINT', shutdown)
+    })
+  }
+
+  function listenForShutdown() {
+    process.on('SIGTERM', shutdown)
+    process.on('SIGINT', shutdown)
+  }
+
+  function shutdown(signal: NodeJS.Signals) {
+    if (closing) return closing
+    // Let an in-flight listen settle so we can close the server or report its error.
+    if (!healthServer) {
+      pendingSignal ??= signal
+      return
+    }
+    health.status = 'error'
+    health.error = `shutting down (${signal})`
+    return cleanup().then(() => process.exit(0))
+  }
 
   try {
     const identities = new IdentityStore({ directory: join(options.dataDir, 'identity'), role: 'host' })
@@ -254,19 +287,23 @@ export async function startHost(localGateway?: import('../vendor/ds-harness-remo
 
     runtime = new HostPluginRuntime(config, identities, logger, localGateway)
     await runtime.start()
+    // In embedded mode, leave signals to the parent until Host is ready as before.
+    if (!localGateway) listenForShutdown()
 
     // The runtime does not host an HTTP server; expose a small loopback health
     // surface for the desktop shell and local diagnostics.
     const readAgents = createHostAgentInventory()
     healthServer = await startHealthServer(options.healthPort, () => health, () => runtime, readAgents)
+    if (pendingSignal) return shutdown(pendingSignal)
     health.healthPort = healthServer.port
     health.harness = Boolean(localGateway)
     health.status = 'ready'
     const agents = await readAgents().catch(() => [])
+    if (closing) return closing
     health.backends = agents
     diagnosticOutput(false)(`HOST_READY ${JSON.stringify({ healthPort: healthServer.port, deviceId: identity.deviceId, serverUrl: options.serverUrl })}`)
 
-    const refresh = setInterval(() => {
+    refresh = setInterval(() => {
       const status = runtime?.hostStatus()
       health.online = status?.online ?? false
       health.reconnecting = status?.reconnecting ?? false
@@ -274,19 +311,7 @@ export async function startHost(localGateway?: import('../vendor/ds-harness-remo
     }, 1000)
     refresh.unref()
 
-    const shutdown = (signal: string) => {
-      health.status = 'error'
-      health.error = `shutting down (${signal})`
-      void (async () => {
-        clearInterval(refresh)
-        await healthServer?.close().catch(() => undefined)
-        await runtime?.close().catch(() => undefined)
-        await closeLog()
-        process.exit(0)
-      })()
-    }
-    process.once('SIGTERM', () => shutdown('SIGTERM'))
-    process.once('SIGINT', () => shutdown('SIGINT'))
+    if (localGateway) listenForShutdown()
     process.on('uncaughtException', error => {
       health.status = 'error'
       health.error = error instanceof Error ? error.message : String(error)
@@ -297,12 +322,13 @@ export async function startHost(localGateway?: import('../vendor/ds-harness-remo
       logger.error(`unhandled rejection: ${health.error}`)
     })
   } catch (error) {
+    const message = error instanceof Error ? error.message : String(error)
     health.status = 'error'
-    health.error = error instanceof Error ? error.message : String(error)
-    logger.error(`standalone host failed: ${health.error}`)
-    await healthServer?.close().catch(() => undefined)
+    health.error = message
+    logger.error(`standalone host failed: ${message}`)
     process.exitCode = 1
-    reportError(`HOST_FAILED ${JSON.stringify({ error: health.error })}`)
+    await cleanup()
+    reportError(`HOST_FAILED ${JSON.stringify({ error: message })}`)
   }
 }
 

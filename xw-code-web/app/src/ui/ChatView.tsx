@@ -430,8 +430,10 @@ export function ChatView({
       if (!next && !userScroll && size && (window.visualViewport?.scale ?? 1) === 1 &&
           (size.width !== element.clientWidth || size.height !== element.clientHeight)) return
       atBottomRef.current = next
-      setAtBottom(next)
     }
+    // The follow threshold is deliberately generous. It does not mean the
+    // last lines are visible, especially during an interrupted smooth jump.
+    setAtBottom(reachedEnd(element))
   }
 
   const empty = messages.length === 0 && !pendingLabel
@@ -442,7 +444,7 @@ export function ChatView({
     const content = pane?.firstElementChild
     if (atBottom || empty || !pane || !content) return
     const observer = new ResizeObserver(() => {
-      if (atBottomRef.current || (window.visualViewport?.scale ?? 1) !== 1 || !reachedEnd(pane)) return
+      if ((window.visualViewport?.scale ?? 1) !== 1 || !reachedEnd(pane)) return
       atBottomRef.current = true
       setAtBottom(true)
     })
@@ -570,7 +572,7 @@ export function ChatView({
         userScrollUntil.current = 0
         followKeyboard.current = next
         atBottomRef.current = next
-        setAtBottom(next)
+        setAtBottom(reachedEnd(history))
       }}>
         {!atBottom && messages.length > 0 ? (
           <button

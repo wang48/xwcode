@@ -1,0 +1,131 @@
+import assert from 'node:assert/strict'
+import { EventEmitter } from 'node:events'
+import { readFileSync } from 'node:fs'
+import { createRequire } from 'node:module'
+import test from 'node:test'
+import { compileFunction } from 'node:vm'
+import { transformSync } from 'esbuild'
+
+// Exercise the actual entry point without starting agents, accessing credentials,
+// or installing signal handlers on the test runner.
+const require = createRequire(import.meta.url)
+const source = readFileSync(new URL('../src/standalone.ts', import.meta.url))
+const { code } = transformSync(source, { loader: 'ts', format: 'cjs', platform: 'node' })
+const load = compileFunction(code, ['module', 'require', 'process', 'setInterval', 'clearInterval'])
+
+function fixture(options: {
+  failStart?: boolean
+  failBind?: boolean
+  failClose?: boolean
+  interrupt?: 'bind' | 'probe'
+} = {}) {
+  const events: string[] = []
+  const output: string[] = []
+  const proc = Object.assign(new EventEmitter(), {
+    argv: ['node', 'standalone'], env: {}, cwd: () => '/', execPath: process.execPath,
+    exitCode: 0, exit: (code: number) => { events.push(`exit ${code}`) },
+  })
+  const server = Object.assign(new EventEmitter(), {
+    listen(_port: number, _host: string, ready: () => void) {
+      events.push('listen')
+      queueMicrotask(() => {
+        if (options.interrupt === 'bind') proc.emit('SIGTERM', 'SIGTERM')
+        if (options.failBind) server.emit('error', new Error('listen EADDRINUSE'))
+        else ready()
+      })
+    },
+    address: () => ({ port: 1234 }),
+    close(done: () => void) {
+      events.push('health.close')
+      if (options.failClose) throw new Error('health close failed')
+      done()
+    },
+  })
+  const mocks = {
+    existsSync: () => false, mkdir: async () => {}, hostPath: () => '/',
+    createServer: () => server, DEFAULT_REMOTE_SERVER_URL: 'https://example.invalid',
+    diagnosticOutput: () => (line: string) => output.push(line),
+    createLog: () => ({ async end() {
+      events.push('log.end')
+      if (options.failClose) throw new Error('log close failed')
+    } }),
+    SafeLogger: class { error(message: string) { output.push(message) } },
+    IdentityStore: class { directory = '/'; async loadOrCreate() { return { deviceId: 'test' } } },
+    ServerCredentialStore: class { async load() { return { account: 'test' } } },
+    HostServerApi: class { bindIdentity() {} async loadStoredPolicy() {} },
+    HostPluginRuntime: class {
+      async start() {
+        events.push('runtime.start')
+        if (options.failStart) throw new Error('runtime start failed')
+      }
+      async close() {
+        events.push('runtime.close')
+        if (options.failClose) throw new Error('runtime close failed')
+      }
+    },
+    createHostAgentInventory: () => async () => {
+      if (options.interrupt === 'probe') proc.emit('SIGINT', 'SIGINT')
+      return []
+    },
+  }
+  const entry = { exports: {} as { startHost(gateway?: object): Promise<void> } }
+  const timer = { unref() {} }
+  load(entry, (id: string) => ['node:path', 'node:os'].includes(id) ? require(id) : mocks,
+    proc, () => timer, (handle: unknown) => { if (handle === timer) events.push('clearInterval') })
+  return { startHost: entry.exports.startHost, events, output, proc }
+}
+
+test('a failed health bind releases the embedded runtime and reports the original error', async () => {
+  const { startHost, events, output, proc } = fixture({ failBind: true, failClose: true })
+  await startHost({})
+  assert.deepEqual(events, ['runtime.start', 'listen', 'runtime.close', 'log.end'])
+  assert.equal(proc.exitCode, 1)
+  assert.deepEqual(output, ['standalone host failed: listen EADDRINUSE', 'HOST_FAILED {"error":"listen EADDRINUSE"}'])
+  assert.deepEqual(proc.eventNames(), [])
+})
+
+test('a partially started runtime is closed before returning a startup failure', async () => {
+  const { startHost, events, output, proc } = fixture({ failStart: true })
+  await startHost()
+  assert.deepEqual(events, ['runtime.start', 'runtime.close', 'log.end'])
+  assert.equal(proc.exitCode, 1)
+  assert.equal(output.at(-1), 'HOST_FAILED {"error":"runtime start failed"}')
+  assert.deepEqual(proc.eventNames(), [])
+})
+
+test('a signal during listen cannot turn a bind failure into a successful exit', async () => {
+  const { startHost, events, output, proc } = fixture({ failBind: true, interrupt: 'bind' })
+  await startHost()
+  assert.deepEqual(events, ['runtime.start', 'listen', 'runtime.close', 'log.end'])
+  assert.equal(proc.exitCode, 1)
+  assert.equal(output.at(-1), 'HOST_FAILED {"error":"listen EADDRINUSE"}')
+  assert.deepEqual(proc.eventNames(), [])
+})
+
+test('interrupted startup closes a late listener without announcing readiness', async () => {
+  for (const interrupt of ['bind', 'probe'] as const) {
+    const { startHost, events, output, proc } = fixture({ interrupt })
+    await startHost()
+    assert.deepEqual(events, ['runtime.start', 'listen', 'health.close', 'runtime.close', 'log.end', 'exit 0'])
+    assert.deepEqual(output, [])
+    assert.deepEqual(proc.eventNames(), [])
+  }
+})
+
+test('embedded startup leaves signals to the parent until ready', async () => {
+  const { startHost, events, output, proc } = fixture({ interrupt: 'probe' })
+  await startHost({})
+  assert.deepEqual(events, ['runtime.start', 'listen'])
+  assert.match(output[0]!, /^HOST_READY /)
+  assert.equal(proc.listenerCount('SIGTERM'), 1)
+})
+
+test('overlapping termination signals drain every resource once even if close fails', async () => {
+  const { startHost, events, output, proc } = fixture({ failClose: true })
+  await startHost()
+  assert.match(output[0]!, /^HOST_READY /)
+  proc.emit('SIGTERM', 'SIGTERM')
+  proc.emit('SIGINT', 'SIGINT')
+  await new Promise(resolve => setImmediate(resolve))
+  assert.deepEqual(events, ['runtime.start', 'listen', 'clearInterval', 'health.close', 'runtime.close', 'log.end', 'exit 0'])
+})

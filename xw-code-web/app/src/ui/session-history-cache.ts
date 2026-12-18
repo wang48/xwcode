@@ -21,9 +21,11 @@ export function historyPreview(messages: ChatMessage[]): ChatMessage[] {
   for (let i = messages.length - 1; i >= 0 && rows.length < 48; i--) {
     const m = messages[i]
     if ((m.role !== 'user' && m.role !== 'assistant') || !m.text || m.id.length > 400) continue
-    // Omit inline media even when a backend put a data URI directly in Markdown.
-    const text = m.text.slice(0, 8192).replace(/data:[^\s)<>]+/gi, '[内嵌数据]') +
-      (m.text.length > 8192 ? '…' : '')
+    // Copy the clipped prefix before redaction. Even the last RegExp match can
+    // otherwise keep the entire message alive through its input substring.
+    const clipped = m.text.length > 8192
+    const visible = clipped ? (' ' + m.text.slice(0, 8192)).slice(1) : m.text
+    const text = visible.replace(/data:[^\s)<>]+/gi, '[内嵌数据]') + (clipped ? '…' : '')
     const row: ChatMessage = { id: m.id, role: m.role, text }
     if (m.assistantPhase === 'commentary' || m.assistantPhase === 'final_answer') row.assistantPhase = m.assistantPhase
     if (Number.isFinite(m.turn)) row.turn = m.turn

@@ -36,6 +36,8 @@ export class JsonRpcPeer {
         if (this.stderrTail.length > 20) this.stderrTail.shift()
       }
     })
+    // A broken pipe emits on stdin itself, even after its write callback or close().
+    child.stdin?.on('error', error => this.stop(error))
     child.on('error', error => this.failAll(new Error(`${this.options.label} failed: ${error.message}`)))
     child.on('close', (code, signal) => {
       if (this.closed) return
@@ -80,16 +82,23 @@ export class JsonRpcPeer {
   }
 
   close(): void {
+    this.stop(new Error(`${this.options.label} was closed.`))
+  }
+
+  private stop(error: Error): void {
     if (this.closed) return
     this.closed = true
-    this.failAll(new Error(`${this.options.label} was closed.`))
+    this.failAll(error)
     try { this.child.stdin?.end() } catch {}
     try { this.child.kill('SIGTERM') } catch {}
   }
 
   private write(message: Record<string, unknown>): void {
+    if (this.closed) return
     try {
-      this.child.stdin?.write(`${JSON.stringify(message)}\n`)
+      this.child.stdin?.write(`${JSON.stringify(message)}\n`, error => {
+        if (error) this.stop(error)
+      })
     } catch (error) {
       this.failAll(error instanceof Error ? error : new Error(String(error)))
     }
