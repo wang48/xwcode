@@ -28,8 +28,8 @@ function fixture(t, origin = remote) {
   const f = { profile, prompts: [], loads: [], opened: [], answer: 0, old }
   const electron = {
     app, ipcMain, dialog: { showMessageBoxSync(_win, options) {
-      assert.equal(options.defaultId, 0)
-      assert.equal(options.cancelId, 0)
+      assert.equal(options.buttons[options.defaultId], '放弃草稿')
+      assert.equal(options.buttons[options.cancelId], '保留草稿')
       f.prompts.push(options)
       return f.answer
     } },
@@ -122,6 +122,38 @@ test('switch server uses existing draft dialog without a second native prompt', 
   await f.invoke('connect-remote', local, true)
   assert.deepEqual(f.loads, [local])
   assert.equal(f.prompts.length, 0)
+})
+
+test('server manager focuses discard while an unconfirmed close keeps the draft', () => {
+  const html = fs.readFileSync(require.resolve('../src/server-manager.html'), 'utf8')
+  const dialog = html.match(/<dialog[^>]*id="switch-draft-confirmation"[^>]*>[\s\S]*?<\/dialog>/)[0]
+  assert.deepEqual(dialog.match(/<button[^>]*autofocus[^>]*>/g), ['<button value="discard" autofocus>'])
+  assert.match(dialog, /<button value="keep">保留草稿<\/button>/)
+})
+
+test('the native server switch defaults to discard, with Escape keeping the draft', async t => {
+  const f = fixture(t)
+  f.pending()
+  f.run(`
+    settingsView = null
+    dialog.showMessageBox = (_win, options) => {
+      win.prompt = options
+      return { response: options[win.selection] }
+    }
+  `)
+  const choose = key => {
+    f.context.win.selection = key
+    return f.run('connectLoginServer({ sender: win.webContents, senderFrame: win.webContents.mainFrame }, local, true)')
+  }
+  assert.equal(await choose('cancelId'), false)
+  const prompt = f.context.win.prompt
+  assert.equal(prompt.buttons[prompt.cancelId], '保留草稿')
+  assert.equal(prompt.buttons[prompt.defaultId], '放弃草稿')
+  assert.equal(f.draft.text, '待发送')
+  assert.deepEqual(f.loads, [])
+  assert.equal(await choose('defaultId'), true)
+  assert.deepEqual(f.loads, [local])
+  assert.equal(f.draft, null)
 })
 
 test('quit protects a draft, while an installation keeps its own restart confirmation', t => {

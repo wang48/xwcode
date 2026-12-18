@@ -1280,7 +1280,7 @@ async function connectLoginServer(event, address, fromMenu) {
   if (result?.needsDraftConfirmation) {
     const { response } = await dialog.showMessageBox(mainWindow, {
       type: 'question', message: '切换服务器并放弃未发送的草稿？', detail: origin,
-      buttons: ['保留草稿', '放弃并切换'], defaultId: 0, cancelId: 0,
+      buttons: ['保留草稿', '放弃草稿'], defaultId: 1, cancelId: 0,
     })
     if (response !== 1) return false
     await connectEndpoint(event, origin, true, requireLoginWorkspace)
@@ -1412,10 +1412,10 @@ function confirmDraftLoss(action) {
   // Decide synchronously so a second menu click can't reuse consent from the
   // previous document. A normal close-to-tray does not unload the workspace.
   return dialog.showMessageBoxSync(mainWindow, {
-    type: 'warning', defaultId: 0, cancelId: 0,
+    type: 'warning', defaultId: 1, cancelId: 0,
     message: action + '并放弃未发送的草稿？',
     detail: '当前工作区未发送的文字和附件将丢失。',
-    buttons: ['保留草稿', '放弃并继续'],
+    buttons: ['保留草稿', '放弃草稿'],
   }) === 1
 }
 function loadWorkspacePage(url, { reload = false, discardDrafts = false, onProceed } = {}) {
