@@ -427,6 +427,18 @@ function prepareHost() {
   return manifest
 }
 
+// Reuse the pinned Relay's configuration and validation verbatim. Keep its
+// standalone entry intact for LAN mode, where the proxy runs separately.
+function prepareLocalRelay(dist) {
+  const entry = fs.readFileSync(path.join(dist, 'main.js'), 'utf8')
+  const parts = entry.split('app.server.listen(')
+  if (parts.length !== 2 || !parts[0].includes('const app = createRemoteServer(') ||
+      !parts[0].includes('const port = Number(process.env.DSH_SERVER_PORT')) {
+    throw new Error('Relay startup changed. Review the loopback server adapter.')
+  }
+  fs.writeFileSync(path.join(dist, 'xw-local-relay.mjs'), parts[0] + 'export { app, port }\n')
+}
+
 function main() {
   if (IS_NPM_INSTALL) {
     log('npm install lifecycle detected — skipping resource extraction (run "npm run prepare")')
@@ -438,6 +450,7 @@ function main() {
   prepareServer()
   prepareHostDirectory(path.join(SERVER_DIR, 'dist'))
   prepareLoginAccount(path.join(SERVER_DIR, 'dist'))
+  prepareLocalRelay(path.join(SERVER_DIR, 'dist'))
   // The Relay API works without its optional administration SPA. XW Code
   // serves its own Web client, including login and device registration.
   rmrf(path.join(SERVER_DIR, 'dist', 'public'))

@@ -63,6 +63,21 @@ export async function verifyImagePaste(browser, prepare) {
     await page.evaluate(() => window.pasteFiles([new File([Uint8Array.of(0xff, 0xd8, 0xff)], 'bad.jpg', {type:'image/jpeg'})]))
     await page.waitForSelector('.composer-image-note[role=alert]')
     assert.equal(await page.$$eval(previews, nodes => nodes.length), 3)
+    expected.push(await page.evaluate(() => {
+      const canvas = document.createElement('canvas')
+      canvas.width = 2048
+      canvas.height = 1024
+      const data = canvas.toDataURL().split(',')[1]
+      const mediaType = 'image/png'
+      const name = 'large.png'
+      window.pasteFiles([new File([Uint8Array.from(atob(data), c => c.charCodeAt(0))], name, { type: mediaType })])
+      return { name, data, mediaType }
+    }))
+    const large = previews + '[alt="large.png"]'
+    await page.waitForFunction(selector => document.querySelector(selector)?.naturalWidth === 192, {}, large)
+    await page.click(large)
+    await page.waitForFunction(() => document.querySelector('dialog .file-preview-image')?.naturalWidth === 2048)
+    await page.click('[data-testid="file-preview-close"]')
     await page.type(input, '检查图片')
     await page.waitForSelector(send)
     await page.click(send)

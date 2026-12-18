@@ -8,6 +8,10 @@ const test = require('node:test')
 const { setTimeout: delay } = require('node:timers/promises')
 const { pathToFileURL } = require('node:url')
 
+// Exercise both the standalone Relay and the shared loopback process when
+// this suite runs against a prepared desktop distribution.
+require('./local-relay-cases.cjs')
+
 const entry = path.join(__dirname, '../resources/server/dist/server.js')
 test('renaming the desktop login preserves device identity, tokens and revocations', {
   skip: existsSync(entry) ? false : 'requires the prepared desktop Relay',

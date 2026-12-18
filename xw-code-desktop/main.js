@@ -15,7 +15,7 @@
 // same code works in dev and in a packaged app. `/healthz` must pass before the
 // window is shown. State, credentials and logs live under app.getPath('userData').
 //
-// The embedded Host is a third child process with its own health check and log.
+// The embedded Host runs separately with its own health check and log.
 const { app, BrowserWindow, WebContentsView, MessageChannelMain, Tray, Menu, nativeImage, nativeTheme, clipboard, dialog, ipcMain, net, powerMonitor, screen, shell } = require('electron')
 const { spawn } = require('node:child_process')
 const crypto = require('node:crypto')
@@ -42,6 +42,11 @@ const { sharedDshWindow } = require('./src/shared-dsh.cjs')
 const { resolveClaudeExecutable, resolveNodeExecutable } = require('./src/claude-runtime.cjs')
 
 if (process.platform === 'darwin') {
+  // Reclaim short-lived transcript and layout objects sooner when switching
+  // chats. Keep explicit V8 settings intact and leave the heap limit alone.
+  if (!app.commandLine.hasSwitch('js-flags')) {
+    app.commandLine.appendSwitch('js-flags', '--optimize-for-size')
+  }
   // Finder starts apps without the user's shell PATH. Include the standard
   // locations for Homebrew, user-installed CLIs and the native Codex app.
   const cliPaths = [path.join(os.homedir(), '.local', 'bin'), '/opt/homebrew/bin',
@@ -58,6 +63,8 @@ const APP_TITLE = require('./package.json').productName
 // A branded development executable has a custom filename, which on Windows
 // makes Electron set isPackaged even when its default app loads this checkout.
 const IS_PACKAGED = app.isPackaged && !process.defaultApp
+const offscreenProbe = !IS_PACKAGED && process.platform === 'darwin' &&
+  process.argv.includes('--xw-memory-offscreen') && Boolean(process.env.DSH_DESKTOP_USER_DATA)
 const { profile, kind: instanceKind } = desktopInstance({
   appData: app.getPath('appData'),
   localAppData: process.platform === 'win32' ? process.env.LOCALAPPDATA : undefined,
@@ -139,7 +146,9 @@ function hostUpdatePending() {
 }
 let sharedCodex = null
 let hostMonitorTimer = null
+let pendingHostStop
 let mainWindow = null
+let sleepingLogin = null
 let tray = null
 let shuttingDown = false
 const services = createServiceQueue()
@@ -243,12 +252,16 @@ async function waitForHealthz(url, timeoutMs, child, label, signal) {
   let lastError = ''
   while (Date.now() < deadline) {
     signal?.throwIfAborted()
-    if (child && child.exitCode !== null) throw new Error(`${label} exited during startup (code ${child.exitCode})`)
+    if (child.exitCode !== null || child.signalCode !== null) {
+      throw new Error(`${label} exited during startup (${child.signalCode ?? child.exitCode})`)
+    }
     try {
-      const response = await fetch(url, { signal: AbortSignal.timeout(2000) })
+      const timeout = AbortSignal.timeout(2000)
+      const response = await fetch(url, { signal: signal ? AbortSignal.any([signal, timeout]) : timeout })
       if (response.ok) return await response.json().catch(() => ({}))
       lastError = `HTTP ${response.status}`
     } catch (error) {
+      signal?.throwIfAborted()
       lastError = error.message
     }
     await sleep(200)
@@ -293,13 +306,18 @@ function spawnEmbedded(name, entry, env, options = {}) {
   } else pipeChildOutput(child, name, stream)
   child.on('error', error => {
     appLog(`${name} spawn error: ${error.message}`)
+    // A failed spawn has no PID and may never emit 'exit'.
+    if (!child.pid) options.startup?.abort(error)
   })
   // close follows exit after the child pipes drain, including final gateway events.
   child.once('close', (code, signal) => {
     logLine(stream, `${new Date().toISOString()} [${name}] exited code=${code} signal=${signal}`)
   })
   child.on('exit', (code, signal) => {
-    if (name === 'server' && child === serverProc) readRelayClients = null
+    if (name === 'server' && child === serverProc) {
+      readRelayClients = null
+      stopHostMonitor()
+    }
     if (!shuttingDown) {
       // stopServices clears the owned children before their asynchronous exits.
       if ((name === 'host' && child !== hostProc) ||
@@ -314,11 +332,18 @@ function spawnEmbedded(name, entry, env, options = {}) {
           lastError: `host exited (code=${code} signal=${signal})` })
         return
       }
-      if (state.phase === 'ready') {
-        writeStatus({ phase: 'degraded', lastError: `${name} exited (code=${code})` })
+      const lastError = `${name} exited (${signal ?? code})`
+      options.startup?.abort(new Error(lastError))
+      const stopped = {
+        ...(child === serverProc && { serverPid: 0, hostOnline: false }),
+        ...(child === serverProc && state.hostStatus === 'starting' && { hostStatus: 'error' }),
+        ...(child === webProc && { webPid: 0 }),
+      }
+      if (state.phase === 'ready' || state.phase === 'degraded') {
+        writeStatus({ ...stopped, phase: 'degraded', lastError })
         tray?.setToolTip(`${displayTitle} — ${name} stopped`)
         buildTrayMenu()
-      }
+      } else writeStatus(stopped)
     }
   })
   return child
@@ -353,20 +378,22 @@ function killChild(child, name, { gracefulIpc = false } = {}) {
     // every mutation (tmp + rename), so terminating it cannot lose committed state.
     if (gracefulIpc) {
       try {
-        child.send({ type: 'shutdown' }, () => {
+        child.send({ type: 'shutdown' }, error => {
+          if (!error) return
           try {
             child.kill('SIGTERM')
           } catch {
             /* ignore */
           }
         })
-        setTimeout(() => {
+        const fallback = setTimeout(() => {
           try {
             child.kill('SIGTERM')
           } catch {
             /* ignore */
           }
         }, 500)
+        child.once('close', () => clearTimeout(fallback))
         return
       } catch {
         /* fall through to signal */
@@ -486,16 +513,17 @@ function normalizeHostHealth(health) {
 // The real host answers /health with { status, online, backends, hostDeviceId, ... }
 // and only fills `backends` after it has finished agent detection. Wait until the
 // host is ready, connected to the embedded Relay Server and has detected agents.
-async function waitForRealHostReady(healthPort, timeoutMs, child) {
+async function waitForRealHostReady(healthPort, timeoutMs, child, signal) {
   const url = `http://127.0.0.1:${healthPort}/health`
   const deadline = Date.now() + timeoutMs
   let last = ''
   while (Date.now() < deadline) {
+    signal.throwIfAborted()
     if (child.exitCode !== null || child.signalCode || child !== hostProc) {
       throw new Error(`host exited during startup (code ${child.exitCode ?? child.signalCode}); see logs/host.log`)
     }
     try {
-      const response = await fetch(url, { signal: AbortSignal.timeout(2000) })
+      const response = await fetch(url, { signal: AbortSignal.any([signal, AbortSignal.timeout(2000)]) })
       const data = await response.json().catch(() => null)
       if (data && typeof data === 'object') {
         if (data.status === 'error') throw new Error(`host reported error: ${data.error ?? 'unknown'}`)
@@ -506,6 +534,7 @@ async function waitForRealHostReady(healthPort, timeoutMs, child) {
         last = `HTTP ${response.status}`
       }
     } catch (error) {
+      signal.throwIfAborted()
       if (error.message.startsWith('host reported error')) throw error
       last = error.message
     }
@@ -550,10 +579,15 @@ function stopHostMonitor() {
   }
 }
 
+// A crashed Relay is still the selected child until the next explicit stop.
+function liveRelay(owner) {
+  return !shuttingDown && owner === serverProc && owner?.exitCode === null && owner.signalCode === null
+}
+
 async function spawnHostProcess(serverPort, entry, mode, extra = {}) {
   const owner = serverProc
   const healthPort = await getFreePort()
-  if (!owner || owner !== serverProc) return { mode, error: 'server stopped' }
+  if (!liveRelay(owner)) return { mode, error: 'server stopped' }
   const fallbackFrom = extra.fallbackFrom ?? ''
   appLog(`starting embedded host (${mode}) on health port ${healthPort}${fallbackFrom ? ` [fallback from ${fallbackFrom}]` : ''}`)
   writeStatus({
@@ -606,10 +640,18 @@ async function spawnHostProcess(serverPort, entry, mode, extra = {}) {
     }
   }
 
+  let child
+  const disconnected = new AbortController()
+  const onExit = () => disconnected.abort(new Error('server stopped'))
   try {
     const hostCwd = mode === 'real' ? hostWorkingDirectory() : RESOURCES_DIR
     if (mode === 'real') appLog(`host working directory: ${hostCwd}`)
     let launch = { cwd: hostCwd }
+    // The standalone Host parses native JSON and serializes display history.
+    // Reclaim temporary copies sooner, without capping the transcript size.
+    if (process.platform === 'darwin' && mode === 'real' && !extra.dsh) {
+      launch.args = ['--optimize-for-size', entry]
+    }
     if (extra.dsh) {
       const patch = path.join(state.userData, 'host-runtime.patch.json')
       const plugin = path.join(path.dirname(entry), 'dsh-host.mjs')
@@ -621,21 +663,26 @@ async function spawnHostProcess(serverPort, entry, mode, extra = {}) {
       const dshHome = process.env.DSH_HOME || path.join(os.homedir(), '.dsh')
       const profileDirectory = path.join(dshHome, 'profiles', profile)
       const template = fs.existsSync(profileDirectory) ? [] : ['--from-default-profile', 'web']
+      // DSH loads many plugins at startup. Ask V8 to keep this process's heap
+      // smaller without imposing a hard limit on long sessions.
       launch = { ...launch, dshPort: port, executable: extra.dsh.executable,
-        args: ['--expose-internals', extra.dsh.cli, '--profile', profile, ...template, '--patch', patch, '--no-open', '--host', '127.0.0.1', '--port', String(port)] }
+        args: ['--optimize-for-size', '--expose-internals', extra.dsh.cli, '--profile', profile, ...template,
+          '--patch', patch, '--no-open', '--host', '127.0.0.1', '--port', String(port)] }
     }
-    if (owner !== serverProc) return { mode, error: 'server stopped' }
+    if (!liveRelay(owner)) return { mode, error: 'server stopped' }
     hostFilesChanged = mode === 'real' ? trackHostFiles([
       extra.dsh ? path.join(path.dirname(entry), 'dsh-host.mjs') : entry,
       path.join(path.dirname(entry), 'standalone.cjs'),
     ]) : undefined
-    const child = spawnEmbedded('host', entry, hostEnv, launch)
+    child = spawnEmbedded('host', entry, hostEnv, launch)
     hostProc = child
     writeStatus({ hostPid: child.pid ?? 0 })
+    owner.once('exit', onExit)
     const health =
       mode === 'real'
-        ? await waitForRealHostReady(healthPort, 60_000, child)
-        : await waitForHealthz(`http://127.0.0.1:${healthPort}/health`, HOST_READY_TIMEOUT_MS, child, 'host')
+        ? await waitForRealHostReady(healthPort, 60_000, child, disconnected.signal)
+        : await waitForHealthz(`http://127.0.0.1:${healthPort}/health`, HOST_READY_TIMEOUT_MS, child, 'host', disconnected.signal)
+    disconnected.signal.throwIfAborted()
     if (owner !== serverProc || child !== hostProc) return { mode, error: 'host stopped' }
     const info = normalizeHostHealth(health)
     writeStatus({
@@ -653,13 +700,23 @@ async function spawnHostProcess(serverPort, entry, mode, extra = {}) {
     )
     return { mode, health }
   } catch (error) {
-    if (owner !== serverProc) return { mode, error: 'server stopped' }
+    if (!liveRelay(owner)) {
+      // Only clean up this unfinished launch. A replacement Host or an
+      // already running Host with active work must never be stopped here.
+      if (child && child === hostProc && owner === serverProc) {
+        writeStatus({ hostPid: 0, hostHealthPort: 0, hostOnline: false })
+        await stopHost()
+      }
+      return { mode, error: 'server stopped' }
+    }
     // Host failure must never break the Web console.
     appLog(`embedded host failed (${mode}): ${error.message} — Web continues`)
     writeStatus({ hostStatus: 'error', hostHealth: null, hostPid: 0, hostOnline: false, hostHealthPort: 0,
       lastError: `host: ${error.message}` })
     await stopHost()
     return { mode, error: error.message }
+  } finally {
+    owner.off('exit', onExit)
   }
 }
 
@@ -696,16 +753,16 @@ async function startHost(serverPort, options) {
   }
   if (resolved.mode === 'real') {
     const dsh = await dshMaintenance.runtimeForStart(options)
-    if (shuttingDown || owningServer !== serverProc) return { error: 'server stopped' }
+    if (!liveRelay(owningServer)) return { error: 'server stopped' }
     if (dsh) {
       appLog('DSH runtime: ' + dsh.cli)
       const combined = await spawnHostProcess(serverPort, resolved.entry, 'real', { dsh })
-      if (!combined.error || shuttingDown || !serverProc || owningServer !== serverProc) return combined
+      if (!combined.error || !liveRelay(owningServer)) return combined
       appLog('DSH gateway unavailable, starting standalone Host: ' + combined.error)
     }
   }
   const result = await spawnHostProcess(serverPort, resolved.entry, resolved.mode)
-  if (result.error && owningServer === serverProc && !shuttingDown && resolved.mode === 'real' && fs.existsSync(HOST_STUB_ENTRY) && process.env.DSH_DESKTOP_NO_STUB_FALLBACK !== '1') {
+  if (result.error && liveRelay(owningServer) && resolved.mode === 'real' && fs.existsSync(HOST_STUB_ENTRY) && process.env.DSH_DESKTOP_NO_STUB_FALLBACK !== '1') {
     appLog('real host failed; falling back to the stub host so the Web console stays usable (see logs/host.log)')
     const stubResult = await spawnHostProcess(serverPort, HOST_STUB_ENTRY, 'stub-fallback', {
       fallbackFrom: 'real',
@@ -718,11 +775,17 @@ async function startHost(serverPort, options) {
 
 async function stopHost() {
   stopHostMonitor()
+  // The standalone Host handles SIGTERM/SIGINT only. Sending IPC to it
+  // succeeds without a listener and would delay every restart by 500 ms.
+  const gracefulIpc = state.hostMode === 'stub' || Boolean(sharedDsh)
   sharedDsh?.close()
   sharedDsh = undefined
   const previous = hostProc
   hostProc = null
-  if (previous) await killChild(previous, 'host', { gracefulIpc: true }).catch(() => {})
+  // An interrupted Host startup and service rollback can both request a
+  // stop. The replacement must wait for the same child to finish draining.
+  if (previous) pendingHostStop = killChild(previous, 'host', { gracefulIpc }).catch(() => {})
+  await pendingHostStop
 }
 
 const startEmbeddedHost = createHostStarter({
@@ -751,7 +814,8 @@ async function stopServices() {
   // Stop the Host first: it only talks to the Server, so no new relay work starts
   // while the Server/Web are shutting down.
   const hostStopping = stopHost()
-  const stopping = [killChild(serverProc, 'server'), killChild(webProc, 'web', { gracefulIpc: true })]
+  const stopping = [killChild(serverProc, 'server', { gracefulIpc: serverProc === webProc })]
+  if (webProc !== serverProc) stopping.push(killChild(webProc, 'web', { gracefulIpc: true }))
   readRelayClients = null
   serverProc = null
   webProc = null
@@ -773,7 +837,11 @@ async function stopServices() {
   appLog('embedded services stopped (host, web, server)')
 }
 
-async function startServices(signal, network) {
+async function startServices(request, network) {
+  // A healthy listener can still exit while Codex starts or the Host connects.
+  // Fail this attempt without cancelling the queue's rollback to the old config.
+  const startup = new AbortController()
+  const signal = AbortSignal.any([request, startup.signal])
   signal.throwIfAborted()
   try {
     writeStatus({ phase: 'starting', lastError: '' })
@@ -786,11 +854,26 @@ async function startServices(signal, network) {
     while (serverPort === webPort) serverPort = await getFreePort()
     signal.throwIfAborted()
     const publicUrl = webOrigin(bindAddress, webPort)
+    // Keep a LAN-facing proxy isolated. In loopback mode the two listeners
+    // can share one Node runtime without changing their URLs or health checks.
+    const combined = !network.enabled && bindAddress === '127.0.0.1'
+    if (combined && !IS_PACKAGED && !fs.existsSync(path.join(RESOURCES_DIR, 'server/dist/xw-local-relay.mjs'))) {
+      throw new Error('本机服务资源需要更新，请在桌面目录执行 npm run prepare。')
+    }
+    const webEnv = {
+      XW_CODE_INSTANCE_KIND: instanceKind,
+      XW_CODE_RELAY_ORIGIN: bindAddress === '0.0.0.0' ? publicUrl : '',
+      HOST: bindAddress,
+      PORT: String(webPort),
+      STATIC_ROOT: WEB_DIST,
+      BACKEND: `http://127.0.0.1:${serverPort}`,
+    }
 
     appLog(`starting embedded Relay Server on 127.0.0.1:${serverPort} (public url ${publicUrl})`)
     writeStatus({ phase: 'starting-server', serverPort, webPort, bindAddress, url: publicUrl })
     const relayLogLevel = process.env.DSH_SERVER_LOG_LEVEL?.trim().toLowerCase() ?? 'info'
-    serverProc = spawnEmbedded('server', SERVER_ENTRY, {
+    serverProc = spawnEmbedded('server', combined ? WEB_ENTRY : SERVER_ENTRY, {
+      ...(combined && webEnv),
       DSH_SERVER_HOST: '127.0.0.1',
       DSH_SERVER_PORT: String(serverPort),
       DSH_SERVER_DATA_FILE: path.join(state.userData, 'state.json'),
@@ -804,7 +887,14 @@ async function startServices(signal, network) {
       DSH_SERVER_MAX_FRAMES_PER_SEC: process.env.DSH_SERVER_MAX_FRAMES_PER_SEC ?? '8192',
       DSH_SERVER_HEARTBEAT_INTERVAL_MS: process.env.DSH_SERVER_HEARTBEAT_INTERVAL_MS ?? '60000',
       DSH_SERVER_HEARTBEAT_DISCONNECT_MS: process.env.DSH_SERVER_HEARTBEAT_DISCONNECT_MS ?? '300000',
-    }, { relayLogLevel })
+    }, { startup, relayLogLevel, args: combined ? [WEB_ENTRY, '--local-relay'] : undefined })
+    if (combined) {
+      webProc = serverProc
+      const stream = openLog('web')
+      serverProc.on('message', message => {
+        if (message?.channel === 'web' && typeof message.line === 'string') logLine(stream, message.line)
+      })
+    }
     writeStatus({ serverPid: serverProc.pid ?? 0 })
     readRelayClients = accountDevicesReader(serverPort, credentials)
     await waitForHealthz(`http://127.0.0.1:${serverPort}/healthz`, READY_TIMEOUT_MS, serverProc, 'server', signal)
@@ -813,14 +903,7 @@ async function startServices(signal, network) {
 
     appLog(`starting embedded Web console on ${bindAddress}:${webPort}`)
     writeStatus({ phase: 'starting-web' })
-    webProc = spawnEmbedded('web', WEB_ENTRY, {
-      XW_CODE_INSTANCE_KIND: instanceKind,
-      XW_CODE_RELAY_ORIGIN: bindAddress === '0.0.0.0' ? publicUrl : '',
-      HOST: bindAddress,
-      PORT: String(webPort),
-      STATIC_ROOT: WEB_DIST,
-      BACKEND: `http://127.0.0.1:${serverPort}`,
-    })
+    if (!combined) webProc = spawnEmbedded('web', WEB_ENTRY, webEnv, { startup })
     writeStatus({ webPid: webProc.pid ?? 0 })
     await waitForHealthz(`${publicUrl}/healthz`, READY_TIMEOUT_MS, webProc, 'web console', signal)
     signal.throwIfAborted()
@@ -842,7 +925,7 @@ async function startServices(signal, network) {
     // Start the embedded Host after Server+Web are up. It is intentionally NOT
     // awaited here so the window opens immediately; host progress is reported via
     // desktop-status.json and settings. A host failure never blocks the Web console.
-    return { url: publicUrl, hostReady: startEmbeddedHost() }
+    return { url: publicUrl, hostReady: startEmbeddedHost(), startupSignal: signal }
   } catch (error) {
     writeStatus({ phase: 'error', lastError: error.message })
     appLog(`startup failed: ${error.message}`)
@@ -883,9 +966,11 @@ function createWindow(url) {
   const win = new BrowserWindow({
     width,
     height,
+    ...sleepingLogin?.bounds,
     minWidth: 960,
     minHeight: 640,
     show: false,
+    ...(offscreenProbe && { focusable: false, skipTaskbar: true }),
     title: displayTitle,
     icon: WINDOW_ICON,
     ...(process.platform === 'win32' ? {
@@ -898,8 +983,12 @@ function createWindow(url) {
     } : {}),
     backgroundColor: windowBackground(desktopTheme),
     autoHideMenuBar: true,
-    webPreferences: rendererPreferences,
+    webPreferences: offscreenProbe
+      ? { ...rendererPreferences, backgroundThrottling: false,
+          offscreen: { deviceScaleFactor: 2, useSharedTexture: process.argv.includes('--xw-memory-shared-texture') } }
+      : rendererPreferences,
   })
+  sleepingLogin = null
   if (isPreview) {
     win.on('page-title-updated', (event, title) => {
       event.preventDefault()
@@ -951,6 +1040,7 @@ function createWindow(url) {
   })
   win.on('focus', remindWhenReady)
   win.once('ready-to-show', () => {
+    if (offscreenProbe) return
     win.show()
     remindWhenReady()
     appLog('window shown')
@@ -964,11 +1054,19 @@ function createWindow(url) {
     return { action: 'deny' }
   })
   // Closing the window hides it to the tray; quitting really quits (tray menu).
+  let loginTimer
+  const cancelLoginCheck = () => clearTimeout(loginTimer)
+  win.on('show', cancelLoginCheck)
+  win.on('closed', cancelLoginCheck)
   win.on('close', event => {
     if (!shuttingDown) {
       event.preventDefault()
       if (settingsView && !(reloadWorkspaceOnReturn && workspaceHasDrafts)) closeSettings()
       win.hide()
+      cancelLoginCheck()
+      loginTimer = setTimeout(() => {
+        if (canReleaseLogin(win)) win.webContents.send('desktop:check-empty-login')
+      }, 30_000)
     }
   })
   prepareWorkspace(url)
@@ -976,14 +1074,31 @@ function createWindow(url) {
   return win
 }
 
+function canReleaseLogin(win) {
+  return !shuttingDown && tray && win === mainWindow && !win.isDestroyed() && !win.isVisible() &&
+    !win.isFullScreen() && !win.isMaximized() && !win.webContents.isLoadingMainFrame() &&
+    !settingsView && !workspaceHasDrafts && !switchingEndpoint && clientUrl !== homeUrl &&
+    clientUrl === workspaceUrl() && win.webContents.getURL() === clientUrl
+}
+
+ipcMain.on('desktop:empty-login', event => {
+  if (!isClientWorkspace(event) || !canReleaseLogin(mainWindow)) return
+  const win = mainWindow
+  sleepingLogin = { url: clientUrl, bounds: win.getBounds() }
+  mainWindow = null
+  win.destroy()
+})
+
 function showWindow() {
   if (mainWindow && !mainWindow.isDestroyed()) {
+    if (offscreenProbe) return
     if (mainWindow.isMinimized()) mainWindow.restore()
     mainWindow.show()
     mainWindow.focus()
     return
   }
-  if (state.phase === 'ready' && state.url) mainWindow = createWindow(state.url)
+  if (sleepingLogin) mainWindow = createWindow(workspaceUrl())
+  else if (state.phase === 'ready' && state.url) mainWindow = createWindow(state.url)
   else mainWindow = createWindow(homeUrl)
 }
 
@@ -1136,13 +1251,14 @@ async function replaceServices(signal, network) {
   if (mainWindow && !mainWindow.isDestroyed()) mainWindow.webContents.send?.('desktop:restarting')
   await stopServices()
   signal.throwIfAborted()
-  const { url, hostReady } = await startServices(signal, network)
+  const { url, hostReady, startupSignal } = await startServices(signal, network)
   // An explicit restart also waits for the Host startup attempt.
-  await waitForHost(hostReady, signal)
-  signal.throwIfAborted()
+  await waitForHost(hostReady, startupSignal)
+  startupSignal.throwIfAborted()
   if (mainWindow && !mainWindow.isDestroyed() && wasConsole && mainWindow.webContents.getURL() === previous) {
     if (settingsView) reloadWorkspaceOnReturn = true
     else await loadWorkspacePage(url, { reload: true })
+    startupSignal.throwIfAborted()
   }
   return url
 }
@@ -1419,6 +1535,11 @@ function confirmDraftLoss(action) {
   }) === 1
 }
 function loadWorkspacePage(url, { reload = false, discardDrafts = false, onProceed } = {}) {
+  if (!mainWindow && sleepingLogin) {
+    onProceed?.()
+    mainWindow = createWindow(url)
+    return
+  }
   const navigate = reload || mainWindow.webContents.getURL() !== new URL(url).href
   if (navigate && discardDrafts !== true && !confirmDraftLoss(reload ? '重新加载工作区' : '离开当前工作区')) return false
   onProceed?.()
@@ -1476,7 +1597,7 @@ function showSettingsView() {
 }
 function openServerManager(section = 'overview') {
   managerSection = normalizedSection(section)
-  const current = mainWindow?.webContents.getURL()
+  const current = mainWindow?.webContents.getURL() ?? sleepingLogin?.url
   if (!settingsView && current !== settingsUrl) {
     managerConnection = current && /^https?:/.test(current) ? new URL(current).origin : ''
     managerOpenedFromLocal = Boolean(state.url && current === state.url + '/')
@@ -1492,7 +1613,7 @@ function openServerManager(section = 'overview') {
 }
 function openConsole(discardDrafts = false) {
   if (state.phase !== 'ready') return
-  showWindow()
+  if (!sleepingLogin) showWindow()
   return loadWorkspacePage(state.url, {
     reload: reloadWorkspaceOnReturn, discardDrafts,
     onProceed: () => saveResume({ destination: 'local' }),
@@ -1956,7 +2077,7 @@ async function applyServerConfig(signal, config) {
     throw error
   }
   pendingNetwork = undefined
-  const currentPage = mainWindow?.webContents.getURL() || ''
+  const currentPage = mainWindow?.webContents.getURL() || sleepingLogin?.url || ''
   const currentOrigin = currentPage === settingsUrl ? managerConnection : /^https?:/.test(currentPage) ? new URL(currentPage).origin : ''
   const inSettings = settingsView || currentPage === settingsUrl
   const chooseLocal = !currentOrigin || currentOrigin === state.url || resumeState.destination === 'local' || (inSettings && managerOpenedFromLocal)
@@ -2098,7 +2219,7 @@ if (!gotLock) {
       const openedRemote = !mainWindow && serverOrigin(resumeState.destination)
       if (openedRemote) mainWindow = createWindow(workspaceUrl())
       else showWindow()
-      createTray()
+      if (!offscreenProbe) createTray()
       if (canAutoUpdate) {
         const failureLog = path.join(state.userData, 'update-install-error.txt')
         try {

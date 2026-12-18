@@ -8,6 +8,30 @@ export class AcpRemoteGateway extends UpstreamGateway {
   pendingRelease = new Map()
   activeCalls = new Map()
   promptIds = new WeakMap()
+  #replaySweep
+
+  bufferFrame(id, frame) {
+    if (this.closed) return
+    super.bufferFrame(id, frame)
+    if (this.#replaySweep) return
+    // A completed session may never be opened again. Apply the same upstream
+    // replay TTL to those sessions even when nobody sends another message.
+    this.#replaySweep = setInterval(() => {
+      for (const key of this.recentFrames.keys()) this.pruneFrameBuffer(key)
+      if (!this.recentFrames.size) this.#stopReplaySweep()
+    }, 30_000)
+    this.#replaySweep.unref?.()
+  }
+
+  #stopReplaySweep() {
+    clearInterval(this.#replaySweep)
+    this.#replaySweep = undefined
+  }
+
+  close() {
+    this.#stopReplaySweep()
+    return super.close()
+  }
 
   async handleInbound(backend, message) {
     await super.handleInbound(backend, message)

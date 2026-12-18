@@ -22,7 +22,7 @@ import {
 } from './icons'
 import { Markdown } from './markdown'
 import { MessageImageGallery } from './local-files'
-import { ReasoningDetails, ToolDetails } from './Message'
+import { ReasoningDetails, ToolDetails, ToolDisclosure } from './Message'
 
 
 interface Activity {
@@ -30,7 +30,6 @@ interface Activity {
   kind: ActivityKind
   message: ChatMessage
   verb: string
-  detail: string
 }
 
 /** DSH-style past-tense phrasing used by the activity overview line. */
@@ -52,11 +51,10 @@ const SUMMARY_PHRASE: Record<ActivityKind, string> = {
 }
 
 function firstLine(text: string, limit = 60): string {
-  const line = text
-    .split('\n')
-    .map(part => part.trim())
-    .find(part => part !== '')
-  if (line === undefined) return ''
+  const start = text.search(/\S/)
+  if (start < 0) return ''
+  const end = text.indexOf('\n', start)
+  const line = text.slice(start, end < 0 ? text.length : end).trimEnd()
   return line.length > limit ? `${line.slice(0, limit)}…` : line
 }
 
@@ -77,50 +75,20 @@ function extractPath(input: string | undefined): string | undefined {
   return line === '' ? undefined : line
 }
 
-
 function toolDetailText(message: ChatMessage): string {
-  const path = extractPath(message.toolInput)
-  const candidates = [
-    message.toolDetail,
-    path,
-    message.toolCard,
-    firstLine(message.toolInput ?? '', 80),
-    message.text,
-  ]
-  for (const candidate of candidates) {
-    if (candidate !== undefined && candidate.trim() !== '') return candidate.replace(/\s+/g, ' ').trim()
-  }
-  return '—'
+  const detail = message.toolDetail?.trim() || extractPath(message.toolInput) || message.toolCard?.trim() || message.text.trim()
+  return detail ? detail.replace(/\s+/g, ' ').trim() : '—'
 }
 
-function buildActivities(messages: ChatMessage[]): Activity[] {
-  const activities: Activity[] = []
-  for (const message of messages) {
-    if (message.role === 'assistant') {
-      const reasoning = message.reasoning ?? ''
-      if (reasoning.trim() === '') continue
-      const kind = message.activityKind ?? 'reasoning'
-      activities.push({
-        id: `${message.id}:${kind}`,
-        kind,
-        message,
-        verb: kind === 'plan' ? '更新计划' : '思考',
-        detail: firstLine(reasoning),
-      })
-      continue
-    }
-    if (message.role === 'tool') {
-      const classified = classifyTool(message)
-      activities.push({
-        id: message.id,
-        kind: classified.kind,
-        message,
-        verb: classified.verb,
-        detail: toolDetailText(message),
-      })
-    }
+function activityFor(message: ChatMessage): Activity | undefined {
+  if (message.role === 'assistant' && message.reasoning?.trim()) {
+    const kind = message.activityKind ?? 'reasoning'
+    return { id: `${message.id}:${kind}`, kind, message, verb: kind === 'plan' ? '更新计划' : '思考' }
   }
-  return activities
+  if (message.role === 'tool') {
+    const { kind, verb } = classifyTool(message)
+    return { id: message.id, kind, message, verb }
+  }
 }
 
 /** "思考了 2 次，执行了命令，读取了文件，修改了文件等" — DSH wording. */
@@ -264,6 +232,10 @@ function ActivityRow({
   working: boolean
   onToggle: () => void
 }) {
+  // Logs are collapsed by default. Only parse tool arguments and format
+  // potentially long reasoning when the reader opens this activity list.
+  const detail = useMemo(() => activity.message.role === 'tool'
+    ? toolDetailText(activity.message) : firstLine(activity.message.reasoning ?? ''), [activity.message])
   const isTool = activity.message.role === 'tool'
   const state = isTool ? (activity.message.toolState ?? 'completed') :
     activity.message.activityState ?? (reasoningStreaming ? 'running' : 'completed')
@@ -271,6 +243,7 @@ function ActivityRow({
   return (
     <div
       className={expanded ? 'activity-item expanded' : 'activity-item'}
+      data-activity-id={activity.id}
       data-kind={activity.kind}
       data-state={state}
       {...(isTool
@@ -297,8 +270,8 @@ function ActivityRow({
         <span className="activity-text">
           <span className="activity-verb"><span className={working && state === 'running' ? 'working-text' : undefined}>{activity.verb}</span></span>
           <span className="activity-sep">·</span>
-          <span className="activity-desc" title={activity.detail}>
-            {activity.detail}
+          <span className="activity-desc" title={detail}>
+            {detail}
           </span>
         </span>
       </button>
@@ -311,7 +284,7 @@ function ActivityRow({
               streaming={reasoningStreaming}
             />
           ) : (
-            <ToolDetails message={activity.message} summary={activity.detail} />
+            <ToolDetails message={activity.message} summary={detail} />
           )}
         </div>
       ) : null}
@@ -355,10 +328,9 @@ export const AssistantTurn = memo(function AssistantTurn({
   const timing = useMemo(() => turnTiming(messages, answers, startedAt), [messages, answers, startedAt])
   const blocks = useMemo(() => {
     const result: ({ activities: Activity[] } | { segment: ChatMessage })[] = []
-    const byMessage = new Map(buildActivities(messages).map(activity => [activity.message.id, activity]))
     const answerIds = new Set(answers.map(message => message.id))
     for (const message of messages) {
-      const activity = byMessage.get(message.id)
+      const activity = activityFor(message)
       if (activity) {
         const previous = result.at(-1)
         if (previous && 'activities' in previous) previous.activities.push(activity)
@@ -382,20 +354,22 @@ export const AssistantTurn = memo(function AssistantTurn({
     <Fragment key="content">
       {blocks.length > 0 && <div className="turn-content" data-testid="turn-process" id={processId} hidden={collapsed}>
         {blocks.map(block => 'activities' in block ? (
-          <details key={block.activities[0].id} className="turn-activity" data-testid="turn-activity" open={!active || showProcess === true}>
-            <summary className="turn-activity-summary" data-testid="turn-activity-summary">
-              <IconChevronRight className="chev" size={13} />
-              <span className="turn-activity-summary-text">{activitySummary(block.activities, active, streamingId)}</span>
-            </summary>
-            <div className="turn-activity-list">
-              {!collapsed && block.activities.map(activity => (
+          <ToolDisclosure key={block.activities[0].id} kind="turn-activity" collapsed={collapsed}
+            defaultOpen={!active || showProcess === true} summary={
+              <summary className="turn-activity-summary" data-testid="turn-activity-summary">
+                <IconChevronRight className="chev" size={13} />
+                <span className="turn-activity-summary-text">{activitySummary(block.activities, active, streamingId)}</span>
+              </summary>
+            }>
+            {() => <div className="turn-activity-list" data-log-scroll="list">
+              {block.activities.map(activity => (
                 <ActivityRow key={activity.id} activity={activity} expanded={expanded[activity.id] === true}
                   working={active && !waitingForUser}
                   reasoningStreaming={active && !waitingForUser && activity.kind === 'reasoning' && activity.message.id === streamingId}
                   onToggle={() => setExpanded(current => ({ ...current, [activity.id]: !current[activity.id] }))} />
               ))}
-            </div>
-          </details>
+            </div>}
+          </ToolDisclosure>
         ) : !collapsed && <div className="turn-body" key={block.segment.id}>
           <AnswerSegment message={block.segment} streaming={active && block.segment.id === streamingId} />
         </div>)}

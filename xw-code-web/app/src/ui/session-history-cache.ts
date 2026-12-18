@@ -1,3 +1,4 @@
+import { historyBytes, trimHistory, warmHistoryBytes } from '../lib/history-memory.js'
 import type { AccountInfo, ChatMessage } from '../lib/types.js'
 import { sessionBackendFromId } from '../lib/agent-backends.js'
 import { stripDshSystemReminders } from '../lib/dsh-system-reminders.js'
@@ -7,20 +8,6 @@ const maxEntries = 12
 const maxAge = 7 * 24 * 60 * 60 * 1000
 const maxEntryChars = 48 * 1024
 const maxFullEntries = 6
-const maxFullEntryBytes = 4 * 1024 * 1024
-
-// Wire messages are shallow plain data. Count strings by length so checking an
-// inline image or long tool result never creates another copy of its payload.
-function estimatedBytes(value: unknown): number {
-  if (typeof value === 'string') return 24 + value.length * 2
-  if (!value || typeof value !== 'object') return 8
-  let bytes = 64
-  for (const child of Object.values(value)) {
-    bytes += 16 + estimatedBytes(child)
-    if (bytes > maxFullEntryBytes) break
-  }
-  return bytes
-}
 
 function browserStorage(): Storage | undefined {
   try { return window.localStorage } catch { return undefined }
@@ -55,7 +42,7 @@ export class SessionHistoryCache {
   private readonly epochKey: string
   readonly generation: string
   private closed = false
-  private readonly full = new Map<string, { messages: ChatMessage[]; observedAt: number }>()
+  private readonly full = new Map<string, { messages: ChatMessage[]; observedAt: number; bytes: number }>()
   private readonly tails = new Map<string, { messages: ChatMessage[]; observedAt: number }>()
 
   constructor(account: Pick<AccountInfo, 'account' | 'serverUrl'>, mock: boolean, private readonly store = browserStorage()) {
@@ -155,26 +142,27 @@ export class SessionHistoryCache {
       const previous = store?.getItem(key)
       if (previous && Number(previous.split('\n', 1)[0]) > observedAt) return
       this.tails.delete(key)
+      const bytes = partial ? 0 : historyBytes(messages)
+      const oversized = bytes > warmHistoryBytes
       if (partial) {
         // Keep the detailed foreground snapshot when its entire text suffix still matches.
         const suffix = entry && historyPreview(entry.messages).slice(-messages.length)
         if (suffix?.length === messages.length && messages.every((row, i) =>
           row.id === suffix[i]?.id && row.text === suffix[i]?.text && row.role === suffix[i]?.role)) return
-        this.tails.set(key, { messages, observedAt })
+      }
+      this.full.delete(key)
+      const rows = partial ? messages : historyPreview(messages)
+      if (partial || oversized) {
+        this.tails.set(key, { messages: rows, observedAt })
         const oldest = this.tails.keys().next()
         if (this.tails.size > maxEntries && !oldest.done) this.tails.delete(oldest.value)
       } else {
-        this.full.delete(key)
-      }
-      if (!partial && estimatedBytes(messages) <= maxFullEntryBytes) {
         // Permissions belong to the live subscription that issued their handles.
         const snapshot = messages.map(row => row.claudePermission ? { ...row, claudePermission: undefined } : row)
-        this.full.set(key, { messages: snapshot, observedAt })
-        const oldest = this.full.keys().next()
-        if (this.full.size > maxFullEntries && !oldest.done) this.full.delete(oldest.value)
+        this.full.set(key, { messages: snapshot, observedAt, bytes })
+        trimHistory(this.full, maxFullEntries)
       }
       if (!store) return
-      const rows = partial ? messages : historyPreview(messages)
       if (!rows.length) { store.removeItem(key); return }
       const data = JSON.stringify(sessionBackendFromId(session) === 'harness' ? { messages: rows } : rows)
       if (previous?.slice(previous.indexOf('\n') + 1) === data &&

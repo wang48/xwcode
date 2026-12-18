@@ -10,6 +10,15 @@
   opacity: 1;
   pointer-events: auto;
 }
+/* The desktop toolbar stays in the top corner. Round its background inside
+   the 1px border instead of clipping the entire scrolling chat to that curve.
+   The outer shell and the chat scrollport still clip their own contents. */
+@media (min-width: 720px) {
+  :root[data-desktop-platform="darwin"] .shell .shell-main { overflow: visible; }
+  :root[data-desktop-platform="darwin"] .shell .shell-main > .topbar-wrap > .topbar {
+    border-start-start-radius: 11px;
+  }
+}
 .shell:not(.with-desktop-menu) .topbar {
   padding-right: calc(max(138px, var(--caption-buttons)) + 8px);
   background: var(--bg);

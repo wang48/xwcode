@@ -1,12 +1,11 @@
 import { useEffect, useId, useLayoutEffect, useRef, useState } from 'react'
 import { createPortal } from 'react-dom'
 import type { SessionInfo } from '../lib/types.js'
-import { formatRelativeTime } from './format'
+import { formatRelativeTime, formatSessionTimestamp } from './format'
 import { IconArchive, IconFolder, IconMonitor, IconPin, IconRestore } from './icons'
 import type { SessionGroup } from './session-groups.js'
 import { SessionIndicator, sessionStatusText, type SessionIndicatorState } from './SessionIndicator'
 import { SessionMatch } from './SessionMatch'
-const updatedFormat = new Intl.DateTimeFormat('zh-CN', { dateStyle: 'medium', timeStyle: 'short' })
 
 interface WideSessionRowProps {
   query?: string
@@ -90,6 +89,7 @@ export function WideSessionRow({
   const updatedAt = session.updatedAt
   const date = open && updatedAt !== undefined ? new Date(updatedAt) : null
   const updated = date && Number.isFinite(date.getTime()) ? date : null
+  const updatedLabel = updated ? formatSessionTimestamp(updated) : undefined
   const title = session.title || '未命名会话'
 
   return <div ref={row} className="wide-session" data-selected={selected} data-state={state}>
@@ -130,9 +130,9 @@ export function WideSessionRow({
       className="wide-session-preview" onPointerEnter={() => window.clearTimeout(timer.current)} onPointerLeave={closeSoon}>
       <div className="wide-preview-head">
         <strong title={title}>{title}</strong>
-        {updated && <time dateTime={updated.toISOString()} title={updatedFormat.format(updated)}>
+        {updated && <time dateTime={updated.toISOString()} title={updatedLabel}>
           <IconMonitor size={13} /><span aria-hidden="true">{formatRelativeTime(updatedAt, now)}</span>
-          <span className="sr-only">更新时间 {updatedFormat.format(updated)}</span>
+          <span className="sr-only">更新时间 {updatedLabel}</span>
         </time>}
       </div>
       <div className="wide-preview-project">

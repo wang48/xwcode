@@ -1,4 +1,4 @@
-import { memo, useEffect, useRef, useState } from 'react'
+import { memo, useEffect, useLayoutEffect, useRef, useState, type ReactNode } from 'react'
 import { codexClipboardMediaType } from '@dsh-remote/client-core'
 import { useFileContext } from './file-context'
 import { AttachmentPreview } from './file-preview'
@@ -37,6 +37,52 @@ function ToolStatusIcon({ state, kind }: { state: NonNullable<ChatMessage['toolS
   )
 }
 
+function logScrollKey(element: HTMLElement): string {
+  return `${element.closest<HTMLElement>('[data-activity-id]')?.dataset.activityId ?? ''}\0${element.dataset.logScroll}`
+}
+
+/** Leave the native summary in place. A closed log needs no output DOM,
+ * Markdown parser or image gallery. Keep only scroll offsets between opens. */
+export function ToolDisclosure({ kind, state, defaultOpen = false, collapsed = false, summary, children }: {
+  kind: 'turn-activity' | 'tool-card'
+  state?: ChatMessage['toolState']
+  defaultOpen?: boolean
+  collapsed?: boolean
+  summary: ReactNode
+  children: () => ReactNode
+}) {
+  const details = useRef<HTMLDetailsElement>(null)
+  const [open, setOpen] = useState(defaultOpen)
+  const offsets = useRef(new Map<string, { top: number; left: number }>())
+  const visible = open && !collapsed
+  useLayoutEffect(() => {
+    const node = details.current!
+    // Completion can change the default before the native toggle event fires.
+    if (node.open !== open) return setOpen(node.open)
+    if (!visible || !offsets.current.size) return
+    for (const element of node.querySelectorAll<HTMLElement>('[data-log-scroll]')) {
+      const position = offsets.current.get(logScrollKey(element))
+      if (position) element.scrollTo(position.left, position.top)
+    }
+  }, [defaultOpen, open, visible])
+  return (
+    <details ref={details} className={kind} data-testid={kind} data-state={state} open={defaultOpen}
+      onToggle={event => {
+        if (event.currentTarget === event.target) setOpen(event.currentTarget.open)
+      }}
+      onScrollCapture={event => {
+        const element = event.target
+        if (!event.currentTarget.open || !visible || !(element instanceof HTMLElement) || !element.dataset.logScroll) return
+        const key = logScrollKey(element)
+        if (element.scrollTop || element.scrollLeft) offsets.current.set(key, { top: element.scrollTop, left: element.scrollLeft })
+        else offsets.current.delete(key)
+      }}>
+      {summary}
+      {visible && children()}
+    </details>
+  )
+}
+
 /** Shared body of a tool call (toolCard/input/output/error). */
 function ToolBodySections({ message, summary }: { message: ChatMessage; summary?: string }) {
   // A Codex timeline event can project the same short description into both
@@ -56,7 +102,7 @@ function ToolBodySections({ message, summary }: { message: ChatMessage; summary?
       {message.toolInput !== undefined ? (
         <section className="tool-section">
           <div className="tool-section-label">输入</div>
-          <pre className="tool-pre" data-testid="tool-input">
+          <pre className="tool-pre" data-testid="tool-input" data-log-scroll="input">
             {message.toolInput}
           </pre>
         </section>
@@ -65,7 +111,7 @@ function ToolBodySections({ message, summary }: { message: ChatMessage; summary?
       {message.toolOutput !== undefined && !repeatsSummary ? (
         <section className="tool-section">
           <div className="tool-section-label">输出</div>
-          <pre className="tool-pre" data-testid="tool-output">
+          <pre className="tool-pre" data-testid="tool-output" data-log-scroll="output">
             {message.toolOutput}
           </pre>
         </section>
@@ -74,7 +120,7 @@ function ToolBodySections({ message, summary }: { message: ChatMessage; summary?
       {message.toolError !== undefined ? (
         <section className="tool-section">
           <div className="tool-section-label">错误</div>
-          <pre className="tool-pre tool-error-pre" data-testid="tool-error">
+          <pre className="tool-pre tool-error-pre" data-testid="tool-error" data-log-scroll="error">
             {message.toolError}
           </pre>
         </section>
@@ -112,7 +158,7 @@ export function ReasoningDetails({ text, streaming = false }: { text: string; st
       <div className="reasoning-summary reasoning-summary-static" data-testid="reasoning-summary">
         <span className="reasoning-label"><span className={streaming ? 'working-text' : undefined}>思考</span> · {reasoningLength(text)} 字</span>
       </div>
-      <div className="reasoning-text">
+      <div className="reasoning-text" data-log-scroll="reasoning">
         {text}
         {streaming ? <span className="typing-cursor" aria-hidden="true" /> : null}
       </div>
@@ -155,7 +201,7 @@ function ToolMessage({ message }: { message: ChatMessage }) {
       data-message-id={message.id}
       data-tool-state={state}
     >
-      <details className="tool-card" data-testid="tool-card" data-state={state}>
+      <ToolDisclosure kind="tool-card" state={state} summary={
         <summary className="tool-summary" data-testid="tool-summary">
           <IconChevronRight className="chev" size={13} />
           <ToolStatusIcon state={state} kind={kind} />
@@ -172,10 +218,11 @@ function ToolMessage({ message }: { message: ChatMessage }) {
             </span>
           ) : null}
         </summary>
-        <div className="tool-body">
+      }>
+        {() => <div className="tool-body">
           <ToolBodySections message={message} />
-        </div>
-      </details>
+        </div>}
+      </ToolDisclosure>
     </div>
   )
 }

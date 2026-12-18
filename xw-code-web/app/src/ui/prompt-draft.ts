@@ -1,6 +1,14 @@
 import { MAX_PROMPT_IMAGES, MAX_PROMPT_IMAGE_BYTES, MAX_PROMPT_TOTAL_BYTES, PROMPT_IMAGE_TYPES, type PromptImage, type RemoteHostInfo, type SessionInfo } from '../lib/types.js'
 import { randomUuid } from '../lib/identity.js'
 import { codexImageMediaType } from '../vendor/client-core/codex-client.js'
+import { imageThumbnail } from './image-thumbnail.js'
+
+// Local previews follow the lifetime of their draft. Never add preview data
+// to the PromptImage sent over the wire, or keep object URLs across accounts.
+const thumbnails = new WeakMap<PromptImage, string>()
+export function draftImagePreview(image: PromptImage) {
+  return thumbnails.get(image) ?? `data:${image.mediaType};base64,${image.data}`
+}
 
 export function draftHostScope(host: RemoteHostInfo) {
   return JSON.stringify([host.deviceId, host.membershipId, host.identityKey])
@@ -79,7 +87,8 @@ export class PromptDraft {
       if (files.reduce((sum, file) => sum + file.size, bytes) > MAX_PROMPT_TOTAL_BYTES) {
         throw new Error(`图片合计不能超过 ${MAX_PROMPT_TOTAL_BYTES / 1048576} MB`)
       }
-      const images = await Promise.all(files.map(readImage))
+      const images: PromptImage[] = []
+      for (const file of files) images.push(await readImage(file))
       this.update({ images: [...this.value.images, ...images] })
     } catch (error) {
       this.update({ imageError: error instanceof Error ? error.message : '读取图片失败，请重新选择' })
@@ -90,26 +99,32 @@ export class PromptDraft {
   }
 }
 
+function dataUrl(file: Blob) {
+  return new Promise<string>((resolve, reject) => {
+    const reader = new FileReader()
+    reader.onload = () => resolve(String(reader.result))
+    reader.onerror = reader.onabort = () => reject(new Error('读取图片失败，请重新选择'))
+    reader.readAsDataURL(file)
+  })
+}
+
 async function readImage(file: File): Promise<PromptImage> {
   // Files from Finder and Explorer may have an empty or generic MIME type.
   const mediaType = codexImageMediaType(new Uint8Array(await file.slice(0, 32).arrayBuffer()))
   if (!mediaType || !(PROMPT_IMAGE_TYPES as readonly string[]).includes(mediaType)) {
     throw new Error('请选择 PNG、JPEG、WebP 或 GIF 图片')
   }
-  const src = await new Promise<string>((resolve, reject) => {
-    const reader = new FileReader()
-    reader.onload = () => resolve(String(reader.result))
-    reader.onerror = reader.onabort = () => reject(new Error('读取图片失败，请重新选择'))
-    reader.readAsDataURL(file.slice(0, file.size, mediaType))
-  })
-  const preview = new Image()
-  preview.src = src
+  const original = file.slice(0, file.size, mediaType)
+  let thumbnail: Blob | undefined
   try {
-    await preview.decode()
+    thumbnail = await imageThumbnail(original, 192)
   } catch {
     throw new Error('图片无法打开，请重新复制或选择其他图片。')
   }
-  return { name: file.name || '粘贴的图片', mediaType, data: src.slice(src.indexOf(',') + 1) }
+  const src = await dataUrl(original)
+  const image = { name: file.name || '粘贴的图片', mediaType, data: src.slice(src.indexOf(',') + 1) }
+  if (thumbnail) thumbnails.set(image, await dataUrl(thumbnail))
+  return image
 }
 
 // One store per signed-in account. Files stay in memory only.

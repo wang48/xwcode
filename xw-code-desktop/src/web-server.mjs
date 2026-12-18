@@ -33,6 +33,12 @@ const STATIC_ROOT = path.resolve(process.env.STATIC_ROOT ?? path.join(HERE, 'web
 const BACKEND_HOST = BACKEND.hostname
 const BACKEND_PORT = Number(BACKEND.port || 80)
 const RELAY_ORIGIN = process.env.XW_CODE_RELAY_ORIGIN
+const localRelay = process.argv.includes('--local-relay')
+if (localRelay && (!process.connected || HOST !== '127.0.0.1' || process.env.DSH_SERVER_HOST !== HOST ||
+    BACKEND.origin !== 'http://127.0.0.1:' + process.env.DSH_SERVER_PORT ||
+    process.env.DSH_SERVER_PUBLIC_URL !== 'http://127.0.0.1:' + PORT)) {
+  throw new Error('The shared Relay requires a desktop parent and two loopback listeners')
+}
 
 const proxyAgent = new http.Agent({ keepAlive: true, maxSockets: 64 })
 
@@ -112,24 +118,55 @@ server.on('upgrade', (req, socket, head) => {
   upstream.on('close', () => socket.destroy())
 })
 
-server.on('error', err => {
-  console.error(`[web] listen error: ${err.message}`)
-  process.exitCode = 1
-})
+function webLog(line) {
+  if (!localRelay) console.log(line)
+  else if (process.connected) process.send({ channel: 'web', line }, () => {})
+}
 
+const relay = localRelay ? await import('./server/dist/xw-local-relay.mjs') : null
 let stopping = false
-const shutdown = signal => {
+async function shutdown(signal, code = 0) {
   if (stopping) return
   stopping = true
-  console.log(`[web] shutting down (${signal})`)
-  server.close(() => process.exit(0))
-  setTimeout(() => process.exit(0), 2000).unref()
+  webLog(`[web] shutting down (${signal})`)
+  setTimeout(() => process.exit(code), 2000).unref()
+  const closed = new Promise(resolve => server.close(resolve))
+  if (relay) {
+    // The Relay closes upgraded sockets. Their proxy peers are destroyed by
+    // the upstream close handler above. Drain both listeners before exiting.
+    server.closeAllConnections()
+    proxyAgent.destroy()
+    await relay.app.close().catch(() => { code = 1 })
+  }
+  await closed
+  process.exitCode = code
+  if (process.connected) process.disconnect()
 }
 process.on('SIGTERM', () => shutdown('SIGTERM'))
 process.on('SIGINT', () => shutdown('SIGINT'))
-
-server.listen(PORT, HOST, () => {
-  console.log(`[web] listening on http://${HOST}:${server.address().port}`)
-  console.log(`[web]   static: ${STATIC_ROOT}`)
-  console.log(`[web]   backend: ${BACKEND.href}`)
+process.on('message', message => {
+  if (message?.type === 'shutdown') void shutdown('IPC')
 })
+process.on('disconnect', () => shutdown('disconnect'))
+server.on('error', err => {
+  webLog(`[web] listen error: ${err.message}`)
+  void shutdown('listen error', 1)
+})
+
+function listenWeb() {
+  if (stopping) return
+  server.listen(PORT, HOST, () => {
+    webLog(`[web] listening on http://${HOST}:${server.address().port}`)
+    webLog(`[web]   static: ${STATIC_ROOT}`)
+    webLog(`[web]   backend: ${BACKEND.href}`)
+  })
+}
+
+if (relay) {
+  relay.app.server.on('error', error => {
+    console.error('Relay listen error:', error.code)
+    void shutdown('Relay listen error', 1)
+  })
+  if (!process.connected) await shutdown('disconnect')
+  else relay.app.server.listen(relay.port, HOST, listenWeb)
+} else listenWeb()

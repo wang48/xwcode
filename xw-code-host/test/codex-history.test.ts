@@ -47,7 +47,7 @@ test('a listed Codex thread with unreadable native history uses its authorized l
     },
   })
   const { CodexRemoteDomain } = await import(pathToFileURL(entry).href)
-  const { CodexRemoteClient } = await import(pathToFileURL(join(directory, 'client.cjs')).href)
+  const { CodexRemoteClient, projectCodexHistoryView } = await import(pathToFileURL(join(directory, 'client.cjs')).href)
   const domain = new CodexRemoteDomain({ enabled: true }, { warn() {}, debug() {} })
   let externalStatus: {type:string; activeFlags?:string[]} = {type:'notLoaded'}
   const firstTurn = {id:'open', status:'inProgress', startedAt:10, items:[{id:'comment', type:'agentMessage', text:'partial progress'}]}
@@ -76,6 +76,214 @@ test('a listed Codex thread with unreadable native history uses its authorized l
   const peer = domain.createPeer({ connectionId: 'phone', peerDeviceId: 'device' }, async () => {})
   const history = (threadId: string) => peer.call({method: 'dsh/sessionHistory', params: {threadId}})
   const preview = (threadId: string, maxTurns = 2) => peer.call({method:'dsh/threadHistoryTail', params:{threadId, maxTurns}})
+  const warm = (threadId: string) => peer.call({method:'dsh/threadHistoryTail', params:{threadId, maxTurns:2, indexedOnly:true}})
+  const display = (threadId:string) => peer.call({method:'dsh/threadDisplayHistory', params:{threadId, version:1}})
+  const wire = (value:unknown) => JSON.parse(JSON.stringify(value))
+  await t.test('versioned display history matches the client projection of the authorized full read', async t => {
+    const threadId = 'display'
+    const upstream = domain.appServer.call
+    const png = 'data:image/png;base64,iVBORw0KGgo='
+    const output = 'x'.repeat(3 * 1024 * 1024)
+    const items = [
+      {type:'userMessage', id:'prompt', content:[{type:'text', text:'你好'}, {type:'image', url:png}]},
+      {type:'commandExecution', id:'cmd', command:'echo hello', status:'completed', aggregatedOutput:output},
+      {type:'mcpToolCall', id:'tool', result:{content:[{type:'image', url:png}]}},
+      {type:'agentMessage', id:'reply', phase:'final_answer', text:'done'},
+    ]
+    let reads = 0
+    t.mock.method(domain.appServer, 'call', async (method:string, params:any) => {
+      if (method !== 'thread/read' || !params.includeTurns) return upstream(method, params)
+      reads++
+      assert.equal(params.threadId, threadId)
+      return {permissionPreset:'workspace-write', thread:{...metadata(threadId), model:'demo', turns:[
+        {id:'turn', status:'completed', startedAt:100, completedAt:103, durationMs:3000, items},
+      ]}}
+    })
+    const summary = await peer.call({method:'thread/read', params:{threadId, includeTurns:false}})
+    assert.equal(summary.displayHistoryVersion, 1)
+    assert.equal(reads, 0)
+    const raw = await peer.call({method:'thread/read', params:{threadId, includeTurns:true}})
+    assert.equal(raw.displayHistoryVersion, undefined)
+    assert.equal(raw.thread.turns[0].items[1].aggregatedOutput, output)
+    const actual = wire(await display(threadId))
+    assert.equal(reads, 2)
+    assert.deepEqual(actual, wire(projectCodexHistoryView(wire(raw))))
+    assert.equal(actual.permissionPreset, 'workspace-write')
+    assert.equal(actual.items[0].text, '你好')
+    assert.equal(actual.items[0].images[0].uri, png)
+    assert.equal(actual.items[2].images[0].uri, png)
+    assert.equal(actual.items[3].text, 'done')
+    const bytes = (value:unknown) => Buffer.byteLength(JSON.stringify(value))
+    assert.ok(bytes(actual) * 10 < bytes(raw))
+    t.diagnostic(`Codex tool history: ${bytes(raw)} B raw, ${bytes(actual)} B display`)
+  })
+  await t.test('a large idle history skips identical rows only after a fresh authorized read', async t => {
+    const threadId = 'display'
+    const upstream = domain.appServer.call
+    const tools = Array.from({length:6}, (_, i) => ({
+      type:'commandExecution', id:'cmd-' + i, status:'completed', command:'echo ' + i,
+      aggregatedOutput:'日志\n'.repeat(80000),
+    }))
+    let reads = 0
+    let model = 'first'
+    let completedAt = 100
+    t.mock.method(domain.appServer, 'call', async (method:string, params:any) => {
+      if (method !== 'thread/read' || !params.includeTurns) return upstream(method, params)
+      reads++
+      return {thread:{...metadata(threadId), model, turns:[{id:'t', status:'completed', completedAt, items:tools}]}}
+    })
+    const refresh = (ifItemsRevision:string, id = threadId) => peer.call({
+      method:'dsh/threadDisplayHistory', params:{threadId:id, version:1, ifItemsRevision},
+    })
+    const initial = await display(threadId)
+    assert.match(initial.itemsRevision, /^[a-f0-9]{64}$/)
+    assert.equal(initial.items.length, tools.length)
+    model = 'second'
+    const same = await refresh(initial.itemsRevision)
+    assert.equal(same.itemsUnchanged, true)
+    assert.equal(same.session.model, model)
+    assert.equal(same.itemsRevision, initial.itemsRevision)
+    assert.deepEqual(same.items, [])
+    assert.ok(Buffer.byteLength(JSON.stringify(same)) < 4096)
+    const first = tools[0]!
+    first.aggregatedOutput = '变化' + first.aggregatedOutput.slice(2)
+    const changed = await refresh(initial.itemsRevision)
+    assert.notEqual(changed.itemsRevision, initial.itemsRevision)
+    assert.equal(changed.itemsUnchanged, undefined)
+    assert.match(changed.items[0].text, /变化/)
+    completedAt++
+    const retimed = await refresh(changed.itemsRevision)
+    assert.notEqual(retimed.itemsRevision, changed.itemsRevision)
+    assert.equal(retimed.items.length, tools.length)
+    await assert.rejects(refresh(retimed.itemsRevision, 'foreign'), {code:'CODEX_THREAD_NOT_ALLOWED'})
+    await assert.rejects(refresh('invalid'), {code:'INVALID_MESSAGE'})
+    assert.equal(reads, 4)
+  })
+  await t.test('only the authorized reader of an unfinished display transfer reuses its two text turns', async t => {
+    const threadId = 'stored'
+    const other = domain.createPeer({connectionId:'tablet', peerDeviceId:'another-device'}, async () => {})
+    t.after(() => other.closeAll())
+    const upstream = domain.appServer.call
+    const output = 'x'.repeat(230 * 1024)
+    const tools = Array.from({length:10}, (_, n) =>
+      ({type:'commandExecution', id:'tool-' + n, command:'private-command', aggregatedOutput:output}))
+    const png = 'data:image/png;base64,iVBORw0KGgo='
+    const turns = [
+      {id:'old', status:'completed', items:[{id:'old-message', type:'agentMessage', text:'old reply'}]},
+      {id:'previous', status:'completed', items:[{id:'prior', type:'agentMessage', text:'previous reply'}]},
+      {id:'latest', status:'completed', items:[
+        {id:'prompt', type:'userMessage', content:[{type:'text', text:'new request'}, {type:'image', url:png}]},
+        ...tools,
+        {id:'reply', type:'agentMessage', text:'new reply', delivery:'async', questions:[{title:'private-question'}]},
+      ]},
+    ]
+    let checks = 0
+    let denyAt = 0
+    const reads = {full:0, turns:0, items:0}
+    t.mock.method(domain.appServer, 'call', async (method:string, params:any) => {
+      if (method === 'thread/read' && params.includeTurns) {
+        reads.full++
+        assert.equal(params.threadId, threadId)
+        return {thread:{...metadata(threadId), turns}}
+      }
+      if (method === 'thread/read' && ++checks === denyAt) return {thread:{...metadata(threadId), cwd:tmpdir()}}
+      if (method === 'thread/turns/list') {
+        reads.turns++
+        return {data:[{id:'native', status:'completed', itemsView:'summary'}]}
+      }
+      if (method === 'thread/items/list') {
+        reads.items++
+        return {data:[{item:{id:'fresh', type:'agentMessage', text:'native ' + params.threadId}}]}
+      }
+      return upstream(method, params)
+    })
+    const start = async () => {
+      const id = {transferId:randomUUID()}
+      const bytes = Buffer.from(JSON.stringify({method:'dsh/threadDisplayHistory', params:{threadId, version:1}}))
+      peer.openTransfer({...id, totalChunks:1, totalBytes:bytes.length})
+      peer.appendTransfer({...id, index:0, data:bytes.toString('base64')})
+      const descriptor = await peer.commitTransfer(id)
+      assert.equal(descriptor.kind, 'chunked')
+      assert.ok(descriptor.totalBytes > 2 * 1024 * 1024)
+      return {id, descriptor}
+    }
+    const {id, descriptor} = await start()
+    const chunks: Buffer[] = []
+    const read = (index:number) => chunks.push(Buffer.from(peer.readTransfer({...id, index}).data, 'base64'))
+    read(0)
+    const cached = await preview(threadId)
+    assert.equal(cached.hasMoreTurns, true)
+    assert.deepEqual(cached.items.map((item:any) => item.text), ['previous reply', 'new request', 'new reply'])
+    assert.ok(cached.items.every((item:any) => item.kind === 'message'))
+    assert.ok(Buffer.byteLength(JSON.stringify(cached)) <= 48 * 1024)
+    assert.doesNotMatch(JSON.stringify(cached), /old reply|private-command|private-question|data:image|delivery|questions/)
+    assert.deepEqual(reads, {full:1, turns:0, items:0})
+    denyAt = checks + 2
+    await assert.rejects(preview(threadId), {code:'CODEX_THREAD_NOT_ALLOWED'})
+    assert.equal(checks, denyAt)
+    const indexed = await warm(threadId)
+    assert.deepEqual(indexed.items.filter((item:any) => item.kind === 'message').map((item:any) => item.text), ['question', 'hello'])
+    assert.deepEqual(reads, {full:1, turns:0, items:0})
+    const otherTail = await other.call({method:'dsh/threadHistoryTail', params:{threadId, maxTurns:2}})
+    assert.equal(otherTail.items[0].text, 'native stored')
+    assert.equal((await preview('other')).items[0].text, 'native other')
+    assert.equal((await preview(threadId, 1)).items[0].text, 'native stored')
+    assert.deepEqual(reads, {full:1, turns:3, items:3})
+    for (let index = 1; index < descriptor.totalChunks - 1; index++) read(index)
+    assert.deepEqual(await preview(threadId), cached)
+    assert.deepEqual(reads, {full:1, turns:3, items:3})
+    read(descriptor.totalChunks - 1)
+    const complete = JSON.parse(Buffer.concat(chunks).toString())
+    assert.equal(complete.items.filter((item:any) => item.kind === 'tool').length, tools.length)
+    assert.equal(complete.items.find((item:any) => item.role === 'user').images[0].uri, png)
+    assert.equal(complete.items.at(-1).questions[0].title, 'private-question')
+    assert.equal((await preview(threadId)).items[0].text, 'native stored')
+    assert.equal(peer.closeTransfer(id).closed, true)
+    const interrupted = await start()
+    assert.equal((await preview(threadId)).items.at(-1).text, 'new reply')
+    assert.equal(peer.closeTransfer(interrupted.id).closed, true)
+    assert.equal((await preview(threadId)).items[0].text, 'native stored')
+    assert.deepEqual(reads, {full:2, turns:5, items:5})
+  })
+  await t.test('display history preserves missing, inferred and explicitly cleared permissions on the wire', async t => {
+    let preset:string | null | undefined
+    let infer = false
+    t.mock.method(domain, 'reportedPermission', async () => preset)
+    const upstream = domain.appServer.call
+    t.mock.method(domain.appServer, 'call', async (method:string, params:any) => {
+      const response = await upstream(method, params)
+      if (infer && method === 'thread/read' && params.includeTurns) {
+        return {...response, permissionPreset:undefined, sandboxPolicy:{type:'readOnly'}, approvalPolicy:'on-request'}
+      }
+      return response
+    })
+    for (preset of [undefined, null, 'unrecognized', 'auto-review']) {
+      const view = wire(await display('external'))
+      assert.equal('permissionPreset' in view, preset !== undefined)
+      assert.equal(view.permissionPreset, preset === 'unrecognized' ? null : preset)
+    }
+    preset = undefined
+    infer = true
+    assert.equal(wire(await display('external')).permissionPreset, 'read-only')
+  })
+  await t.test('display history rejects invalid versions, denied workspaces and mismatched native threads', async t => {
+    const upstream = domain.appServer.call
+    let fullReads = 0
+    t.mock.method(domain.appServer, 'call', async (method:string, params:any) => {
+      if (method === 'thread/read' && params.includeTurns) {
+        fullReads++
+        return {thread:{...metadata('foreign'), turns:[]}}
+      }
+      return upstream(method, params)
+    })
+    for (const params of [{threadId:'external'}, {threadId:'external', version:2}, {threadId:'external', version:1, extra:true}]) {
+      await assert.rejects(peer.call({method:'dsh/threadDisplayHistory', params}), {code:'INVALID_MESSAGE'})
+    }
+    await assert.rejects(display('foreign'), {code:'CODEX_THREAD_NOT_ALLOWED'})
+    assert.equal(fullReads, 0)
+    await assert.rejects(display('external'), {code:'CODEX_INVALID_RESPONSE'})
+    assert.equal(fullReads, 1)
+  })
   await t.test('clipboard reads refresh stale paths and require authorized native images in the temp root', async t => {
     const threadId = 'clipboard'
     const read = (name: string) => peer.call({method:'dsh/sessionAttachment', params:{threadId, attachmentId:'clipboard:' + name}})
@@ -222,7 +430,7 @@ test('a listed Codex thread with unreadable native history uses its authorized l
       assert.equal(projects, 1)
     } finally { domain.appServer.call = upstream }
   })
-  await t.test('background previews only read indexed items of authorized recent turns', async t => {
+  await t.test('ordinary previews fall back to indexed items of authorized recent turns', async t => {
     const transactions = t.mock.method(DatabaseSync.prototype, 'exec')
     const results = await Promise.all(Array.from({length:10}, () => preview('stored')))
     const [data] = results
@@ -234,6 +442,73 @@ test('a listed Codex thread with unreadable native history uses its authorized l
     await assert.rejects(preview('foreign'), {code:'CODEX_THREAD_NOT_ALLOWED'})
     await assert.rejects(preview('unknown'), {code:'CODEX_TAIL_UNAVAILABLE'})
     await assert.rejects(preview('stored', 0), {code:'INVALID_MESSAGE'})
+  })
+  await t.test('passive previews require a bounded index and recheck access without native history reads', async t => {
+    const upstream = domain.appServer.call
+    const transactions = t.mock.method(DatabaseSync.prototype, 'exec')
+    let revokeAt = 0
+    let checks = 0
+    const unexpected: string[] = []
+    t.mock.method(domain.appServer, 'call', async (method:string, params:any) => {
+      if (method === 'thread/read' && !params.includeTurns) {
+        if (++checks === revokeAt) return {thread:{...metadata(params.threadId), cwd:tmpdir()}}
+      } else if (method !== 'project/list') unexpected.push(method)
+      return upstream(method, params)
+    })
+    await assert.rejects(warm('foreign'), {code:'CODEX_THREAD_NOT_ALLOWED'})
+    assert.equal(transactions.mock.calls.length, 0)
+    revokeAt = checks + 2
+    await assert.rejects(warm('stored'), {code:'CODEX_THREAD_NOT_ALLOWED'})
+    assert.equal(checks, revokeAt)
+    await assert.rejects(warm('unknown'), {code:'CODEX_TAIL_UNAVAILABLE'})
+    const empty = join(directory, 'without-index')
+    await mkdir(empty)
+    process.env.CODEX_HOME = empty
+    try {
+      await assert.rejects(warm('stored'), {code:'CODEX_TAIL_UNAVAILABLE'})
+    } finally { process.env.CODEX_HOME = directory }
+    await assert.rejects(peer.call({method:'dsh/threadHistoryTail', params:{threadId:'stored', maxTurns:2, indexedOnly:'true'}}),
+      {code:'INVALID_MESSAGE'})
+    db.exec("INSERT INTO thread_turns VALUES ('large','t',1,'completed',1,2,1000,NULL)")
+    const insert = db.prepare("INSERT INTO thread_items VALUES ('large','t',?,?,?)")
+    insert.run('message', 1, JSON.stringify({id:'message', type:'agentMessage', text:'small'}))
+    insert.run('too-big', 2, JSON.stringify({id:'too-big', type:'agentMessage', text:'x'.repeat(1024 * 1024)}))
+    const page = await warm('large')
+    assert.deepEqual(page.items.map((item:any) => item.text), ['small'])
+    assert.deepEqual(unexpected, [])
+  })
+  await t.test('concurrent passive and foreground reads keep separate sources and share only matching previews', async t => {
+    const upstream = domain.appServer.call
+    const statements = t.mock.method(DatabaseSync.prototype, 'prepare')
+    const reads = {turns:0, items:0, full:0}
+    const item = {id:'fresh', type:'agentMessage', text:'native reply'}
+    t.mock.method(domain.appServer, 'call', async (method:string, params:any) => {
+      if (method === 'thread/turns/list') {
+        reads.turns++
+        return {data:[{id:'t', status:'completed', itemsView:'summary'}]}
+      }
+      if (method === 'thread/items/list') {
+        reads.items++
+        return {data:[{item}]}
+      }
+      if (method === 'thread/read' && params.includeTurns) {
+        reads.full++
+        return {thread:{...metadata('stored'), turns:[{id:'t', status:'completed', items:[item]}]}}
+      }
+      return upstream(method, params)
+    })
+    const [first, second, native, full] = await Promise.all([
+      warm('stored'), warm('stored'), preview('stored'),
+      peer.call({method:'thread/read', params:{threadId:'stored', includeTurns:true}}),
+    ])
+    assert.deepEqual(first, second)
+    assert.deepEqual(first.items.filter((row:any) => row.kind === 'message').map((row:any) => row.text), ['question', 'hello'])
+    assert.equal(native.items.at(-1).text, 'native reply')
+    assert.equal(full.thread.turns[0].items[0].text, 'native reply')
+    // The full read has its own transaction for pending desktop questions.
+    const indexedReads = statements.mock.calls.filter(call => call.arguments[0].includes("pragma_table_info('thread_items')"))
+    assert.equal(indexedReads.length, 1)
+    assert.deepEqual(reads, {turns:1, items:1, full:1})
   })
   for (const count of [240, 2400]) await t.test(`a two-turn preview stays bounded across ${count} native turns`, async t => {
     const turns = Array.from({length: count}, (_, n) => ({
@@ -444,6 +719,10 @@ test('a listed Codex thread with unreadable native history uses its authorized l
     assert.equal(restored[1].phase, 'final_answer')
     assert.deepEqual(restored[2].questions, free)
     assert.doesNotMatch(JSON.stringify(restored), /call_wrong_turn|foreign-only|private-extra|requestId/)
+    const visible = wire(await display('external'))
+    assert.deepEqual(visible.items[1].questions, choices)
+    assert.deepEqual(visible.items[2].questions, free)
+    assert.doesNotMatch(JSON.stringify(visible), /call_wrong_turn|foreign-only|private-extra|requestId/)
     const latest = await peer.call({ method: 'dsh/sessionHistory', params: { threadId: 'external', maxMessages: 1 } })
     assert.equal(latest.questionItems, undefined)
     const previous = await peer.call({ method: 'dsh/sessionHistory', params: {

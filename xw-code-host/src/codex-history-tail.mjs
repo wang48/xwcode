@@ -21,6 +21,34 @@ function previewMessage(item) {
     text:text.slice(0, 8192).replace(/data:[^\s)<>]+/gi, '[内嵌数据]') + (text.length > 8192 ? '…' : '')}
 }
 
+// The Web client asks for two turns while waiting for a large foreground
+// download. Keep only detached, inert text for that transfer. Do not retain
+// slices of the original JSON or reference native tool/image/error objects.
+export function transferHistoryTail(thread) {
+  if (!Array.isArray(thread.turns) || !thread.turns.length) return
+  const turns = []
+  let remaining = 48 * 1024
+  for (const turn of thread.turns.slice(-2).reverse()) {
+    if (typeof turn?.id !== 'string' || turn.id.length > 256 || turn.error || !Array.isArray(turn.items)) return
+    const items = []
+    for (const raw of turn.items.slice(-32).reverse()) {
+      const item = previewMessage(raw)
+      if (!item) continue
+      if (!Number.isFinite(item.createdAt)) delete item.createdAt
+      if (item.phase !== 'commentary' && item.phase !== 'final_answer') delete item.phase
+      const encoded = JSON.stringify(item)
+      remaining -= Buffer.byteLength(encoded)
+      if (remaining < 0) break
+      items.push(JSON.parse(encoded))
+    }
+    const {id, status, startedAt, completedAt, durationMs} = turn
+    if (typeof status !== 'string' || status.length > 64 ||
+        [startedAt, completedAt, durationMs].some(value => value != null && !Number.isFinite(value))) return
+    turns.push({id, status, startedAt, completedAt, durationMs, items: items.reverse()})
+  }
+  return {turns: turns.reverse(), hasMoreTurns: thread.turns.length > 2}
+}
+
 // A sidebar preview should never walk an entire history or start a native turn.
 // The caller first checks the thread against the current workspace authority.
 export async function nativeHistoryTail(domain, threadId, maxTurns) {

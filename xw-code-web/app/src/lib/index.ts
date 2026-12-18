@@ -43,6 +43,7 @@ import type {
   ConnectOptions,
   ContextBreakdown,
   CreateSessionOptions,
+  HistoryPreviewOptions,
   HistoryStats,
   HostFileRead,
   LoginInput,
@@ -352,8 +353,8 @@ class BrowserRemoteClient implements RemoteClient {
     return this.guard(() => this.requireConnection().openSession(sessionId, options))
   }
 
-  async previewHistory(sessionId: string, signal: AbortSignal): Promise<ChatMessage[]> {
-    return this.guard(() => this.requireConnection().previewHistory(sessionId, signal))
+  async previewHistory(sessionId: string, signal: AbortSignal, options?: HistoryPreviewOptions): Promise<ChatMessage[]> {
+    return this.guard(() => this.requireConnection().previewHistory(sessionId, signal, options))
   }
 
   async closeSession(): Promise<void> {

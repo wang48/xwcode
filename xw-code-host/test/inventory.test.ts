@@ -1,6 +1,65 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
-import { detectAgents } from '../src/agents/inventory.ts'
+import { setImmediate } from 'node:timers/promises'
+import { createHostAgentInventory, detectAgents } from '../src/agents/inventory.ts'
+
+test('Host startup and overlapping /agents reads share two workers and later reads see new versions', async () => {
+  let active = 0
+  let peak = 0
+  let version = '1.2.3'
+  const calls: string[] = []
+  const dependencies = {
+    resolve: (name: string) => ({ command: name, shellShim: false, source: 'path' as const }),
+    runVersion: async (command: string) => {
+      calls.push(command)
+      peak = Math.max(peak, ++active)
+      await setImmediate()
+      active--
+      return { code: 0, stdout: command + ' ' + version, stderr: '', timedOut: false }
+    },
+  }
+  const inventory = createHostAgentInventory(dependencies)
+  const startup = inventory()
+  assert.equal(inventory(), startup)
+  await setImmediate()
+  assert.equal(inventory(), startup)
+  const agents = await startup
+  assert.equal(peak, 2)
+  assert.deepEqual(calls, ['dsh', 'codex', 'claude', 'opencode', 'agent', 'pi-acp', 'antigravity', 'hermes-agent-acp'])
+  assert.deepEqual(agents.map(agent => agent.backend), ['dsh', 'codex', 'claude', 'opencode', 'cursor', 'pi', 'antigravity', 'hermes'])
+  assert.ok(agents.every(agent => agent.version === '1.2.3'))
+  version = '2.3.4'
+  const refreshed = await inventory()
+  assert.equal(calls.length, 16)
+  assert.ok(refreshed.every(agent => agent.version === '2.3.4'))
+  assert.equal(peak, 2)
+  // Independent CLI/API scans retain their previous default.
+  await detectAgents(dependencies)
+  assert.equal(peak, 4)
+})
+
+test('a failed Host inventory waits for outstanding probes and can be retried', async () => {
+  let failing = true
+  const inventory = createHostAgentInventory({
+    resolve(name) {
+      if (failing && name === 'dsh') throw new Error('probe failed')
+      return { command: name, shellShim: false, source: 'path' }
+    },
+    async runVersion() {
+      await setImmediate()
+      return { code: 0, stdout: '1.0.0', stderr: '', timedOut: false }
+    },
+  })
+  const first = inventory()
+  const rejected = assert.rejects(first, /probe failed/)
+  await setImmediate()
+  assert.equal(inventory(), first)
+  await rejected
+  failing = false
+  const retried = await inventory()
+  assert.equal(retried.length, 8)
+  assert.ok(retried.every(agent => agent.version === '1.0.0'))
+})
 
 test('detectAgents reports installed/missing/outdated agents with versions', async () => {
   const versions: Record<string, string> = {

@@ -10,7 +10,7 @@
     "build:mobile-connect": "node scripts/build-mobile-connect.mjs",
     "preview": "vite preview --host 127.0.0.1 --port 4173",
     "check": "tsc --noEmit",
-    "test": "node --disable-warning=ExperimentalWarning --experimental-transform-types scripts/smoke-lib.mjs && node --disable-warning=ExperimentalWarning --experimental-transform-types --test scripts/usage.test.mjs"
+    "test": "node --disable-warning=ExperimentalWarning --experimental-transform-types scripts/smoke-lib.mjs && node --expose-gc --disable-warning=ExperimentalWarning --experimental-transform-types --test scripts/usage.test.mjs scripts/transfer-core.test.mjs scripts/markdown.test.mjs"
   },
   "dependencies": {
     "@block65/webcrypto-web-push": "2.0.0",
@@ -29,6 +29,7 @@
     "zod": "4.6.7"
   },
   "devDependencies": {
+    "@types/hast": "3.0.5",
     "@types/react": "^19.1.10",
     "@types/react-dom": "^19.1.7",
     "@vitejs/plugin-react": "^5.0.0",

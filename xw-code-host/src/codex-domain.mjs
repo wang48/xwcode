@@ -1,5 +1,5 @@
 import { open, realpath } from 'node:fs/promises'
-import { randomUUID } from 'node:crypto'
+import { createHash, randomUUID } from 'node:crypto'
 import { spawn } from 'node:child_process'
 import { basename, dirname, join } from 'node:path'
 import { tmpdir, homedir } from 'node:os'
@@ -9,8 +9,8 @@ import {
 } from '@dsh-remote/client-core'
 import { CodexRemoteDomain as UpstreamDomain, codexBinaryCandidates } from '../vendor/ds-harness-remote/dist/codex/domain.js'
 import { codexAppServerCandidates } from './util/proc.ts'
-import { CodexAppServerClient } from '../vendor/ds-harness-remote/dist/codex/app-server.js'
-import { CodexPeerBridge } from '../vendor/ds-harness-remote/dist/codex/peer-bridge.js'
+import { StdioCodexAppServerClient } from './codex-stdio-client.mjs'
+import { CodexTransferPeer } from './codex-transfer-peer.mjs'
 import { parseCodexCall } from '../vendor/ds-harness-remote/dist/codex/method-policy.js'
 import { paginateCodexNativeHistory, projectCodexNativeHistory } from '../vendor/ds-harness-remote/dist/codex/virtual-history.js'
 import { normalizeTime } from '../vendor/ds-harness-remote/dist/codex/virtual-values.js'
@@ -33,6 +33,10 @@ import {
 const id = z.string().min(1).max(256)
 const serviceTier = z.string().trim().min(1).max(128).nullable()
 const tieredStartEnvelope = z.object({method: z.literal('turn/start'), params: z.unknown()}).strict()
+const transientWakeFailures = new Set([
+  'CODEX_APP_SERVER_EXITED', 'CODEX_BINARY_UNAVAILABLE', 'CODEX_INITIALIZE_FAILED',
+  'CODEX_REQUEST_TIMEOUT', 'CODEX_START_FAILED', 'CODEX_UNAVAILABLE',
+])
 
 // The pinned Remote plugin predates service tiers. Keep its input, model,
 // permission and attachment checks for both submit and direct turn starts.
@@ -56,8 +60,33 @@ const threadControlRequest = z.discriminatedUnion('method', [
 ])
 const historyTailRequest = z.object({
   method: z.literal('dsh/threadHistoryTail'),
-  params: z.object({ threadId: id, maxTurns: z.number().int().min(1).max(4) }).strict(),
+  params: z.object({ threadId: id, maxTurns: z.number().int().min(1).max(4), indexedOnly:z.literal(true).optional() }).strict(),
 }).strict()
+const displayHistoryVersion = 1
+const displayHistoryRequest = z.object({
+  method: z.literal('dsh/threadDisplayHistory'),
+  params: z.object({threadId:id, version:z.literal(displayHistoryVersion),
+    ifItemsRevision:z.string().regex(/^[a-f0-9]{64}$/).optional()}).strict(),
+}).strict()
+
+// Some app servers have no reliable journal revision. After a fresh authorized
+// read, compare exactly what the client would see (including images, order,
+// timing, errors and tool state). Never keep a copy of the previous transcript.
+function displayItemsRevision(view) {
+  if (view.running || view.awaitingSync || view.observedState !== 'idle') return
+  let characters = 0
+  for (const item of view.items) {
+    characters += item.text?.length ?? 0
+    if (characters >= 1024 * 1024) break
+  }
+  if (characters < 1024 * 1024) return
+  const digest = createHash('sha256')
+  // JSON strings cannot contain a literal newline. Serialize just one row at
+  // a time, so computing the revision doesn't allocate another whole reply.
+  for (const item of view.items) digest.update(JSON.stringify(item)).update('\n')
+  return digest.digest('hex')
+}
+
 const idleClaimMs = 90_000
 // Another App Server's unfinished journal row can survive a crash indefinitely.
 // Recent activity is only a display hint. Native active/waiting states have no age limit.
@@ -208,7 +237,7 @@ function observedState(thread, recorded) {
 
 // Web streams share the Host's single native subscription. Attach it only
 // after the base bridge has authorized and registered this particular stream.
-class WriteControlPeer extends CodexPeerBridge {
+class WriteControlPeer extends CodexTransferPeer {
   publishInbound(threadId, frame) {
     // Cache the sanitized frame on the pending approval itself. Its lifetime
     // follows the upstream response, expiry, detach and terminal-turn cleanup.
@@ -266,6 +295,9 @@ export class CodexRemoteDomain extends UpstreamDomain {
   #ownedQueues = new Map()
   #watchedQueueSteers = new Set()
   #queueReceiptDirectory
+  #startupProbe = true
+  #standby = false
+  #wakeRetryConfig
 
   constructor(config, logger, createAppServer, restartDelays) {
     const endpoint = process.env.XW_CODE_CODEX_ENDPOINT
@@ -273,7 +305,7 @@ export class CodexRemoteDomain extends UpstreamDomain {
     const shared = Boolean(endpoint || tokenFile)
     const factory = shared
       ? (_binary, log) => new SharedCodexAppServerClient(endpoint, tokenFile, log)
-      : (binary, log) => new CodexAppServerClient(binary, log, command =>
+      : (binary, log) => new StdioCodexAppServerClient(binary, log, command =>
         spawn(command, ['app-server', '-c', 'thread_unload_delay_secs=0'], { stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true }))
     super(config, logger, createAppServer ?? factory, restartDelays)
     this.sharedAppServer = shared
@@ -310,11 +342,64 @@ export class CodexRemoteDomain extends UpstreamDomain {
   }
 
   async startOnce() {
+    const wakeConfig = this.#standby && this.available ? this.config : this.#wakeRetryConfig
+    this.#wakeRetryConfig = undefined
+    if (this.#standby) this.available = false
     await super.startOnce()
+    this.#standby = false
+    // Only the first, validated private process can be an unused startup
+    // probe. Once a peer has connected, a disconnected writer may still own
+    // a turn, approval or goal. Never stop a live or shared server on idle.
+    if (this.#startupProbe && !this.sharedAppServer && super.isAvailable()) {
+      this.#standby = true
+      await this.disposeAppServer(this.appServer)
+    }
+    this.#startupProbe = false
     // The configured service and Host can start in either order.
     if (this.sharedAppServer && this.state === 'unavailable' && this.unavailableCode === 'CODEX_SHARED_CONNECT_FAILED') {
       this.scheduleRestart()
     }
+    // A validated private server can exit during the second initialization,
+    // before the upstream unavailable listener is armed. Retry only startup
+    // with the usual bounded backoff. The failed RPC is never replayed.
+    if (wakeConfig === this.config && !this.closed && this.config.enabled &&
+        this.state === 'unavailable' && transientWakeFailures.has(this.unavailableCode)) {
+      this.scheduleRestart()
+      if (this.restartTimer !== undefined) this.#wakeRetryConfig = wakeConfig
+    }
+  }
+
+  async restartAfterFailure() {
+    if (!this.#wakeRetryConfig) return super.restartAfterFailure()
+    // Rejoin startPromise so reconfiguration waits for an in-flight retry,
+    // and each attempt stops on authentication or other permanent errors.
+    if (!this.closed && this.config === this.#wakeRetryConfig && this.config.enabled) return this.start()
+  }
+
+  isAvailable() {
+    // Keep the capability visible between the successful account check and
+    // the first request. The new process checks the account again before use.
+    return super.isAvailable() || (this.#standby && !this.closed && this.config.enabled &&
+      (this.available || this.state === 'starting'))
+  }
+
+  async #wake(connectionId, dispatch) {
+    const peer = this.peers.get(connectionId)
+    if (!peer) throw new RpcError('CODEX_CONNECTION_CLOSED', 'The Codex connection is closed.')
+    // A first request may arrive while the probe is still closing. start()
+    // coalesces concurrent wake requests and participates in reconfiguration.
+    if (this.startPromise) await this.startPromise
+    if (this.#standby && (this.available || this.startPromise) && !this.closed) await this.start()
+    if (this.closed || this.peers.get(connectionId) !== peer) {
+      throw new RpcError('CODEX_CONNECTION_CLOSED', 'The Codex connection is closed.')
+    }
+    if (this.#standby || !super.isAvailable()) throw new RpcError('CODEX_UNAVAILABLE', 'Codex App Server is not available.')
+    return dispatch()
+  }
+
+  resolveThreadWorkspace(connectionId, threadId) {
+    const resolve = () => super.resolveThreadWorkspace(connectionId, threadId)
+    return this.#standby ? this.#wake(connectionId, resolve) : resolve()
   }
 
   async launchAppServer() {
@@ -328,7 +413,7 @@ export class CodexRemoteDomain extends UpstreamDomain {
       } catch (error) {
         // Match the upstream retry policy: a launch failure may fall through,
         // but a signed-out account or a closed domain is conclusive.
-        if (binary === candidates.at(-1) || (error instanceof RpcError &&
+        if (this.closed || !this.config.enabled || binary === candidates.at(-1) || (error instanceof RpcError &&
           ['CODEX_AUTH_REQUIRED', 'CODEX_CLOSED'].includes(error.code))) throw error
       }
     }
@@ -336,6 +421,7 @@ export class CodexRemoteDomain extends UpstreamDomain {
 
   async handleInbound(message) {
     const { threadId, turn, status } = message.params ?? {}
+    if (threadId || message.kind === 'request') this.#startupProbe = false
     const goalEnded = threadId && message.kind === 'notification' && (message.method === 'thread/goal/cleared' ||
       (message.method === 'thread/goal/updated' && message.params.goal?.threadId === threadId && message.params.goal.status !== 'active'))
       && this.#goalWriters.delete(threadId)
@@ -452,6 +538,7 @@ export class CodexRemoteDomain extends UpstreamDomain {
   }
 
   createPeer(context, publish) {
+    this.#startupProbe = false
     const peer = new WriteControlPeer(this, context, publish, this.logger)
     this.peers.set(context.connectionId, peer)
     this.peerDeviceIds.set(context.connectionId, context.peerDeviceId)
@@ -646,8 +733,20 @@ export class CodexRemoteDomain extends UpstreamDomain {
     }
   }
 
+  #forgetServiceTiers() {
+    this.#serviceTierServer = undefined
+    this.#serviceTiers.clear()
+  }
+
+  async close() {
+    // The upstream shutdown closes the process directly, bypassing disposeAppServer.
+    try { await super.close() }
+    finally { this.#forgetServiceTiers() }
+  }
+
   async disposeAppServer(server) {
     if (server === this.appServer) {
+      this.#forgetServiceTiers()
       this.#questions.clear(server, () => true)
       for (const id of this.#idleClaims.keys()) this.#clearIdleClaim(id)
       this.#runningTurns.clear()
@@ -1470,6 +1569,7 @@ export class CodexRemoteDomain extends UpstreamDomain {
   }
 
   async call(connectionId, input) {
+    if (this.#standby) return this.#wake(connectionId, () => this.call(connectionId, input))
     if (input?.method === 'turn/start' && input.params && Object.hasOwn(input.params, 'serviceTier')) {
       if (!tieredStartEnvelope.safeParse(input).success) throw new RpcError('INVALID_MESSAGE', '无效的 Codex 轮次请求。')
       const assertCurrent = this.captureCallScope(connectionId)
@@ -1479,6 +1579,33 @@ export class CodexRemoteDomain extends UpstreamDomain {
       return result
     }
     if (input?.method === 'dsh/threadHistoryTail') return this.#historyTail(connectionId, input)
+    if (input?.method === 'dsh/threadDisplayHistory') {
+      if (!this.peers.has(connectionId) || !this.peerDeviceIds.get(connectionId)) {
+        throw new RpcError('CODEX_THREAD_NOT_ALLOWED', 'This connection is no longer available.')
+      }
+      const request = displayHistoryRequest.safeParse(input)
+      if (!request.success) throw new RpcError('INVALID_MESSAGE', 'Invalid Codex display history request.')
+      const {threadId} = request.data.params
+      // Keep the native read's authorization, desktop questions, permissions
+      // and attachment lookup. Project before serializing large tool results.
+      const result = await super.call(connectionId, {method:'thread/read', params:{threadId, includeTurns:true}})
+      if (result?.thread?.id !== threadId) throw new RpcError('CODEX_INVALID_RESPONSE', 'Codex returned an unexpected thread.')
+      // The old client projected after JSON dropped undefined fields. Preserve
+      // the distinction between an omitted permission and an explicit reset.
+      const raw = {...result}
+      if (raw.permissionPreset === undefined) delete raw.permissionPreset
+      const view = projectCodexHistoryView(raw)
+      if ('permissionPreset' in view && view.permissionPreset === undefined) view.permissionPreset = null
+      const itemsRevision = displayItemsRevision(view)
+      if (itemsRevision) {
+        view.itemsRevision = itemsRevision
+        if (request.data.params.ifItemsRevision === itemsRevision) {
+          return {...view, items:[], itemsUnchanged:true}
+        }
+      }
+      this.peers.get(connectionId).captureHistoryPreview(raw.thread)
+      return view
+    }
     if (input?.method === 'dsh/question/answer') {
       const threadId = input.params?.threadId
       if (!this.peers.get(connectionId)?.hasThreadSubscription(threadId)) {
@@ -1550,27 +1677,38 @@ export class CodexRemoteDomain extends UpstreamDomain {
     }
     const req = historyTailRequest.safeParse(input)
     if (!req.success) throw new RpcError('INVALID_MESSAGE', 'Invalid Codex history preview request.')
-    const {threadId, maxTurns} = req.data.params
+    const {threadId, maxTurns, indexedOnly} = req.data.params
     const assertCurrent = this.captureCallScope(connectionId)
     await this.readKnownThread(threadId)
     assertCurrent()
+    const readIndex = () => readCodexIndex(db => indexedHistoryTail(db, threadId, maxTurns))
     let tail
-    try {
-      tail = await this.#shareRead(JSON.stringify(['preview', threadId, maxTurns]),
-        () => nativeHistoryTail(this, threadId, maxTurns))
-    } catch (error) {
-      if (!['CODEX_UPSTREAM_ERROR', 'CODEX_INVALID_RESPONSE', 'METHOD_NOT_FOUND', 'METHOD_NOT_ALLOWED',
-        'CODEX_USAGE_LIMIT_EXCEEDED', 'CODEX_THREAD_BUSY', 'CODEX_REQUEST_TIMEOUT'].includes(error.code)) throw error
+    if (indexedOnly) {
+      // Native pages limit item count, but a single tool result can be huge.
+      // Passive warmups may only fetch message bodies within the SQL budget.
+      tail = await this.#shareRead(JSON.stringify(['indexed-only-preview', threadId, maxTurns]), readIndex)
+    } else if (maxTurns === 2) {
+      // A slow download may already contain exactly the requested preview.
+      // Keep the same authorization checks on both sides of this lookup.
+      tail = this.peers.get(connectionId).transferringHistoryTail(threadId)
+    }
+    if (!indexedOnly && !tail) {
+      try {
+        tail = await this.#shareRead(JSON.stringify(['preview', threadId, maxTurns]),
+          () => nativeHistoryTail(this, threadId, maxTurns))
+      } catch (error) {
+        if (!['CODEX_UPSTREAM_ERROR', 'CODEX_INVALID_RESPONSE', 'METHOD_NOT_FOUND', 'METHOD_NOT_ALLOWED',
+          'CODEX_USAGE_LIMIT_EXCEEDED', 'CODEX_THREAD_BUSY', 'CODEX_REQUEST_TIMEOUT'].includes(error.code)) throw error
+      }
     }
     assertCurrent()
-    // Re-check workspace membership after waiting on the native app-server,
-    // whether we are about to serve its response or the authorized index.
+    // Each peer rechecks workspace membership after the shared read, including
+    // a passive index hit or miss, before returning any transcript data.
     const {thread} = await this.readKnownThread(threadId)
     assertCurrent()
     let latest
-    if (!tail) {
-      tail = await this.#shareRead(JSON.stringify(['indexed-preview', threadId, maxTurns]),
-        () => readCodexIndex(db => indexedHistoryTail(db, threadId, maxTurns)))
+    if (indexedOnly || !tail) {
+      if (!indexedOnly) tail = await this.#shareRead(JSON.stringify(['indexed-preview', threadId, maxTurns]), readIndex)
       // This preview already contains the latest turn from the same transaction.
       latest = tail?.turns.at(-1)
     } else if (thread.status?.type === 'notLoaded' && !hasTerminalTurn(tail.turns.at(-1))) {
@@ -1779,7 +1917,7 @@ export class CodexRemoteDomain extends UpstreamDomain {
         } catch { /* A transient probe failure must not block reading history. */ }
         assertCurrent()
       }
-      return { thread: { ...thread, ...this.#threadTier(thread), turns: [] }, observedState: observedState(thread, recorded), observedTurnId: recorded?.id,
+      return { displayHistoryVersion, thread: { ...thread, ...this.#threadTier(thread), turns: [] }, observedState: observedState(thread, recorded), observedTurnId: recorded?.id,
         permissionPreset, writeControl: control, ...(snapshot && { historyRevision: snapshot.revision }),
         ...(desktop?.revision !== undefined && { desktopHistoryRevision: desktop.revision }),
         ...(snapshot?.usage && { tokenUsage: snapshot.usage }) }

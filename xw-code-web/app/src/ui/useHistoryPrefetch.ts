@@ -43,11 +43,13 @@ export function useHistoryPrefetch(client: RemoteClient, cache: SessionHistoryCa
       const controller = new AbortController()
       current = { id, controller }
       try {
-        const messages = await fetchPage(id, controller.signal)
+        const messages = id.startsWith('codex:')
+          ? await fetchPage(id, controller.signal, { indexedOnly: true })
+          : await fetchPage(id, controller.signal)
         if (stopped || controller.signal.aborted || id === state.current.selected) return
         const latest = state.current.sessions.find(s => s.sessionId === id)
         if (!latest || revision(latest) !== stamp) return
-        cache.writePreview(host, id, messages, observedAt)
+        if (messages.length) cache.writePreview(host, id, messages, observedAt)
         done.delete(id)
         done.set(id, stamp)
         const oldest = done.keys().next()

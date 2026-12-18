@@ -1,3 +1,23 @@
+// Reuse each native formatter for a synchronous batch of rows. The next
+// render can pick up a new system time zone without a timer or listener.
+function localDateTime(options: Intl.DateTimeFormatOptions) {
+  let formatter: Intl.DateTimeFormat | undefined
+  return (date: Date | number): string => {
+    if (!formatter) {
+      formatter = new Intl.DateTimeFormat('zh-CN', options)
+      queueMicrotask(() => { formatter = undefined })
+    }
+    return formatter.format(date)
+  }
+}
+
+export const formatSessionTimestamp = localDateTime({ dateStyle: 'medium', timeStyle: 'short' })
+export const formatQuotaReset = localDateTime({ month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit' })
+export const formatMessageClock = localDateTime({ hour: '2-digit', minute: '2-digit', hour12: false })
+export const formatMessageTimestamp = localDateTime({
+  year: 'numeric', month: 'numeric', day: 'numeric', hour: 'numeric', minute: 'numeric', second: 'numeric',
+})
+
 /** Compact relative timestamps for the session list. */
 export function formatRelativeTime(timestamp: number | undefined, now = Date.now()): string {
   if (timestamp === undefined || !Number.isFinite(timestamp)) return ''

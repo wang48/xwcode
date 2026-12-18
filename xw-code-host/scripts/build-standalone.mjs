@@ -10,7 +10,9 @@ import { build } from 'esbuild'
 import { existsSync, mkdirSync, copyFileSync, readdirSync, readFileSync, writeFileSync } from 'node:fs'
 import { dirname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
+import { acpStdioPlugin } from './acp-stdio-plugin.mjs'
 import { codexUsageLimitPlugin } from './codex-usage-limit-plugin.mjs'
+import { sharedZodPlugin } from './shared-zod-plugin.mjs'
 
 const here = dirname(fileURLToPath(import.meta.url))
 const root = resolve(here, '..')
@@ -55,17 +57,9 @@ const result = await build({
   },
   define: { 'import.meta.url': 'bundleUrl' },
   logLevel: 'info',
-  plugins: [codexUsageLimitPlugin, {
+  plugins: [sharedZodPlugin, codexUsageLimitPlugin, acpStdioPlugin, {
     name: 'config-shim',
     setup(api) {
-      api.onResolve({ filter: /^xw-local-claude-failure$/ }, () => ({ path: join(root, 'src', 'claude-failure.mjs') }))
-      api.onLoad({ filter: /[\\/]acp[\\/]adapters[\\/]cursor-process\.js$/ }, ({ path }) => {
-        const original = "new CursorAcpError('CURSOR_UPSTREAM_ERROR', safeUpstreamError(value.error))"
-        const source = readFileSync(path, 'utf8')
-        if (!source.includes(original)) throw new Error('Recheck Claude ACP error handling for the new Host version')
-        return { contents: "import { classifyClaudeFailure } from 'xw-local-claude-failure'\n" +
-          source.replace(original, "new CursorAcpError(this.options.modelBackend === 'claude' ? classifyClaudeFailure(value.error) : 'CURSOR_UPSTREAM_ERROR', safeUpstreamError(value.error))") }
-      })
       // Account for the actual encrypted Host fragment in the shared Relay
       // send budget, including concurrent clients on the same control socket.
       api.onLoad({ filter: /[\\/]server-connection\.js$/ }, ({path}) => {

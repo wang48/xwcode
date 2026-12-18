@@ -1,13 +1,13 @@
 import { useEffect, useMemo, useRef, useState, type ReactNode } from 'react'
 import { FilePreviewContext, useFileContext, useFilePreview } from './file-context'
 import {
-  blobUrlFromBase64,
-  decodeBase64Text,
+  decodeChunk,
   fileName,
   isImagePath,
-  mimeForPath,
   readFileWithCandidates,
 } from './file-client'
+import type { PromptImage } from '../lib/types'
+import { imageThumbnail } from './image-thumbnail'
 import { IconFileText, IconX } from './icons'
 
 const TEXT_PREVIEW_LIMIT = 200 * 1024
@@ -37,11 +37,46 @@ export function FilePreviewProvider({ children }: { children: ReactNode }) {
   )
 }
 
-export function AttachmentPreview({ name, src, testId }: { name: string; src: string; testId?: string }) {
+export function AttachmentPreview({ name, src, testId, original }: {
+  name: string; src: string; testId?: string; original?: PromptImage
+}) {
   const { openPreview } = useFilePreview()
-  return <button type="button" className="attachment-preview" aria-label={`预览图片：${name}`}
-    onClick={() => openPreview(name, src)}>
-    <img data-testid={testId} src={src} alt={name} loading="lazy" />
+  const button = useRef<HTMLButtonElement>(null)
+  const [preview, setPreview] = useState<{ source: string; url: string }>()
+  // Composer images already have a thumbnail. For history, defer even the
+  // base64 decoding until this row is close to the viewport.
+  const thumbnail = !original && src.length > 8192 && /^data:image\/(?:png|jpeg);base64,/i.test(src)
+  useEffect(() => {
+    if (!thumbnail || !button.current) return
+    let cancelled = false
+    let url: string | undefined
+    const prepare = async () => {
+      const blob = await imageThumbnail(() => {
+        const comma = src.indexOf(',')
+        return new Blob([decodeChunk(src.slice(comma + 1))], { type: src.slice(5, src.indexOf(';')) })
+      }, 512, () => cancelled).catch(() => undefined)
+      if (cancelled) return
+      if (blob) url = URL.createObjectURL(blob)
+      setPreview({ source: src, url: url ?? src })
+    }
+    const observer = typeof IntersectionObserver === 'undefined' ? null : new IntersectionObserver(entries => {
+      if (!entries.some(entry => entry.isIntersecting)) return
+      observer?.disconnect()
+      void prepare()
+    }, { rootMargin: '200px' })
+    if (observer) observer.observe(button.current)
+    else void prepare()
+    return () => {
+      cancelled = true
+      observer?.disconnect()
+      if (url) URL.revokeObjectURL(url)
+    }
+  }, [src, thumbnail])
+
+  const visible = !thumbnail ? src : preview?.source === src ? preview.url : undefined
+  return <button ref={button} type="button" className="attachment-preview" aria-label={`预览图片：${name}`}
+    onClick={() => openPreview(name, original ? `data:${original.mediaType};base64,${original.data}` : src)}>
+    {visible ? <img data-testid={testId} src={visible} alt={name} loading="lazy" /> : name}
   </button>
 }
 
@@ -70,9 +105,7 @@ export function FilePreviewModal({ path, imageUrl, onClose }: { path: string; im
             cwd,
           })
           if (cancelled) return
-          const mime = mimeForPath(file.absolutePath ?? path)
-          const url = blobUrlFromBase64(file.data, mime)
-          if (url === undefined) throw new Error('图片数据无法解析')
+          const url = URL.createObjectURL(file.content)
           objectUrl = url
           setState({ status: 'ready', imageUrl: url, bytes: file.bytes })
           return
@@ -84,10 +117,11 @@ export function FilePreviewModal({ path, imageUrl, onClose }: { path: string; im
           { workspacePath, cwd },
           { offset: 0, length: TEXT_PREVIEW_LIMIT },
         )
+        const text = await file.content.text()
         if (!cancelled) {
           setState({
             status: 'ready',
-            text: decodeBase64Text(file.data),
+            text,
             truncated: (file.bytes ?? 0) > TEXT_PREVIEW_LIMIT,
             bytes: file.bytes,
           })

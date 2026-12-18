@@ -25,6 +25,7 @@ const lib = new URL('../src/lib/', import.meta.url)
 
 const { CODEX_QUOTA_REFRESH_MS, codexAccountQuota, codexPlanWindow } = await import(new URL('account-quota.ts', lib))
 const { foldHistory } = await import(new URL('fold-history.ts', lib))
+const { sameSnapshot, warmHistoryBytes } = await import(new URL('history-memory.ts', lib))
 const { waitForRelayCapacity } = await import(new URL('../vendor/webrtc/websocket-backpressure.ts', lib))
 const { turnAnswers, turnTiming } = await import(new URL('turn-presentation.ts', lib))
 const { currentTurnActivity } = await import(new URL('turn-activity.ts', lib))
@@ -36,7 +37,7 @@ const { ServerApi, ServerApiError } = await import(new URL('server-api.ts', lib)
 const { CodexRemoteClient, codexUsageLimit, codexObservedState, createCodexTimelineState, projectCodexHistory, reduceCodexTimelineFrame } = await import(new URL('../vendor/client-core/codex-client.ts', lib))
 const { MuxFrameMapper } = await import(new URL('events.ts', lib))
 const { createdSessionInfo, toCodexModelOptions, toModelSelection, toSessionModels } = await import(new URL('session-models.ts', lib))
-const { outgoingTurn, echoesPrompt, withOutgoingUser, reconcileOutgoingSnapshot } = await import(new URL('../ui/outgoing-turn.ts', lib))
+const { outgoingTurn, echoesPrompt, observeOutgoing, trimOutgoing, withOutgoingUser, reconcileOutgoingSnapshot } = await import(new URL('../ui/outgoing-turn.ts', lib))
 const { noticeFields } = await import(new URL('message-fields.ts', lib))
 const { foldHistoryStats, mergeSessionStats, sessionStatsFromHistory } = await import(new URL('history-stats.ts', lib))
 const {
@@ -65,6 +66,7 @@ const {
   estimateSystemMessage,
   estimateToolsTokens,
   foldSurfaceEstimate,
+  priceSurfacePage,
   surfaceNodeForEvent,
 } = await import(new URL('context-estimate.ts', lib))
 const { executeHostCommand, normalizeCommandResult, validateCommandInput } = await import(new URL('commands.ts', lib))
@@ -93,7 +95,7 @@ const {
   validateReadFileInput,
 } = await import(new URL('host-files.ts', lib))
 const { RemoteConnection } = await import(new URL('connection.ts', lib))
-const { buildSessionGroups, reconcileSessionActivity } = await import(new URL('../ui/session-groups.ts', lib))
+const { buildSessionGroups, directoryPage, reconcileSessionActivity, replaceCatalogSource } = await import(new URL('../ui/session-groups.ts', lib))
 const { SessionActivity, sessionActivityKey } = await import(new URL('../ui/session-activity.ts', lib))
 const { buildComposerStats } = await import(new URL('../ui/usage.ts', lib))
 const { SessionHistoryCache } = await import(new URL('../ui/session-history-cache.ts', lib))
@@ -101,6 +103,32 @@ const { RemoteGatewayError } = await import('@dsh-remote/client-core')
 
 const results = []
 const { readBookmarks, readLoginAccounts, rememberLoginAccount, changeBookmark } = await import(new URL('../ui/login-history.ts', lib))
+check('priority projects never stall pagination and a long session list keeps its active item', () => {
+  const groups = Array.from({ length: 100 }, (_, i) => i)
+  const pinned = id => id < 48 || id === 99
+  assert.deepEqual(directoryPage(groups, 24, pinned), [...groups.slice(0, 72), 99])
+  assert.deepEqual(directoryPage(groups, 48, pinned), [...groups.slice(0, 96), 99])
+  assert.deepEqual(directoryPage(groups, 72, pinned), groups)
+  const matches = Array.from({ length: 8000 }, (_, i) => i)
+  assert.deepEqual(directoryPage(matches, 60, i => i === 7999), [...matches.slice(0, 60), 7999])
+  assert.equal(directoryPage(matches, 120, () => false).length, 120)
+})
+
+check('unchanged multi-source catalogs retain their rows without serializing the whole directory', () => {
+  const first = { sessionId: 'a', title: 'one' }
+  const second = { backend: 'codex', sessionId: 'b', meta: { running: true, tools: ['edit', 'read'] } }
+  const rows = [first, second]
+  const clone = structuredClone(second)
+  assert.equal(replaceCatalogSource(rows, 'codex', [clone]), rows)
+  assert.equal(replaceCatalogSource(rows, 'harness', [{ ...first }]), rows)
+  assert.equal(replaceCatalogSource(rows, 'claude', []), rows)
+  clone.meta.tools.reverse()
+  assert.deepEqual(replaceCatalogSource(rows, 'codex', [clone]), [first, clone])
+  assert.deepEqual(replaceCatalogSource(rows, 'codex', []), [first])
+  assert.deepEqual(replaceCatalogSource(rows, 'codex', [clone, second]), [first, clone, second])
+  assert.deepEqual(replaceCatalogSource([first, second, clone], 'codex', [second]), rows)
+})
+
 check('login suggestions reuse bookmarks and remember only email hints for the matching server', () => {
   const first = 'https://one.test'
   const second = 'https://one.test:8443'
@@ -345,6 +373,29 @@ check('warm history keeps recent complete transcripts within a memory budget and
   cache.write('host', 'empty', [], now)
   assert.deepEqual(cache.readFull('host', 'empty'), [])
 })
+check('warm sessions share one memory budget and oversized rows fall back to an inert preview', () => {
+  const cache = new SessionHistoryCache({ serverUrl: 'https://a.test', account: 'reader' }, true)
+  const now = Date.now()
+  const row = { id: 'one', role: 'user', text: 'x'.repeat(300 * 1024) }
+  cache.write('host', 'first', [row], now)
+  cache.write('host', 'second', [{ ...row, text: 'y'.repeat(row.text.length) }], now)
+  assert.equal(cache.readFull('host', 'first'), undefined)
+  assert.equal(cache.readFull('host', 'second')[0].text.length, row.text.length)
+  cache.write('host', 'image', [{ ...row, attachments: [{ uri: 'x'.repeat(1024 * 1024) }] }], now)
+  assert.equal(cache.readFull('host', 'image'), undefined)
+  const [preview] = cache.read('host', 'image')
+  assert.equal(preview.text, 'x'.repeat(8192) + '…')
+  assert.equal(preview.attachments, undefined)
+  assert.equal(cache.readFull('host', 'second').length, 1)
+})
+check('history polling detects nested edits without serializing entire transcripts', () => {
+  const messages = [{ id: 'a', role: 'user', text: 'hi', attachments: [{ uri: 'long', name: 'image' }] }]
+  const copy = structuredClone(messages)
+  assert.ok(sameSnapshot(messages, copy))
+  copy[0].attachments[0].name = 'new'
+  assert.equal(sameSnapshot(messages, copy), false)
+  assert.equal(sameSnapshot(messages, []), false)
+})
 function check(name, run) {
   try {
     run()
@@ -362,6 +413,36 @@ async function checkAsync(name, run) {
     results.push(`FAIL ${results.length + 1}: ${name} -> ${error instanceof Error ? error.message : String(error)}`)
   }
 }
+
+await checkAsync('local dates initialize on demand, reuse a formatter per batch and follow time zone changes', async () => {
+  const original = Intl.DateTimeFormat
+  const priorZone = process.env.TZ
+  let created = 0
+  try {
+    Intl.DateTimeFormat = new Proxy(original, {
+      construct(target, args) { created++; return new target(...args) },
+    })
+    const format = await import(new URL('../ui/format.ts?time-test', lib))
+    assert.equal(created, 0)
+    for (const [index, zone] of ['Asia/Shanghai', 'America/New_York'].entries()) {
+      process.env.TZ = zone
+      const session = new original('zh-CN', { dateStyle: 'medium', timeStyle: 'short' })
+      const quota = new original('zh-CN', { month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit' })
+      for (const date of [new Date('2026-01-01T16:00:03Z'), new Date('2026-07-20T11:30:01Z')]) {
+        assert.equal(format.formatMessageClock(date), date.toLocaleTimeString('zh-CN', { hour: '2-digit', minute: '2-digit', hour12: false }))
+        assert.equal(format.formatMessageTimestamp(date), date.toLocaleString('zh-CN'))
+        assert.equal(format.formatSessionTimestamp(date), session.format(date))
+        assert.equal(format.formatQuotaReset(date.getTime()), quota.format(date))
+      }
+      assert.equal(created, (index + 1) * 4)
+      await Promise.resolve()
+    }
+  } finally {
+    Intl.DateTimeFormat = original
+    if (priorZone === undefined) delete process.env.TZ
+    else process.env.TZ = priorZone
+  }
+})
 
 const { PromptDrafts, draftHostScope } = await import(new URL('../ui/prompt-draft.ts', lib))
 const { hasHarnessAgent } = await import(new URL('harness-input.ts', lib))
@@ -695,6 +776,67 @@ check('Codex reports real activity boundaries for statusless items and clears th
   assert.deepEqual(historic('completed'), ['completed', 'completed'])
 })
 
+check('Codex command previews preserve the exact UTF-16 prefix, separator and first line', () => {
+  const limit = 256 * 1024
+  for (const [command, aggregatedOutput] of [
+    ['命令', undefined], ['命令', ''], [['git', 'status'], '文件\r\n第二行'],
+    ['', '空命令'], ['\n第一行为空', '结果'], ['首行\r\n次行', '\n'.repeat(limit)],
+    ['中'.repeat(limit + 1), '尾'], ['中'.repeat(limit), '尾'], ['中'.repeat(limit - 1), '尾'],
+    ['中'.repeat(limit - 2), '尾'], ['中'.repeat(limit - 3), '尾'],
+    ['读', '文'.repeat(limit - 4) + '📄尾'], ['读', '文'.repeat(limit - 5) + '📄'],
+  ]) {
+    const item = { id: 'cmd', type: 'commandExecution', command, aggregatedOutput }
+    const items = projectCodexHistory({ id: 'thread', turns: [{ id: 'turn', items: [item] }] })
+    const label = Array.isArray(command) ? command.join(' ') : command
+    const original = aggregatedOutput ? label + '\n\n' + aggregatedOutput : label
+    const expected = original.length > limit ? original.slice(0, limit) + '\n…' : original
+    const [message] = codexItemsToMessages(items, 'codex:thread')
+    assert.equal(items[0].text, expected)
+    assert.equal(message.toolOutput, expected)
+    assert.equal(message.text, expected.split('\n', 1)[0] || 'tool')
+  }
+})
+
+check('clipped Codex tool and status deltas do not invalidate the timeline or swallow completion', () => {
+  const cap = 256 * 1024
+  for (const [type, method] of [
+    ['commandExecution', 'item/commandExecution/outputDelta'], ['fileChange', 'item/fileChange/outputDelta'],
+    ['reasoning', 'item/reasoning/textDelta'], ['plan', 'item/plan/delta'],
+  ]) {
+    let state = createCodexTimelineState({ id:'thread', turns:[] })
+    const send = (method, params) => {
+      state = reduceCodexTimelineFrame(state, { method, params:{ turnId:'t', itemId:'i', ...params } })
+    }
+    send('turn/started', {turn:{id:'t', items:[]}})
+    send('item/started', {item:{id:'i', type, command:'run'}})
+    const initial = state.items[0].text
+    send(method, {delta:'x'.repeat(cap - initial.length)})
+    assert.equal(state.items[0].text.length, cap)
+    send(method, {delta:'中文'})
+    assert.equal(state.items[0].text, initial + 'x'.repeat(cap - initial.length) + '\n…')
+    const clipped = state
+    for (let n = 0; n < 1000; n++) send(method, {delta:'another line'})
+    assert.equal(state, clipped)
+    send('item/completed', {item:{id:'i', type, command:'run', aggregatedOutput:'done', text:'done', status:'failed'}})
+    assert.equal(state.items[0].status, 'failed')
+    assert.ok(state.items[0].text.length < cap)
+  }
+})
+
+check('Codex multipart display text counts separators and retains the original UTF-16 boundary', () => {
+  const cap = 256 * 1024
+  for (const parts of [['', '', 'a'], ['a'.repeat(cap)], ['a'.repeat(cap), ''], ['a'.repeat(cap - 2), '📝'], ['中'.repeat(cap + 1), 'b']]) {
+    const original = parts.join('\n')
+    const expected = original.length <= cap ? original : original.slice(0, cap) + '\n…'
+    const [prompt, reasoning] = projectCodexHistory({id:'t', turns:[{id:'turn', items:[
+      {type:'userMessage', content:parts.map((text, i) => i % 2 ? { text } : {content:text})},
+      {type:'reasoning', summary:parts},
+    ]}]})
+    assert.equal(prompt.text, expected)
+    assert.equal(reasoning.text, expected)
+  }
+})
+
 check('turn progress follows live work, including parallel tools and legacy DSH streams', () => {
   const tool = (toolKind, toolState) => ({ id: toolKind, role: 'tool', toolKind, toolState, text: toolKind })
   const compact = tool('contextCompaction', 'running')
@@ -1014,6 +1156,94 @@ await checkAsync('Codex paged-history fallback retains a live quota notice', asy
   }, 'thread', 'codex:thread', 200), error => error === quota)
 })
 
+function codexTailPage(id, text) {
+  const turns = text ? [{ id: 'turn', status: 'completed', items: [{ type: 'agentMessage', id: 'answer', text }] }] : []
+  return { session: { id: 'codex:' + id }, items: projectCodexHistory({ id, turns }), hasMoreTurns: false }
+}
+
+await checkAsync('Codex prefetch uses only the index and keeps local history on a miss or an empty tail', async () => {
+  const { createRemoteClient } = await import(new URL('index.ts', lib))
+  const client = createRemoteClient()
+  const connection = makeConnection()
+  client.connection = connection
+  const cache = new SessionHistoryCache({ serverUrl: 'https://test.invalid', account: 'reader' }, true)
+  const prior = [{ id: 'old', role: 'assistant', text: 'cached' }]
+  const signal = new AbortController().signal
+  const calls = []
+  connection.core = { async rpc(method, payload, receivedSignal) {
+    const { threadId } = payload.params
+    calls.push(threadId)
+    assert.equal(method, 'codex.app.call')
+    assert.deepEqual(payload, { method: 'dsh/threadHistoryTail', params: { threadId, maxTurns: 2, indexedOnly: true } })
+    assert.equal(receivedSignal, signal)
+    if (threadId === 'miss') throw new RemoteGatewayError('CODEX_TAIL_UNAVAILABLE', 'Thread not found in index')
+    if (threadId === 'denied') throw new RemoteGatewayError('CODEX_THREAD_NOT_ALLOWED', 'Access revoked')
+    return codexTailPage(threadId, threadId === 'empty' ? undefined : 'new')
+  } }
+  for (const id of ['codex:miss', 'codex:empty']) {
+    cache.write('host', id, prior, Date.now() - 1)
+    const rows = await client.previewHistory(id, signal, { indexedOnly: true })
+    assert.deepEqual(rows, [])
+    cache.writePreview('host', id, rows, Date.now())
+    assert.deepEqual(cache.readFull('host', id), prior)
+  }
+  const rows = await client.previewHistory('codex:available', signal, { indexedOnly: true })
+  assert.equal(rows[0].text, 'new')
+  await assert.rejects(client.previewHistory('codex:denied', signal, { indexedOnly: true }),
+    error => error.code === 'CODEX_THREAD_NOT_ALLOWED')
+  assert.deepEqual(calls, ['miss', 'empty', 'available', 'denied'])
+})
+
+await checkAsync('rejecting indexed Codex prefetch never disables a clicked preview or retries it automatically', async () => {
+  for (const code of ['INVALID_MESSAGE', 'METHOD_NOT_FOUND', 'METHOD_NOT_ALLOWED', 'FEATURE_NOT_SUPPORTED', 'UNSUPPORTED']) {
+    const connection = makeConnection()
+    const signal = new AbortController().signal
+    const calls = []
+    connection.core = { async rpc(method, payload) {
+      calls.push(payload.params)
+      assert.equal(method, 'codex.app.call')
+      assert.equal(payload.method, 'dsh/threadHistoryTail')
+      if (payload.params.indexedOnly) throw new RemoteGatewayError(code, 'Unsupported option')
+      return codexTailPage(payload.params.threadId, 'clicked')
+    } }
+    assert.deepEqual(await connection.previewHistory('codex:first', signal, { indexedOnly: true }), [])
+    assert.deepEqual(await connection.previewHistory('codex:second', signal, { indexedOnly: true }), [])
+    assert.equal((await connection.previewHistory('codex:first', signal))[0].text, 'clicked')
+    assert.deepEqual(calls, [{ threadId: 'first', maxTurns: 2, indexedOnly: true }, { threadId: 'first', maxTurns: 2 }])
+  }
+})
+
+await checkAsync('a cancelled index probe cannot disable the next probe or select a Codex session', async () => {
+  const connection = makeConnection()
+  const cancelled = new AbortController()
+  const calls = []
+  connection.core = { async rpc(method, { params }, signal) {
+    calls.push(params.threadId)
+    assert.equal(method, 'codex.app.call')
+    if (signal === cancelled.signal) {
+      cancelled.abort()
+      throw new RemoteGatewayError('INVALID_MESSAGE', 'late reply')
+    }
+    return codexTailPage(params.threadId, 'warm')
+  } }
+  await connection.previewHistory('codex:old', cancelled.signal, { indexedOnly: true })
+  const rows = await connection.previewHistory('codex:new', new AbortController().signal, { indexedOnly: true })
+  assert.equal(rows[0].text, 'warm')
+  assert.deepEqual(calls, ['old', 'new'])
+  assert.equal(connection.currentSessionId, undefined)
+})
+
+await checkAsync('Harness previews stay off the Codex transport', async () => {
+  const connection = makeConnection()
+  const signal = new AbortController().signal
+  connection.core = { rpc: assert.fail }
+  connection.alpha = { async sessionPreview(...args) {
+    assert.deepEqual(args, ['harness-session', 16, signal])
+    return []
+  } }
+  await connection.previewHistory('harness-session', signal)
+})
+
 await checkAsync('revoked access invalidates a Codex preview even when the gateway uses a generic message', async () => {
   const denied = Object.assign(new Error('Request rejected'), { code: 'CODEX_THREAD_NOT_ALLOWED' })
   let fallback = false
@@ -1085,6 +1315,103 @@ await checkAsync('a quota error while subscribing keeps readable history and ret
     await connection.closeSession()
   }
 })
+
+for (const modern of [false, true]) await checkAsync(
+  `Codex rechecks unchanged unloaded threads after 10s with ${modern ? 'explicit unknown' : 'legacy'} metadata`, async () => {
+    const connection = makeConnection()
+    const sessionId = 'codex:unloaded'
+    const answer = { type: 'agentMessage', id: 'answer', text: 'first' }
+    const turn = { id: 'turn', status: 'completed', items: [answer] }
+    const thread = { id: 'unloaded', updatedAt: 1, status: { type: 'notLoaded' }, turns: [turn] }
+    const metadata = modern ? { observedState: 'unknown', historyRevision: 'v1' } : {}
+    let metadataReads = 0, fullReads = 0, limited = false
+    const observed = [], activity = []
+    connection.options.onEvent = event => {
+      if (event.type === 'session/observed') observed.push(event.state)
+      if (event.type === 'session/updated') activity.push(event.observedState)
+    }
+    connection.core = {
+      onEvent() { return () => {} },
+      async rpc(method, payload) {
+        if (method === 'codex.app.transfer.commit') {
+          fullReads++
+          if (limited) throw Object.assign(new Error('Rate limited'), { code: 'RATE_LIMITED' })
+          const state = turn.status === 'completed' ? 'idle' : 'unknown'
+          return { kind: 'inline', response: { thread, ...(modern && { observedState: state }) } }
+        }
+        if (payload.method === 'thread/read') {
+          metadataReads++
+          assert.equal(payload.params.includeTurns, false)
+          return { thread: { ...thread, turns: [] }, ...metadata }
+        }
+        if (payload.method === 'dsh/submitInput') {
+          return { status: 'started', turnId: 'new-turn', clientUserMessageId: payload.params.clientUserMessageId }
+        }
+        return {}
+      },
+    }
+    const now = Date.now, timeout = globalThis.setTimeout, previousDocument = globalThis.document
+    let clock = now(), scheduled
+    globalThis.document = { hidden: false }
+    Date.now = () => clock
+    globalThis.setTimeout = (callback, delay) => { scheduled = { callback, delay } }
+    const poll = async (delay = 2500) => {
+      assert.equal(scheduled.delay, delay)
+      clock += delay
+      const task = scheduled
+      scheduled = undefined
+      task.callback()
+      await new Promise(resolve => setImmediate(resolve))
+    }
+    try {
+      await connection.openSession(sessionId)
+      for (let i = 0; i < 3; i++) await poll()
+      assert.deepEqual([metadataReads, fullReads], [4, 1])
+      answer.text = 'silent write'
+      await poll()
+      assert.equal(fullReads, 2)
+      assert.equal((await connection.history(sessionId))[0].text, 'silent write')
+      assert.deepEqual(observed, ['unknown', 'idle'])
+      assert.deepEqual(activity, ['idle'])
+
+      if (modern) metadata.historyRevision = 'v2'
+      else thread.updatedAt++
+      await poll()
+      assert.equal(fullReads, 3)
+      connection.refreshCodexSelection()
+      await poll(0)
+      assert.equal(fullReads, 4)
+
+      limited = true
+      for (let i = 0; i < 4; i++) await poll()
+      assert.equal(fullReads, 5)
+      assert.equal(observed.at(-1), 'unknown')
+      assert.equal(activity.at(-1), 'unknown')
+      limited = false
+      turn.status = 'interrupted'
+      await poll(5000)
+      assert.equal(fullReads, 6)
+      assert.equal(observed.at(-1), 'unknown')
+      assert.equal(activity.at(-1), 'unknown')
+
+      if (modern) {
+        turn.status = 'completed'
+        metadata.historyRevision = 'v3'
+        await poll()
+        assert.equal(observed.at(-1), 'idle')
+        // A send receipt can precede the first live turn/started notification.
+        assert.equal(await connection.submitCodexInput(sessionId, 'next'), 'started')
+        await poll()
+        assert.equal(fullReads, 8)
+      }
+    } finally {
+      Date.now = now
+      globalThis.setTimeout = timeout
+      if (previousDocument === undefined) delete globalThis.document
+      else globalThis.document = previousDocument
+      await connection.closeSession()
+    }
+  })
 
 await checkAsync('Codex reuses an unchanged journal, backs off on transfer limits, and resumes on change', async () => {
   const connection = makeConnection()
@@ -1224,6 +1551,37 @@ await checkAsync('Codex reuses an unchanged journal, backs off on transfer limit
     else globalThis.document = previousDocument
     await connection.closeSession()
   }
+})
+
+await checkAsync('direct selection releases the prior Codex listener even when the next subscription fails', async () => {
+  const connection = makeConnection()
+  const listeners = new Set(), opened = [], closed = []
+  let thread
+  connection.core = {
+    onEvent(callback) { listeners.add(callback); return () => listeners.delete(callback) },
+    async rpc(method, payload) {
+      if (method === 'codex.app.stream.open') {
+        if (payload.threadId === 'denied') throw Object.assign(new Error('Denied'), { code: 'FORBIDDEN' })
+        opened.push(payload.streamId)
+        thread = { id: payload.threadId, status: { type: 'idle' }, turns: [] }
+      }
+      if (method === 'codex.app.stream.close') closed.push(payload.streamId)
+      if (payload.method === 'thread/read') return { thread }
+      if (method === 'codex.app.transfer.commit') return { kind: 'inline', response: { thread } }
+      return {}
+    },
+  }
+  try {
+    await connection.openSession('codex:a')
+    await connection.openSession('codex:b')
+    assert.equal(listeners.size, 1)
+    assert.deepEqual(closed, [opened[0]])
+    assert.equal(connection.codexStream.streamId, opened[1])
+    await assert.rejects(connection.openSession('codex:denied'), { code: 'FORBIDDEN' })
+    assert.equal(connection.codexStream, undefined)
+    assert.equal(listeners.size, 0)
+    assert.deepEqual(closed, opened)
+  } finally { await connection.closeSession() }
 })
 
 await checkAsync('leaving during Codex stream authorization releases the late stream without delaying navigation', async () => {
@@ -1753,6 +2111,187 @@ await checkAsync('Harness opens one correctly sized follow and discards late his
   await assert.rejects(connection.history('a', {limit:200}), /denied/)
 })
 
+await checkAsync('Codex decodes split UTF-8 directly and rejects non-canonical transfer chunks', async () => {
+  const { CODEX_APP_TRANSFER_CHUNK_BYTES: size } = await import(new URL('../vendor/protocol/index.ts', lib))
+  const prefix = '{"thread":{"id":"example","preview":"'
+  const text = 'a'.repeat(size - prefix.length - 1) + '中文'
+  const body = Buffer.from(prefix + text + '"}}')
+  const read = async (bytes, corrupt = data => data) => {
+    let closed = false
+    const client = new CodexRemoteClient({
+      async rpc(method, { transferId, index }) {
+        if (method === 'codex.app.transfer.commit') return { transferId, kind: 'chunked',
+          totalBytes: bytes.length, totalChunks: Math.ceil(bytes.length / size) }
+        if (method === 'codex.app.transfer.read') {
+          const data = bytes.subarray(index * size, (index + 1) * size).toString('base64')
+          return { transferId, index, data: corrupt(data) }
+        }
+        if (method === 'codex.app.transfer.close') closed = true
+        return {}
+      },
+    })
+    try { return await client.history('example') }
+    finally { assert.equal(closed, true) }
+  }
+  assert.equal((await read(body)).session.preview, text)
+  // e31= decodes to the same bytes as e30= but has nonzero padding bits.
+  for (const invalid of ['e31=', 'e30', 'e30=\n', 'AAAA', '!!!!']) {
+    await assert.rejects(read(Buffer.from('{}'), () => invalid), { code: 'INVALID_MESSAGE' })
+  }
+})
+
+await checkAsync('leaving a display history cancels the pending Host response before commit and handles a late allocation', async () => {
+  for (const acknowledged of [true, false]) {
+    const controller = new AbortController()
+    const pending = Promise.withResolvers()
+    const started = Promise.withResolvers()
+    const closes = []
+    const client = new CodexRemoteClient({
+      async rpc(method, { transferId }) {
+        if (method === 'codex.app.transfer.commit') {
+          started.resolve(transferId)
+          return pending.promise
+        }
+        if (method === 'codex.app.transfer.close') {
+          closes.push(transferId)
+          return { closed: acknowledged }
+        }
+        return {}
+      },
+    })
+    const read = client.displayHistory('example', controller.signal)
+    const id = await started.promise
+    controller.abort()
+    await assert.rejects(read, { name: 'AbortError' })
+    assert.deepEqual(closes, [id])
+    pending.resolve({ kind: 'inline', response: {} })
+    await new Promise(resolve => setImmediate(resolve))
+    assert.deepEqual(closes, acknowledged ? [id] : [id, id])
+  }
+})
+
+await checkAsync('Codex uses the Host display projection only for a negotiated version', async () => {
+  const { projectCodexHistoryView } = await import(new URL('../vendor/client-core/codex-client.ts', lib))
+  const thread = { id: 'example', status: { type: 'idle' }, turns: [{ id: 'turn', status: 'completed', items: [
+    { type: 'userMessage', id: 'q', content: [{ type: 'text', text: '看一下' }, { type: 'image', url: 'data:image/png;base64,YWJj' }] },
+    { type: 'commandExecution', id: 'run', command: '查看', aggregatedOutput: 'a'.repeat(300000) },
+    { type: 'agentMessage', id: 'a', text: '完成' },
+  ] }] }
+  const raw = { thread, observedState: 'idle', permissionPreset: 'workspace-write' }
+  const projected = JSON.parse(JSON.stringify(projectCodexHistoryView(raw)))
+  const transcripts = []
+  for (const displayHistoryVersion of [undefined, 1, 2]) {
+    const connection = makeConnection()
+    const requests = []
+    connection.options.onEvent = event => { if (event.type === 'session/transcript') transcripts.push(event.messages) }
+    connection.core = {
+      onEvent() { return () => {} },
+      async rpc(method, payload) {
+        if (payload.method === 'thread/read') return { ...raw, displayHistoryVersion, thread: { ...thread, turns: [] } }
+        if (method === 'codex.app.transfer.chunk') requests.push(JSON.parse(Buffer.from(payload.data, 'base64')))
+        if (method === 'codex.app.transfer.commit') return { kind: 'inline', response: displayHistoryVersion === 1 ? projected : raw }
+        return {}
+      },
+    }
+    try {
+      await connection.openSession('codex:example')
+      assert.deepEqual(requests, [displayHistoryVersion === 1
+        ? { method: 'dsh/threadDisplayHistory', params: { threadId: 'example', version: 1 } }
+        : { method: 'thread/read', params: { threadId: 'example', includeTurns: true } }])
+    } finally { await connection.closeSession() }
+  }
+  assert.equal(transcripts.length, 3)
+  assert.equal(transcripts[0].at(-1).text, '完成')
+  assert.deepEqual(transcripts[1], transcripts[0])
+  assert.deepEqual(transcripts[2], transcripts[0])
+
+  const receive = (response, revision) => new CodexRemoteClient({
+    async rpc(method) { return method === 'codex.app.transfer.commit' ? { kind: 'inline', response } : {} },
+  }).displayHistory('example', undefined, revision)
+  const revision = 'a'.repeat(64)
+  const unchanged = { ...projected, items: [], itemsRevision: revision, itemsUnchanged: true }
+  for (const [reply, expected] of [[unchanged], [unchanged, 'b'.repeat(64)], [{ ...unchanged, items: projected.items }, revision],
+    [{ ...unchanged, running: true }, revision], [{ ...projected, itemsRevision: 'invalid' }]]) {
+    await assert.rejects(receive(reply, expected), { code: 'INVALID_MESSAGE' })
+  }
+  const cleared = await receive({ ...projected, permissionPreset: null })
+  assert.equal('permissionPreset' in cleared, true)
+  assert.equal(cleared.permissionPreset, undefined)
+  const item = projected.items[0]
+  for (const invalid of [{ sessionId: 'codex:other' }, { nativeRef: {} }, { images: [{ uri: 'https://example.invalid/photo' }] },
+    { clipboardFiles: ['../example'] }, { usageLimit: { retryAtText: 'arbitrary diagnostics' } }]) {
+    await assert.rejects(receive({ ...projected, items: [{ ...item, ...invalid }] }), { code: 'INVALID_MESSAGE' })
+  }
+  const usageLimit = { retryAtText: 'December 19th, 2026 10:00 AM' }
+  const limited = await receive({ ...projected, items: [{ ...item, usageLimit }] })
+  assert.deepEqual(limited.items[0].usageLimit, usageLimit)
+})
+
+await checkAsync('Codex conditional refresh preserves cached tools, updates settings and detects a silent write', async () => {
+  const { projectCodexHistoryView } = await import(new URL('../vendor/client-core/codex-client.ts', lib))
+  const connection = makeConnection()
+  const id = 'codex:large'
+  const thread = { id: 'large', status: { type: 'notLoaded' }, turns: [{ id: 't', status: 'completed', items: [
+    { type: 'commandExecution', id: 'run', command: 'test', aggregatedOutput: 'output' },
+    { type: 'agentMessage', id: 'a', text: 'first' },
+  ] }] }
+  const projected = projectCodexHistoryView({ thread, observedState: 'idle' })
+  const first = 'a'.repeat(64), second = 'b'.repeat(64)
+  const requests = [], transcripts = [], permissions = []
+  let response = { ...projected, itemsRevision: first }
+  let duringRead
+  connection.options.onEvent = event => {
+    if (event.type === 'session/transcript') transcripts.push(event.messages)
+    if (event.type === 'session/permission') permissions.push(event.preset)
+  }
+  connection.core = {
+    onEvent() { return () => {} },
+    async rpc(method, payload) {
+      if (payload.method === 'thread/read') return { thread: { ...thread, turns: [] }, observedState: 'unknown', displayHistoryVersion: 1 }
+      if (method === 'codex.app.transfer.chunk') requests.push(JSON.parse(Buffer.from(payload.data, 'base64')).params.ifItemsRevision)
+      if (method === 'codex.app.transfer.commit') {
+        duringRead?.()
+        return { kind: 'inline', response: structuredClone(response) }
+      }
+      return {}
+    },
+  }
+  const timeout = globalThis.setTimeout, previousDocument = globalThis.document
+  let scheduled
+  globalThis.document = { hidden: false }
+  globalThis.setTimeout = callback => { scheduled = callback }
+  const refresh = async () => {
+    connection.refreshCodexSelection()
+    scheduled()
+    await new Promise(resolve => setImmediate(resolve))
+  }
+  try {
+    await connection.openSession(id)
+    response = { ...projected, items: [], itemsUnchanged: true, itemsRevision: first, permissionPreset: 'read-only' }
+    await refresh()
+    assert.equal(transcripts.length, 1)
+    assert.deepEqual(permissions, ['read-only'])
+    assert.match((await connection.history(id))[0].toolOutput, /output/)
+    response = { ...projected, itemsRevision: second, items: [projected.items[0], { ...projected.items[1], text: 'changed' }] }
+    await refresh()
+    assert.equal(transcripts.at(-1).at(-1).text, 'changed')
+    connection.historyCache.delete(id)
+    await refresh()
+    assert.deepEqual(requests, [undefined, first, first, undefined])
+    response = { ...response, items: [], itemsUnchanged: true }
+    duringRead = () => assert.throws(() => connection.rejectCodexPrompt(id, {}))
+    await refresh()
+    assert.equal(requests.at(-1), second)
+    assert.equal(transcripts.at(-1).at(-1).noticeKind, 'codex-usage-limit')
+    assert.equal(connection.historyCache.get(id).codexItemsRevision, undefined)
+  } finally {
+    globalThis.setTimeout = timeout
+    if (previousDocument === undefined) delete globalThis.document
+    else globalThis.document = previousDocument
+    await connection.closeSession()
+  }
+})
+
 await checkAsync('Codex reconciles a missed terminal event without reviving an orphaned turn', async () => {
   const connection = makeConnection()
   const events = []
@@ -2099,6 +2638,67 @@ check('an outgoing prompt stays below inherited history, including an identical 
   assert.equal(imageMessages.length, previous.length + 1)
   assert.equal(imageMessages.at(-1).id, 'image-echo')
   assert.equal(imageMessages.at(-1).attachments[0].uri, 'data:image/png;base64,AA==')
+})
+
+check('background sends shed inline images without changing pending sends, live messages or prompt placement', () => {
+  const previous = [{ id: 'old', role: 'user', text: 'same' }, { id: 'old-reply', role: 'assistant', text: 'ok' }]
+  const image = { name: 'sample.png', mediaType: 'image/png', data: 'A'.repeat(warmHistoryBytes / 2) }
+  const pending = outgoingTurn(previous, 'same', [image])
+  const active = { ...outgoingTurn(previous, 'new', [image]), acknowledged: true }
+  const reference = { attachmentId: 'remote' }
+  const echo = { ...pending.user, id: 'echo', attachments: [{ ...pending.user.attachments[0], reference }] }
+  const sent = { ...pending, acknowledged: true, echo, started: true }
+  const turns = new Map([['active', active], ['pending', pending], ['sent', sent]])
+  trimOutgoing(turns, 'active')
+  assert.equal(turns.get('pending'), pending)
+  assert.equal(turns.get('active'), active)
+  assert.ok(active.user.attachments[0].uri && pending.user.attachments[0].uri && echo.attachments[0].uri)
+  const compact = turns.get('sent')
+  assert.equal(compact.user.attachments[0].uri, undefined)
+  assert.equal(compact.echo.attachments[0].uri, undefined)
+  assert.equal(compact.echo.attachments[0].reference, reference)
+  const reply = { id: 'new', role: 'assistant', text: 'ok', turnCompletedAt: 2 }
+  assert.deepEqual(withOutgoingUser([...previous, reply], compact).map(item => item.id), ['old', 'old-reply', 'echo', 'new'])
+  assert.equal(observeOutgoing(compact, [echo, reply]), undefined)
+  // Completion and navigation can both precede the submit response.
+  turns.set('pending', { ...pending, finished: true, acknowledged: true })
+  trimOutgoing(turns, 'active')
+  const finished = turns.get('pending')
+  assert.equal(finished.user.attachments[0].uri, undefined)
+  assert.equal(finished.user.attachments[0].name, image.name)
+  assert.equal(observeOutgoing(finished, previous), finished)
+  assert.equal(observeOutgoing(finished, [echo]), undefined)
+})
+
+check('the background send budget includes all sessions, echo payloads and history IDs, preserving interrupts', () => {
+  const previous = [{ id: 'old', role: 'user', text: '' }, { id: 'answer', role: 'assistant', text: 'ok', turnCompletedAt: 1 }]
+  const echo = { id: 'echo', role: 'user', text: 'x'.repeat(warmHistoryBytes / 3) }
+  const first = { ...outgoingTurn(previous, ''), echo, acknowledged: true, started: true, stopping: true }
+  const last = { ...outgoingTurn(previous, 'y'.repeat(warmHistoryBytes / 3)), acknowledged: true }
+  const longHistory = Array.from({ length: 3000 }, (_, i) => ({ id: 'z'.repeat(200) + i })).concat(previous)
+  const large = { ...outgoingTurn(longHistory, ''), acknowledged: true }
+  const turns = new Map([['first', first], ['large', large], ['done', { ...large, finished: true }], ['last', last]])
+  trimOutgoing(turns)
+  assert.equal(turns.get('last'), last)
+  assert.equal(turns.has('done'), false)
+  const reply = { id: 'new', role: 'assistant', text: 'ok', turnCompletedAt: 2 }
+  for (const key of ['first', 'large']) {
+    const marker = turns.get(key)
+    assert.ok(marker.statusOnly)
+    assert.equal(marker.historyIds.size, 0)
+    assert.equal(marker.echo, undefined)
+    assert.equal(echoesPrompt(marker, previous[0]), false)
+    assert.equal(withOutgoingUser(previous, marker), previous)
+    assert.equal(reconcileOutgoingSnapshot([reply], previous, marker), previous)
+    assert.equal(observeOutgoing(marker, previous), marker)
+    assert.equal(observeOutgoing(marker, [...previous, echo]), marker)
+    assert.equal(observeOutgoing(marker, [...previous, echo, reply]), undefined)
+  }
+  const stopping = turns.get('first')
+  assert.equal(stopping.user.id, first.user.id)
+  assert.ok(stopping.acknowledged && stopping.started && stopping.stopping && !stopping.finished)
+  assert.equal(observeOutgoing(stopping, [...previous, { ...echo, id: 'other' }, reply]), stopping)
+  assert.equal(observeOutgoing(turns.get('large'), [echo, reply]), turns.get('large'))
 })
 
 check('toModelSelection normalizes a Host-confirmed selection', () => {
@@ -3217,6 +3817,53 @@ await checkAsync('executeHostFileRead builds the readBytes request and parses th
   assert.deepEqual(result, { path: 'a.png', absolutePath: '/w/a.png', bytes: 1, offset: 0, eof: true, data: 'AA==' })
 })
 
+await checkAsync('body images skip long non-image text and keep Markdown exclusions and gallery formats', async () => {
+  const { extractImagePathsFromBody: paths } = await import(new URL('../ui/file-client.ts', lib))
+  assert.deepEqual(paths('x'.repeat(262144) + '.log'), [])
+  assert.deepEqual(paths('![a](a.png) b.WEBP c.svg d.avif e.ico f.bmp g.GIF x.jpg', ['b.WEBP']),
+    ['c.svg', 'd.avif', 'e.ico', 'f.bmp', 'g.GIF', 'x.jpg'])
+})
+
+await checkAsync('tool images retain field priority, path boundaries and six unique local matches', async () => {
+  const { extractImagePathsFromMessage: paths } = await import(new URL('../ui/file-client.ts', lib))
+  assert.deepEqual(paths({
+    toolInput: JSON.stringify({ 'ignore.png': ['./a.png', { file: 'C:\\path\\b.JPG' }] }),
+    toolOutput: '//cdn/external.jpg ./a.png img/a.png-detail/c.gif /tmp/d.webp',
+    toolCard: 'e.jpeg', toolDetail: 'f.PNG', text: 'g.png',
+  }), ['a.png', 'C:/path/b.JPG', 'img/a.png-detail/c.gif', '/tmp/d.webp', 'e.jpeg', 'f.PNG'])
+  assert.deepEqual(paths({
+    toolInput: 'raw(prefixD:/folder/IMG.JPG)', toolOutput: '../x-y@2x.PNG,./a.png/also.gif,not.webpfoo',
+    text: '截图:b.gif',
+  }), ['D:/folder/IMG.JPG', '../x-y@2x.PNG', 'a.png/also.gif', 'b.gif'])
+  assert.deepEqual(paths({ toolInput: JSON.stringify([[[[[['visible.png', ['too-deep.png']]]]]]]) }), ['visible.png'])
+  assert.deepEqual(paths({ toolOutput: 'run.sh\n' + 'x'.repeat(256 * 1024) + '\nlast.png' }), ['last.png'])
+  // Collecting every match and spreading them into an array used to overflow the call stack.
+  const first = ['a.png', 'b.png', 'c.png', 'd.png', 'e.png', 'f.png']
+  assert.deepEqual(paths({ toolOutput: first.join(' ') + ' late.png'.repeat(150_000) }), first)
+})
+
+await checkAsync('file previews preserve split bytes, Unicode text and range limits', async () => {
+  const { readFileWithCandidates } = await import(new URL('../ui/file-client.ts', lib))
+  const raw = Buffer.from('A中🖼B')
+  const offsets = []
+  const client = {
+    async readFile(_session, path, { offset, length }) {
+      assert.ok(length <= 2 * 1024 * 1024)
+      offsets.push(offset)
+      const chunk = raw.subarray(offset, offset + Math.min(length, 3))
+      return { path, offset, bytes: raw.length, data: chunk.toString('base64'), eof: offset + chunk.length === raw.length }
+    },
+  }
+  const { file } = await readFileWithCandidates(client, 'sample', 'nested/a.png', {})
+  assert.equal(file.content.type, 'image/png')
+  assert.deepEqual(offsets, [0, 3, 6])
+  assert.deepEqual(Buffer.from(await file.content.arrayBuffer()), raw)
+  assert.equal(await file.content.text(), 'A中🖼B')
+  const range = await readFileWithCandidates(client, 'sample', 'a.txt', {}, { offset: 1, length: 3 })
+  assert.equal(await range.file.content.text(), '中')
+  assert.deepEqual(offsets, [0, 3, 6, 1])
+})
+
 await checkAsync('RemoteConnection.readFile forwards through harness.remote.call and rejects bad input locally', async () => {
   const connection = makeConnection()
   const calls = []
@@ -3735,17 +4382,61 @@ check('prune drops 200+ historical messages and the summary replaces them', () =
   assert.equal(composeContextBreakdown(after).messagesTokens, after.surfaceTokens)
 })
 
+await checkAsync('large transcripts stay pinned for live follow only, without their raw event pages', async () => {
+  const connection = makeConnection()
+  let reads = 0
+  connection.alpha = { sessionHistory: async id => {
+    reads++
+    return { events: [messageEntry(1, 'user/message', id === 'large' ? 'x'.repeat(1024 * 1024) : 'short')] }
+  } }
+  await connection.openSession('large')
+  assert.equal((await connection.history('large'))[0].text.length, 1024 * 1024)
+  assert.equal(reads, 1)
+  assert.equal(connection.historyCache.get('large').events, undefined)
+  await connection.closeSession()
+  assert.equal(connection.historyCache.has('large'), false)
+  await connection.openSession('small')
+  await connection.closeSession()
+  assert.equal((await connection.history('small'))[0].text, 'short')
+  assert.equal(reads, 2)
+})
+
+check('priced pages retain only compact numeric contributions for long text and schemas', () => {
+  const text = 'long'.repeat(100_000)
+  const records = priceSurfacePage([
+    messageEntry(2, 'user/message', text),
+    { event: { type: 'request/header', seq: 3, data: { header: { tools: [{ description: text }] } } } },
+  ])
+  assert.equal(records.length, 2)
+  assert.ok(JSON.stringify(records).length < 200)
+})
+
+await checkAsync('context paging stops as soon as the reader switches sessions', async () => {
+  const connection = makeConnection()
+  let reads = 0
+  connection.alpha = { sessionHistory: async () => {
+    reads++
+    if (reads === 2) await connection.closeSession()
+    return { events: [messageEntry(100 - reads, 'user/message', 'sample')], hasMore: true }
+  } }
+  await connection.openSession('s1')
+  assert.equal(await connection.contextBreakdown('s1'), undefined)
+  assert.equal(reads, 2)
+})
+
 await checkAsync('contextBreakdown applies compaction pruning across pages', async () => {
   const connection = makeConnection()
   connection.alpha = {
     sessionHistory: async (_sessionId, beforeSeq) => {
-      if (beforeSeq === undefined) return { events: [messageEntry(100, 'user/message', 'x'.repeat(8))], hasMore: true }
+      if (beforeSeq === undefined) return { events: [
+        messageEntry(100, 'user/message', 'x'.repeat(8)),
+        { event: { type: 'compaction/prune', seq: 101, data: { shadowedSeqs: [1, 2] } } },
+      ], hasMore: true }
       if (beforeSeq === 100) {
         return {
           events: [
             messageEntry(1, 'user/message', 'A'.repeat(400)),
             messageEntry(2, 'assistant/message', 'B'.repeat(400)),
-            { event: { type: 'compaction/prune', seq: 3, data: { shadowedSeqs: [1, 2] } } },
           ],
           hasMore: false,
         }

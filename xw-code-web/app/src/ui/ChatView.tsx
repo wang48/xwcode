@@ -99,21 +99,63 @@ interface HistoryListProps {
 type ReadingAnchor = { id: string; offset: number }
 type ReadingPosition = ReadingAnchor[] | { distanceFromEnd: number }
 
-// Start with the newest complete groups, then fill in the entire scrollback.
+// Start with the newest complete groups. In long conversations keep the
+// rest as data until the reader scrolls up or asks to search the full DOM.
 // A group keeps the answer, its tool calls and all its actions together.
 const firstHistoryBatch = 8
 const historyBatch = 16
 const eagerHistoryLimit = 24
-function historyStart(groups: DisplayGroup[]) {
-  if (groups.length <= eagerHistoryLimit || !groups.some(group => group.kind === 'turn')) return 0
-  return groups.length - firstHistoryBatch
+const autoFillLimit = 96
+const autoFillCharacters = 32 * 1024
+const batchCharacters = 8 * 1024
+
+function groupCharacters(group: DisplayGroup) {
+  if (group.kind === 'single') return group.message.text.length
+  let size = 0
+  for (const message of group.messages) {
+    if (message.role === 'assistant') size += message.text.length
+  }
+  return size
 }
 
-type HistoryWindow = { groups: DisplayGroup[]; start: number }
+// A handful of Markdown-heavy replies can create more layout and parser
+// objects than many short turns. Don't eagerly mount their entire history.
+function needsPaging(groups: DisplayGroup[]) {
+  if (groups.length > autoFillLimit) return true
+  let remaining = autoFillCharacters
+  for (const group of groups) {
+    remaining -= groupCharacters(group)
+    if (remaining < 0) return true
+  }
+  return false
+}
+
+// One long answer can already fill several screens. Keep the whole answer
+// and its question, then use actual scroll height to decide if more is needed.
+function batchStart(groups: DisplayGroup[], end: number, count: number) {
+  let start = end
+  let remaining = batchCharacters
+  while (start > 0 && end - start < count && remaining > 0) {
+    remaining -= groupCharacters(groups[--start])
+  }
+  const previous = groups[start - 1]
+  if (groups[start]?.kind === 'turn' && previous?.kind === 'single' && previous.message.role === 'user') start--
+  return start
+}
+
+function initialHistoryWindow(groups: DisplayGroup[]) {
+  const paged = needsPaging(groups)
+  const start = paged ? batchStart(groups, groups.length, firstHistoryBatch)
+    : groups.length > eagerHistoryLimit ? groups.length - firstHistoryBatch : 0
+  return { groups, start, paged }
+}
+
+type HistoryWindow = ReturnType<typeof initialHistoryWindow>
 
 class HistoryList extends Component<HistoryListProps, HistoryWindow> {
-  state = { groups: this.props.groups, start: historyStart(this.props.groups) }
+  state = initialHistoryWindow(this.props.groups)
   private frame?: number
+  private showAll = false
 
   static getDerivedStateFromProps({ groups }: HistoryListProps, previous: HistoryWindow) {
     if (groups === previous.groups) return null
@@ -121,15 +163,23 @@ class HistoryList extends Component<HistoryListProps, HistoryWindow> {
     // position out of the window. A cold preview can also grow at both ends.
     const first = previous.groups[previous.start]
     const index = first ? groups.findIndex(group => group.id === first.id) : -1
-    const start = index < 0 ? historyStart(groups) : Math.min(index, historyStart(groups))
-    return { groups, start }
+    const next = initialHistoryWindow(groups)
+    if (index >= 0) next.start = Math.min(index, next.start)
+    return next
   }
 
-  private scheduleHistory() {
+  scheduleHistory() {
     if (!this.state.start || this.frame !== undefined) return
     this.frame = requestAnimationFrame(() => {
       this.frame = undefined
-      startTransition(() => this.setState(({ start }) => ({ start: Math.max(0, start - historyBatch) })))
+      const { paged, start } = this.state
+      const viewport = this.props.viewport.current
+      if (!viewport || !start) return
+      // Leave a viewport of scrollback ready even on tall desktop screens.
+      if (!this.showAll && paged && viewport.scrollTop > viewport.clientHeight) return
+      startTransition(() => this.setState(({ groups, paged, start }) => ({
+        start: paged && !this.showAll ? batchStart(groups, start, historyBatch) : Math.max(0, start - historyBatch),
+      })))
     })
   }
 
@@ -191,8 +241,13 @@ class HistoryList extends Component<HistoryListProps, HistoryWindow> {
 
   render() {
     const { groups, renderGroup, children } = this.props
-    const { start } = this.state
-    return <div className="chat-inner" data-testid="message-list" data-long-history={groups.length > eagerHistoryLimit || undefined}>
+    const { start, paged } = this.state
+    return <div className="chat-inner" data-testid="message-list" data-long-history={paged || groups.length > eagerHistoryLimit || undefined}>
+      {start > 0 && paged &&
+        <button type="button" className="text-btn" data-testid="earlier-history" onClick={() => {
+          this.showAll = true
+          this.scheduleHistory()
+        }}>{this.showAll ? '正在展开历史消息…' : '展开全部历史消息'}</button>}
       {groups.slice(start).map((group, index) => renderGroup(group, start + index))}
       {children}
     </div>
@@ -226,6 +281,7 @@ export function ChatView({
   onCancel,
 }: ChatViewProps) {
   const scrollRef = useRef<HTMLDivElement>(null)
+  const historyRef = useRef<HistoryList>(null)
   const atBottomRef = useRef(true)
   const paneSize = useRef<{ width: number; height: number } | null>(null)
   const followKeyboard = useRef(false)
@@ -356,6 +412,7 @@ export function ChatView({
   const handleScroll = (): void => {
     const element = scrollRef.current
     if (element === null) return
+    if (element.scrollTop <= element.clientHeight) historyRef.current?.scheduleHistory()
     const distance = element.scrollHeight - element.scrollTop - element.clientHeight
     const next = distance < 96
     const userScroll = performance.now() < userScrollUntil.current
@@ -446,7 +503,7 @@ export function ChatView({
             </div>
           </div>
         ) : (
-          <HistoryList key={session?.sessionId} viewport={scrollRef} following={atBottomRef} sessionId={session?.sessionId}
+          <HistoryList ref={historyRef} key={session?.sessionId} viewport={scrollRef} following={atBottomRef} sessionId={session?.sessionId}
             messages={messages} refreshing={historyLoading || Boolean(cachedPreview)} groups={displayGroups}
             renderGroup={(group, index) =>
               group.kind === 'single' ? (

@@ -1,10 +1,7 @@
 import type { RemoteClient } from '../lib/types'
+import { formatQuotaReset } from './format'
 import { IconRefresh } from './icons'
 import { useAccountQuota } from './useAccountQuota'
-
-const resetTime = new Intl.DateTimeFormat('zh-CN', {
-  month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit',
-})
 
 export function quotaWindowDuration(minutes?: number): string | undefined {
   if (!minutes || minutes <= 0) return undefined
@@ -67,7 +64,7 @@ export function HostAccountQuota({ client, provider: name, onProviderChange, hea
                   <span className="stats-detail-value">剩余 {quotaPercent(window.remainingPercent)}</span>
                 </div>
                 {window.resetsAt !== undefined && (
-                  <div className="stats-quota-reset">重置于 {resetTime.format(window.resetsAt)}</div>
+                  <div className="stats-quota-reset">重置于 {formatQuotaReset(window.resetsAt)}</div>
                 )}
               </div>
             ))}
