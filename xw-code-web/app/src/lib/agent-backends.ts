@@ -444,11 +444,12 @@ export function codexItemsToMessages(items: readonly DisplayHistoryItem[], sessi
       continue
     }
     const text = item.text ?? (item.kind === 'file-change' ? 'File change' : item.kind)
+    const newline = text.indexOf('\n')
     messages.push({
       id: item.id,
       role: 'tool',
       ...timing,
-      text: text.split('\n')[0] || item.kind,
+      text: (newline < 0 ? text : text.slice(0, newline)) || item.kind,
       toolState: item.status === 'failed' ? 'failed' : item.status === 'running' ? 'running' : 'completed',
       toolKind: typeof item.details?.type === 'string' ? item.details.type : 'codex',
       ...(text.length === 0 ? {} : { toolOutput: text }),

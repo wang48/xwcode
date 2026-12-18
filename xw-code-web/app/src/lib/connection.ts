@@ -63,7 +63,8 @@ import { CodexPromptLimitError, usageLimitMessage } from './codex-usage-limit.js
 import { ClaudeSession } from './claude-session.js'
 import { harnessPathKey, sendHarnessInput } from './harness-input.js'
 import { executeHostCommand } from './commands.js'
-import { composeContextBreakdown, foldSurfaceEstimate } from './context-estimate.js'
+import { composeContextBreakdown, foldSurfaceRecords, priceSurfacePage, type SurfaceRecord } from './context-estimate.js'
+import { historyBytes, sameSnapshot, trimHistory } from './history-memory.js'
 import { MuxFrameMapper } from './events.js'
 import { isSessionUnavailable, sessionWriteConflict, toReadableError } from './errors.js'
 import { foldHistory } from './fold-history.js'
@@ -107,6 +108,7 @@ import type {
   ConnectionState,
   ContextBreakdown,
   CreateSessionOptions,
+  HistoryPreviewOptions,
   HistoryStats,
   HostFileRead,
   ModelSelection,
@@ -155,15 +157,13 @@ interface HistorySnapshot {
   limit: number
   /** Metadata of an idle Codex thread whose host supplied a journal revision. */
   idleCodexMetadata?: string
+  /** Digest of the projected rows, scoped to this exact cached selection. */
+  codexItemsRevision?: string
   /** Restored with an unchanged idle transcript on older hosts without thread/list settings. */
   codexModel?: ModelSelection
-  /** Latest usage-chunk context size seen in this page (footer fallback). */
-  contextTokens?: number
-  /** Raw history events, kept so `historyStats()` can recompute without a stream. */
-  events?: HarnessHistoryEntry[]
+  bytes?: number
+  surface?: SurfaceRecord[]
   hasMore?: boolean
-  /** Cursor of the loaded window (`session/page` throughSeq), if provided. */
-  throughSeq?: number
   /** Earliest event seq in the window; paging backwards starts here. */
   earliestSeq?: number
 }
@@ -232,7 +232,7 @@ export class RemoteConnection {
   /** On-demand context breakdown cache (5 minute TTL, `undefined` included). */
   private readonly contextBreakdownCache = new Map<string, ContextBreakdownCacheEntry>()
   private readonly catalogRequests = new Map<AgentBackend, Promise<SessionCatalog>>()
-  private codexTailUnsupported = false
+  private readonly unsupportedCodexTails = new Set<'indexed' | 'native'>()
   private refreshCodexSelection?: () => void
   private readonly lastCatalogs = new Map<AgentBackend, SessionCatalog>()
   private readonly harnessTitles = new Map<string, { title: string; seq?: number; arrival: number }>()
@@ -269,7 +269,7 @@ export class RemoteConnection {
   async connect(): Promise<void> {
     if (this.core !== undefined) return
     this.accountQuotas.clear()
-    this.codexTailUnsupported = false
+    this.unsupportedCodexTails.clear()
     this.closedByUser = false
     this.setState('connecting')
     const { serverUrl, identity, host, accessToken } = this.options
@@ -782,17 +782,22 @@ export class RemoteConnection {
     }
   }
 
-  async previewHistory(sessionId: string, signal: AbortSignal): Promise<ChatMessage[]> {
+  async previewHistory(sessionId: string, signal: AbortSignal, options?: HistoryPreviewOptions): Promise<ChatMessage[]> {
     const { backend, nativeId } = splitAgentSessionId(sessionId)
     if (backend === 'codex') {
-      if (this.codexTailUnsupported) return []
+      const mode = options?.indexedOnly ? 'indexed' : 'native'
+      if (this.unsupportedCodexTails.has(mode)) return []
       const core = this.requireCore()
       try {
-        const page = await new CodexRemoteClient(core).historyTail(nativeId, 2, signal)
+        const page = await new CodexRemoteClient(core).historyTail(nativeId, 2, signal, options?.indexedOnly)
         return codexItemsToMessages(page.items, sessionId)
       } catch (error) {
-        if (isRecord(error) && ['METHOD_NOT_ALLOWED', 'METHOD_NOT_FOUND', 'FEATURE_NOT_SUPPORTED', 'INVALID_MESSAGE'].includes(String(error.code))) {
-          if (core === this.core) this.codexTailUnsupported = true
+        // An absent or oversized index is specific to this thread. Never
+        // retry a background preview through the native app server.
+        if (isRecord(error) && error.code === 'CODEX_TAIL_UNAVAILABLE') return []
+        if (isRecord(error) && ['METHOD_NOT_ALLOWED', 'METHOD_NOT_FOUND', 'FEATURE_NOT_SUPPORTED', 'UNSUPPORTED', 'INVALID_MESSAGE'].includes(String(error.code))) {
+          // Older Hosts reject indexedOnly but still support user-initiated previews.
+          if (core === this.core && !signal.aborted) this.unsupportedCodexTails.add(mode)
           return []
         }
         throw error
@@ -838,17 +843,31 @@ export class RemoteConnection {
     }
   }
 
-  private async readCodexHistory(codex: CodexRemoteClient, nativeId: string, sessionId: string, limit: number, liveItems: DisplayHistoryItem[] = [], signal?: AbortSignal) {
+  private async readCodexHistory(codex: CodexRemoteClient, nativeId: string, sessionId: string, limit: number,
+    liveItems: DisplayHistoryItem[] = [], signal?: AbortSignal, useDisplayHistory = false) {
     const permissionAtStart = this.codexPermission
     const modelAtStart = this.historyModel
     try {
-      const view = await codex.history(nativeId, signal)
+      // Rows merged with local events are not an exact copy of the Host view.
+      const canReuse = useDisplayHistory && !liveItems.length && !this.codexSubscriptionNotice && !this.rejectedCodexPrompts.has(sessionId)
+      const prior = canReuse ? this.historyCache.get(sessionId) : undefined
+      const view = useDisplayHistory ? await codex.displayHistory(nativeId, signal, prior?.codexItemsRevision) : await codex.history(nativeId, signal)
       if (!signal?.aborted && view.session && sessionId === this.currentSessionId) {
         if (this.historyModel === modelAtStart) this.publishCodexModel(sessionId, view.session)
         if ('permissionPreset' in view && this.codexPermission === permissionAtStart) this.publishCodexPermission(sessionId, view.permissionPreset)
       }
+      // A prompt can hit its quota while the conditional read is in flight.
+      // Reapply that notice even on a match and don't tag merged rows for reuse.
+      const observation = { running: view.running, awaitingSync: view.awaitingSync, observedState: view.observedState,
+        hasExplicitObservation: view.hasExplicitObservation, itemsRevision:
+          canReuse && !this.codexSubscriptionNotice && !this.rejectedCodexPrompts.has(sessionId) ? view.itemsRevision : undefined }
+      if (view.itemsUnchanged && prior) {
+        return { messages: this.withRejectedPrompt(sessionId, prior.messages), items: undefined, ...observation }
+      }
       const liveInputs = new Map<string, DisplayHistoryItem>()
+      const liveOutputs = new Map<string, string>()
       for (const item of liveItems) {
+        if (item.kind === 'tool' && item.text && item.text.length >= 4096) liveOutputs.set(item.id, item.text)
         if (item.role === 'user' && item.nativeRef.itemId && (item.createdAt || (item.initialPrompt && item.turnStartedAt))) {
           liveInputs.set(item.id, item)
         }
@@ -861,16 +880,21 @@ export class RemoteConnection {
         // persisted items. Keep its notice visible across that empty read.
         view.items.splice(index >= 0 ? index + 1 : view.items.length, 0, item)
       }
-      // A persisted item may omit the precise time already supplied by its
-      // live notification. Match stable IDs only, never repeated prompt text.
-      if (liveInputs.size) for (const item of view.items) {
+      if (liveInputs.size || liveOutputs.size) for (const item of view.items) {
+        // The reducer stays subscribed after a turn. Share equal strings with
+        // the transcript before it slices out command titles from the output.
+        if (item.kind === 'tool') {
+          const output = liveOutputs.get(item.id)
+          if (output !== undefined && output === item.text) item.text = output
+        }
+        // A persisted item may omit the precise time already supplied by its
+        // live notification. Match stable IDs only, never repeated prompt text.
         if (item.role !== 'user' || item.createdAt !== undefined) continue
         const live = liveInputs.get(item.id)
         if (live?.createdAt) item.createdAt = live.createdAt
         else if (item.initialPrompt && live?.initialPrompt) item.turnStartedAt ??= live.turnStartedAt
       }
-      return { messages: this.withRejectedPrompt(sessionId, codexItemsToMessages(view.items, sessionId)), items: view.items,
-        running: view.running, awaitingSync: view.awaitingSync, observedState: view.observedState, hasExplicitObservation: view.hasExplicitObservation }
+      return { messages: this.withRejectedPrompt(sessionId, codexItemsToMessages(view.items, sessionId)), items: view.items, ...observation }
     } catch (nativeError) {
       if (signal?.aborted) throw nativeError
       if (isRecord(nativeError) && ['FORBIDDEN', 'UNAUTHORIZED', 'ACCESS_DENIED', 'CODEX_THREAD_NOT_ALLOWED',
@@ -903,7 +927,8 @@ export class RemoteConnection {
       if (quota && transcript.at(-1)?.noticeKind !== 'codex-usage-limit') {
         transcript.push({ id: `${sessionId}:history-read:usage-limit`, role: 'notice', noticeKind: 'codex-usage-limit', text: usageLimitMessage(quota) })
       }
-      return { messages: transcript, awaitingSync: false as const, running, observedState, hasExplicitObservation: isRecord(page) && page.observedState === observedState }
+      return { messages: transcript, items: undefined, itemsRevision: undefined, awaitingSync: false as const, running, observedState,
+        hasExplicitObservation: isRecord(page) && page.observedState === observedState }
     }
   }
 
@@ -950,11 +975,17 @@ export class RemoteConnection {
     this.abortHarnessWaits()
     void this.leaveClaudeSession()
     this.historyController?.abort()
+    // A direct selection (including a reconnect) can skip closeSession().
+    // Aborting stops pending reads but an established stream owns a listener.
+    const previousStream = this.codexStream
+    this.codexStream = undefined
+    void previousStream?.close()
     this.historyController = undefined
     this.historyModel = undefined
     this.codexPermission = undefined
     this.mapper.reset(sessionId)
     this.currentSessionId = sessionId
+    trimHistory(this.historyCache, 8, sessionId)
     this.question = undefined
     this.codexSubscriptionNotice = undefined
     this.lastWriteControl = undefined
@@ -1158,6 +1189,7 @@ export class RemoteConnection {
         dirty = false
         const before = timeline
         let metadataState: CodexObservedState = 'unknown'
+        let checkingUnloadedIdle = false
         try {
           if (!initial && isBackgroundBrowserTab()) return
           if (!initial && !this.codexStream && Date.now() - lastSubscribe >= 10000) await connectStream()
@@ -1185,10 +1217,18 @@ export class RemoteConnection {
             if (this.historyModel === modelAtStart) this.publishCodexModel(sessionId, projectCodexModel(result.thread))
             publishUsage(result.tokenUsage, false)
             metadataState = codexObservedState(result)
-            if (metadataState !== 'unknown' || result.observedState === 'unknown') observe(metadataState)
             const { updatedAt, status, preview } = result.thread
             metadata = JSON.stringify([updatedAt, status, preview, metadataState, result.observedTurnId,
-              result.historyRevision, result.desktopHistoryRevision])
+              result.historyRevision, result.desktopHistoryRevision, result.observedState === 'unknown'])
+            // Unloaded metadata can lack the turn index even when a full read
+            // just confirmed completion. Keep the 10s mismatch check below;
+            // never treat this as a settled journal or infer idle on open.
+            checkingUnloadedIdle = !initial && !changed && !!this.codexStream && this.historyCache.has(sessionId) &&
+              metadata === lastMetadata && result.thread.id === nativeId && isRecord(status) && status.type === 'notLoaded' &&
+              metadataState === 'unknown' && lastSnapshotState === 'idle' && publishedActivity === 'idle' &&
+              this.observedCodexState === 'idle' && !awaitingSync && !timeline.activeTurnId &&
+              !this.lastWriteControl?.turnId && !this.codexTurnByThread.has(nativeId) && !this.question
+            if (!checkingUnloadedIdle && (metadataState !== 'unknown' || result.observedState === 'unknown')) observe(metadataState)
           }
           const hasRevision = isRecord(result) && typeof result.historyRevision === 'string' && result.historyRevision.length > 0
           // A fresh subscription and metadata read recheck access and writability.
@@ -1216,7 +1256,7 @@ export class RemoteConnection {
             const active = metadataState === 'active' || metadataState === 'waitingApproval' || metadataState === 'waitingInput'
             const settled = hasRevision && lastSnapshotState === 'idle' && metadataState === 'idle' && !awaitingSync
             if (active && (lastRunning || awaitingSync === 'active') && elapsed < 8000 ||
-                metadata === lastMetadata && publishedActivity === (active ? 'active' : metadataState)
+                metadata === lastMetadata && (checkingUnloadedIdle || publishedActivity === (active ? 'active' : metadataState))
                   && (!changed || hasRevision) && (settled || elapsed < (active || lastSnapshotState !== metadataState ? 10000 : 60000))) {
               retryDelay = 2500
               publishSync(metadata && metadata !== lastMetadata ? 'updating' : 'current')
@@ -1225,7 +1265,10 @@ export class RemoteConnection {
           }
           const limit = Math.max(200, clampHistoryLimit(options?.limit), this.historyCache.get(sessionId)?.limit ?? 0)
           if (!initial) publishSync('updating')
-          const snapshot = await this.readCodexHistory(codex, nativeId, sessionId, limit, timeline.items, signal)
+          // Negotiate per read. An older Host or a metadata failure still uses
+          // the native transcript, including after reconnecting to another Host.
+          const useDisplayHistory = isRecord(result) && result.displayHistoryVersion === 1
+          const snapshot = await this.readCodexHistory(codex, nativeId, sessionId, limit, timeline.items, signal, useDisplayHistory)
           if (!selected() || timeline !== before || controlVersion !== this.writeControlVersion) return
           const state = snapshot.observedState === 'unknown' && !snapshot.hasExplicitObservation ? metadataState : snapshot.observedState
           observe(state)
@@ -1242,12 +1285,13 @@ export class RemoteConnection {
             this.codexTurnByThread.delete(nativeId)
           }
           const previous = this.historyCache.get(sessionId)
-          if (!previous || awaitingSync !== snapshot.awaitingSync || JSON.stringify(snapshot.messages) !== JSON.stringify(previous.messages)) {
+          if (!previous || awaitingSync !== snapshot.awaitingSync || !sameSnapshot(snapshot.messages, previous.messages)) {
             this.rememberHistory(sessionId, { messages: snapshot.messages, limit, hasMore: false })
             this.options.onEvent({ type: 'session/transcript', sessionId, messages: snapshot.messages, awaitingSync: snapshot.awaitingSync,
               ...(initial && {openingHistory: true as const}) })
           }
           const cached = this.historyCache.get(sessionId)
+          if (cached) cached.codexItemsRevision = snapshot.itemsRevision
           if (cached) cached.idleCodexMetadata = hasRevision && metadataState === 'idle' && snapshot.observedState === 'idle'
             && !snapshot.awaitingSync ? metadata : undefined
           publishActivity(state === 'unknown' || state === 'idle' ? state : 'active')
@@ -1264,6 +1308,10 @@ export class RemoteConnection {
           retryNotBefore = Date.now() + retryDelay
           // A new thread may have no readable history until its first turn.
           if (timeline === before && metadataState !== 'unknown') observe(metadataState)
+          if (checkingUnloadedIdle && timeline === before && selected() && this.observedCodexState === 'idle') {
+            observe('unknown')
+            publishActivity('unknown')
+          }
           if (initial && selected() && !this.newCodexThreads.has(nativeId)) throw error
         } finally {
           openingSnapshot = undefined
@@ -1431,6 +1479,7 @@ export class RemoteConnection {
     const alpha = this.alpha
     const sessionId = this.currentSessionId
     this.currentSessionId = undefined
+    trimHistory(this.historyCache, 8)
     this.mapper.reset(sessionId)
     // Detach the old follow before awaiting any remote cleanup. Another
     // selection may already have opened its own follow when an acknowledgement arrives.
@@ -2370,11 +2419,9 @@ export class RemoteConnection {
   private rememberHistory(sessionId: string, snapshot: HistorySnapshot): void {
     if (this.historyModel?.sessionId === sessionId && this.historyModel.current) snapshot.codexModel = this.historyModel.current
     this.historyCache.delete(sessionId)
+    snapshot.bytes = historyBytes(snapshot)
     this.historyCache.set(sessionId, snapshot)
-    if (this.historyCache.size > 8) {
-      const oldest = this.historyCache.keys().next().value
-      if (oldest !== undefined) this.historyCache.delete(oldest)
-    }
+    trimHistory(this.historyCache, 8, this.currentSessionId ?? sessionId)
   }
 
   private async loadHistory(sessionId: string, limit: number): Promise<ChatMessage[]> {
@@ -2388,15 +2435,12 @@ export class RemoteConnection {
     if (contextTokens !== undefined && this.usageContextCache.get(sessionId) === previousContext) {
       this.usageContextCache.set(sessionId, { tokens: contextTokens })
     }
-    const throughSeq = page.throughSeq ?? maxEventSeq(page.events)
     const earliestSeq = earliestEventSeq(page.events)
     this.rememberHistory(sessionId, {
       messages,
       limit,
-      ...(contextTokens === undefined ? {} : { contextTokens }),
-      events: page.events,
+      surface: priceSurfacePage(page.events),
       hasMore: page.hasMore === true,
-      ...(throughSeq === undefined ? {} : { throughSeq }),
       ...(earliestSeq === undefined ? {} : { earliestSeq }),
     })
     // Fold conversation statistics (model/tool time, TTFT, decode speed,
@@ -2425,12 +2469,13 @@ export class RemoteConnection {
    * The loaded window usually starts after the last `request/header`/`system`,
    * so this pages **backwards with unary `session/page` calls**
    * (`sessionHistory(sessionId, beforeSeq, 200)`, which never opens/replaces the
-   * live follow stream) up to 30 pages, accumulating the full surface. The
+   * live follow stream) up to 30 pages, retaining only numeric prices and edits. The
    * result is cached for 5 minutes; `undefined` when nothing could be priced
    * (e.g. the session was never loaded).
    */
   async contextBreakdown(sessionId: string): Promise<ContextBreakdown | undefined> {
     if (sessionBackendFromId(sessionId) !== 'harness') return undefined
+    const generation = this.selectionGeneration
     const cached = this.contextBreakdownCache.get(sessionId)
     if (cached !== undefined && cached.expiresAt > Date.now()) {
       return cached.value === undefined ? undefined : { ...cached.value }
@@ -2440,6 +2485,7 @@ export class RemoteConnection {
     // the client-side history estimate when an older Host omits the unit.
     try {
       const projections = await this.sessionProjections(sessionId)
+      if (generation !== this.selectionGeneration) return undefined
       const raw = projections.contextBreakdown
       if (raw !== null && typeof raw === 'object' && !Array.isArray(raw)) {
         const source = raw as Record<string, unknown>
@@ -2464,11 +2510,12 @@ export class RemoteConnection {
     } catch {
       // Older Host or transient failure: fall back to the history estimate.
     }
+    if (generation !== this.selectionGeneration) return undefined
     const snapshot = this.historyCache.get(sessionId)
     if (snapshot === undefined) return undefined
-    // Newest-first paging order keeps the official "last surviving system
-    // message" semantics (the first non-empty system node we encounter).
-    const collected: HarnessHistoryEntry[] = [...(snapshot.events ?? [])]
+    // Reduce each page to prices before requesting the next one. Prunes and
+    // replacements are applied across page boundaries after sorting by seq.
+    const collected = [...(snapshot.surface ?? [])]
     let beforeSeq = snapshot.earliestSeq
     if (snapshot.hasMore === true && beforeSeq !== undefined) {
       const alpha = this.requireAlpha()
@@ -2479,14 +2526,16 @@ export class RemoteConnection {
         } catch {
           break
         }
-        collected.push(...result.events)
+        if (generation !== this.selectionGeneration || this.historyCache.get(sessionId) !== snapshot) return undefined
+        collected.push(...priceSurfacePage(result.events))
         const earliest = earliestEventSeq(result.events)
         if (result.hasMore !== true || earliest === undefined || earliest >= beforeSeq) break
         beforeSeq = earliest
       }
     }
 
-    const estimate = foldSurfaceEstimate(collected)
+    if (generation !== this.selectionGeneration || this.historyCache.get(sessionId) !== snapshot) return undefined
+    const estimate = foldSurfaceRecords(collected)
     const value = estimate.surfaceTokens === 0 && estimate.toolsTokens === 0
       ? undefined
       : composeContextBreakdown(estimate)
@@ -2494,24 +2543,9 @@ export class RemoteConnection {
     return value === undefined ? undefined : { ...value }
   }
 
-  /**
-   * Folded conversation statistics for one session (window-scoped when the
-   * loaded history page had older events). Uses the cache filled by
-   * `loadHistory()`; if only the folded messages are cached it recomputes from
-   * the cached raw events (still no stream/RPC). Returns `{}` when nothing was
-   * loaded yet.
-   */
+  /** loadHistory computes statistics before releasing the raw events. */
   async historyStats(sessionId: string): Promise<HistoryStats> {
-    const cached = this.historyStatsCache.get(sessionId)
-    if (cached !== undefined) return { ...cached }
-    const snapshot = this.historyCache.get(sessionId)
-    if (snapshot?.events === undefined) return {}
-    const stats = foldHistoryStats(snapshot.events, {
-      ...(snapshot.contextTokens === undefined ? {} : { contextTokens: snapshot.contextTokens }),
-      hasMore: snapshot.hasMore === true,
-    })
-    this.historyStatsCache.set(sessionId, stats)
-    return { ...stats }
+    return { ...this.historyStatsCache.get(sessionId) }
   }
 
   private requireAlpha(): HarnessAlphaClient {
@@ -2643,15 +2677,6 @@ function earliestEventSeq(entries: HarnessHistoryEntry[]): number | undefined {
     if (seq !== undefined && (earliest === undefined || seq < earliest)) earliest = seq
   }
   return earliest
-}
-
-function maxEventSeq(entries: HarnessHistoryEntry[]): number | undefined {
-  let max: number | undefined
-  for (const entry of entries) {
-    const seq = eventSeq(entry)
-    if (seq !== undefined && (max === undefined || seq > max)) max = seq
-  }
-  return max
 }
 
 function eventSeq(entry: HarnessHistoryEntry | undefined): number | undefined {

@@ -1,4 +1,5 @@
 import { readFileSync } from 'node:fs'
+import { reuseStdoutBuffers } from './acp-stdio-plugin.mjs'
 
 // The pinned runtime otherwise discards these categories in both its RPC
 // sanitizer and its live/history Harness projections.
@@ -19,6 +20,7 @@ export const codexUsageLimitPlugin = {
         : "return usageLimitEndReason(turn) ?? " + match.slice('return '.length)
       const imports = rpc ? 'isRpcUsageLimit, usageLimitMessage' : 'usageLimitEndReason'
       let contents = original.replace(match, replacement)
+      if (rpc) contents = reuseStdoutBuffers(contents, 'Codex')
       if (path.endsWith('virtual-history.js')) {
         // itemEvents is also used for settled messages in the live Harness projection.
         const originalText = 'const text = itemText(item);'

@@ -114,7 +114,9 @@ function installDelayedHistory(passive) {
   const body = (id, version) => [{ id: 'reply-' + id, role: 'assistant', text: 'Remote reply ' + id + ' v' + version,
     turn: 1, createdAt: stamp, assistantPhase: 'final_answer' }]
   client.history = async id => { await delay(); return body(id, revision) }
-  client.previewHistory = passive ? async (id, signal) => {
+  window.previewModes = {}
+  client.previewHistory = passive ? async (id, signal, options) => {
+    window.previewModes[id] = options ?? null
     const atRead = revision
     await delay()
     signal.throwIfAborted()
@@ -139,7 +141,11 @@ export async function verifyBackgroundSync(browser, prepare, modes = [false, tru
       const waitCached = version => page.waitForFunction((ids, version) => ids.every(id =>
         Object.keys(localStorage).some(key => key.startsWith('remote.history.v1:') &&
           localStorage.getItem(key).includes('Remote reply ' + id + ' v' + version))), {}, ids, version)
-      if (passive) await waitCached(1)
+      if (passive) {
+        await waitCached(1)
+        assert.deepEqual(await page.evaluate(ids => ids.map(id => window.previewModes[id]), ids),
+          [{ indexedOnly: true }, null], 'only passive Codex previews should require the bounded index')
+      }
       // Deliver the change just after a regular poll on every build. This fixes
       // the phase of the polling clock in the comparison instead of depending on login speed.
       await page.waitForFunction(() => ['codex', 'harness'].every(backend => {
@@ -206,7 +212,8 @@ export async function verifyColdCodexPreview(browser, prepare) {
     // Disable background reads so this chat has no warm cache at click time.
     Object.defineProperty(navigator, 'connection', { configurable: true, value: { saveData: true } })
     const client = window.__dshClient
-    client.previewHistory = () => new Promise(resolve => {
+    client.previewHistory = (_id, _signal, options) => new Promise(resolve => {
+      window.foregroundPreview = options ?? null
       window.releaseTail = () => resolve([
         { id: 'cold-tail', role: 'assistant', text: 'Recent text', turn: 1, assistantPhase: 'final_answer',
           codexAsyncQuestions: [{ id: 'stale', title: 'Preview-only question', options: ['stale option'] }] },
@@ -224,6 +231,7 @@ export async function verifyColdCodexPreview(browser, prepare) {
     await page.click(root + ' [data-session-id="codex:other"]')
     // The complete read must already be in flight even though the tail is still blocked.
     await page.waitForFunction(() => window.releaseTail && window.releaseTranscript)
+    assert.equal(await page.evaluate(() => window.foregroundPreview), null, 'a user-initiated read still works without an index')
     await page.evaluate(() => window.releaseTail())
     const tail = '[data-message-id="cold-tail"]'
     await page.waitForSelector(tail, { visible: true })

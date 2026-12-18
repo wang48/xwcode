@@ -1,4 +1,4 @@
-import { useEffect, useState, type ReactNode } from 'react'
+import { useEffect, useRef, useState, type ReactNode } from 'react'
 import type { AgentBackend, SessionInfo } from '../lib/types.js'
 import { BACKEND_META } from './backend.js'
 import { formatRelativeTime } from './format'
@@ -9,14 +9,41 @@ import { SessionMatch } from './SessionMatch'
 import { ProjectRow } from './ProjectRow'
 import { sessionActivityKey } from './session-activity.js'
 import { SessionIndicator, type SessionIndicatorState } from './SessionIndicator'
-import type { SessionGroup } from './session-groups.js'
+import { directoryPage, type SessionGroup } from './session-groups.js'
 
 export interface SessionListFolds {
   query: string
+  scope: string
+  selectedHostId: string | undefined
+  pages: Readonly<Record<string, number>>
+  loadMore: (key: string) => void
   expanded: Readonly<Record<string, boolean>>
   toggleExpanded: (key: string) => void
   collapsed: Readonly<Record<string, boolean>>
   toggle: (key: string) => void
+}
+
+function MoreRows({ pageKey, remaining, load, sessions = false }: {
+  pageKey: string
+  remaining: number
+  load: SessionListFolds['loadMore']
+  sessions?: boolean
+}) {
+  const button = useRef<HTMLButtonElement>(null)
+  useEffect(() => {
+    const target = button.current
+    if (!target || typeof IntersectionObserver === 'undefined') return
+    const observer = new IntersectionObserver(entries => {
+      if (entries.some(entry => entry.isIntersecting)) {
+        observer.disconnect()
+        load(pageKey)
+      }
+    }, { root: target.closest('.sidebar-scroll, .sessions-scroll'), rootMargin: '400px 0px' })
+    observer.observe(target)
+    return () => observer.disconnect()
+  }, [pageKey, remaining, load])
+  return <button type="button" ref={button} className="session-show-more" data-testid={sessions ? 'more-sessions' : 'more-projects'}
+    onClick={() => load(pageKey)}>{sessions ? '显示更多会话' : '显示更多项目'}（剩余 {remaining}）<IconChevronRight size={12} /></button>
 }
 
 export interface LiveSessionStatus {
@@ -67,7 +94,7 @@ export function SessionList({
   mobileHome,
   sources,
   harnessNotice,
-  folds: { collapsed, toggle, expanded: expandedProjects, toggleExpanded, query },
+  folds: { collapsed, toggle, expanded: expandedProjects, toggleExpanded, query, pages, loadMore, selectedHostId },
   groups,
   loading,
   selectedSessionId,
@@ -120,13 +147,18 @@ export function SessionList({
     )
   }
 
+  const isSelected = (group: SessionGroup, row: SessionInfo) =>
+    row.sessionId === selectedSessionId && (!selectedHostId || group.hostId === selectedHostId)
+  const priority = (group: SessionGroup, row: SessionInfo) =>
+    isSelected(group, row) || !!row.running || !!row.pinned ||
+    (unreadSessions.size > 0 && unreadSessions.has(sessionActivityKey(group.hostId, row.sessionId)))
+
   function renderSession(group: SessionGroup, session: SessionInfo, includeProject = false) {
     const active = liveSession?.hostId === group.hostId && liveSession.sessionId === session.sessionId
       ? liveSession.state : session.running ? 'running' : 'idle'
     const state: SessionIndicatorState = active === 'idle' && unreadSessions.has(sessionActivityKey(group.hostId, session.sessionId))
       ? 'unread' : active
-    const selectedHost = wide?.selectedHostId ?? mobileHome?.hostId
-    const selected = session.sessionId === selectedSessionId && (!selectedHost || group.hostId === selectedHost)
+    const selected = isSelected(group, session)
     if (wide) {
       const editable = wide.connected && group.hostId === wide.selectedHostId
       return <WideSessionRow key={JSON.stringify([group.key, session.sessionId])} group={group} session={session} query={query}
@@ -176,6 +208,9 @@ export function SessionList({
             <h3 className="source-status-row"><span>{BACKEND_META[backend].label}</span><small>{notice}</small></h3>
           </section>
         )
+        // Search the entire directory first, then mount matching folders in batches.
+        const shown = collapsed[backend] ? sections : directoryPage(sections, 24 * (pages[backend] ?? 1),
+          group => projectActions.isPinned(group) || group.sessions.some(row => priority(group, row)))
         return <section className="backend-section" key={backend} aria-label={BACKEND_META[backend].label}>
           <h3><button className="backend-section-toggle" type="button" aria-expanded={!collapsed[backend]} onClick={() => toggle(backend)}>
             <IconChevronRight size={12} /><span>{BACKEND_META[backend].label}</span>
@@ -185,16 +220,16 @@ export function SessionList({
           {backend === 'harness' && wide?.sharedDshWindow && sections.every(group => group.hostId === wide.selectedHostId)
             ? wide.sharedDshWindow : null}</h3>
           {notice && !collapsed[backend] && <p className="source-status-note">{notice}</p>}
-          {!collapsed[backend] && sections.map(group => {
+          {!collapsed[backend] && shown.map(group => {
             const rows = wide || mobileHome ? group.sessions.filter(session => !session.pinned) : group.sessions
             const limitRows = wide ? !wide.searching : mobileHome && !mobileHome.searching
-            const currentHost = wide?.selectedHostId ?? mobileHome?.hostId
             const collapsedRows = limitRows && rows.length > 5
-              ? rows.filter((session, i) => i < 5 || (session.sessionId === selectedSessionId && group.hostId === currentHost)) : rows
+              ? rows.filter((session, i) => i < 5 || isSelected(group, session)) : rows
             const canExpand = collapsedRows.length < rows.length
             const expanded = !!expandedProjects[group.key]
-            const visible = expanded ? rows : collapsedRows
             const open = collapsed[group.key] !== true
+            const candidates = expanded ? rows : collapsedRows
+            const visible = open ? directoryPage(candidates, 60 * (pages[group.key] ?? 1), row => priority(group, row)) : []
             return (
               <section className="session-group" key={group.key}>
                 <ProjectRow group={group} query={query} open={open} unread={!open && hasUnread(group, rows)} wide={!!wide} showHost={showHost}
@@ -203,6 +238,8 @@ export function SessionList({
                 {open ? (
                   <div className="session-rows">
                     {visible.map(session => renderSession(group, session))}
+                    {visible.length < candidates.length && <MoreRows sessions pageKey={group.key}
+                      remaining={candidates.length - visible.length} load={loadMore} />}
                     {!rows.length && <span className="session-all-pinned">会话均已置顶</span>}
                     {canExpand && <button type="button" className="session-show-more" aria-expanded={expanded}
                       onClick={() => toggleExpanded(group.key)}>
@@ -215,6 +252,8 @@ export function SessionList({
               </section>
             )
           })}
+          {shown.length < sections.length &&
+            <MoreRows pageKey={backend} remaining={sections.length - shown.length} load={loadMore} />}
         </section>
       })}
     </div>

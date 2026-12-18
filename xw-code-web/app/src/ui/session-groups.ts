@@ -1,4 +1,25 @@
 import type { AgentBackend, RemoteHostInfo, SessionInfo, WorkspaceInfo } from '../lib/types.js'
+import { sameSnapshot } from '../lib/history-memory.js'
+
+// Priority items remain in their original positions and do not consume the
+// ordinary page. Loading another page always reveals additional rows.
+export function directoryPage<T>(rows: T[], limit: number, priority: (row: T) => boolean): T[] {
+  if (rows.length <= limit) return rows
+  let regular = 0
+  return rows.filter(row => priority(row) || regular++ < limit)
+}
+
+// Most background refreshes are unchanged. Compare the rows in place so even
+// a large multi-host catalog needs no serialized copies just to detect this.
+export function replaceCatalogSource<T extends { backend?: AgentBackend }>(previous: T[], source: AgentBackend, incoming: T[]): T[] {
+  let index = 0
+  const unchanged = previous.every(item =>
+    (item.backend ?? 'harness') !== source || sameSnapshot(item, incoming[index++]))
+  if (unchanged && index === incoming.length) return previous
+  const first = previous.findIndex(item => (item.backend ?? 'harness') === source)
+  if (first < 0) return [...previous, ...incoming]
+  return [...previous.slice(0, first), ...incoming, ...previous.slice(first).filter(item => (item.backend ?? 'harness') !== source)]
+}
 
 export type HostFilter = 'all' | string
 

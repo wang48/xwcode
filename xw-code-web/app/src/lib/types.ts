@@ -193,6 +193,9 @@ export interface ContextBreakdown {
   estimated?: boolean
 }
 
+/** Passive Codex prefetch must not start a native history read on an index miss. */
+export interface HistoryPreviewOptions { indexedOnly?: boolean }
+
 /** Whole-session or loaded-window conversation statistics. */
 export interface HistoryStats {
   turns?: number
@@ -469,7 +472,7 @@ export interface RemoteClient {
   agentBackends(): Promise<AgentBackendStatus[]>
   history(sessionId: string, options?: { limit?: number }): Promise<ChatMessage[]>
   /** Read a small recent page without selecting the session or claiming input. */
-  previewHistory?(sessionId: string, signal: AbortSignal): Promise<ChatMessage[]>
+  previewHistory?(sessionId: string, signal: AbortSignal, options?: HistoryPreviewOptions): Promise<ChatMessage[]>
 
   /** Create a session on the Host and return it (caller refreshes the catalog). */
   clipboardImage?(sessionId: string, name: string): Promise<string>

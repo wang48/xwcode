@@ -4,6 +4,7 @@ import remarkCjkFriendly from 'remark-cjk-friendly/parseOnly'
 import remarkGfm from 'remark-gfm'
 import { isExternalUrl } from './file-client'
 import { FileRef, LocalImage } from './local-files'
+import { wrapMarkdownTables } from './markdown-tables'
 
 /**
  * Full Markdown rendering for assistant messages.
@@ -19,6 +20,7 @@ import { FileRef, LocalImage } from './local-files'
  */
 
 const REMARK_PLUGINS = [remarkGfm, remarkCjkFriendly]
+const REHYPE_PLUGINS = [wrapMarkdownTables]
 
 // Drive paths are opened by our Host file preview. All other URLs use the Markdown sanitizer.
 function fileUrlTransform(url: string): string {
@@ -99,11 +101,6 @@ const COMPONENTS: Components = {
     }
     return <LocalImage path={url} alt={alt ?? ''} />
   },
-  table: ({ children }) => (
-    <div className="md-table">
-      <table>{children}</table>
-    </div>
-  ),
 }
 
 export interface MarkdownProps {
@@ -115,7 +112,7 @@ export const Markdown = memo(function Markdown({ text, streaming = false }: Mark
   const normalized = useMemo(() => normalizeAutolinkSpacing(text), [text])
   return (
     <div className="md">
-      <ReactMarkdown remarkPlugins={REMARK_PLUGINS} components={COMPONENTS} urlTransform={fileUrlTransform}>
+      <ReactMarkdown remarkPlugins={REMARK_PLUGINS} rehypePlugins={REHYPE_PLUGINS} components={COMPONENTS} urlTransform={fileUrlTransform}>
         {normalized}
       </ReactMarkdown>
       {streaming ? <span className="typing-cursor" aria-hidden="true" /> : null}

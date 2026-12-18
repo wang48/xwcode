@@ -64,9 +64,14 @@ export function Sidebar({
   const totalSessions = groups.reduce((total, group) => total + group.sessions.length, 0)
   const order = useSessionSourceOrder(groups, harnessNotice)
   const scroll = useRef<HTMLDivElement>(null)
+  const savedTop = useRef(0)
+  const hidden = inert || showSettingsHeading
   useLayoutEffect(() => {
-    if (scroll.current) scroll.current.scrollTop = 0
-  }, [folds.query])
+    savedTop.current = 0
+  }, [folds.scope])
+  useLayoutEffect(() => {
+    if (!hidden && scroll.current) scroll.current.scrollTop = savedTop.current
+  }, [folds.scope, hidden])
   const state = !host && !onReconnectHost && connection === 'disconnected' ? 'idle' : connection
   return (
     <aside id="workspace-sidebar" className="sidebar" data-testid="sidebar" aria-label={showSettingsHeading ? '设置' : '会话侧栏'} inert={inert}>
@@ -110,8 +115,10 @@ export function Sidebar({
           </div>
           {searchField}
         </div>
-        <div className="sidebar-scroll" ref={scroll}>
-          {order.editing ? <SourceOrderEditor order={order} /> : <SessionList
+        <div className="sidebar-scroll" ref={scroll} onScroll={event => {
+          if (!hidden) savedTop.current = event.currentTarget.scrollTop
+        }}>
+          {hidden ? null : order.editing ? <SourceOrderEditor order={order} /> : <SessionList
             wide={wide}
             sources={order.sources}
             harnessNotice={harnessNotice}

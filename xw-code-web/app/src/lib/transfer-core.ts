@@ -11,7 +11,7 @@
 // so the vendored MIT sources stay pristine. It also opts stream-open calls into
 // transfer frames for Hosts that advertise the capability.
 import type { RemoteClientCore } from '@dsh-remote/client-core'
-import type { EventPayload } from '@dsh-remote/protocol'
+import { MAX_HARNESS_API_TRANSFER_BYTES, type EventPayload } from '@dsh-remote/protocol'
 
 interface ChunkedTransfer {
   kind: 'chunked'
@@ -32,13 +32,6 @@ function isChunkedTransfer(value: unknown): value is ChunkedTransfer {
     && typeof value.totalBytes === 'number' && Number.isSafeInteger(value.totalBytes) && value.totalBytes > 0
 }
 
-function decodeBase64(data: string): Uint8Array {
-  const binary = atob(data)
-  const bytes = new Uint8Array(binary.length)
-  for (let index = 0; index < binary.length; index += 1) bytes[index] = binary.charCodeAt(index)
-  return bytes
-}
-
 /** Diagnostics for the oversized-frame path (also exposed on `window` for E2E). */
 export const frameTransferStats = { reassembled: 0, failed: 0, deliveries: 0, reads: 0, instances: 0, errors: [] as string[] }
 if (typeof globalThis !== 'undefined') {
@@ -56,7 +49,13 @@ export function withFrameTransfers(core: RemoteClientCore): RemoteClientCore {
     ;(globalThis as unknown as Record<string, unknown>).__DSH_FRAME_TRANSFERS_ENABLED__ = true
   }
   const readFrame = async (transfer: ChunkedTransfer): Promise<unknown> => {
-    const chunks: Uint8Array[] = []
+    if (transfer.totalBytes > MAX_HARNESS_API_TRANSFER_BYTES || transfer.totalChunks > transfer.totalBytes) {
+      throw new Error('The Host returned an invalid Harness Remote transfer size.')
+    }
+    // Assemble directly into one bounded buffer. A UTF-8 character can span
+    // chunks, so decode the completed frame only once.
+    const bytes = new Uint8Array(transfer.totalBytes)
+    let offset = 0
     for (let index = 0; index < transfer.totalChunks; index += 1) {
       frameTransferStats.reads += 1
       const result = await (core.rpc as unknown as (
@@ -66,16 +65,13 @@ export function withFrameTransfers(core: RemoteClientCore): RemoteClientCore {
       if (!isRecord(result) || typeof result.data !== 'string' || result.index !== index) {
         throw new Error('The Host returned an invalid Harness Remote transfer chunk.')
       }
-      chunks.push(decodeBase64(result.data))
+      const chunk = atob(result.data)
+      if (!chunk.length || offset + chunk.length > bytes.length) {
+        throw new Error('The Host returned an invalid Harness Remote transfer chunk size.')
+      }
+      for (let i = 0; i < chunk.length; i++) bytes[offset++] = chunk.charCodeAt(i)
     }
-    const total = chunks.reduce((sum, chunk) => sum + chunk.byteLength, 0)
-    if (total !== transfer.totalBytes) throw new Error('The Host returned an incomplete Harness Remote transfer.')
-    const bytes = new Uint8Array(total)
-    let offset = 0
-    for (const chunk of chunks) {
-      bytes.set(chunk, offset)
-      offset += chunk.byteLength
-    }
+    if (offset !== bytes.length) throw new Error('The Host returned an incomplete Harness Remote transfer.')
     return JSON.parse(new TextDecoder().decode(bytes)) as unknown
   }
 
@@ -86,61 +82,58 @@ export function withFrameTransfers(core: RemoteClientCore): RemoteClientCore {
     })
   }
 
-  // A chunked marker is broadcast to every `onEvent` subscriber of the core
-  // (each RemoteGateway stream subscribes). The Host allows each transfer to be
-  // read exactly once, so all subscribers must share one reassembly. Completed
-  // reassemblies are cached briefly: a slower subscriber may process the marker
-  // after the chunks were already consumed.
-  const inflight = new Map<string, Promise<unknown>>()
-  const completed = new Map<string, { frame: unknown; at: number }>()
-  const pruneCompleted = (): void => {
-    const cutoff = Date.now() - 120_000
-    for (const [id, entry] of completed) if (entry.at < cutoff) completed.delete(id)
-  }
-  const reassemble = (transfer: ChunkedTransfer): Promise<unknown> => {
-    const cached = completed.get(transfer.transferId)
-    if (cached !== undefined) return Promise.resolve(cached.frame)
-    let pending = inflight.get(transfer.transferId)
-    if (pending === undefined) {
-      pending = readFrame(transfer)
-        .then(frame => {
-          frameTransferStats.reassembled += 1
-          pruneCompleted()
-          completed.set(transfer.transferId, { frame, at: Date.now() })
-          while (completed.size > 16) completed.delete(completed.keys().next().value as string)
-          return frame
-        })
-        .catch(error => {
-          frameTransferStats.failed += 1
-          if (frameTransferStats.errors.length < 10) {
-            frameTransferStats.errors.push(`${transfer.transferId.slice(0, 8)}: ${error instanceof Error ? error.message : String(error)}`)
-          }
-          throw error
-        })
-        .finally(() => inflight.delete(transfer.transferId))
-      inflight.set(transfer.transferId, pending)
+  // The core broadcasts synchronously to every stream, but each subscriber
+  // runs later on the queue. Capture the shared read at receipt time so only
+  // queued deliveries retain a completed frame, even if the core stays idle.
+  type Delivery = { subscribers: Set<symbol>; frame?: Promise<unknown> }
+  const pending = new Map<string, Delivery>()
+  const consumed = new Set<string>()
+  const reassemble = async (transfer: ChunkedTransfer): Promise<unknown> => {
+    try {
+      const frame = await readFrame(transfer)
+      frameTransferStats.reassembled += 1
+      return frame
+    } catch (error) {
+      frameTransferStats.failed += 1
+      if (frameTransferStats.errors.length < 10) {
+        frameTransferStats.errors.push(`${transfer.transferId.slice(0, 8)}: ${error instanceof Error ? error.message : String(error)}`)
+      }
+      throw error
+    } finally {
+      // Host chunks are single-use, including after a partial read failure.
+      pending.delete(transfer.transferId)
+      consumed.add(transfer.transferId)
+      if (consumed.size > 16) consumed.delete(consumed.values().next().value as string)
     }
-    return pending
   }
 
   return new Proxy(core, {
     get(target, property) {
       if (property === 'onEvent') {
-        return (handler: (event: EventPayload) => void): (() => void) =>
-          target.onEvent((event: EventPayload) => {
+        return (handler: (event: EventPayload) => void): (() => void) => {
+          const subscriber = Symbol()
+          return target.onEvent((event: EventPayload) => {
             const transfer = event.event === 'harness.remote.frame' && isRecord(event.data) ? event.data.transfer : undefined
             if (isChunkedTransfer(transfer)) {
+              const id = transfer.transferId
+              if (consumed.has(id)) return
+              let delivery = pending.get(id)
+              if (!delivery) {
+                delivery = { subscribers: new Set() }
+                pending.set(id, delivery)
+              }
+              if (delivery.subscribers.has(subscriber)) return
+              delivery.subscribers.add(subscriber)
               frameTransferStats.deliveries += 1
               enqueue(async () => {
-                // Shared promise: only the first subscriber reads the chunks;
-                // the others wait for the same reassembled frame.
-                const frame = await reassemble(transfer)
+                const frame = await (delivery.frame ??= reassemble(transfer))
                 handler({ ...event, data: frame })
               })
               return
             }
             enqueue(() => handler(event))
           })
+        }
       }
       if (property === 'rpc') {
         return (method: string, params?: unknown, signal?: AbortSignal, options?: unknown): Promise<unknown> => {

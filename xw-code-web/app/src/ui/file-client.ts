@@ -24,6 +24,16 @@ const TOP_LEVEL_TTL_MS = 5 * 60_000
 const HOST_READ_CHUNK_BYTES = 2 * 1024 * 1024
 const candidateCache = new Map<string, CachedCandidate>()
 const topLevelCache = new Map<string, { entries: WorkspaceEntry[]; expiresAt: number }>()
+// Expiry checks on reads alone leave stale directory listings reachable
+// forever when the user keeps switching to new sessions.
+function cacheResult<T extends { expiresAt: number }>(cache: Map<string, T>, key: string, value: T, limit: number) {
+  const now = Date.now()
+  for (const [id, entry] of cache) if (entry.expiresAt <= now) cache.delete(id)
+  cache.delete(key)
+  if (cache.size >= limit) cache.delete(cache.keys().next().value!)
+  cache.set(key, value)
+}
+
 const topLevelInflight = new Map<string, Promise<TopLevelResult>>()
 
 interface TopLevelResult {
@@ -168,7 +178,9 @@ export function fileCandidates(rawPath: string, context: FileResolveContext): st
  * not repeated by the body image gallery.
  */
 export function extractImagePathsFromBody(text: string, extraExcludes: string[] = []): string[] {
-  if (text.trim() === '') return []
+  // Most replies have no images. Avoid building exclusion lists and scanning
+  // long unbroken base64 or log lines for a path on every such message.
+  if (!/\.(?:png|jpe?g|gif|webp|svg|bmp|ico|avif)\b/i.test(text)) return []
   const markdownSources = [...text.matchAll(/!\[[^\]]*\]\(([^)\s]+)\)/g)].map(match =>
     normalizeLocalPath(match[1] ?? ''),
   )
@@ -176,15 +188,14 @@ export function extractImagePathsFromBody(text: string, extraExcludes: string[] 
     [...markdownSources, ...extraExcludes].map(source => normalizeLocalPath(source)).filter(Boolean),
   )
   const paths: string[] = []
-  const matches = text.match(BODY_IMAGE_RE) ?? []
-  for (const match of matches) {
+  for (const [match] of text.matchAll(BODY_IMAGE_RE)) {
     let candidate = match.trim().replace(/^[([{]+/, '').replace(/[)\],.;:!?]+$/, '')
     if (candidate === '' || candidate.length > 500) continue
     if (isExternalUrl(candidate)) continue
     const normalized = normalizeLocalPath(candidate)
     if (normalized === '' || excluded.has(normalized)) continue
     if (paths.includes(normalized)) continue
-    paths.push(normalized)
+    paths.push((' ' + normalized).slice(1))
     if (paths.length >= 6) break
   }
   return paths
@@ -231,90 +242,42 @@ export function mimeForPath(path: string): string {
   return 'text/plain'
 }
 
-function base64ToBytes(base64: string): Uint8Array | undefined {
-  try {
-    const binary = atob(base64)
-    const bytes = new Uint8Array(binary.length)
-    for (let index = 0; index < binary.length; index += 1) bytes[index] = binary.charCodeAt(index)
-    return bytes
-  } catch {
-    return undefined
-  }
+export function decodeChunk(data: string) {
+  const binary = atob(data)
+  const bytes = new Uint8Array(binary.length)
+  for (let index = 0; index < binary.length; index += 1) bytes[index] = binary.charCodeAt(index)
+  return bytes
 }
 
-function bytesToBase64(bytes: Uint8Array): string {
-  let binary = ''
-  const chunkSize = 0x8000
-  for (let offset = 0; offset < bytes.length; offset += chunkSize) {
-    binary += String.fromCharCode(...bytes.subarray(offset, offset + chunkSize))
-  }
-  return btoa(binary)
+export interface ReadFileResult {
+  file: Pick<HostFileRead, 'bytes' | 'absolutePath'> & { content: Blob }
+  path: string
 }
 
 /**
- * The contract default read length (4MiB) is larger than the Host's 2MiB cap.
- * Read images/text in 2MiB ranges and merge them before returning.
+ * Keep only the current base64 range. Blob parts can be joined without
+ * building a second contiguous buffer or re-encoding the whole file.
  */
 async function readWholeFile(
   client: RemoteClient,
   sessionId: string,
   path: string,
   options?: ReadFileOptions,
-): Promise<HostFileRead> {
-  if (options?.offset !== undefined || options?.length !== undefined) {
-    const length =
-      options?.length !== undefined ? Math.min(options.length, HOST_READ_CHUNK_BYTES) : undefined
-    return client.readFile(sessionId, path, {
-      ...options,
-      ...(length !== undefined ? { length } : {}),
-    })
-  }
-
-  const chunks: Uint8Array[] = []
-  let last: HostFileRead | undefined
-  let offset = 0
+): Promise<ReadFileResult['file']> {
+  const range = options?.offset !== undefined || options?.length !== undefined
+  const chunks: Blob[] = []
+  let offset = options?.offset ?? 0
+  const length = Math.min(options?.length ?? HOST_READ_CHUNK_BYTES, HOST_READ_CHUNK_BYTES)
   for (let index = 0; index < 64; index += 1) {
-    const file = await client.readFile(sessionId, path, {
-      offset,
-      length: HOST_READ_CHUNK_BYTES,
-    })
-    last = file
-    const bytes = base64ToBytes(file.data) ?? new Uint8Array()
-    chunks.push(bytes)
-    offset += bytes.length
-    if (file.eof === true || bytes.length === 0) break
-    if (file.bytes !== undefined && offset >= file.bytes) break
+    const { data, bytes, absolutePath, eof } = await client.readFile(sessionId, path, { offset, length })
+    const chunk = new Blob([decodeChunk(data)])
+    chunks.push(chunk)
+    offset += chunk.size
+    if (range || eof || chunk.size === 0 || (bytes !== undefined && offset >= bytes)) {
+      return { bytes, absolutePath, content: new Blob(chunks, { type: mimeForPath(absolutePath ?? path) }) }
+    }
   }
-  if (last === undefined) throw new Error('无法读取文件')
-  const total = chunks.reduce((sum, chunk) => sum + chunk.length, 0)
-  const merged = new Uint8Array(total)
-  let cursor = 0
-  for (const chunk of chunks) {
-    merged.set(chunk, cursor)
-    cursor += chunk.length
-  }
-  return { ...last, offset: 0, eof: true, data: bytesToBase64(merged) }
-}
-
-export function blobUrlFromBase64(base64: string, mime: string): string | undefined {
-  const bytes = base64ToBytes(base64)
-  if (bytes === undefined) return undefined
-  return URL.createObjectURL(new Blob([bytes as unknown as BlobPart], { type: mime }))
-}
-
-export function decodeBase64Text(base64: string): string {
-  const bytes = base64ToBytes(base64)
-  if (bytes === undefined) return ''
-  try {
-    return new TextDecoder('utf-8', { fatal: false }).decode(bytes)
-  } catch {
-    return ''
-  }
-}
-
-export interface ReadFileResult {
-  file: HostFileRead
-  path: string
+  throw new Error('文件太大，无法完整预览')
 }
 
 function relativeForFallback(rawPath: string, context: FileResolveContext): string | undefined {
@@ -381,7 +344,7 @@ async function topLevelDirectories(client: RemoteClient, sessionId: string): Pro
   const result = await promise
   topLevelInflight.delete(sessionId)
   if (result.entries.length > 0) {
-    topLevelCache.set(sessionId, { entries: result.entries, expiresAt: Date.now() + TOP_LEVEL_TTL_MS })
+    cacheResult(topLevelCache, sessionId, { entries: result.entries, expiresAt: Date.now() + TOP_LEVEL_TTL_MS }, 8)
   }
   return result
 }
@@ -443,7 +406,7 @@ export async function readFileWithCandidates(
   for (const candidate of debug.candidates) {
     try {
       const file = await readWholeFile(client, sessionId, candidate, options)
-      candidateCache.set(key, { path: candidate, expiresAt: Date.now() + CANDIDATE_TTL_MS })
+      cacheResult(candidateCache, key, { path: candidate, expiresAt: Date.now() + CANDIDATE_TTL_MS }, 256)
       debug.resolvedPath = candidate
       recordDebug(debug)
       return { file, path: candidate }
@@ -471,7 +434,7 @@ export async function readFileWithCandidates(
     for (const candidate of fallbackCandidates) {
       try {
         const file = await readWholeFile(client, sessionId, candidate, options)
-        candidateCache.set(key, { path: candidate, expiresAt: Date.now() + CANDIDATE_TTL_MS })
+        cacheResult(candidateCache, key, { path: candidate, expiresAt: Date.now() + CANDIDATE_TTL_MS }, 256)
         debug.resolvedPath = candidate
         recordDebug(debug)
         return { file, path: candidate }
@@ -490,31 +453,22 @@ export async function readFileWithCandidates(
   throw new Error(`无法读取工作区文件（${rawPath}）：${finalError}`)
 }
 
-const IMAGE_PATH_RE = /(?:[A-Za-z]:[\\/]|\/|\.{1,2}\/)?[\w@.\\/-]*[\w-]\.(?:png|jpe?g|webp|gif)\b/gi
+// Try once per path token, plus Windows drives anywhere in the text. Starting
+// again at every character of a long log line made failed matches quadratic.
+const IMAGE_PATH_RE = /(?:([a-z]:[\\/])|^|[^\w@.\\/-])([\w@.\\/-]*[\w-]\.(?:png|jpe?g|webp|gif)\b)/gi
 const BODY_IMAGE_RE =
   /(?:[A-Za-z]:[\\/][^\s"'`<>|]*?|(?:\.{1,2}\/)?[\w@.\\/-]*?[\w-])\.(?:png|jpe?g|gif|webp|svg|bmp|ico|avif)\b/gi
 
-function collectStrings(value: unknown, out: string[], depth = 0): void {
+function* imagePathsIn(value: unknown, depth = 0): Iterable<string> {
   if (depth > 6) return
   if (typeof value === 'string') {
-    out.push(value)
-    return
+    if (!value.includes('.')) return
+    for (const [, drive = '', path] of value.matchAll(IMAGE_PATH_RE)) yield drive + path
+  } else if (typeof value === 'object' && value !== null) {
+    for (const item of Array.isArray(value) ? value : Object.values(value)) {
+      yield* imagePathsIn(item, depth + 1)
+    }
   }
-  if (Array.isArray(value)) {
-    for (const item of value) collectStrings(item, out, depth + 1)
-    return
-  }
-  if (typeof value === 'object' && value !== null) {
-    for (const item of Object.values(value)) collectStrings(item, out, depth + 1)
-  }
-}
-
-function imagePathsIn(text: string | undefined): string[] {
-  if (text === undefined || text === '') return []
-  const found: string[] = []
-  const matches = text.match(IMAGE_PATH_RE)
-  if (matches !== null) found.push(...matches)
-  return found
 }
 
 /** Extract up to 6 local image paths from a tool's card/input/output/text. */
@@ -525,23 +479,23 @@ export function extractImagePathsFromMessage(message: {
   toolDetail?: string
   text?: string
 }): string[] {
-  const raw: string[] = []
+  let input: unknown = message.toolInput
   if (message.toolInput !== undefined) {
     try {
-      collectStrings(JSON.parse(message.toolInput), raw)
+      input = JSON.parse(message.toolInput)
     } catch {
-      raw.push(message.toolInput)
+      // Plain-text tool inputs are scanned directly.
     }
   }
-  for (const text of [message.toolOutput, message.toolCard, message.toolDetail, message.text]) {
-    if (text !== undefined) raw.push(...imagePathsIn(text))
-  }
   const paths: string[] = []
-  for (const item of raw) {
+  for (const item of [input, message.toolOutput, message.toolCard, message.toolDetail, message.text]) {
     for (const candidate of imagePathsIn(item)) {
       if (isExternalUrl(candidate)) continue
       const normalized = normalizeLocalPath(candidate)
-      if (normalized !== '' && !paths.includes(normalized)) paths.push(normalized)
+      if (normalized !== '' && !paths.includes(normalized)) {
+        // A cached path should not keep its entire tool log alive as a substring.
+        paths.push((' ' + normalized).slice(1))
+      }
       if (paths.length >= 6) return paths
     }
   }

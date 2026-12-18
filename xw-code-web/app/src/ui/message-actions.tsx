@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useRef, useState, type ReactNode } from 'react'
 import type { ChatMessage, RemoteClient } from '../lib/types.js'
 import { IconClipboard, IconShare, IconThumbDown, IconThumbUp } from './icons'
+import { formatMessageClock, formatMessageTimestamp } from './format'
 import { formatTokens } from './usage.js'
 import { copyText } from './clipboard'
 
@@ -27,13 +28,9 @@ function MessageTime({ at, sent = false }: { at?: number; sent?: boolean }) {
   if (at === undefined || at <= 0 || !Number.isFinite(at)) return null
   const date = new Date(at)
   if (!Number.isFinite(date.getTime())) return null
-  const clock = date.toLocaleTimeString('zh-CN', {
-    hour: '2-digit',
-    minute: '2-digit',
-    hour12: false,
-  })
+  const clock = formatMessageClock(date)
   return <time className="message-time" data-testid={sent ? 'user-message-time' : 'message-time'} dateTime={date.toISOString()}
-    title={date.toLocaleString('zh-CN')} aria-label={`${clock} ${sent ? '发送' : '完成'}`}>{clock}{!sent && <span> 完成</span>}</time>
+    title={formatMessageTimestamp(date)} aria-label={`${clock} ${sent ? '发送' : '完成'}`}>{clock}{!sent && <span> 完成</span>}</time>
 }
 
 export function CompletionTime({ at }: { at?: number }) {

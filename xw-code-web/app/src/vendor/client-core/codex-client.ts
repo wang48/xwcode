@@ -115,6 +115,8 @@ export interface CodexThreadListPage {
 }
 
 export interface CodexHistoryView {
+  itemsRevision?: string
+  itemsUnchanged?: true
   permissionPreset?: string
   observedState: CodexObservedState
   hasExplicitObservation: boolean
@@ -284,9 +286,31 @@ export class CodexRemoteClient {
     return projectCodexHistoryView(result)
   }
 
+  /** Only after this Host advertises v1 on the thread's metadata read. */
+  async displayHistory(threadId: string, signal?: AbortSignal, ifItemsRevision?: string): Promise<CodexHistoryView> {
+    const result = await this.call('dsh/threadDisplayHistory', {
+      threadId, version: 1, ...(ifItemsRevision && { ifItemsRevision }),
+    }, true, signal)
+    if (!isRecord(result) || !isRecord(result.session) || result.session.id !== `codex:${threadId}` ||
+        result.session.nativeId !== threadId || result.session.backend !== 'codex' ||
+        typeof result.running !== 'boolean' || typeof result.hasExplicitObservation !== 'boolean' ||
+        result.observedState !== codexObservedState(result) ||
+        (result.awaitingSync !== false && result.awaitingSync !== 'pending' && result.awaitingSync !== 'active') ||
+        !Array.isArray(result.items) || !result.items.every(item => isDisplayHistoryItem(item, threadId)) ||
+        (result.itemsRevision !== undefined && (typeof result.itemsRevision !== 'string' ||
+          !/^[a-f0-9]{64}$/.test(result.itemsRevision) || result.running || result.awaitingSync || result.observedState !== 'idle')) ||
+        (result.itemsUnchanged !== undefined && (result.itemsUnchanged !== true || !ifItemsRevision ||
+          result.itemsRevision !== ifItemsRevision || result.items.length !== 0))) {
+      throw invalidResponse('display history')
+    }
+    // Explicit null clears a previous permission. An omitted key leaves it alone.
+    if ('permissionPreset' in result) result.permissionPreset = codexPermissionMode(result)
+    return result as unknown as CodexHistoryView
+  }
+
   /** Request one bounded preview. Older Hosts may reject it without loading the full transcript. */
-  async historyTail(threadId: string, maxTurns: number, signal?: AbortSignal): Promise<CodexHistoryView & { hasMoreTurns: boolean }> {
-    const result = await this.call('dsh/threadHistoryTail', { threadId, maxTurns }, false, signal)
+  async historyTail(threadId: string, maxTurns: number, signal?: AbortSignal, indexedOnly = false): Promise<CodexHistoryView & { hasMoreTurns: boolean }> {
+    const result = await this.call('dsh/threadHistoryTail', { threadId, maxTurns, ...(indexedOnly && { indexedOnly: true }) }, false, signal)
     if (!isRecord(result) || !isRecord(result.session) || result.session.id !== `codex:${threadId}` ||
         !Array.isArray(result.items) || typeof result.hasMoreTurns !== 'boolean' ||
         !result.items.every(item => isRecord(item) && item.sessionId === `codex:${threadId}`)) {
@@ -388,10 +412,10 @@ export class CodexRemoteClient {
   ): Promise<unknown> {
     const envelope = { method, params }
     if (!transfer) return this.core.rpc('codex.app.call', envelope, signal)
-    return this.callTransferred(new TextEncoder().encode(JSON.stringify(envelope)), signal)
+    return this.callTransferred(new TextEncoder().encode(JSON.stringify(envelope)), signal, method === 'dsh/threadDisplayHistory')
   }
 
-  private async callTransferred(encoded: Uint8Array, signal?: AbortSignal): Promise<unknown> {
+  private async callTransferred(encoded: Uint8Array, signal: AbortSignal | undefined, cancelPendingRead: boolean): Promise<unknown> {
     signal?.throwIfAborted()
     if (encoded.byteLength === 0 || encoded.byteLength > MAX_CODEX_APP_TRANSFER_BYTES) {
       throw new RemoteGatewayError('INVALID_MESSAGE', 'The Codex request exceeds the transfer limit.')
@@ -400,6 +424,7 @@ export class CodexRemoteClient {
     const totalChunks = Math.ceil(encoded.byteLength / CODEX_APP_TRANSFER_CHUNK_BYTES)
     const opened = this.core.rpc('codex.app.transfer.open', { transferId, totalBytes: encoded.byteLength, totalChunks })
     let allocation: Promise<unknown> = opened
+    let committingRead = false
     let needsClose = false
     try {
       await untilAbort(opened, signal)
@@ -412,7 +437,9 @@ export class CodexRemoteClient {
       signal?.throwIfAborted()
       const commit = this.core.rpc<CodexAppTransferCommitResult>('codex.app.transfer.commit', { transferId })
       allocation = commit
+      committingRead = cancelPendingRead
       const committed = await untilAbort(commit, signal)
+      committingRead = false
       if (committed.kind === 'inline') return committed.response
       if (committed.transferId !== transferId
         || committed.totalBytes <= 0
@@ -429,19 +456,48 @@ export class CodexRemoteClient {
           signal,
         )
         if (result.transferId !== transferId || result.index !== index) throw invalidResponse('transfer ordering')
-        const chunk = base64ToBytes(result.data)
         const expected = Math.min(CODEX_APP_TRANSFER_CHUNK_BYTES, committed.totalBytes - offset)
-        if (chunk.byteLength !== expected) throw invalidResponse('transfer chunk')
-        response.set(chunk, offset)
-        offset += chunk.byteLength
+        decodeTransferChunk(result.data, response.subarray(offset, offset + expected))
+        offset += expected
       }
       return JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(response)) as unknown
     } finally {
       const close = () => this.core.rpc('codex.app.transfer.close', { transferId }, undefined, CODEX_CLOSE_TIMEOUT_MS).catch(() => undefined)
-      if (signal?.aborted) void allocation.then(close, close)
+      if (signal?.aborted && committingRead) {
+        // The v1 Host can discard a pending read before serializing it. Keep
+        // the late cleanup if close raced ahead of commit or its reply was lost.
+        void close().then(result => {
+          if (!isRecord(result) || result.closed !== true) void allocation.then(close, close)
+        })
+      } else if (signal?.aborted) void allocation.then(close, close)
       else if (needsClose) await untilAbort(close(), signal).catch(() => undefined)
     }
   }
+}
+
+// Full histories arrive across the same trust boundary as native items. Keep
+// thread identity, inline image restrictions and clipboard filenames intact.
+function isDisplayHistoryItem(item: unknown, threadId: string): boolean {
+  return isRecord(item) && item.sessionId === `codex:${threadId}` && item.backend === 'codex' &&
+    typeof item.id === 'string' && typeof item.kind === 'string' &&
+    isRecord(item.nativeRef) && item.nativeRef.threadId === threadId && typeof item.nativeRef.turnId === 'string' &&
+    (item.text === undefined || typeof item.text === 'string') &&
+    (item.usageLimit === undefined || isDisplayUsageLimit(item.usageLimit)) &&
+    (item.role === undefined || item.role === 'user' || item.role === 'assistant') &&
+    (item.images === undefined || Array.isArray(item.images) && item.images.every(image =>
+      isRecord(image) && typeof image.uri === 'string' && parseDataImageUrl(image.uri) !== undefined &&
+      (image.name === undefined || typeof image.name === 'string'))) &&
+    (item.clipboardFiles === undefined || Array.isArray(item.clipboardFiles) && item.clipboardFiles.every(name =>
+      typeof name === 'string' && codexClipboardMediaType(name) !== undefined))
+}
+
+function isDisplayUsageLimit(limit: unknown): boolean {
+  if (!isRecord(limit)) return false
+  const { resetsAt, retryAtText } = limit
+  if (resetsAt !== undefined && (typeof resetsAt !== 'number' || resetsAt <= 0 || !Number.isFinite(new Date(resetsAt).getTime()))) return false
+  // Apply the same restricted date/time grammar as a native quota notice.
+  return retryAtText === undefined || typeof retryAtText === 'string' &&
+    codexUsageLimit({ code: 'usageLimitExceeded', message: 'Try again at ' + retryAtText })?.retryAtText === retryAtText
 }
 
 function hasImageInput(params: unknown): boolean {
@@ -959,10 +1015,18 @@ function upsertItems(current: DisplayHistoryItem[], incoming: DisplayHistoryItem
 
 function appendItemText(state: CodexTimelineState, itemId: string, delta: string): CodexTimelineState {
   const index = state.items.findIndex(item => item.nativeRef.itemId === itemId)
-  if (index < 0) return state
+  return index < 0 ? state : appendDisplayDelta(state, index, delta)
+}
+
+function appendDisplayDelta(state: CodexTimelineState, index: number, delta: string): CodexTimelineState {
+  const current = state.items[index]!
+  const prefix = current.text ?? ''
+  // Once clipped, further appends cannot change this display row. Let the
+  // completion or replacement frame supply the final text and status.
+  if (current.status === 'running' && prefix.length === MAX_DISPLAY_ITEM_TEXT + 2 && prefix.endsWith('\n…')) return state
+  const text = prefix.length + delta.length <= MAX_DISPLAY_ITEM_TEXT ? prefix + delta : boundedText(prefix, delta)
   const items = [...state.items]
-  const current = items[index]!
-  items[index] = { ...current, text: boundedText(`${current.text ?? ''}${delta}`), status: 'running' }
+  items[index] = { ...current, text, status: 'running' }
   return { ...state, items }
 }
 
@@ -983,10 +1047,7 @@ function appendOrCreateStatusItem(
 ): CodexTimelineState {
   const index = state.items.findIndex(item => item.nativeRef.itemId === itemId && item.details?.type === type)
   if (index < 0) return replaceOrCreateStatusItem(state, itemId, turnId, type, delta)
-  const items = [...state.items]
-  const current = items[index]!
-  items[index] = { ...current, text: boundedText(`${current.text ?? ''}${delta}`), status: 'running' }
-  return { ...state, items }
+  return appendDisplayDelta(state, index, delta)
 }
 
 function replaceOrCreateStatusItem(
@@ -1067,13 +1128,17 @@ function itemText(item: Record<string, unknown>): string | undefined {
     ? item.content
     : Array.isArray(item.input) ? item.input : undefined
   if (content === undefined) return undefined
-  const parts = content.flatMap(value => {
-    if (typeof value === 'string') return [value]
-    if (!isRecord(value)) return []
-    if (typeof value.text === 'string') return [value.text]
-    return typeof value.content === 'string' ? [value.content] : []
-  })
-  return parts.length > 0 ? boundedText(parts.join('\n')) : undefined
+  const parts: string[] = []
+  let length = 0
+  for (const value of content) {
+    const text = typeof value === 'string' ? value : isRecord(value)
+      ? (typeof value.text === 'string' ? value.text : value.content) : undefined
+    if (typeof text !== 'string') continue
+    length += (parts.length ? 1 : 0) + text.length
+    parts.push(text)
+    if (length > MAX_DISPLAY_ITEM_TEXT) break
+  }
+  return parts.length > 0 ? boundedJoin(parts, '\n') : undefined
 }
 
 function itemImages(item: Record<string, unknown>): DisplayImage[] {
@@ -1211,7 +1276,7 @@ function toolLabel(item: Record<string, unknown>): string | undefined {
   if (typeof item.tool === 'string') return item.tool
   if (typeof item.server === 'string' && typeof item.name === 'string') return `${item.server}: ${item.name}`
   if (typeof item.command === 'string') return item.command
-  if (Array.isArray(item.command) && item.command.every(value => typeof value === 'string')) return item.command.join(' ')
+  if (Array.isArray(item.command) && item.command.every(value => typeof value === 'string')) return boundedJoin(item.command, ' ')
   return typeof item.type === 'string' ? item.type : undefined
 }
 
@@ -1219,7 +1284,7 @@ function commandExecutionText(item: Record<string, unknown>): string | undefined
   const command = toolLabel(item)
   const output = typeof item.aggregatedOutput === 'string' ? item.aggregatedOutput : undefined
   if (command === undefined) return output === undefined ? undefined : boundedText(output)
-  return boundedText(output === undefined || output === '' ? command : `${command}\n\n${output}`)
+  return output ? boundedText(command, '\n\n', output) : boundedText(command)
 }
 
 function toolCallText(item: Record<string, unknown>, running: boolean): string | undefined {
@@ -1254,7 +1319,7 @@ function toolCallText(item: Record<string, unknown>, running: boolean): string |
   const rawResult = item.result ?? item.contentItems
   const result = itemText(isRecord(rawResult) ? rawResult : {})
     ?? (toolItemImages(item).length > 0 ? undefined : compactUnknown(rawResult))
-  return boundedText([label, error, result].filter((value): value is string => value !== undefined && value !== '').join('\n\n')) || undefined
+  return boundedJoin([label, error, result].filter((value): value is string => value !== undefined && value !== ''), '\n\n') || undefined
 }
 
 function fileChangeText(value: unknown): string {
@@ -1264,12 +1329,12 @@ function fileChangeText(value: unknown): string {
     const kind = typeof change.kind === 'string' ? change.kind : 'update'
     return [`[${kind}] ${change.path}`]
   })
-  return boundedText(changes.length === 0 ? 'File changes' : changes.join('\n'))
+  return changes.length === 0 ? 'File changes' : boundedJoin(changes, '\n')
 }
 
 function textArray(value: unknown): string | undefined {
   return Array.isArray(value) && value.every(part => typeof part === 'string')
-    ? boundedText(value.join('\n'))
+    ? boundedJoin(value, '\n')
     : undefined
 }
 
@@ -1283,10 +1348,32 @@ function compactUnknown(value: unknown): string | undefined {
   }
 }
 
-function boundedText(value: string): string {
-  return value.length <= MAX_DISPLAY_ITEM_TEXT
-    ? value
-    : `${value.slice(0, MAX_DISPLAY_ITEM_TEXT)}\n…`
+function boundedJoin(parts: string[], separator: string): string {
+  let length = 0
+  for (let index = 0; index < parts.length; index++) {
+    const before = index ? separator : ''
+    length += before.length + parts[index]!.length
+    if (length > MAX_DISPLAY_ITEM_TEXT) {
+      return boundedText(parts.slice(0, index).join(separator), before, parts[index]!)
+    }
+  }
+  return parts.join(separator)
+}
+
+function boundedText(...parts: string[]): string {
+  // Clip before joining. Joining the visible fragments also copies a sliced
+  // prefix out of a potentially huge string retained by the history view.
+  let remaining = MAX_DISPLAY_ITEM_TEXT
+  for (let i = 0; i < parts.length; i++) {
+    const part = parts[i]!
+    if (part.length > remaining) {
+      parts.length = i
+      parts.push(part.slice(0, remaining), '\n…')
+      break
+    }
+    remaining -= part.length
+  }
+  return parts.length === 1 ? parts[0]! : parts.join('')
 }
 
 export function isAcceptedCodexSteer(item: Record<string, unknown>): boolean {
@@ -1355,17 +1442,18 @@ function bytesToBase64(value: Uint8Array): string {
   return btoa(binary)
 }
 
-function base64ToBytes(value: string): Uint8Array {
+function decodeTransferChunk(value: string, target: Uint8Array): void {
+  if (typeof value !== 'string' || value.length !== Math.ceil(target.length / 3) * 4) throw invalidResponse('transfer chunk')
   let binary: string
   try {
     binary = atob(value)
   } catch {
     throw invalidResponse('transfer data')
   }
-  const bytes = new Uint8Array(binary.length)
-  for (let index = 0; index < binary.length; index += 1) bytes[index] = binary.charCodeAt(index)
-  if (bytesToBase64(bytes) !== value) throw invalidResponse('transfer data')
-  return bytes
+  // Check the canonical spelling directly, without rebuilding the binary
+  // string one character at a time or allocating another chunk of bytes.
+  if (binary.length !== target.length || btoa(binary) !== value) throw invalidResponse('transfer data')
+  for (let index = 0; index < binary.length; index += 1) target[index] = binary.charCodeAt(index)
 }
 
 function invalidResponse(part: string): RemoteGatewayError {

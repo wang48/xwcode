@@ -485,6 +485,25 @@ async function checkMobileControls(browser, width, theme) {
   }
 }
 
+// Chrome Headless Shell puts each tab in a separate virtual window. Activating
+// the second one alone leaves the first visible and focused. Minimize its
+// virtual window so Chromium delivers real blur and visibilitychange events.
+async function backgroundPage(page, other) {
+  await other.bringToFront()
+  if (!/^chrome-headless-shell(?:\.exe)?$/i.test(path.basename(process.env.CHROME_PATH ?? ''))) {
+    return () => page.bringToFront()
+  }
+  const session = await page.createCDPSession()
+  const { windowId } = await session.send('Browser.getWindowForTarget')
+  const change = windowState => session.send('Browser.setWindowBounds', { windowId, bounds: { windowState } })
+  await change('minimized')
+  return async () => {
+    await change('normal')
+    await session.detach()
+    await page.bringToFront()
+  }
+}
+
 async function checkCompletionBadges(browser, mobile) {
   const { ctx, page, root } = await prepare(browser, mobile)
   try {
@@ -534,14 +553,87 @@ async function checkCompletionBadges(browser, mobile) {
       await page.waitForSelector(state(second, 'running'))
       const otherTab = await ctx.newPage()
       try {
-        await otherTab.bringToFront()
+        const restore = await backgroundPage(page, otherTab)
         await page.waitForFunction(() => !document.hasFocus())
         await change('s-3', false)
         await waitCount(1)
-        await page.bringToFront()
+        await restore()
         await waitCount(0)
       } finally { await otherTab.close() }
     }
+  } finally { await ctx.close() }
+}
+
+async function checkSyncIndicator(browser) {
+  const { ctx, page, root } = await prepare(browser, false)
+  try {
+    const status = '[data-testid="session-sync-status"]'
+    const waitFor = label => page.waitForFunction((selector, text) =>
+      document.querySelector(selector)?.textContent === text, {}, status, label)
+    await page.click(row(root, 'Codex', 'codex:review-1'))
+    await waitFor('已同步')
+    const transitions = await page.$eval(status, async element => {
+      const changes = []
+      const observer = new MutationObserver(() => changes.push(element.textContent))
+      observer.observe(element, { childList: true, subtree: true, characterData: true })
+      window.reportSync = phase => window.__dshClient.emit({ type: 'session/historySync', sessionId: 'codex:review-1', phase })
+      window.reportSync('updating')
+      await new Promise(resolve => setTimeout(resolve, 50))
+      window.reportSync('current')
+      await new Promise(resolve => setTimeout(resolve, 450))
+      observer.disconnect()
+      return changes
+    })
+    assert.deepEqual(transitions, [])
+    await page.evaluate(() => window.reportSync('updating'))
+    await waitFor('同步中')
+    await page.evaluate(() => window.reportSync('retrying'))
+    await waitFor('等待重试')
+    await page.evaluate(() => window.reportSync('current'))
+    await waitFor('已同步')
+  } finally { await ctx.close() }
+}
+
+async function checkLongDirectory(browser) {
+  const { ctx, page, root } = await prepare(browser, false, 'ready', false, () => {
+    const client = window.__dshClient
+    const list = client.listBackendCatalog.bind(client)
+    client.listBackendCatalog = async backend => {
+      const result = await list(backend)
+      if (backend === 'codex') for (let i = 0; i < 100; i++) {
+        const workspaceId = 'project-' + i
+        const sessionId = 'codex:batch-' + i
+        result.workspaces.push({ backend, workspaceId, title: workspaceId, path: '/' + workspaceId, sessionIds: [sessionId] })
+        result.sessions.push({ backend, workspaceId, sessionId, title: sessionId, updatedAt: 10000 - i })
+      }
+      return result
+    }
+  })
+  try {
+    const projects = section(root, 'Codex') + ' [data-workspace-id]'
+    const count = () => page.$$eval(projects, items => items.length)
+    const scroll = root + ' .sidebar-scroll'
+    assert.equal(await count(), 24)
+    await page.$eval(scroll, target => { target.scrollTop = target.scrollHeight })
+    await page.waitForSelector(group(root, 'Codex', 'project-45'))
+    const top = await page.$eval(scroll, target => target.scrollTop)
+    assert.ok(top > 0 && await count() < 102)
+    await page.click('[data-testid="sidebar-toggle"]')
+    await page.waitForSelector(projects, { hidden: true })
+    assert.equal(await count(), 0)
+    await page.click('[data-testid="sidebar-toggle"]')
+    await page.waitForSelector(group(root, 'Codex', 'project-45'))
+    assert.equal(await page.$eval(scroll, target => target.scrollTop), top)
+    const search = root + ' [data-testid="session-search"]'
+    await page.type(search, 'codex:batch-')
+    await page.waitForFunction(selector => document.querySelectorAll(selector).length === 24, {}, projects)
+    assert.equal(await page.$eval(scroll, target => target.scrollTop), 0)
+    await page.type(search, '99')
+    await page.waitForSelector(row(root, 'Codex', 'codex:batch-99'), { visible: true })
+    assert.equal(await count(), 1)
+    await page.keyboard.press('Escape')
+    await page.waitForSelector(row(root, 'Codex', 'codex:review-1'))
+    assert.ok(await count() < 102)
   } finally { await ctx.close() }
 }
 
@@ -690,9 +782,9 @@ async function exerciseInputHandoff(page) {
   assert.match(await page.$eval('.writer-notice-copy', el => el.textContent), /原生 Codex/)
   const otherTab = await page.browserContext().newPage()
   try {
-    await otherTab.bringToFront()
+    const restore = await backgroundPage(page, otherTab)
     await page.waitForFunction(() => document.querySelector('.writer-notice-copy')?.textContent.includes('切到后台后已取消等待'), { polling: 100 })
-    await page.bringToFront()
+    await restore()
   } finally {
     await otherTab.close()
   }
@@ -855,9 +947,9 @@ async function exerciseInputHandoff(page) {
   await page.waitForFunction(() => document.querySelector('[data-testid="write-control-action"]')?.textContent === '取消等待')
   const backgroundTab = await page.browserContext().newPage()
   try {
-    await backgroundTab.bringToFront()
+    const restore = await backgroundPage(page, backgroundTab)
     await page.waitForFunction(() => document.querySelector('.writer-notice-copy')?.textContent.includes('切到后台后已取消等待'), {polling:100})
-    await page.bringToFront()
+    await restore()
   } finally {
     await backgroundTab.close()
   }
@@ -911,9 +1003,9 @@ async function exerciseInputHandoff(page) {
   assert.equal(await page.$eval(input, el => el.value), '下一条')
   const away = await page.browserContext().newPage()
   try {
-    await away.bringToFront()
+    const restore = await backgroundPage(page, away)
     await page.evaluate(() => window.queueItems.push({ id: 'native', text: '其他设备的消息', imageCount: 0, canSteer: false, canRemove: true, steerUnavailableReason: 'external' }))
-    await page.bringToFront()
+    await restore()
     await page.waitForSelector('.codex-queue-item', { visible: true })
     const recheckSteer = '.codex-queue-actions button[title="重新检查能否引导当前回复"]'
     assert.equal(await page.$eval(recheckSteer, button => button.textContent.trim()), '引导')
@@ -1413,6 +1505,22 @@ try {
     () => verifyBackgroundSync(browser, prepare))
   await check('Mobile / cold Codex opens the tail and complete history concurrently and renders only inert preview text',
     () => verifyColdCodexPreview(browser, prepare))
+  await check('Desktop / a fast Codex open skips the redundant native tail request', async () => {
+    const { ctx, page, root } = await prepare(browser, false, 'ready', false, () => {
+      Object.defineProperty(navigator, 'connection', { configurable: true, value: { saveData: true } })
+      window.requestedTails = []
+      const client = window.__dshClient
+      client.previewHistory = async id => { window.requestedTails.push(id); return [] }
+      client.openSession = async () => {}
+      client.history = async () => [{ id: 'fast-reply', role: 'assistant', text: 'Already loaded', createdAt: 1 }]
+    })
+    try {
+      await page.click(row(root, 'Codex', 'codex:other'))
+      await page.waitForSelector('[data-message-id="fast-reply"]', { visible: true })
+      await page.evaluate(() => new Promise(resolve => setTimeout(resolve, 250)))
+      assert.deepEqual(await page.evaluate(() => window.requestedTails), [])
+    } finally { await ctx.close() }
+  })
   for (const mobile of [true, false]) {
     await check((mobile ? 'Mobile 320px' : 'Desktop') + ' / list status tracks slow, failed, recovered and offline catalogs beside the sort control',
       () => verifyCatalogStatus(browser, prepare, mobile))
@@ -1478,6 +1586,8 @@ try {
   await check('Mobile / DSH returns from a Codex-only host without requesting a native catalog', () => checkHarnessHostHandoff(browser, 'unsupported'))
   await check('Desktop / re-pairing the same device isolates history, drafts and unread state', () => verifyHostPairingIsolation(browser, prepare))
   await check('Desktop / source order persists across a reload and keeps the selected chat and folds', () => checkSourceOrder(browser, false))
+  await check('Desktop / long project lists load on scroll and search includes every project', () => checkLongDirectory(browser))
+  await check('Desktop / quick history polls avoid repainting, slow polls and retry states remain visible', () => checkSyncIndicator(browser))
   await check('Desktop / running rings, unread completions and taskbar count stay in sync', () => checkCompletionBadges(browser, false))
   await check('Mobile / opening a finished chat clears only its unread dot', () => checkCompletionBadges(browser, true))
   await check('Mobile / moving conversation sources updates the drawer and persists across a reload', () => checkSourceOrder(browser, true))
@@ -2210,7 +2320,7 @@ try {
       await page.evaluate(() => { window.remaining = 64 })
       await waitRing(64)
       const away = await ctx.newPage()
-      await away.bringToFront()
+      const restore = await backgroundPage(page, away)
       const before = await page.evaluate(() => {
         if (!document.hidden) throw new Error('Fixture tab must be in the background')
         window.remaining = 38
@@ -2219,7 +2329,7 @@ try {
       })
       await new Promise(resolve => setTimeout(resolve, 900))
       assert.equal(await page.evaluate(() => window.reads), before, 'hidden tabs defer timer and event reads')
-      await page.bringToFront()
+      await restore()
       await waitRing(38)
     } finally { await ctx.close() }
   })
@@ -2591,7 +2701,156 @@ try {
       assert.equal(await page.$('[data-message-id="line--2"]'), null)
     } finally { await ctx.close() }
   })
-  await check('Mobile / long histories paint the latest turn first and keep a reader anchored while filling in', async () => {
+  await check('Desktop / collapsed turns defer large tool arguments and retain reasoning summaries', async () => {
+    const { ctx, page, root } = await prepare(browser, false)
+    try {
+      await page.evaluate(() => {
+        const input = JSON.stringify({ path: 'large-input.json', contents: 'payload'.repeat(100_000) })
+        const parse = JSON.parse
+        window.toolParses = 0
+        JSON.parse = function (value, ...args) {
+          if (value === input) window.toolParses++
+          return parse.call(this, value, ...args)
+        }
+        window.__dshClient.openSession = async () => {}
+        window.__dshClient.history = async () => [
+          { id: 'start', role: 'user', text: 'Test collapsed turns' },
+          { id: 'thought', role: 'assistant', text: '', reasoning: '\n   \n  First step  \n' + 'line\n'.repeat(100_000) },
+          { id: 'tool', role: 'tool', text: 'write_file', toolInput: input, toolState: 'completed' },
+          { id: 'answer', role: 'assistant', text: 'Done', completedAt: Date.now() },
+        ]
+      })
+      await page.click(row(root, 'Codex', 'codex:review-1'))
+      const status = 'button[data-testid="turn-status"][data-collapsed="true"]'
+      await page.waitForSelector(status)
+      assert.equal(await page.evaluate(() => window.toolParses), 0)
+      await page.click(status)
+      await page.waitForSelector('.activity-desc')
+      assert.deepEqual(await page.$$eval('.activity-desc', nodes => nodes.map(node => node.textContent)), ['First step', 'large-input.json'])
+      assert.ok(await page.evaluate(() => window.toolParses > 0))
+    } finally { await ctx.close() }
+  })
+  await check('Desktop / closing a live tool log releases its output and restores the latest rows and scroll offsets', async () => {
+    const { ctx, page, root } = await prepare(browser, false)
+    const id = 'codex:review-1'
+    const summary = '[data-testid="turn-activity-summary"]'
+    const output = '[data-testid="tool-output"]'
+    const image = '[data-testid="image-gallery"] img'
+    try {
+      await page.evaluate(() => {
+        const client = window.__dshClient
+        const tool = {
+          id: 'run', role: 'tool', text: 'command', toolState: 'running',
+          toolInput: 'command\n'.repeat(100), toolOutput: 'result.png\n' + 'line\n'.repeat(4_000),
+        }
+        client.history = async () => [{ id: 'prompt', role: 'user', text: 'Inspect the output' }, tool]
+        client.openSession = async sessionId => {
+          client.emit({ type: 'session/updated', sessionId, running: true })
+          client.emit({ type: 'session/observed', sessionId, state: 'active' })
+        }
+        client.readFile = async (_id, path) => ({
+          path, offset: 0, eof: true, data: 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jm8kAAAAASUVORK5CYII=',
+        })
+        const revoke = URL.revokeObjectURL.bind(URL)
+        window.revokedUrls = []
+        URL.revokeObjectURL = url => { window.revokedUrls.push(url); revoke(url) }
+      })
+      await page.click(row(root, 'Codex', id))
+      await page.waitForSelector(summary, { visible: true })
+      assert.equal(await page.$('.turn-activity-list'), null)
+      await page.click(summary)
+      await page.waitForSelector('[data-testid="turn-activity-item"]', { visible: true })
+      await page.click('[data-testid="turn-activity-item"]')
+      await page.waitForSelector('[data-testid="image-gallery"]')
+      await page.$eval('[data-testid="image-gallery"]', node => node.scrollIntoView({ block: 'center' }))
+      await page.waitForSelector(image)
+      const url = await page.$eval(image, node => node.src)
+      assert.ok(url.startsWith('blob:'))
+      const offsets = () => page.evaluate(() =>
+        ['.turn-activity-list', '[data-testid="tool-output"]'].map(selector => document.querySelector(selector).scrollTop))
+      await page.evaluate(async () => {
+        document.querySelector('.turn-activity-list').scrollTop = 50
+        document.querySelector('[data-testid="tool-output"]').scrollTop = 125
+        await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)))
+      })
+      const before = await offsets()
+      assert.ok(before.every(value => value > 0))
+      await page.click(summary)
+      await page.waitForFunction(url => window.revokedUrls.includes(url) && !document.querySelector('.turn-activity-list'), {}, url)
+      assert.equal(await page.$(output), null)
+      await page.evaluate(async sessionId => {
+        const client = window.__dshClient
+        const [, tool] = await client.history()
+        client.emit({ type: 'message/updated', sessionId, message: { ...tool, toolState: 'completed', toolOutput: tool.toolOutput + 'finished' } })
+      }, id)
+      await page.waitForFunction(() => !document.querySelector('.turn-activity-summary-text').textContent.includes('正在'))
+      assert.equal(await page.$(output), null)
+      await page.click(summary)
+      await page.waitForSelector(output)
+      assert.ok(await page.$eval(output, node => node.textContent.endsWith('finished')))
+      assert.deepEqual(await offsets(), before)
+      await page.evaluate(sessionId => {
+        const client = window.__dshClient
+        client.emit({ type: 'session/observed', sessionId, state: 'idle' })
+        client.emit({ type: 'session/updated', sessionId, running: false })
+      }, id)
+      const done = 'button[data-testid="turn-status"][data-state="done"][data-collapsed="true"]'
+      await page.waitForSelector(done)
+      assert.equal(await page.$(output), null)
+      await page.click(done)
+      await page.waitForSelector(output)
+      assert.deepEqual(await offsets(), before)
+    } finally { await ctx.close() }
+  })
+  await check('Desktop / large replies in a short conversation load on demand without losing any text', async () => {
+    const { ctx, page, root } = await prepare(browser, false)
+    try {
+      await page.evaluate(() => {
+        const messages = Array.from({ length: 12 }, (_, i) => [
+          { id: 'ask-' + i, role: 'user', text: 'Question ' + i },
+          { id: 'reply-' + i, role: 'assistant', text: '### Reply ' + i + '\n\n' + 'Example text. '.repeat(400) },
+        ]).flat()
+        window.__dshClient.openSession = async () => {}
+        window.__dshClient.history = async () => messages
+      })
+      await page.click(row(root, 'Codex', 'codex:review-1'))
+      await page.waitForSelector('[data-message-id="reply-11"] h3')
+      await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))))
+      assert.equal(await page.$('[data-message-id="ask-0"]'), null)
+      await page.$eval('[data-testid="earlier-history"]', button => button.click())
+      await page.waitForSelector('[data-message-id="ask-0"]')
+      assert.equal(await page.$$eval('.chat-scroll [data-message-id]', nodes => nodes.length), 24)
+      assert.equal(await page.$eval('[data-message-id="reply-0"] p', node => node.textContent.trim()), 'Example text. '.repeat(400).trim())
+    } finally { await ctx.close() }
+  })
+  await check('Desktop / a multi-screen reply mounts with its question and prepends one large turn at a time', async () => {
+    const { ctx, page, root } = await prepare(browser, false)
+    try {
+      await page.evaluate(() => {
+        const messages = Array.from({ length: 4 }, (_, i) => [
+          { id: 'ask-' + i, role: 'user', text: 'Question ' + i },
+          { id: 'reply-' + i, role: 'assistant', text: '### Answer ' + i + '\n\n' + 'Example text. '.repeat(800) },
+        ]).flat()
+        window.__dshClient.openSession = async () => {}
+        window.__dshClient.history = async () => messages
+      })
+      await page.click(row(root, 'Codex', 'codex:review-1'))
+      await page.waitForSelector('[data-message-id="reply-3"] h3')
+      const ids = () => page.$$eval('.chat-scroll [data-message-id]', rows => rows.map(row => row.dataset.messageId))
+      assert.deepEqual(await ids(), ['ask-3', 'reply-3'])
+      const top = await page.evaluate(() => {
+        document.querySelector('.chat-scroll').scrollTop = 0
+        return document.querySelector('[data-message-id="ask-3"]').getBoundingClientRect().top
+      })
+      await page.waitForSelector('[data-message-id="ask-2"]')
+      assert.deepEqual(await ids(), ['ask-2', 'reply-2', 'ask-3', 'reply-3'])
+      assert.ok(Math.abs(await page.$eval('[data-message-id="ask-3"]', node => node.getBoundingClientRect().top) - top) < 2)
+      await page.$eval('[data-testid="earlier-history"]', button => button.click())
+      await page.waitForSelector('[data-message-id="ask-0"]')
+      assert.equal((await ids()).length, 8)
+    } finally { await ctx.close() }
+  })
+  await check('Mobile / long histories mount on demand and keep the reader anchored while filling in', async () => {
     const { ctx, page, root } = await prepare(browser, true)
     try {
       const id = 'codex:review-1'
@@ -2616,16 +2875,34 @@ try {
         firstPaint.observe(document.body, { childList: true, subtree: true })
       })
       await page.tap(row(root, 'Codex', id))
-      await page.waitForSelector('[data-message-id="u0"]')
+      await page.waitForSelector('[data-message-id="u88"]')
+      await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))))
       const result = await page.evaluate(() => ({
         rows: document.querySelectorAll('.chat-scroll [data-message-id]').length,
         firstRows: window.firstRows, firstGap: window.firstGap,
         shift: document.querySelector('[data-message-id="a97"]').getBoundingClientRect().top - window.firstTop,
       }))
-      assert.equal(result.rows, 200)
+      assert.equal(result.rows, 24)
       assert.ok(result.firstRows > 0 && result.firstRows < 30, JSON.stringify(result))
       assert.ok(Math.abs(result.firstGap) < 2 && Math.abs(result.shift) < 2, JSON.stringify(result))
       assert.equal(await page.$('.scroll-bottom-btn[data-unread]'), null)
+      // A scroll near the top prepends the next batch without moving the
+      // first visible message. Keyboard users can request the full history.
+      const top = await page.evaluate(() => {
+        const scroll = document.querySelector('.chat-scroll')
+        scroll.scrollTop = 0
+        return document.querySelector('[data-message-id="u88"]').getBoundingClientRect().top
+      })
+      await page.waitForSelector('[data-message-id="u80"]')
+      const shifted = await page.$eval('[data-message-id="u88"]', el => el.getBoundingClientRect().top)
+      assert.ok(Math.abs(shifted - top) < 2, 'Reading position moved during automatic prepend')
+      assert.equal(await page.$('[data-message-id="u0"]'), null)
+      await page.$eval('[data-testid="earlier-history"]', el => el.focus({ preventScroll: true }))
+      await page.keyboard.press('Enter')
+      await page.waitForSelector('[data-message-id="u0"]')
+      assert.equal(await page.$$eval('.chat-scroll [data-message-id]', rows => rows.length), 200)
+      assert.equal(await page.$('[data-testid="earlier-history"]'), null)
+      await page.$eval('[data-message-id="a97"]', el => el.scrollIntoView({ block: 'center' }))
       await page.evaluate(sessionId => {
         for (const running of [true, false]) window.__dshClient.emit({ type: 'session/updated', sessionId, running })
       }, id)
@@ -2816,6 +3093,7 @@ try {
   await check('Mobile / drawer reflects the list and changes propagate back to the list', async () => {
     const { page, root } = mobile
     const drawer = '[data-testid="sidebar"]'
+    assert.equal(await page.$(drawer + ' .session-list'), null)
     await page.click(group(root, 'Codex', 'other'))
     await page.click('[data-testid="sidebar-toggle"]')
     const close = '.drawer-open [data-testid="sidebar-close"]'
@@ -2833,6 +3111,7 @@ try {
       await page.waitForSelector('.drawer-open', { hidden: true })
     }
     assert.equal(await expanded(page, group(root, 'Codex', 'other')), true)
+    assert.equal(await page.$(drawer + ' .session-list'), null)
   })
   await check('Mobile / returning from a chat retains independent agent and project folds', async () => {
     const { page, root } = mobile
@@ -3703,6 +3982,10 @@ try {
       }))
       await page.tap(footer + ' button')
       assert.equal(await page.evaluate(() => window.copiedMessage), rendered.question + '\n' + rendered.answer)
+      // A fractional translation during msg-in can round a 44px rectangle
+      // down to 43.99998px. Check the final bounds of the touch target.
+      await page.$eval('[data-message-id="dialog-reply"]', el =>
+        Promise.all(el.getAnimations().map(animation => animation.finished)))
       assert.equal(await page.$eval(footer, el => {
         const button = el.querySelector('button').getBoundingClientRect()
         return el.querySelector('time').getBoundingClientRect().right < button.left && button.right <= innerWidth

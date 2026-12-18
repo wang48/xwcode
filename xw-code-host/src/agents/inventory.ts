@@ -27,6 +27,27 @@ const DEFAULT_CONCURRENCY = 4
 
 /** Detect every registered agent, returning status/version/path (read-only). */
 export async function detectAgents(dependencies: InventoryDependencies = {}): Promise<AgentStatus[]> {
+  const { workers, statuses } = startDetection(dependencies)
+  await Promise.all(workers)
+  return statuses
+}
+
+/** Share only overlapping startup and /agents probes within this Host. */
+export function createHostAgentInventory(dependencies: Omit<InventoryDependencies, 'concurrency'> = {}) {
+  let pending: Promise<AgentStatus[]> | undefined
+  async function probe() {
+    // A CLI can load its full runtime just to print a version. Keep at most
+    // two in memory, including while a failed scan drains before a retry.
+    const { workers, statuses } = startDetection({ ...dependencies, concurrency: 2 })
+    for (const result of await Promise.allSettled(workers)) {
+      if (result.status === 'rejected') throw result.reason
+    }
+    return statuses
+  }
+  return () => pending ??= probe().finally(() => { pending = undefined })
+}
+
+function startDetection(dependencies: InventoryDependencies) {
   const platform = dependencies.platform ?? process.platform
   const env = dependencies.env ?? process.env
   const resolve = dependencies.resolve
@@ -61,8 +82,8 @@ export async function detectAgents(dependencies: InventoryDependencies = {}): Pr
       })
     }
   }
-  await Promise.all(Array.from({ length: Math.min(concurrency, definitions.length) }, () => worker()))
-  return statuses
+  const workers = Array.from({ length: Math.min(concurrency, definitions.length) }, () => worker())
+  return { workers, statuses }
 }
 
 interface DetectOneContext {

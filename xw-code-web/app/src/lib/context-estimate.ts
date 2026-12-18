@@ -131,26 +131,43 @@ export interface SurfaceEventLike {
   surfaceOp?: unknown
 }
 
-/**
- * JSON length of the latest `request/header.header.tools` in the events.
- * Paging supplies pages newest-first, so the header is chosen by event seq
- * (greatest seq) rather than by array position.
- */
-export function latestToolsJson(entries: readonly { event?: SurfaceEventLike }[]): number | undefined {
-  let latest: { seq?: number; length: number } | undefined
+// A page can contain megabytes of text and inline images. Only these prices
+// and numeric edits need to survive the next page request or session switch.
+export interface SurfaceRecord {
+  seq?: number
+  node?: SurfaceNode
+  shadowed?: number[]
+  range?: { start: number; end: number }
+  toolsJson?: number
+}
+
+export function priceSurfacePage(entries: readonly { event?: SurfaceEventLike }[]): SurfaceRecord[] {
+  const records: SurfaceRecord[] = []
   for (const entry of entries) {
     const event = entry?.event
-    if (event === undefined || event.type !== 'request/header') continue
+    if (event === undefined) continue
     const data = isRecord(event.data) ? event.data : {}
-    const header = isRecord(data.header) ? data.header : data
-    const tools = header.tools ?? data.tools
-    if (!Array.isArray(tools) || tools.length === 0) continue
-    const length = jsonLength(tools)
-    const seq = eventSeq(event)
-    if (latest === undefined) latest = { ...(seq === undefined ? {} : { seq }), length }
-    else if (seq !== undefined && (latest.seq === undefined || seq > latest.seq)) latest = { seq, length }
+    const row: SurfaceRecord = { seq: eventSeq(event) }
+    if (event.type === 'compaction/prune' || event.type === 'compaction/summary') {
+      if (Array.isArray(data.shadowedSeqs)) row.shadowed = data.shadowedSeqs.filter(Number.isFinite)
+      row.range = rangeFromValue(data.shadowedRange)
+      if (event.type === 'compaction/summary') {
+        const text = summaryText(data)
+        if (text.length) row.node = { tokens: estimateMessage([{ type: 'text', text }]), kind: 'message' }
+      }
+    } else {
+      const op = isRecord(event.surfaceOp) ? event.surfaceOp : undefined
+      if (op?.op === 'replace') row.range = seqRange(op, 'startSeq', 'endSeq') ?? seqRange(op, 'start', 'end')
+      if (event.type === 'request/header') {
+        const header = isRecord(data.header) ? data.header : data
+        const tools = header.tools ?? data.tools
+        if (Array.isArray(tools) && tools.length) row.toolsJson = jsonLength(tools)
+      }
+      row.node = surfaceNodeForEvent(event)
+    }
+    if (row.node || row.shadowed?.length || row.range || row.toolsJson !== undefined) records.push(row)
   }
-  return latest?.length
+  return records
 }
 
 export interface SurfaceEstimate {
@@ -180,39 +197,25 @@ export interface SurfaceEstimate {
  * composition.
  */
 export function foldSurfaceEstimate(entries: readonly { event?: SurfaceEventLike }[]): SurfaceEstimate {
-  const ordered = [...entries].sort((left, right) => {
-    const leftSeq = eventSeq(left?.event)
-    const rightSeq = eventSeq(right?.event)
-    return (leftSeq ?? Number.MAX_SAFE_INTEGER) - (rightSeq ?? Number.MAX_SAFE_INTEGER)
-  })
-  const contributions = new Map<number, { tokens: number; kind: 'system' | 'message' }>()
-  let syntheticSeq = -1
+  return foldSurfaceRecords(priceSurfacePage(entries))
+}
 
-  for (const entry of ordered) {
-    const event = entry?.event
-    if (event === undefined) continue
-    const data = isRecord(event.data) ? event.data : {}
-    const seq = eventSeq(event) ?? syntheticSeq--
-    if (event.type === 'compaction/prune' || event.type === 'compaction/summary') {
-      removeShadowed(contributions, data)
-      if (event.type === 'compaction/summary') {
-        const summary = summaryText(data)
-        if (summary.length > 0) {
-          contributions.set(seq, { tokens: estimateMessage([{ type: 'text', text: summary }]), kind: 'message' })
-        }
-      }
-      continue
+export function foldSurfaceRecords(records: readonly SurfaceRecord[]): SurfaceEstimate {
+  const ordered = [...records].sort((a, b) => (a.seq ?? Number.MAX_SAFE_INTEGER) - (b.seq ?? Number.MAX_SAFE_INTEGER))
+  const contributions = new Map<number, SurfaceNode>()
+  let syntheticSeq = -1
+  let tools: SurfaceRecord | undefined
+  for (const row of ordered) {
+    // Sequence numbers are authoritative even when pages arrive newest-first.
+    if (row.toolsJson !== undefined && (!tools || (row.seq !== undefined && (tools.seq === undefined || row.seq > tools.seq)))) {
+      tools = row
     }
-    // Generic surface rewrite (`surfaceOp: replace`): drop the replaced range
-    // before pricing the replacement node.
-    const op = isRecord(event.surfaceOp) ? event.surfaceOp : undefined
-    if (op?.op === 'replace') {
-      const range = seqRange(op, 'startSeq', 'endSeq') ?? seqRange(op, 'start', 'end')
-      if (range !== undefined) removeRange(contributions, range.start, range.end)
+    let removed = false
+    if (row.shadowed) for (const seq of row.shadowed) {
+      if (contributions.delete(seq)) removed = true
     }
-    const node = surfaceNodeForEvent({ type: event.type, data: event.data })
-    if (node === undefined) continue
-    contributions.set(seq, { tokens: node.tokens, kind: node.kind })
+    if (!removed && row.range) removeRange(contributions, row.range.start, row.range.end)
+    if (row.node) contributions.set(row.seq ?? syntheticSeq--, row.node)
   }
 
   let surfaceTokens = 0
@@ -223,30 +226,12 @@ export function foldSurfaceEstimate(entries: readonly { event?: SurfaceEventLike
       system = { seq, tokens: contribution.tokens }
     }
   }
-  const toolsJson = latestToolsJson(entries)
+  const toolsJson = tools?.toolsJson
   const toolsTokens = toolsJson === undefined ? 0 : Math.ceil(toolsJson / CHARS_PER_TOKEN) + BLOCK_OVERHEAD
   return {
     surfaceTokens,
     ...(system === undefined ? {} : { systemTokens: system.tokens }),
     toolsTokens,
-  }
-}
-
-function removeShadowed(
-  contributions: Map<number, { tokens: number; kind: 'system' | 'message' }>,
-  data: Record<string, unknown>,
-): void {
-  const seqs = Array.isArray(data.shadowedSeqs)
-    ? data.shadowedSeqs.filter((value): value is number => typeof value === 'number' && Number.isFinite(value))
-    : []
-  let removed = 0
-  for (const seq of seqs) {
-    if (contributions.delete(seq)) removed += 1
-  }
-  if (removed === 0) {
-    // Defensive fallback for shapes that only expose the shadowed range.
-    const range = rangeFromValue(data.shadowedRange)
-    if (range !== undefined) removeRange(contributions, range.start, range.end)
   }
 }
 

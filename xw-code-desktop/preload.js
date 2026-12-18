@@ -55,6 +55,13 @@ if (process.isMainFrame) {
     root.dataset.desktopPlatform = process.platform
     if (process.argv.includes('--xw-preview')) root.dataset.xwPreview = 'true'
     if (root.hasAttribute('data-embedded')) return
+    // Keep background sessions and unread updates live, but don't keep a
+    // compositor running for their activity rings while another app has focus.
+    const syncActivity = () => root.toggleAttribute('data-desktop-inactive', document.hidden || !document.hasFocus())
+    window.addEventListener('focus', syncActivity)
+    window.addEventListener('blur', syncActivity)
+    document.addEventListener('visibilitychange', syncActivity)
+    syncActivity()
     const appRoot = document.getElementById('root')
     let toolbar
     let menuBar
@@ -255,6 +262,17 @@ if (process.isMainFrame && process.argv.includes('--xw-login-servers')) {
       connect: address => ipcRenderer.invoke('desktop:connect-login-server', address),
     })
   } else if (location.pathname === '/__dsh_console__/index.html') {
+    // Only a fresh, untouched sign-in page can be recreated from its URL.
+    // Check the live fields as well as user activation (e.g. autofill).
+    ipcRenderer.on('desktop:check-empty-login', () => {
+      if (!document.hidden || navigator.userActivation.hasBeenActive) return
+      const form = document.querySelector('dialog[open] form.auth-card')
+      if (form?.querySelector('#login-email')?.value === '' &&
+          form.querySelector('#login-password')?.value === '' &&
+          form.querySelector('#login-server')?.value === location.origin &&
+          form.querySelector('button[type=submit]:enabled') &&
+          !form.querySelector('[role=alert]')) ipcRenderer.send('desktop:empty-login')
+    })
     contextBridge.exposeInMainWorld('desktopLoginServers', {
       pick: (x, y) => navigator.userActivation.isActive
         ? ipcRenderer.invoke('desktop:pick-login-server', x, y) : Promise.resolve('cancel'),

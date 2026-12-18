@@ -25,7 +25,7 @@ import { ServerCredentialStore } from '../vendor/ds-harness-remote/dist/server-c
 import { SafeLogger, type LogLevel } from '../vendor/ds-harness-remote/dist/logging.js'
 import { codexBinaryCandidates } from '../vendor/ds-harness-remote/dist/codex/domain.js'
 import { codexAppServerCandidates } from './util/proc.ts'
-import { detectAgents } from './agents/inventory.js'
+import { createHostAgentInventory } from './agents/inventory.js'
 import { DEFAULT_REMOTE_SERVER_URL } from './config-shim.js'
 import { hostPath } from './default-paths.js'
 import type { AgentStatus } from './agents/types.js'
@@ -147,7 +147,12 @@ function json(res: ServerResponse, status: number, value: unknown): void {
   res.end(body)
 }
 
-function startHealthServer(port: number, state: () => HealthState, runtime: () => HostPluginRuntime | undefined): Promise<{ port: number; close: () => Promise<void> }> {
+function startHealthServer(
+  port: number,
+  state: () => HealthState,
+  runtime: () => HostPluginRuntime | undefined,
+  readAgents: () => Promise<AgentStatus[]>,
+): Promise<{ port: number; close: () => Promise<void> }> {
   const server = createServer((req: IncomingMessage, res: ServerResponse) => {
     const url = new URL(req.url ?? '/', 'http://127.0.0.1')
     if (req.method !== 'GET') { json(res, 405, { error: 'method_not_allowed' }); return }
@@ -157,7 +162,7 @@ function startHealthServer(port: number, state: () => HealthState, runtime: () =
       return
     }
     if (url.pathname === '/agents') {
-      void detectAgents().then(agents => json(res, 200, { agents }), error => json(res, 500, { error: String(error) }))
+      void readAgents().then(agents => json(res, 200, { agents }), error => json(res, 500, { error: String(error) }))
       return
     }
     if (url.pathname === '/status') {
@@ -252,11 +257,12 @@ export async function startHost(localGateway?: import('../vendor/ds-harness-remo
 
     // The runtime does not host an HTTP server; expose a small loopback health
     // surface for the desktop shell and local diagnostics.
-    healthServer = await startHealthServer(options.healthPort, () => health, () => runtime)
+    const readAgents = createHostAgentInventory()
+    healthServer = await startHealthServer(options.healthPort, () => health, () => runtime, readAgents)
     health.healthPort = healthServer.port
     health.harness = Boolean(localGateway)
     health.status = 'ready'
-    const agents = await detectAgents().catch(() => [])
+    const agents = await readAgents().catch(() => [])
     health.backends = agents
     diagnosticOutput(false)(`HOST_READY ${JSON.stringify({ healthPort: healthServer.port, deviceId: identity.deviceId, serverUrl: options.serverUrl })}`)
 

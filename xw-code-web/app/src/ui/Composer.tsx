@@ -13,7 +13,7 @@ import {
 } from 'react'
 import { PROMPT_IMAGE_TYPES, type PromptImage } from '../lib/types'
 import type { CodexObservedState } from '@dsh-remote/client-core'
-import type { PromptDraft } from './prompt-draft'
+import { draftImagePreview, type PromptDraft } from './prompt-draft'
 import { createPortal, flushSync } from 'react-dom'
 import type {
   ChatMessage,
@@ -1125,7 +1125,7 @@ export function Composer({
         {images.map((image, index) => (
           <div className="composer-image" key={index}>
             <AttachmentPreview testId="composer-image-preview" name={image.name}
-              src={`data:${image.mediaType};base64,${image.data}`} />
+              src={draftImagePreview(image)} original={image} />
             <button type="button" disabled={sending} className="composer-image-remove" data-testid="remove-image"
               aria-label={`移除图片 ${image.name}`}
               onClick={() => draft.update({ images: images.filter((_, i) => i !== index), imageError: '' })}>

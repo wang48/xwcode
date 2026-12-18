@@ -2,16 +2,15 @@ import { useEffect, useMemo, useRef, useState, type ReactNode } from 'react'
 import type { ChatMessage } from '../lib/types.js'
 import { useFileContext, useFilePreview } from './file-context'
 import {
-  blobUrlFromBase64,
   bodyOutsideMarkdownLinks,
   extractImagePathsFromBody,
   extractImagePathsFromMessage,
   fileName,
   isExternalUrl,
   isImagePath,
-  mimeForPath,
   readFileWithCandidates,
 } from './file-client'
+import { imageThumbnail } from './image-thumbnail'
 import { IconFileText, IconImage } from './icons'
 import { useMediaQuery } from './useMediaQuery'
 
@@ -77,14 +76,18 @@ export function LocalImage({ path, alt, variant = 'inline', preferredPaths }: Lo
     }, IMAGE_TIMEOUT_MS)
     const run = async (): Promise<void> => {
       try {
-        const { file, path: resolved } = await readFileWithCandidates(client, sessionId, path, {
+        const { file } = await readFileWithCandidates(client, sessionId, path, {
           workspacePath,
           cwd,
           preferredPaths,
         })
         if (cancelled) return
-        const url = blobUrlFromBase64(file.data, mimeForPath(file.absolutePath ?? resolved))
-        if (url === undefined) throw new Error('图片数据无法解析')
+        const preview = /^image\/(png|jpeg)$/.test(file.content.type)
+          ? await imageThumbnail(file.content, variant === 'thumb' ? 384 : variant === 'body' ? 768 : 1536, () => cancelled)
+              .catch(() => undefined)
+          : undefined
+        if (cancelled) return
+        const url = URL.createObjectURL(preview ?? file.content)
         objectUrl = url
         if (!cancelled) {
           if (timeout !== undefined) window.clearTimeout(timeout)
@@ -103,7 +106,7 @@ export function LocalImage({ path, alt, variant = 'inline', preferredPaths }: Lo
       if (timeout !== undefined) window.clearTimeout(timeout)
       if (objectUrl !== undefined) URL.revokeObjectURL(objectUrl)
     }
-  }, [attempt, client, cwd, nearViewport, path, preferredKey, sessionId, workspacePath])
+  }, [attempt, client, cwd, nearViewport, path, preferredKey, sessionId, variant, workspacePath])
 
   const variantClass = variant === 'inline' ? '' : ` local-image-${variant}`
 
@@ -177,7 +180,7 @@ export function FileRef({ path, label }: { path: string; label?: ReactNode }) {
 
 /** Body image references (plain text / inline code) rendered as blob cards. */
 export function MessageImageGallery({ text, streaming = false }: { text: string; streaming?: boolean }) {
-  const paths = useMemo(() => extractImagePathsFromBody(text), [text])
+  const paths = useMemo(() => streaming ? [] : extractImagePathsFromBody(text), [text, streaming])
   if (streaming || !paths.length) return null
   return <BodyImageGallery text={text} paths={paths} />
 }

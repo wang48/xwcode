@@ -31,7 +31,7 @@ import { readCatalogPreview, saveCatalogPreview } from './catalog-preview'
 import { useHistoryPrefetch } from './useHistoryPrefetch'
 import type { LiveSessionStatus, ProjectActions } from './SessionList'
 import { sessionActivityKey, type SessionActivity } from './session-activity.js'
-import { echoesPrompt, outgoingTurn, reconcileOutgoingSnapshot, withOutgoingUser, type OutgoingTurn } from './outgoing-turn'
+import { echoesPrompt, observeOutgoing, outgoingTurn, reconcileOutgoingSnapshot, trimOutgoing, withOutgoingUser, type OutgoingTurn } from './outgoing-turn'
 import { DesktopMenuBar } from './DesktopMenuBar'
 import { DesktopUpdateButton } from './DesktopUpdateButton'
 import { useSharedDshWindow } from './SharedDshWindow'
@@ -43,7 +43,7 @@ import { errorMessage } from './errors'
 import { buildSessionMarkdown, downloadMarkdown } from './export-logs.js'
 import { IconAlertCircle, IconX } from './icons'
 import { SessionsScreen } from './SessionsScreen'
-import { buildSessionGroups, reconcileSessionActivity, sessionWorkspace, type CatalogSnapshot, type HostFilter, type LiveCatalogChanges, type SessionGroup } from './session-groups.js'
+import { buildSessionGroups, reconcileSessionActivity, replaceCatalogSource, sessionWorkspace, type CatalogSnapshot, type HostFilter, type LiveCatalogChanges, type SessionGroup } from './session-groups.js'
 import { useProjectPins } from './project-pins'
 import { Sidebar } from './Sidebar'
 import { ArchivedSessionsDialog } from './ArchivedSessionsDialog'
@@ -96,14 +96,6 @@ export interface ShellProps {
 }
 
 type MobileScreen = 'sessions' | 'chat'
-
-function replaceCatalogSource<T extends { backend?: AgentBackend }>(previous: T[], source: AgentBackend, incoming: T[]): T[] {
-  const current = previous.filter(item => backendOf(item) === source)
-  if (JSON.stringify(current) === JSON.stringify(incoming)) return previous
-  const first = previous.findIndex(item => backendOf(item) === source)
-  if (first < 0) return [...previous, ...incoming]
-  return [...previous.slice(0, first), ...incoming, ...previous.slice(first).filter(item => backendOf(item) !== source)]
-}
 
 function upsertMessage(list: ChatMessage[], message: ChatMessage): ChatMessage[] {
   const index = list.findIndex(item => item.id === message.id)
@@ -197,6 +189,18 @@ export function Shell({
   const [awaitingSync, setAwaitingSync] = useState<false | 'pending' | 'active'>(false)
   const [historyLoading, setHistoryLoading] = useState(false)
   const [historySync, setHistorySync] = useState<'current' | 'updating' | 'retrying'>('current')
+  // A fast background check used to repaint the title twice every 2.5 s,
+  // even for an unchanged conversation. Keep read tracking on the real phase
+  // and delay only the refresh indicator. Initial reads and errors stay immediate.
+  const [syncIndicator, setSyncIndicator] = useState(historySync)
+  useEffect(() => {
+    if (historySync !== 'updating' || syncIndicator !== 'current') {
+      setSyncIndicator(historySync)
+      return
+    }
+    const timer = window.setTimeout(() => setSyncIndicator('updating'), 350)
+    return () => window.clearTimeout(timer)
+  }, [historySync, syncIndicator])
   const [subscribedInputSession, setSubscribedInputSession] = useState<string>()
   const [historyError, setHistoryError] = useState<string>()
   const [cachedPreview, setCachedPreview] = useState(false)
@@ -233,6 +237,16 @@ export function Shell({
   const [searchOpen, setSearchOpen] = useState(false)
   const [searchFolds, setSearchFolds] = useState<Record<string, boolean>>({})
   const [expandedProjects, setExpandedProjects] = useState<Record<string, boolean>>({})
+  // Retain the loaded range when a mobile chat replaces the list or a
+  // collapsed sidebar releases its rows, so scroll restoration can find them.
+  const directoryScope = JSON.stringify([hostFilter, query.trim()])
+  const [directory, setDirectory] = useState<{ scope: string; pages: Record<string, number> }>({ scope: '', pages: {} })
+  const loadMore = useCallback((key: string) => {
+    setDirectory(current => {
+      const pages = current.scope === directoryScope ? current.pages : {}
+      return { scope: directoryScope, pages: { ...pages, [key]: (pages[key] ?? 1) + 1 } }
+    })
+  }, [directoryScope])
   const listPosition = useRef({ scope: '', top: 0 })
   const [drawerOpen, setDrawerOpen] = useState(false)
   const [collapsedGroups, setCollapsedGroups] = useState<Record<string, boolean>>({})
@@ -317,13 +331,15 @@ export function Shell({
   const [followingLatest, setFollowingLatest] = useState(true)
   const outgoingBySession = useRef(new Map<string, OutgoingTurn>())
   const publishOutgoing = useCallback((id: string, turn: OutgoingTurn | undefined) => {
+    outgoingBySession.current.delete(id)
     if (turn) outgoingBySession.current.set(id, turn)
-    else outgoingBySession.current.delete(id)
     if (selectedRef.current === id) setOutgoing(turn)
+    // A prompt may be acknowledged after its live subscription was closed.
+    else if (turn?.acknowledged) trimOutgoing(outgoingBySession.current, selectedRef.current)
   }, [])
   const finishOutgoing = useCallback((id: string) => {
     const turn = outgoingBySession.current.get(id)
-    if (turn && !turn.finished) publishOutgoing(id, turn.echo ? undefined : { ...turn, finished: true })
+    if (turn && !turn.finished) publishOutgoing(id, turn.echo || turn.statusOnly ? undefined : { ...turn, finished: true })
   }, [publishOutgoing])
   const confirmFirstTurn = useCallback((id: string, at?: number) => {
     setSessions(previous => {
@@ -341,13 +357,8 @@ export function Shell({
     if (user) confirmFirstTurn(id, user.createdAt)
     const turn = outgoingBySession.current.get(id)
     if (!turn) return
-    const index = items.findIndex(message => echoesPrompt(turn, message))
-    const echo = index >= 0 ? items[index] : turn.echo
-    const complete = index >= 0 && items.slice(index + 1).some(message => message.turnCompletedAt !== undefined)
-    const started = turn.started || items.some(message =>
-      !turn.historyIds.has(message.id) && (message.role === 'assistant' || message.role === 'tool'))
-    if ((turn.finished || complete) && echo) publishOutgoing(id, undefined)
-    else if (echo !== turn.echo || started !== turn.started) publishOutgoing(id, { ...turn, echo, started })
+    const next = observeOutgoing(turn, items)
+    if (next !== turn) publishOutgoing(id, next)
   }, [confirmFirstTurn, publishOutgoing])
   const streamIdRef = useRef<string | null>(null)
   const requestRef = useRef(0)
@@ -509,11 +520,12 @@ export function Shell({
       const full = !same && hostScope ? historyCache?.readFull(hostScope, sessionId) : undefined
       const initial = same ? latestMessages.current : full ?? (hostScope ? historyCache?.read(hostScope, sessionId) : undefined) ?? []
       const hasSnapshot = full !== undefined || initial.length > 0 || (same && loadedHistory.current === sessionId)
-      openingBaseline.current = new Set(initial)
+      openingBaseline.current = undefined
       if (!same) setModels(undefined)
       receivedPermission.current = false
       setPermission('')
       selectedRef.current = sessionId
+      if (!same) trimOutgoing(outgoingBySession.current, sessionId)
       setSubscribedInputSession(undefined)
       setWriteControl(undefined)
       streamIdRef.current = null
@@ -546,6 +558,7 @@ export function Shell({
         return
       }
 
+      openingBaseline.current = new Set(initial)
       try {
         if (reason !== 'reconnect') await client.closeSession()
         if (requestRef.current !== token || client.getState() !== 'connected') return
@@ -611,22 +624,31 @@ export function Shell({
     }
   }, [messages, hostScope, historyCache, selectedId])
 
-  // On a cold Codex open, show the recent turns while the authoritative
-  // subscription checks control and loads the complete conversation.
+  // A native tail request can read megabytes of tool output just to show
+  // two short replies. Give the authoritative read a brief head start.
+  // Slow opens still get a preview while the full transcript is in flight.
   useEffect(() => {
     if (!selectedId?.startsWith('codex:') || !historyLoading || cachedPreview ||
         connection !== 'connected' || !client.previewHistory) return
     const token = requestRef.current
+    const preview = client.previewHistory.bind(client)
     const controller = new AbortController()
-    void client.previewHistory(selectedId, controller.signal).then(messages => {
-      if (controller.signal.aborted || token !== requestRef.current || loadedHistory.current === selectedId) return
-      const rows = historyPreview(messages)
-      if (!rows.length) return
-      openingBaseline.current = new Set(rows)
-      setCachedPreview(true)
-      setMessages(previous => previous.reduce(upsertMessage, rows))
-    }).catch(() => { /* The foreground read owns access checks and errors. */ })
-    return () => controller.abort()
+    const pending = () => !controller.signal.aborted && token === requestRef.current && loadedHistory.current !== selectedId
+    const timer = window.setTimeout(() => {
+      if (!pending()) return
+      void preview(selectedId, controller.signal).then(messages => {
+        if (!pending()) return
+        const rows = historyPreview(messages)
+        if (!rows.length) return
+        openingBaseline.current = new Set(rows)
+        setCachedPreview(true)
+        setMessages(previous => previous.reduce(upsertMessage, rows))
+      }).catch(() => { /* The foreground read owns access checks and errors. */ })
+    }, 120)
+    return () => {
+      window.clearTimeout(timer)
+      controller.abort()
+    }
   }, [selectedId, historyLoading, cachedPreview, connection, client])
 
   const previousConnection = useRef(connection)
@@ -637,6 +659,7 @@ export function Shell({
       void selectSession(selectedRef.current, 'reconnect')
     } else if (connection !== 'connected') {
       ++requestRef.current
+      openingBaseline.current = undefined
       receivedPermission.current = false
       setPermission('')
       setHistoryLoading(false)
@@ -644,11 +667,13 @@ export function Shell({
   }, [connection, selectSession])
 
   const clearSession = useCallback(() => {
+    openingBaseline.current = undefined
     loadedHistory.current = undefined
     setCachedPreview(false)
     setHistoryError(undefined)
     ++requestRef.current
     selectedRef.current = undefined
+    trimOutgoing(outgoingBySession.current)
     setSubscribedInputSession(undefined)
     setWriteControl(undefined)
     setSelectedId(undefined)
@@ -884,7 +909,7 @@ export function Shell({
         case 'session/observed': {
           if (event.sessionId === selectedRef.current) setObservedState(event.state)
           const turn = outgoingBySession.current.get(event.sessionId)
-          if (turn?.acknowledged && turn.started && event.state === 'idle') finishOutgoing(event.sessionId)
+          if (turn?.acknowledged && (turn.started || turn.statusOnly) && event.state === 'idle') finishOutgoing(event.sessionId)
           break
         }
         case 'session/transcript': {
@@ -950,7 +975,7 @@ export function Shell({
           }
           const turn = outgoingBySession.current.get(event.sessionId)
           if (turn && event.running === true && !turn.started) publishOutgoing(event.sessionId, { ...turn, started: true })
-          if (turn?.started && event.running === false && !unconfirmed) finishOutgoing(event.sessionId)
+          if ((turn?.started || turn?.statusOnly) && event.running === false && !unconfirmed) finishOutgoing(event.sessionId)
           break
         }
         case 'usage/updated': {
@@ -994,6 +1019,7 @@ export function Shell({
   useEffect(() => {
     return () => {
       ++requestRef.current
+      openingBaseline.current = undefined
       const wasSelected = selectedRef.current !== undefined
       selectedRef.current = undefined
       if (wasSelected && client.getState() === 'connected') void client.closeSession().catch(() => undefined)
@@ -1207,16 +1233,16 @@ export function Shell({
     },
   }
 
-  const interrupt = useCallback(async (sessionId: string, turn: OutgoingTurn | undefined, expectedTurnId?: string) => {
+  const interrupt = useCallback(async (sessionId: string, localUserId: string | undefined, expectedTurnId?: string) => {
     const selection = requestRef.current
     try {
       await client.cancel(sessionId, expectedTurnId)
-      if (turn && outgoingBySession.current.get(sessionId)?.user.id !== turn.user.id) return
+      if (localUserId && outgoingBySession.current.get(sessionId)?.user.id !== localUserId) return
       finishOutgoing(sessionId)
       setSessions(previous => previous.map(session => session.sessionId === sessionId ? { ...session, running: false } : session))
     } catch (error) {
       const current = outgoingBySession.current.get(sessionId)
-      if (turn && current?.user.id !== turn.user.id) return
+      if (localUserId && current?.user.id !== localUserId) return
       if (current) publishOutgoing(sessionId, { ...current, stopping: false })
       if (requestRef.current === selection && selectedRef.current === sessionId) setSendError(errorMessage(error))
     }
@@ -1262,9 +1288,9 @@ export function Shell({
         const current = outgoingBySession.current.get(sessionId)
         if (pending && current?.user.id === pending.user.id) {
           if (result === 'queued' || result === 'steered') publishOutgoing(sessionId, undefined)
-          else if (!current.finished) {
+          else {
             publishOutgoing(sessionId, { ...current, acknowledged: true })
-            if (current.stopping) void interrupt(sessionId, current)
+            if (!current.finished && current.stopping) void interrupt(sessionId, current.user.id)
           }
         }
         return result === 'queued' ? 'queued' : true
@@ -1302,7 +1328,7 @@ export function Shell({
       publishOutgoing(sessionId, { ...turn, stopping: true })
       if (!turn.acknowledged) return
     }
-    await interrupt(sessionId, turn?.finished ? undefined : turn, writeControl?.turnId)
+    return interrupt(sessionId, turn?.finished ? undefined : turn?.user.id, writeControl?.turnId)
   }, [client, interrupt, publishOutgoing, selectedId, writeControl?.turnId])
 
   const handleSelectModel = useCallback(
@@ -1574,6 +1600,8 @@ export function Shell({
       if (hostGeneration.current !== generation) return
       if (action === 'archive') {
         unindexed.delete(id)
+        const turn = outgoingBySession.current.get(id)
+        if (turn?.acknowledged && turn.finished) outgoingBySession.current.delete(id)
         activity.read(host.deviceId, id)
         if (selectedRef.current === id) clearSession()
       }
@@ -1590,6 +1618,8 @@ export function Shell({
   }
   const listFolds = {
     query: searchTerm,
+    scope: directoryScope, selectedHostId: host?.deviceId,
+    pages: directory.scope === directoryScope ? directory.pages : {}, loadMore,
     expanded: expandedProjects,
     toggleExpanded: (key: string) => setExpandedProjects(current => ({ ...current, [key]: !current[key] })),
     collapsed: searchTerm ? searchFolds : collapsedGroups,
@@ -1725,7 +1755,7 @@ export function Shell({
             sharedDshWindow={sharedDshWindow}
             syncStatus={connection !== 'connected' ? (cachedPreview || messages.length ? '离线缓存' : '等待连接')
               : historyError ? '同步失败' : historySync === 'retrying' ? '等待重试'
-              : historyLoading || cachedPreview || historySync === 'updating' ? '同步中' : '已同步'}
+              : historyLoading || cachedPreview || (historySync === 'updating' && syncIndicator !== 'current') ? '同步中' : '已同步'}
             workspace={selectedWorkspace}
             account={account}
             theme={theme}
@@ -1785,7 +1815,7 @@ export function Shell({
         {isMobile && screen === 'sessions' ? (
           <SessionsScreen
             listPosition={listPosition}
-            scope={JSON.stringify([hostFilter, searchTerm])}
+            scope={directoryScope}
             syncStatus={catalogStatusLabel}
             selectedHostId={deviceId}
             searching={!!searchTerm}

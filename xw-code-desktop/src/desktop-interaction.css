@@ -1,6 +1,16 @@
 /* Desktop window chrome behaves like controls. Content and editors still
    support ordinary text selection, including keyboard selection and copy. */
 body { user-select: none; }
+:root[data-desktop-inactive] :is(.session-indicator[data-state="running"], .turn-progress-icon[data-animated],
+  .turn-status-sparkle svg, .working-text, .typing-cursor, .spinner) {
+  animation: none;
+}
+/* The desktop toolbar has an opaque background. Blurring the hidden
+   workspace behind it allocates another compositor surface on Retina. */
+.shell .topbar {
+  -webkit-backdrop-filter: none;
+  backdrop-filter: none;
+}
 :is(input, textarea, [contenteditable]:not([contenteditable=false]), pre,
     .md, .user-message-text, .codex-question-reply, .reasoning-text,
     .activity-detail, .local-thread article, .codex-turn-error, [role=alert]) {
