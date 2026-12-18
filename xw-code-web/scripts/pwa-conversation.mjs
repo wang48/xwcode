@@ -34,6 +34,7 @@ async function checkSubscriptionControls(page, origin) {
 
 // Uses the signed-in browser, actual Web + Relay and the enrolled fixture Host.
 export async function verifyPwaConversation(page, { origin, hostId, sessionId, checkHistory }) {
+  await page.emulateMediaFeatures([{ name: 'prefers-color-scheme', value: 'dark' }])
   // Chromium's mobile emulation does not emulate an iOS Home Screen launch.
   // Supply just that display-mode signal; restoration, storage and networking are real.
   await page.evaluateOnNewDocument(() => Object.defineProperty(navigator, 'standalone', { value: true }))
@@ -113,7 +114,7 @@ export async function verifyPwaConversation(page, { origin, hostId, sessionId, c
 
   await page.click('[data-testid=back-button]')
   await page.click('[data-testid=account-menu]')
-  await page.locator('::-p-text(切换到浅色主题)').click()
+  await page.click('[data-testid=theme-light]')
   await page.waitForFunction(() => document.documentElement.dataset.theme === 'light')
   const lightEdge = await checkStatusEdge()
   assert.equal(lightEdge.filter, 'none')

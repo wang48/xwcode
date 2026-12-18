@@ -7,6 +7,7 @@
   "scripts": {
     "dev": "vite --host 127.0.0.1 --port 5173",
     "build": "vite build",
+    "build:mobile-connect": "node scripts/build-mobile-connect.mjs",
     "preview": "vite preview --host 127.0.0.1 --port 4173",
     "check": "tsc --noEmit",
     "test": "node --disable-warning=ExperimentalWarning --experimental-transform-types scripts/smoke-lib.mjs && node --disable-warning=ExperimentalWarning --experimental-transform-types --test scripts/usage.test.mjs"

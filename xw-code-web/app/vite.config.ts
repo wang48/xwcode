@@ -40,7 +40,7 @@ export default defineConfig({
   base: './',
   plugins: [tsFromJs(), react(), {
     name: 'offline-app-shell',
-    apply: 'build',
+    apply: (_config, env) => env.command === 'build' && env.mode !== 'mobile-connect',
     enforce: 'post',
     generateBundle: {
       order: 'post',

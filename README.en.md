@@ -20,6 +20,8 @@
 
 If the service uses HTTPS, you can also add XW Code to your home screen and enable alerts when a task finishes or needs approval. [Home screen setup and notifications](xw-code-web/DEPLOYMENT.md#手机主屏应用与通知)
 
+The Android and iPhone apps open the mobile web client at your own server address. [Build and try the mobile apps (Chinese)](docs/MOBILE-APP.md)
+
 [Desktop screenshot](docs/screenshots/desktop-dark-chat.png) · [Phone screenshot](docs/screenshots/mobile-dark-sessions.png) · [Connection guide](docs/SERVER-MANAGEMENT.md)
 
 ## Deploy the server with Docker Compose

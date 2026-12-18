@@ -64,7 +64,7 @@ function rememberChoice(key: string, value: string) {
  */
 export function App({ client, isMock }: AppProps) {
   useMobileViewport()
-  const { theme, toggleTheme } = useTheme()
+  const theme = useTheme()
   const desktopHome = 'desktopClient' in window
   const settings = window.desktopSettings
   const [settingsSection, setSettingsSection] = useState<string | null>(null)
@@ -639,7 +639,6 @@ export function App({ client, isMock }: AppProps) {
         error={loginError}
         isMock={isMock}
         theme={theme}
-        onToggleTheme={toggleTheme}
         onLogin={input => {
           void handleLogin(input)
         }}
@@ -677,7 +676,6 @@ export function App({ client, isMock }: AppProps) {
       switchingHostId={switchingHostId}
       switchError={switchError}
       pendingSessionId={pendingSessionId}
-      onToggleTheme={toggleTheme}
       onOpenSessionOnHost={handleOpenSessionOnHost}
       onHandoffHarness={(target, session) => void switchHost(target, {
         sessionId: session.sessionId, filter: target.deviceId, harnessHandoff: session,
@@ -745,7 +743,7 @@ export function App({ client, isMock }: AppProps) {
       />
     )}
     {(phase === 'login' || (desktopHome && desktopRoute === '#connect')) && (
-      <LoginScreen previousAccount={loginHint} suspended={settingsSection !== null} onDismiss={() => { if (desktopHome) location.hash = ''; setPhase('shell') }} error={loginError} loading={loggingIn} isMock={isMock} theme={theme} onToggleTheme={toggleTheme} onLogin={handleLogin} />
+      <LoginScreen previousAccount={loginHint} suspended={settingsSection !== null} onDismiss={() => { if (desktopHome) location.hash = ''; setPhase('shell') }} error={loginError} loading={loggingIn} isMock={isMock} theme={theme} onLogin={handleLogin} />
     )}
     </>
   )

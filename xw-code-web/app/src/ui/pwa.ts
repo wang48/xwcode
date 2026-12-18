@@ -25,8 +25,14 @@ export function clearLaunchHash() {
   if (launchTarget(location.hash)) history.replaceState(history.state, '', location.pathname + location.search)
 }
 
+export function nativeMobileShell() {
+  return /(?:^|\s)XWCodeMobile\/\d+(?:\.\d+)*(?:\s|$)/.test(navigator.userAgent)
+}
+
 export function standalone() {
-  return window.matchMedia('(display-mode: standalone)').matches || (navigator as Navigator & { standalone?: boolean }).standalone === true
+  return window.matchMedia('(display-mode: standalone)').matches
+    || (navigator as Navigator & { standalone?: boolean }).standalone === true
+    || nativeMobileShell()
 }
 
 interface InstallPrompt extends Event {
@@ -80,6 +86,10 @@ export function subscribeInstall(listener: () => void) {
 
 // Keep Chromium's own promotion enabled as well as our user-initiated button.
 window.addEventListener('beforeinstallprompt', event => {
+  if (nativeMobileShell()) {
+    event.preventDefault()
+    return
+  }
   if ('desktopClient' in window || window.desktopSettings) return
   const offer = event as InstallPrompt
   installOffer = offer

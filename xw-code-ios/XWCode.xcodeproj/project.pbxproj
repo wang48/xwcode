@@ -1,0 +1,187 @@
+// !$*UTF8*$!
+{
+    archiveVersion = 1;
+    classes = {};
+    objectVersion = 56;
+    objects = {
+
+/* Begin PBXBuildFile section */
+        100000000000000000000001 /* AppDelegate.swift in Sources */ = {isa = PBXBuildFile; fileRef = 200000000000000000000001; };
+        100000000000000000000002 /* ServerAddress.swift in Sources */ = {isa = PBXBuildFile; fileRef = 200000000000000000000002; };
+        100000000000000000000003 /* BrowserViewController.swift in Sources */ = {isa = PBXBuildFile; fileRef = 200000000000000000000003; };
+        100000000000000000000004 /* Assets.xcassets in Resources */ = {isa = PBXBuildFile; fileRef = 200000000000000000000004; };
+        100000000000000000000007 /* connect.html in Resources */ = {isa = PBXBuildFile; fileRef = 200000000000000000000007; };
+        100000000000000000000008 /* shell.js in Resources */ = {isa = PBXBuildFile; fileRef = 200000000000000000000008; };
+/* End PBXBuildFile section */
+
+/* Begin PBXFileReference section */
+        200000000000000000000001 = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AppDelegate.swift; sourceTree = "<group>"; };
+        200000000000000000000002 = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ServerAddress.swift; sourceTree = "<group>"; };
+        200000000000000000000003 = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = BrowserViewController.swift; sourceTree = "<group>"; };
+        200000000000000000000004 = {isa = PBXFileReference; lastKnownFileType = folder.assetcatalog; path = Assets.xcassets; sourceTree = "<group>"; };
+        200000000000000000000005 = {isa = PBXFileReference; lastKnownFileType = text.plist.xml; path = Info.plist; sourceTree = "<group>"; };
+        200000000000000000000006 = {isa = PBXFileReference; explicitFileType = wrapper.application; path = XWCode.app; sourceTree = BUILT_PRODUCTS_DIR; };
+        200000000000000000000007 /* connect.html */ = {isa = PBXFileReference; lastKnownFileType = text.html; name = connect.html; path = "../xw-code-mobile-web/connect.html"; sourceTree = SOURCE_ROOT; };
+        200000000000000000000008 /* shell.js */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.javascript; name = shell.js; path = "../xw-code-mobile-web/shell.js"; sourceTree = SOURCE_ROOT; };
+/* End PBXFileReference section */
+
+/* Begin PBXGroup section */
+        300000000000000000000001 = {
+            isa = PBXGroup;
+            children = (300000000000000000000002 /* XWCode */, 300000000000000000000003 /* Products */);
+            sourceTree = "<group>";
+        };
+        300000000000000000000002 /* XWCode */ = {
+            isa = PBXGroup;
+            children = (
+                200000000000000000000001 /* AppDelegate.swift */,
+                200000000000000000000002 /* ServerAddress.swift */,
+                200000000000000000000003 /* BrowserViewController.swift */,
+                200000000000000000000007 /* connect.html */,
+                200000000000000000000008 /* shell.js */,
+                200000000000000000000005 /* Info.plist */,
+                200000000000000000000004 /* Assets.xcassets */,
+            );
+            path = XWCode;
+            sourceTree = "<group>";
+        };
+        300000000000000000000003 /* Products */ = {
+            isa = PBXGroup;
+            children = (200000000000000000000006 /* XWCode.app */);
+            name = Products;
+            sourceTree = "<group>";
+        };
+/* End PBXGroup section */
+
+/* Begin PBXNativeTarget section */
+        400000000000000000000001 /* XWCode */ = {
+            isa = PBXNativeTarget;
+            buildConfigurationList = 800000000000000000000002;
+            buildPhases = (500000000000000000000001 /* Sources */, 500000000000000000000002 /* Frameworks */, 500000000000000000000003 /* Resources */);
+            buildRules = ();
+            dependencies = ();
+            name = XWCode;
+            productName = XWCode;
+            productReference = 200000000000000000000006;
+            productType = "com.apple.product-type.application";
+        };
+/* End PBXNativeTarget section */
+
+/* Begin Build Phases */
+        500000000000000000000001 /* Sources */ = {
+            isa = PBXSourcesBuildPhase;
+            buildActionMask = 2147483647;
+            files = (100000000000000000000001, 100000000000000000000002, 100000000000000000000003);
+            runOnlyForDeploymentPostprocessing = 0;
+        };
+        500000000000000000000002 /* Frameworks */ = {
+            isa = PBXFrameworksBuildPhase;
+            buildActionMask = 2147483647;
+            files = ();
+            runOnlyForDeploymentPostprocessing = 0;
+        };
+        500000000000000000000003 /* Resources */ = {
+            isa = PBXResourcesBuildPhase;
+            buildActionMask = 2147483647;
+            files = (100000000000000000000004, 100000000000000000000007, 100000000000000000000008);
+            runOnlyForDeploymentPostprocessing = 0;
+        };
+/* End Build Phases */
+
+/* Begin PBXProject section */
+        600000000000000000000001 /* Project object */ = {
+            isa = PBXProject;
+            attributes = { LastSwiftUpdateCheck = 1600; LastUpgradeCheck = 1600; };
+            buildConfigurationList = 800000000000000000000001;
+            compatibilityVersion = "Xcode 14.0";
+            developmentRegion = zh_CN;
+            hasScannedForEncodings = 0;
+            knownRegions = (zh_CN, en, Base);
+            mainGroup = 300000000000000000000001;
+            productRefGroup = 300000000000000000000003;
+            projectDirPath = "";
+            projectRoot = "";
+            targets = (400000000000000000000001 /* XWCode */);
+        };
+/* End PBXProject section */
+
+/* Begin XCBuildConfiguration section */
+        700000000000000000000001 /* Debug */ = {
+            isa = XCBuildConfiguration;
+            buildSettings = {
+                CLANG_ENABLE_MODULES = YES;
+                DEBUG_INFORMATION_FORMAT = dwarf;
+                ENABLE_TESTABILITY = YES;
+                IPHONEOS_DEPLOYMENT_TARGET = 16.0;
+                ONLY_ACTIVE_ARCH = YES;
+                SDKROOT = iphoneos;
+                SWIFT_ACTIVE_COMPILATION_CONDITIONS = DEBUG;
+                SWIFT_OPTIMIZATION_LEVEL = "-Onone";
+                SWIFT_VERSION = 5.0;
+            };
+            name = Debug;
+        };
+        700000000000000000000002 /* Release */ = {
+            isa = XCBuildConfiguration;
+            buildSettings = {
+                CLANG_ENABLE_MODULES = YES;
+                DEBUG_INFORMATION_FORMAT = "dwarf-with-dsym";
+                IPHONEOS_DEPLOYMENT_TARGET = 16.0;
+                SDKROOT = iphoneos;
+                SWIFT_COMPILATION_MODE = wholemodule;
+                SWIFT_VERSION = 5.0;
+                VALIDATE_PRODUCT = YES;
+            };
+            name = Release;
+        };
+        700000000000000000000003 /* Debug */ = {
+            isa = XCBuildConfiguration;
+            buildSettings = {
+                ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
+                CODE_SIGN_STYLE = Automatic;
+                CURRENT_PROJECT_VERSION = 1;
+                INFOPLIST_FILE = XWCode/Info.plist;
+                LD_RUNPATH_SEARCH_PATHS = ("$(inherited)", "@executable_path/Frameworks");
+                MARKETING_VERSION = 1.0;
+                PRODUCT_BUNDLE_IDENTIFIER = do.xw.code.mobile;
+                PRODUCT_NAME = "$(TARGET_NAME)";
+                SUPPORTED_PLATFORMS = "iphoneos iphonesimulator";
+                TARGETED_DEVICE_FAMILY = 1;
+            };
+            name = Debug;
+        };
+        700000000000000000000004 /* Release */ = {
+            isa = XCBuildConfiguration;
+            buildSettings = {
+                ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
+                CODE_SIGN_STYLE = Automatic;
+                CURRENT_PROJECT_VERSION = 1;
+                INFOPLIST_FILE = XWCode/Info.plist;
+                LD_RUNPATH_SEARCH_PATHS = ("$(inherited)", "@executable_path/Frameworks");
+                MARKETING_VERSION = 1.0;
+                PRODUCT_BUNDLE_IDENTIFIER = do.xw.code.mobile;
+                PRODUCT_NAME = "$(TARGET_NAME)";
+                SUPPORTED_PLATFORMS = "iphoneos iphonesimulator";
+                TARGETED_DEVICE_FAMILY = 1;
+            };
+            name = Release;
+        };
+/* End XCBuildConfiguration section */
+
+/* Begin XCConfigurationList section */
+        800000000000000000000001 = {
+            isa = XCConfigurationList;
+            buildConfigurations = (700000000000000000000001, 700000000000000000000002);
+            defaultConfigurationIsVisible = 0;
+            defaultConfigurationName = Release;
+        };
+        800000000000000000000002 = {
+            isa = XCConfigurationList;
+            buildConfigurations = (700000000000000000000003, 700000000000000000000004);
+            defaultConfigurationIsVisible = 0;
+            defaultConfigurationName = Release;
+        };
+/* End XCConfigurationList section */
+    };
+    rootObject = 600000000000000000000001;
+}
