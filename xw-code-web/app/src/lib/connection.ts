@@ -34,7 +34,8 @@ import {
 } from '@dsh-remote/client-core'
 import { AdaptiveTransport } from '@dsh-remote/webrtc'
 import appPackage from '../../package.json' with { type: 'json' }
-import { CODEX_QUOTA_REFRESH_MS, codexAccountQuota, dshAccountQuota, isDshQuotaFailure } from './account-quota.js'
+import { codexAccountQuota, dshAccountQuota, isDshQuotaFailure } from './account-quota.js'
+import { AccountQuotaCache } from './account-quota-cache.js'
 import { dshAdapterFailure } from './turn-failure.js'
 import { readHostRuntimeCapabilities } from './host-runtime-capabilities.js'
 import { isBackgroundBrowserTab } from './page-visibility.js'
@@ -209,12 +210,10 @@ export class RemoteConnection {
   private permissionNotification = 0
   private currentSessionId?: string
   private readonly historyCache = new Map<string, HistorySnapshot>()
-  private readonly accountQuotas = new Map<AccountQuotaBackend, {
-    snapshot?: AccountQuota
-    pending?: Promise<AccountQuota>
-    invalidated?: boolean
-    expiresAt?: number
-  }>()
+  private readonly accountQuotas = new AccountQuotaCache(
+    backend => this.readAccountQuota(backend),
+    (backend, value) => this.options.onEvent({ type: 'quota-updated', backend, value }),
+  )
   /** Model selection/context window per session (avoids a catalog RPC per usage poll). */
   private readonly modelWindowCache = new Map<string, ModelWindowCacheEntry>()
   /** Entry identity tracks live updates during a history read, even if the count repeats. */
@@ -2163,52 +2162,17 @@ export class RemoteConnection {
   }
 
   cachedAccountQuota(backend: AccountQuotaBackend): AccountQuota | undefined {
-    return this.accountQuotas.get(backend)?.snapshot
+    return this.accountQuotas.peek(backend)
   }
 
   private invalidateAccountQuota(backend: AccountQuotaBackend): void {
-    const entry = this.accountQuotas.get(backend)
-    if (entry) {
-      entry.invalidated = true
-      entry.snapshot = undefined
-    }
+    this.accountQuotas.invalidate(backend)
     this.options.onEvent({ type: 'quota-invalidated', backend })
   }
 
   async backendAccountQuota(backend: AccountQuotaBackend, options?: AccountQuotaOptions): Promise<AccountQuota> {
     if (this.closedByUser) throw new Error('尚未连接主机，请先连接后再试。')
-    const entry = this.accountQuotas.get(backend) ?? {}
-    if (entry.pending) {
-      if (!entry.invalidated) return entry.pending
-      // An event arrived during the previous RPC. Serialize the follow-up and
-      // share it between the rail and any open quota panel.
-      await entry.pending.catch(() => undefined)
-      if (this.accountQuotas.get(backend) !== entry) throw new Error('主机连接已切换。')
-      return this.backendAccountQuota(backend)
-    }
-    const now = Date.now()
-    if (!options?.force && !entry.invalidated && entry.snapshot && now < (entry.expiresAt ?? Infinity)) return entry.snapshot
-    entry.invalidated = false
-    entry.pending = this.readAccountQuota(backend)
-    this.accountQuotas.set(backend, entry)
-    let quota: AccountQuota
-    try {
-      quota = await entry.pending
-    } catch (error) {
-      entry.expiresAt = 0
-      throw error
-    } finally {
-      entry.pending = undefined
-    }
-    if (this.accountQuotas.get(backend) !== entry || entry.invalidated) return quota
-    if (quota.status === 'available') {
-      entry.snapshot = quota
-      entry.expiresAt = backend === 'codex' ? now + CODEX_QUOTA_REFRESH_MS : undefined
-    } else {
-      this.accountQuotas.delete(backend)
-    }
-    this.options.onEvent({ type: 'quota-updated', backend, value: quota })
-    return quota
+    return this.accountQuotas.get(backend, options)
   }
 
   private async readAccountQuota(backend: AccountQuotaBackend): Promise<AccountQuota> {
@@ -2576,7 +2540,7 @@ export class RemoteConnection {
         if (cached?.title === event.title) continue
       }
       if (event.type === 'session/permission' && event.sessionId === this.currentSessionId) ++this.permissionNotification
-      if (event.type === 'quota-invalidated') this.accountQuotas.delete(event.backend)
+      if (event.type === 'quota-invalidated') this.accountQuotas.clear(event.backend)
       // Cache the live context size (usage chunk / projection) so later
       // `sessionUsage()` calls need no history read of their own.
       if (event.type === 'usage/updated' && event.usage.contextTokens !== undefined) {

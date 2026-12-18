@@ -18,6 +18,7 @@ import net from 'node:net'
 import os from 'node:os'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
+import { resolveClaudeExecutable, resolveNodeExecutable } from '../src/claude-runtime.cjs'
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..')
 const VERIFY_DIR = path.join(ROOT, 'verify')
@@ -43,41 +44,6 @@ const record = (name, ok, detail = '') => {
   console.log(`${ok ? 'PASS' : 'FAIL'}  ${name}${detail ? ` — ${detail}` : ''}`)
 }
 const sleep = ms => new Promise(resolve => setTimeout(resolve, ms))
-
-function findOnPath(exeName, extra = []) {
-  const candidates = []
-  for (const dir of (process.env.PATH ?? '').split(path.delimiter).filter(Boolean)) {
-    candidates.push(path.join(dir, exeName), ...extra.map(rel => path.join(dir, rel)))
-  }
-  candidates.push(...extra.filter(item => path.isAbsolute(item)))
-  return candidates.find(candidate => {
-    try {
-      return fs.statSync(candidate).isFile()
-    } catch {
-      return false
-    }
-  })
-}
-
-function resolveNodeExecutable() {
-  if (process.env.DSH_HOST_CLAUDE_NODE && fs.existsSync(process.env.DSH_HOST_CLAUDE_NODE)) return process.env.DSH_HOST_CLAUDE_NODE
-  const nodeExe = process.platform === 'win32' ? 'node.exe' : 'node'
-  const fromPath = findOnPath(nodeExe)
-  return fromPath && path.resolve(fromPath) !== path.resolve(process.execPath) ? fromPath : process.execPath
-}
-
-function resolveClaudeExecutable() {
-  if (process.env.CLAUDE_CODE_EXECUTABLE && fs.existsSync(process.env.CLAUDE_CODE_EXECUTABLE)) return process.env.CLAUDE_CODE_EXECUTABLE
-  const exe = process.platform === 'win32' ? 'claude.exe' : 'claude'
-  const extras =
-    process.platform === 'win32'
-      ? [
-          path.join('node_modules', '@anthropic-ai', 'claude-code', 'bin', 'claude.exe'),
-          path.join(process.env.APPDATA ?? '', 'npm', 'node_modules', '@anthropic-ai', 'claude-code', 'bin', 'claude.exe'),
-        ]
-      : [path.join(os.homedir(), '.local', 'bin', 'claude')]
-  return findOnPath(exe, extras) ?? ''
-}
 
 function getFreePort() {
   return new Promise((resolve, reject) => {
@@ -268,7 +234,7 @@ async function main() {
     }
     delete hostEnv.ELECTRON_RUN_AS_NODE
     let hostLog = ''
-    sidecarChild = spawn(process.env.DSH_HOST_CLAUDE_NODE || resolveNodeExecutable(), [HOST_ENTRY], {
+    sidecarChild = spawn(hostEnv.DSH_HOST_CLAUDE_NODE, [HOST_ENTRY], {
       cwd: os.homedir(),
       env: hostEnv,
       stdio: ['ignore', 'pipe', 'pipe'],

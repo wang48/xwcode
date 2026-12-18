@@ -2778,6 +2778,34 @@ await checkAsync('Codex quota expires and coalesces invalidations during a visib
   } finally { Date.now = now }
 })
 
+await checkAsync('Queued quota refreshes cannot retry or publish on a replacement connection', async () => {
+  const connection = makeConnection()
+  const original = Promise.withResolvers()
+  const updates = []
+  connection.options.onEvent = event => {
+    if (event.type === 'quota-updated') updates.push(event.value)
+  }
+  connection.core = { rpc: () => original.promise }
+  const first = connection.backendAccountQuota('codex')
+  connection.invalidateAccountQuota('codex')
+  const waiting = assert.rejects(connection.accountQuota('codex:first'), /主机连接已切换/)
+  connection.handleCoreClose(connection.core)
+  let reads = 0
+  connection.core = { async rpc() {
+    reads++
+    return { rateLimits: { primary: { usedPercent: 25 } } }
+  } }
+  original.resolve({ rateLimits: { primary: { usedPercent: 80 } } })
+  await Promise.all([first, waiting])
+  assert.equal(reads, 0)
+  assert.deepEqual(updates, [])
+  assert.equal(connection.cachedAccountQuota('codex'), undefined)
+  const fresh = await connection.backendAccountQuota('codex')
+  assert.equal(fresh.windows[0].remainingPercent, 75)
+  assert.equal(reads, 1)
+  assert.deepEqual(updates, [fresh])
+})
+
 await checkAsync('Host details and sessions share quota reads per backend and connection', async () => {
   const reads = []
   function quotaRpc(server, usedPercent) {
