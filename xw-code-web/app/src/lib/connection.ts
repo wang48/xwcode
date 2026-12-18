@@ -1231,12 +1231,21 @@ export class RemoteConnection {
             if (!checkingUnloadedIdle && (metadataState !== 'unknown' || result.observedState === 'unknown')) observe(metadataState)
           }
           const hasRevision = isRecord(result) && typeof result.historyRevision === 'string' && result.historyRevision.length > 0
+          // thread/list uses the desktop item cursor, not the rollout file's
+          // historyRevision. Publish only after the transcript is confirmed.
+          const publishRevision = () => {
+            if (isRecord(result) && isRecord(result.thread) && result.thread.id === nativeId &&
+                typeof result.desktopHistoryRevision === 'string' && result.desktopHistoryRevision) {
+              this.options.onEvent({ type: 'session/historyRevision', sessionId, revision: result.desktopHistoryRevision })
+            }
+          }
           // A fresh subscription and metadata read recheck access and writability.
           // Only reuse a settled transcript if the host confirms the same journal.
           if (initial && this.codexStream && hasRevision && metadataState === 'idle' &&
               openingSnapshot?.idleCodexMetadata === metadata && openingSnapshot.limit >= clampHistoryLimit(options?.limit)) {
             this.rememberHistory(sessionId, openingSnapshot)
             this.options.onEvent({ type: 'session/transcript', sessionId, messages: openingSnapshot.messages, awaitingSync: false, openingHistory: true })
+            publishRevision()
             publishActivity('idle')
             lastMetadata = metadata
             lastSnapshotState = 'idle'
@@ -1294,6 +1303,7 @@ export class RemoteConnection {
           if (cached) cached.codexItemsRevision = snapshot.itemsRevision
           if (cached) cached.idleCodexMetadata = hasRevision && metadataState === 'idle' && snapshot.observedState === 'idle'
             && !snapshot.awaitingSync ? metadata : undefined
+          if (!snapshot.awaitingSync) publishRevision()
           publishActivity(state === 'unknown' || state === 'idle' ? state : 'active')
           awaitingSync = snapshot.awaitingSync
           lastRunning = snapshot.running
@@ -2436,6 +2446,10 @@ export class RemoteConnection {
       this.usageContextCache.set(sessionId, { tokens: contextTokens })
     }
     const earliestSeq = earliestEventSeq(page.events)
+    const latestSeq = page.events.reduce((max, entry) => Math.max(max, eventSeq(entry) ?? -1), -1)
+    if (sessionId === this.currentSessionId && latestSeq >= 0) {
+      this.options.onEvent({ type: 'session/historyRevision', sessionId, revision: String(latestSeq) })
+    }
     this.rememberHistory(sessionId, {
       messages,
       limit,

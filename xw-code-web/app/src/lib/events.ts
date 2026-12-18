@@ -154,7 +154,8 @@ export class MuxFrameMapper {
         return [
           ...(walletFailure ? [{ type: 'quota-invalidated' as const, backend: 'harness' as const }] : []),
           ...(notice ? [{ type: 'message/updated' as const, sessionId, message: notice }] : []),
-          { type: 'session/updated', sessionId, running: false, ...(typeof event.time === 'number' ? { updatedAt: event.time } : {}) },
+          { type: 'session/updated', sessionId, running: false, ...(typeof event.time === 'number' ? { updatedAt: event.time } : {}),
+            ...(Number.isSafeInteger(event.seq) && { historyRevision: String(event.seq) }) },
           { type: 'assistant/done', sessionId, ...(notice && { failed: true as const }), ...(start === undefined ? {} : { turnStartedAt: start }),
             ...(typeof event.time === 'number' ? { turnCompletedAt: event.time } : {}) },
         ]

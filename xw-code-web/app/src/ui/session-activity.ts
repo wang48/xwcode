@@ -2,12 +2,23 @@ import type { AccountInfo, AgentBackend, SessionInfo } from '../lib/types.js'
 
 export const sessionActivityKey = (hostId: string, sessionId: string) => JSON.stringify([hostId, sessionId])
 
+type ReadPosition = Pick<SessionInfo, 'historyRevision' | 'updatedAt'>
+
+function alreadyRead(row: SessionInfo, read: ReadPosition | undefined) {
+  if (!read) return false
+  if (row.historyRevision && read.historyRevision) return row.historyRevision === read.historyRevision
+  return row.updatedAt !== undefined && read.updatedAt !== undefined && row.updatedAt <= read.updatedAt
+}
+
 /** Track observed turns across host switches and reloads of this client window. */
 export class SessionActivity {
   private readonly pairings = new Map<string, string>()
   private catalogs = new Map<string, Map<string, SessionInfo>>()
   private running = new Set<string>()
   private unread = new Set<string>()
+  // Directory reads can lag behind a displayed transcript or temporarily omit
+  // a row. Retain only recent cursors, never the messages or entire directory.
+  private readonly readPositions = new Map<string, ReadPosition>()
   private readonly listeners = new Set<() => void>()
   private readonly storageKey?: string
 
@@ -75,14 +86,17 @@ export class SessionActivity {
     for (const row of rows) {
       if (row.blank || row.sessionId === reading) continue
       const prior = previous.get(row.sessionId)
-      const journalChanged = row.historyRevision && prior?.historyRevision && row.historyRevision !== prior.historyRevision
-      const newer = prior && (row.updatedAt ?? 0) > (prior.updatedAt ?? 0)
+      // Opening a thread, renaming it or updating its settings may touch the
+      // timestamp without appending anything to the journal.
+      const advanced = row.historyRevision && prior?.historyRevision
+        ? row.historyRevision !== prior.historyRevision
+        : prior && row.title === prior.title && (row.updatedAt ?? 0) > (prior.updatedAt ?? 0)
       // A live directory is authoritative even when the Host clock differs.
       // A persisted directory may have been truncated to the most recent rows.
       const added = !prior && (known !== undefined || (row.updatedAt ?? 0) >= cutoff)
-      if (journalChanged || (newer && row.title === prior?.title) || added) {
+      if (advanced || added) {
         const id = sessionActivityKey(host, row.sessionId)
-        if (!this.unread.has(id)) {
+        if (!this.unread.has(id) && !alreadyRead(row, this.readPositions.get(id))) {
           if (!changed) this.unread = new Set(this.unread)
           this.unread.add(id)
           changed = true
@@ -97,13 +111,20 @@ export class SessionActivity {
 
   private readonly startedAt = Math.floor(Date.now() / 1000) * 1000
 
-  read(hostId: string, sessionId: string) {
-    if (this.setUnread(sessionActivityKey(hostId, sessionId), false)) this.save()
+  read(hostId: string, sessionId: string, position?: ReadPosition) {
+    const id = sessionActivityKey(hostId, sessionId)
+    if (position && (position.historyRevision || position.updatedAt !== undefined)) {
+      this.readPositions.delete(id)
+      this.readPositions.set(id, { historyRevision: position.historyRevision, updatedAt: position.updatedAt })
+      if (this.readPositions.size > 128) this.readPositions.delete(this.readPositions.keys().next().value!)
+    }
+    if (this.setUnread(id, false)) this.save()
   }
 
   clear() {
     this.pairings.clear()
     this.catalogs.clear()
+    this.readPositions.clear()
     this.running.clear()
     this.unread = new Set()
     this.save()
@@ -115,6 +136,7 @@ export class SessionActivity {
     const prefix = JSON.stringify([hostId]).slice(0, -1) + ','
     for (const key of this.catalogs.keys()) if (key.startsWith(prefix)) this.catalogs.delete(key)
     for (const key of this.running) if (key.startsWith(prefix)) this.running.delete(key)
+    for (const key of this.readPositions.keys()) if (key.startsWith(prefix)) this.readPositions.delete(key)
     this.unread = new Set([...this.unread].filter(key => !key.startsWith(prefix)))
     this.save()
     this.listeners.forEach(listener => listener())

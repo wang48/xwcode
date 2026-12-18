@@ -407,9 +407,11 @@ export type ChatEvent =
   | { type: 'assistant/delta'; sessionId: string; text: string; kind?: AssistantDeltaKind }
   | { type: 'assistant/done'; sessionId: string; failed?: true; turnStartedAt?: number; turnCompletedAt?: number }
   | { type: 'session/transcript'; sessionId: string; messages: ChatMessage[]; awaitingSync: false | 'pending' | 'active'; openingHistory?: true }
+  /** The displayed transcript's cursor in the same namespace as the directory. */
+  | { type: 'session/historyRevision'; sessionId: string; revision: string }
   | { type: 'message/added'; sessionId: string; message: ChatMessage }
   | { type: 'message/updated'; sessionId: string; message: ChatMessage }
-  | { type: 'session/updated'; sessionId: string; title?: string; titleSeq?: number; running?: boolean; updatedAt?: number; observedState?: import('@dsh-remote/client-core').CodexObservedState }
+  | { type: 'session/updated'; sessionId: string; title?: string; titleSeq?: number; running?: boolean; updatedAt?: number; historyRevision?: string; observedState?: import('@dsh-remote/client-core').CodexObservedState }
   | { type: 'usage/updated'; sessionId: string; usage: RemoteUsage }
   | { type: 'state'; state: ConnectionState; detail?: string }
   | { type: 'error'; message: string }
