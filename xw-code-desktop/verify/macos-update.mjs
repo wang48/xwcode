@@ -62,9 +62,24 @@ if (process.argv[2] === '--apply') {
     await writeFile(marker, 'keep')
     await mkdir(path.dirname(binary(installed)), { recursive: true })
     await mkdir(path.dirname(helper(installed)), { recursive: true })
-    await copyFile('/usr/bin/true', binary(installed))
+    // A copied system executable does not make a valid signed app bundle and
+    // macOS may kill its nested helper before the rollback test even starts.
+    const fixture = path.join(root, 'original.c')
+    await writeFile(fixture, `
+      #include <fcntl.h>
+      #include <stdlib.h>
+      #include <unistd.h>
+      int main(void) {
+        const char *profile = getenv("DSH_DESKTOP_USER_DATA");
+        if (!profile || chdir(profile) != 0) return 1;
+        return open("rollback-started", O_WRONLY | O_CREAT | O_EXCL, 0600) < 0;
+      }
+    `)
+    await run('/usr/bin/xcrun', ['clang', fixture, '-o', binary(installed)])
     await copyFile(helper(source), helper(installed))
     await copyFile(path.join(source, 'Contents/Info.plist'), path.join(installed, 'Contents/Info.plist'))
+    await run('/usr/bin/codesign', ['--force', '--sign', '-', installed])
+    await run('/usr/bin/codesign', ['--verify', '--deep', '--strict', installed])
     const originalInode = (await stat(installed)).ino
     const target = await updater.getMacUpdateTarget({ execPath: binary(installed), arch: process.arch })
     const corrupt = path.join(root, 'incomplete.zip')
@@ -86,6 +101,7 @@ if (process.argv[2] === '--apply') {
     await until(() => readFile(report, 'utf8').catch(() => ''), 'Missing launch failure report')
     assert.match(await readFile(report, 'utf8'), /已恢复原版本/)
     assert.equal((await stat(installed)).ino, originalInode)
+    await until(() => stat(path.join(profile, 'rollback-started')).catch(() => null), 'Restored app did not start with its original profile')
     await until(async () => !await installedPid(), 'Original test executable did not exit')
     await rm(report)
 
