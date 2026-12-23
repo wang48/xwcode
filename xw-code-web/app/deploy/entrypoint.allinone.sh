@@ -85,6 +85,8 @@ trap on_signal INT TERM
 # 1) Server first (no secrets are ever logged).
 node /app/dist/main.js &
 SERVER_PID=$!
+# Only the Relay child needs the password and the TURN signing secret.
+unset DSH_SERVER_PASSWORD DSH_SERVER_TURN_SECRET DSH_SERVER_TURN_PASSWORD
 
 # 2) Wait until the Server answers /healthz (max 60s) so :8080 never proxies a
 #    half-started backend. Uses Node's fetch, no curl in the image.

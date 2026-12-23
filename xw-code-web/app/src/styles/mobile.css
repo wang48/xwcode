@@ -39,8 +39,8 @@ html[data-ios-standalone] { --pwa-status-height: max(12px, env(safe-area-inset-t
     --mobile-gutter: 16px;
     --mobile-radius: 16px;
     --mobile-control-bg: var(--workspace-input);
-    --mobile-action-bg: var(--text);
-    --mobile-action-fg: var(--workspace-canvas);
+    --mobile-action-bg: var(--accent);
+    --mobile-action-fg: var(--accent-contrast);
     --mobile-viewport-height: 100dvh;
     --mobile-viewport-bottom: 0px;
     --mobile-viewport-top: 0px;

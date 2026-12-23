@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict'
+import { assertWorkspaceAction } from './e2e-first-connection.mjs'
 
 export async function verifySessionStart(browser, prepare) {
   const start = '[data-testid="session-start"]'
@@ -21,6 +22,7 @@ export async function verifySessionStart(browser, prepare) {
   })
   try {
     await page.waitForSelector(recent, { visible: true })
+    await assertWorkspaceAction(page, create)
     assert.deepEqual(await page.$$eval(recent, buttons => buttons.map(el => el.dataset.recentId)),
       ['codex:review-1', 'codex:other', 'codex:third'])
     await page.setViewport({ width: 720, height: 540 })

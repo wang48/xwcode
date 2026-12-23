@@ -832,13 +832,21 @@ export class MockRemoteClient implements RemoteClient {
   private connectedHost: RemoteHostInfo | undefined
   private disposed = false
 
-  constructor() {
+  constructor(shared?: MockRemoteClient) {
+    if (shared) {
+      this.hosts = shared.hosts
+      this.catalogs = shared.catalogs
+      this.account = shared.account
+      return
+    }
     this.catalogs.set('host-studio', createStudioCatalog())
     this.catalogs.set('host-office', createOfficeCatalog())
     this.catalogs.set('host-laptop', createEmptyCatalog())
   }
 
   // ------------------------------------------------------------ contract ---
+
+  createHostClient() { return new MockRemoteClient(this) }
 
   getState(): ConnectionState {
     return this.state
@@ -905,16 +913,16 @@ export class MockRemoteClient implements RemoteClient {
     if (!target.online) throw new Error(`主机「${target.name}」当前离线`)
     this.setState('connecting')
     await sleep(680)
+    if (this.disposed) throw new Error('已断开主机')
     this.connectedHost = target
     this.setState('connected')
   }
 
   async disconnect(): Promise<void> {
     this.clearAllTimers()
+    const catalog = this.connectedHost && this.catalogs.get(this.connectedHost.deviceId)
     this.connectedHost = undefined
-    for (const catalog of this.catalogs.values()) {
-      for (const session of catalog.sessions) session.running = false
-    }
+    if (catalog) for (const session of catalog.sessions) session.running = false
     await sleep(120)
     this.setState('disconnected')
   }

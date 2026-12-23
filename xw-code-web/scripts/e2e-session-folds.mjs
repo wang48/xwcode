@@ -6,7 +6,7 @@ import { createServer } from 'node:http'
 import { createRequire } from 'node:module'
 import path from 'node:path'
 import { once } from 'node:events'
-import { verifyFirstConnection, verifyLoginServerPicker } from './e2e-first-connection.mjs'
+import { assertWorkspaceAction, verifyAddComputer, verifyFirstConnection, verifyLocalComputer, verifyLoginServerPicker } from './e2e-first-connection.mjs'
 import { verifyArchiveSearch } from './archive-search.mjs'
 import { verifyOfflineDraft } from './offline-draft.mjs'
 import { verifyBackgroundSync, verifyCatalogStatus, verifyColdCodexPreview, verifyIndependentCatalogs, verifyHostPairingIsolation } from './background-sync.mjs'
@@ -49,6 +49,9 @@ const failures = []
 // sorting and rendering still go through the production app.
 function installFixture(harnessState, includeClaude = false) {
   const client = window.__dshClient
+  // This fixture models a legacy Relay: the stubbed RPCs below read a single
+  // mutable activeHost. The two-Host integration uses real independent sockets.
+  client.createHostClient = undefined
   const preferenceKey = JSON.stringify(['remote.hostPreferences.v1', location.origin, 'reader@example.test'])
   localStorage.setItem(preferenceKey, JSON.stringify({
     'host-studio': { alias: 'Studio alias', sources: includeClaude ? ['codex', 'claude', 'pi'] : ['codex', 'pi'] },
@@ -189,7 +192,7 @@ async function checkSharedDshWindow(browser) {
     await page.waitForSelector(primary, {visible:true})
     await page.waitForSelector(source, {visible:true})
     assert.ok(await page.$eval(source + ' span', el => el.offsetWidth > 0))
-    await page.waitForFunction(() => document.querySelector('[data-testid="session-sync-status"]')?.textContent === '已同步到主机')
+    await page.waitForFunction(() => document.querySelector('[data-testid="session-sync-status"]')?.textContent === '已同步到电脑')
     assert.equal(await page.$eval('.topbar', el => el.offsetHeight), headerHeight)
     assert.match(await page.$eval(primary, el => el.title), /内置.*同一会话.*任务结束.*完全退出独立 DSH/)
     assert.deepEqual(await page.evaluate(() => window.sharedCalls), [])
@@ -1470,28 +1473,42 @@ async function checkHostCapabilities(page, desktop) {
     await page.keyboard.press('Escape')
     await page.waitForSelector(picker, {hidden: true})
   }
+  const update = '[data-testid="host-update"]'
+  async function expandInfo() {
+    const summary = '.host-info > summary'
+    await page.waitForSelector(summary, {visible: true})
+    assert.equal(await page.$eval('.host-info', el => el.open), false)
+    assert.ok(await page.$eval(summary, el => el.offsetHeight >= 44))
+    if (desktop) {
+      await page.focus(summary)
+      await page.keyboard.press('Enter')
+    } else await page.tap(summary)
+    await page.waitForSelector(panel, {visible: true})
+    assert.equal(await page.$(update), null)
+    return page.$eval(panel, el => el.textContent)
+  }
   try {
     await open('unknown')
-    await page.waitForSelector(panel, {visible: true})
+    assert.match(await expandInfo(), /未报告支持的功能/)
     assert.equal(await page.$$eval(panel, rows => rows.length), 1)
-    assert.match(await page.$eval(panel, el => el.textContent), /主机未声明功能/)
-    assert.ok(!(await page.$eval(panel, el => el.textContent)).includes('待重启'))
     await close()
     await open('unsupported')
-    assert.match(await page.$eval(panel, el => el.textContent), /当前主机未提供 Codex 多端发送、原窗口排队、Codex 额度查询/)
-    assert.ok(!(await page.$eval(panel, el => el.textContent)).includes('DSH 钱包'))
+    const unavailable = await expandInfo()
+    assert.match(unavailable, /不支持 Codex 多端发送、原窗口排队、Codex 额度查询/)
+    assert.ok(!unavailable.includes('DSH 钱包'))
     await close()
     await open('supported', 'host-office')
     assert.equal(await page.$(panel), null)
     await close()
     await open('supported', 'host-studio', desktop ? 'host-office' : undefined)
-    assert.match(await page.$eval(panel, el => el.textContent), /支持多端发送、原窗口排队、排队消息管理和账户额度查询/)
+    assert.match(await expandInfo(), /支持多端发送、原窗口排队、排队消息管理和账户额度查询/)
     assert.equal(await page.$(panel + ' button'), null)
     await close()
     if (desktop) {
       await open('supported', 'host-studio', 'host-studio')
-      await page.waitForSelector(panel + ' button', {visible: true})
-      await page.click(panel + ' button')
+      await page.waitForSelector(update + ' button', {visible: true})
+      assert.equal(await page.$eval('.host-info', el => el.open), false)
+      await page.click(update + ' button')
       await page.waitForSelector(picker, {hidden: true})
       assert.equal(await page.evaluate(() => window.maintenanceSection), 'tools')
     }
@@ -1514,7 +1531,83 @@ try {
     await check('Mobile / ' + width + 'px ' + theme + ' touch controls across login, list, sheets and chat',
       () => checkMobileControls(browser, width, theme))
   }
+  await check('Desktop / unavailable local computer keeps other computers usable and startup still connects', () => verifyLocalComputer(browser, url))
+  await check('Desktop / add computer opens trusted settings once, normal login only lists computers', () => verifyAddComputer(browser, url))
   await check('Web / first login opens the destination and discovers a new host', () => verifyFirstConnection(browser, url))
+  await check('Desktop / a slow third Host cannot take over after a quick switch', async () => {
+    const { ctx, page } = await prepare(browser, false, null, false, () => {
+      const client = window.__dshClient
+      const create = client.createHostClient.bind(client)
+      client.hosts.find(host => host.deviceId === 'host-laptop').online = true
+      const gate = new Promise(resolve => { window.finishThird = resolve })
+      client.createHostClient = () => {
+        const channel = create()
+        const connect = channel.connect.bind(channel)
+        channel.connect = async host => {
+          if (host.deviceId === 'host-laptop') await gate
+          return connect(host)
+        }
+        return channel
+      }
+    })
+    try {
+      const quick = id => `.host-shortcuts [data-host-id="${id}"]`
+      const choose = async id => {
+        await page.click('[data-testid=host-menu]')
+        await page.locator(`[data-testid=host-item][data-host-id="${id}"]:enabled`).click()
+      }
+      await choose('host-office')
+      await page.waitForSelector(quick('host-office') + '[aria-current=true]')
+      await choose('host-laptop')
+      await page.waitForSelector('[data-host-id=host-laptop] [data-state=connecting]')
+      await page.click(quick('host-studio') + ':enabled')
+      await page.waitForSelector(quick('host-studio') + '[aria-current=true]')
+      await page.evaluate(() => window.finishThird())
+      await page.waitForSelector(quick('host-laptop'))
+      assert.ok(await page.$(quick('host-studio') + '[aria-current=true]'))
+    } finally { await ctx.close() }
+  })
+  await check('Desktop / computer details keep connection actions centered with room for their labels', async () => {
+    const { ctx, page } = await prepare(browser, false, null)
+    try {
+      await page.click('[data-testid=computer-switch]')
+      for (const [id, action] of [['host-laptop', 'refresh'], ['host-office', 'connect'], ['host-studio', 'disconnect']]) {
+        await page.locator(hostDetailsButton(id)).click()
+        const selector = `[data-testid=host-details-${action}]`
+        await page.waitForSelector(selector, { visible: true })
+        if (action !== 'disconnect') await assertWorkspaceAction(page, selector)
+        assert.ok(await page.$eval(selector, button => {
+          const label = document.createRange()
+          label.selectNodeContents(button)
+          const text = label.getBoundingClientRect(), rect = button.getBoundingClientRect()
+          const left = text.left - rect.left, right = rect.right - text.right
+          return left >= 12 && right >= 12 && Math.abs(left - right) < 1
+        }), action)
+        await page.click(hostDetailsBack)
+      }
+    } finally { await ctx.close() }
+  })
+  await check('Desktop / the complete add guide is reachable in a short popover', async () => {
+    const { ctx, page } = await prepare(browser, false, null)
+    try {
+      await page.setViewport({ width: 960, height: 195 })
+      await page.click('[data-testid=host-menu]')
+      await page.locator('[data-testid=add-computer]').click()
+      const guide = '[data-testid=host-picker][data-page=guide]'
+      await page.waitForSelector(guide)
+      assert.ok(await page.$eval(guide, panel => {
+        const step = panel.querySelector('ol li:last-child')
+        panel.scrollTop = panel.scrollHeight
+        const action = panel.querySelector('[data-testid=host-refresh]')
+        const endVisible = action.getBoundingClientRect().bottom <= panel.getBoundingClientRect().bottom
+        step.scrollIntoView({ block: 'center' })
+        const rect = step.getBoundingClientRect()
+        return endVisible && rect.top >= panel.getBoundingClientRect().top && rect.bottom <= panel.getBoundingClientRect().bottom
+      }))
+      await page.keyboard.press('Escape')
+      await page.waitForSelector('[data-testid=add-computer]:focus')
+    } finally { await ctx.close() }
+  })
   await check('Desktop / recent sessions and new chat on the start screen', () => verifySessionStart(browser, prepare))
   await check('Desktop / unsent task follows creation only', () => verifyStartDraft(browser, prepare))
   await check('Composer / copied files, screenshots and quick successive pastes survive creation and send', () => verifyImagePaste(browser, prepare))
@@ -1938,7 +2031,7 @@ try {
       await page.evaluate(() => {
         window.localInfo = { status: 'online', webOnline: true, hostOnline: false, urls: ['http://127.0.0.1:8080'] }
       })
-      const refresh = popover + ' [aria-label="刷新本机服务状态"]'
+      const refresh = popover + ' [aria-label="刷新自建服务状态"]'
       await page.click(refresh)
       await page.waitForFunction(selector => document.querySelector(selector).innerText.includes('127.0.0.1:8080'), {}, popover)
       await aligned(server, popover)
@@ -2049,10 +2142,43 @@ try {
       const home = await ctx.newPage()
       await home.setViewport({ width: 1200, height: 780 })
       await home.evaluateOnNewDocument(() => {
-        window.desktopClient = { status: async () => ({ defaultAddress: 'http://localhost' }) }
+        window.desktopClient = { status: async () => ({ phase: 'stopped', defaultAddress: 'http://localhost' }) }
+        window.desktopSettings = { open: async section => { window.openedSection = section } }
         window.desktopLoginServers = { list: async () => ['http://localhost', 'https://workspace.example.test'] }
       })
-      await home.goto(new URL('/__dsh_console__/index.html?mock=1', url).href)
+      for (const theme of ['light', 'dark']) {
+        await home.goto(new URL(`/__dsh_console__/index.html?mock=1&theme=${theme}`, url).href)
+        await home.waitForSelector('[data-testid=start-add-computer]')
+        assert.equal(await home.evaluate(() => document.documentElement.dataset.theme), theme)
+        await assertWorkspaceAction(home, '[data-testid=create-address]')
+        await home.click('[data-testid=start-open-computers]')
+        await home.waitForSelector('dialog:modal #login-server')
+        await assertWorkspaceAction(home, 'dialog:modal [data-testid=login-submit]')
+        await home.click('dialog:modal [aria-label="关闭登录"]')
+        await home.waitForSelector('dialog[open]', { hidden: true })
+      }
+      assert.equal(await home.$eval('.computer-start button', el => el.textContent), '设置第一台电脑')
+      await home.click('[data-testid=create-address]')
+      assert.equal(await home.evaluate(() => window.openedSection), 'setup')
+      await home.evaluate(() => { window.desktopClient.status = async () => ({ phase: 'ready', defaultAddress: 'http://localhost' }) })
+      await home.click('[data-testid=start-open-computers]')
+      await home.waitForSelector('dialog:modal #login-server')
+      assert.equal(await home.$eval('#login-title', el => el.textContent), '使用其他电脑')
+      assert.equal(await home.$eval('#login-server', el => el.value), '')
+      await home.evaluate(() => { window.desktopClient.status = async () => ({ phase: 'stopped', defaultAddress: 'http://localhost' }) })
+      await home.click('dialog:modal [aria-label="关闭登录"]')
+      await home.waitForSelector('dialog[open]', { hidden: true })
+      await home.click('[data-testid=start-add-computer]')
+      await home.waitForSelector('dialog[open] #login-server')
+      assert.equal(await home.$eval('#login-server', el => el.value), '')
+      assert.equal(await home.$eval('#login-title', el => el.textContent), '添加这台电脑')
+      const savedAddresses = 'dialog:modal [role=listbox]'
+      await home.waitForSelector(savedAddresses, { visible: true })
+      await home.keyboard.press('Escape')
+      await home.waitForSelector(savedAddresses, { hidden: true })
+      assert.ok(await home.$('dialog:modal #login-server'))
+      await home.keyboard.press('Escape')
+      await home.waitForSelector('dialog[open]', { hidden: true })
       const panel = '.server-connect-dropdown'
       await verifyRailPopover(home, panel, async () => {
         assert.ok(await home.$eval(panel + ' .login-title-row img', async img => {
@@ -2441,6 +2567,40 @@ try {
       await waitRing(38)
     } finally { await ctx.close() }
   })
+  await check('Mobile / missing directory rows keep independent connection details and disconnect actions', async () => {
+    const { ctx, page } = await prepare(browser, true, null)
+    const menu = '[data-testid=host-menu]'
+    const picker = '[data-testid=host-picker]'
+    const all = '[data-testid=host-scope-all]'
+    try {
+      await page.tap(menu)
+      await page.tap('[data-testid=host-item][data-host-id=host-office]')
+      await page.waitForSelector(picker, { hidden: true })
+      await page.evaluate(() => { window.__dshClient.listHosts = async () => [] })
+      await page.tap(menu)
+      await page.waitForSelector('[data-testid=host-list][aria-busy=false]')
+      assert.equal(await page.$$eval('[data-testid=host-item]', items => items.length), 2)
+      assert.equal(await page.$('[data-testid=host-item][data-online=true]'), null)
+      await page.tap(all)
+      await page.waitForFunction(() => document.querySelector('[data-testid=host-menu]')?.innerText.includes('全部电脑'))
+      await page.evaluate(() => window.__dshClient.disconnect())
+      await page.tap(menu)
+      await page.waitForSelector('[data-host-id=host-studio][data-reconnect=true]')
+      await page.tap(hostDetailsButton('host-studio'))
+      await page.waitForSelector('[data-testid=host-error]')
+      assert.match(await page.$eval(hostDetails, node => node.innerText), /暂时找不到/)
+      await page.tap(hostDetailsBack)
+      await page.tap(hostDetailsButton('host-office'))
+      await page.waitForSelector('[data-testid=account-quota]')
+      assert.equal(await page.$('[data-testid=host-error]'), null)
+      await page.tap(hostDetailsBack)
+      await page.tap(hostDetailsButton('host-studio'))
+      await page.tap('[data-testid=host-details-disconnect]')
+      await page.waitForSelector(hostDetailsButton('host-studio'), { hidden: true })
+      assert.match(await page.$eval(picker, el => el.innerText), /正在使用/)
+      assert.equal(await page.$(all), null)
+    } finally { await ctx.close() }
+  })
   await check('Mobile / host details query only the connected host and isolate account results after switching', async () => {
     const { ctx, page, root } = await prepare(browser, true)
     const picker = '[data-testid="host-picker"]'
@@ -2553,6 +2713,40 @@ try {
       await page.tap('dialog [type=submit]')
       await page.waitForSelector('[data-testid=chat-screen]')
       assert.deepEqual(await page.evaluate(() => window.chosenOptions), {backend:'codex', workspaceId:'other', cwd:'/codex/other'})
+    } finally { await ctx.close() }
+  })
+  for (const mobile of [true, false]) await check(`${mobile ? 'Mobile' : 'Desktop'} / Claude handoff verifies identity, refreshes history and retains the draft`, async () => {
+    const id = 'claude:0f630980-12b4-4fb0-a462-08821d131c9f'
+    const { ctx, page, root } = await prepare(browser, mobile, 'ready', true, (id, mobile) => {
+      const client = window.__dshClient
+      const sessions = client.listSessions.bind(client)
+      client.listSessions = async () => (await sessions()).map(s => s.backend !== 'claude' ? s : { ...s, sessionId: id, cwd: '/fixture/worktree' })
+      const caps = client.hostRuntimeCapabilities?.bind(client)
+      client.hostRuntimeCapabilities = () => ({ ...caps?.(), claudeInput: 'supported' })
+      client.openSession = async () => {}
+      client.sessionModels = async () => ({ current:{provider:'claude',model:''}, routable:false, groups:[] })
+      client.history = async () => [{ id: 'original', role: 'user', text: window.officialText || 'Original turn', createdAt: 1 }]
+      client.releaseClaudeForDesktop = async session => { window.releasedId = session; return 'one-use' }
+      if (!mobile) window.desktopHandoff = {
+        claudeStatus: async host => ({ available: host === 'host-studio' }),
+        resumeClaude: async (...args) => { window.launchArgs = args; return true },
+      }
+    }, id, mobile)
+    try {
+      await page.click(row(root, 'Claude', id))
+      await page.waitForSelector('[data-testid=composer-input]:not(:disabled)')
+      await page.type('[data-testid=composer-input]', 'unsent text')
+      await page.click('[data-testid=chat-title]')
+      const handoff = ':popover-open [data-testid=native-continuation] button:enabled'
+      await page.waitForSelector(handoff, { visible: true })
+      assert.equal(await page.$eval(handoff, b => b.textContent), mobile ? '交还 Claude 输入' : '在 Claude 桌面端继续')
+      await page.click(handoff)
+      await page.waitForFunction(() => document.querySelector('[data-testid=native-continuation] [role=status]'))
+      assert.equal(await page.evaluate(() => window.releasedId), id)
+      assert.deepEqual(await page.evaluate(() => window.launchArgs), mobile ? undefined : ['host-studio', id.slice(7), '/fixture/worktree', 'one-use'])
+      await page.evaluate(() => { window.officialText = 'Continued at original computer'; window.dispatchEvent(new Event('focus')) })
+      await page.waitForFunction(() => document.body.innerText.includes('Continued at original computer'))
+      assert.equal(await page.$eval('[data-testid=composer-input]', el => el.value), 'unsent text')
     } finally { await ctx.close() }
   })
   await check('Mobile / a slow Claude response stays cancellable after the host accepts the message', async () => {
@@ -3305,15 +3499,23 @@ try {
     const host = id => `[data-testid="host-item"][data-host-id="${id}"]`
     assert.equal(await page.$('[data-testid="chips"]'), null, 'Host scope should have a single mobile entry')
     await page.click(trigger)
-    await page.waitForSelector(all, { visible: true })
-    assert.equal(await page.$eval(all, el => el.getAttribute('aria-pressed')), 'true')
+    await page.waitForSelector(host('host-laptop'), { visible: true })
+    assert.equal(await page.$(all), null, 'One catalog has no other sessions to include')
+    assert.match(await page.$eval(trigger, el => el.textContent), /Studio alias/)
     assert.equal(await page.$eval(host('host-laptop'), el => el.disabled), true)
+    await page.tap(hostDetailsButton('host-laptop'))
+    await page.tap('[data-testid=host-details-refresh]')
+    await page.waitForSelector('[data-testid=host-details-refresh]:disabled')
+    await page.waitForSelector('[data-testid=host-details-refresh]:enabled')
+    assert.match(await page.$eval(hostDetails, el => el.innerText), /已离线/)
+    await page.tap('[data-testid=host-details-back]')
+    assert.equal(await page.$eval(hostDetailsButton('host-laptop'), el => document.activeElement === el), true)
     for (const id of ['host-office', 'host-laptop']) {
       assert.match(await page.$eval(host(id), el => el.textContent), /Office alias/)
       assert.equal(await page.$eval(host(id) + ' .host-sub', el => el.title), id)
     }
     await page.click(host('host-studio'))
-    await page.waitForSelector(all, { hidden: true })
+    await page.waitForSelector('[data-testid=host-picker]', { hidden: true })
     assert.match(await page.$eval(trigger, el => el.textContent), /Studio alias/)
     await page.click(trigger)
     await page.waitForSelector(host('host-office'), { visible: true })
@@ -3327,10 +3529,11 @@ try {
     await page.waitForSelector(all, { visible: true })
     await page.click(all)
     await page.waitForSelector(all, { hidden: true })
-    assert.match(await page.$eval(trigger, el => el.textContent), /全部主机/)
+    assert.match(await page.$eval(trigger, el => el.textContent), /全部电脑/)
     await page.click(trigger)
     await page.waitForSelector(all, { visible: true })
-    assert.match(await page.$eval(host('host-office'), el => el.textContent), /已连接/)
+    assert.match(await page.$eval(host('host-office'), el => el.textContent), /正在使用/)
+    assert.equal(await page.$eval(all, el => el.getAttribute('aria-pressed')), 'true')
     await page.click(all)
     await page.waitForSelector(row(root, 'DSH', 's-3'), { visible: true })
     assert.match(await page.$eval(section(root, 'DSH') + ' .source-status-note', el => el.textContent), /Office alias/)

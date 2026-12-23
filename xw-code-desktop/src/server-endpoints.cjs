@@ -17,4 +17,18 @@ function restoreWorkspace(saved = {}) {
   return { destination, endpoints, running: saved.running === true }
 }
 
-module.exports = { serverOrigin, restoreWorkspace }
+// HTTP is a deliberate opt-in for a trusted local network. A CGNAT
+// address alone does not prove that Tailscale is protecting this link.
+function sharingOrigin(value) {
+  const origin = serverOrigin(value)
+  if (!origin) return null
+  const { protocol, hostname } = new URL(origin)
+  if (protocol === 'https:' || ['localhost', '127.0.0.1', '[::1]'].includes(hostname)) return origin
+  if (/^\[(?:f[cd][\da-f]{2}|fe[89ab][\da-f]):/.test(hostname)) return origin
+  if (!/^\d+(?:\.\d+){3}$/.test(hostname)) return null
+  const [a, b] = hostname.split('.').map(Number)
+  return a === 10 || (a === 172 && b >= 16 && b <= 31) || (a === 192 && b === 168) ||
+    (a === 169 && b === 254) || (a === 100 && b >= 64 && b <= 127) ? origin : null
+}
+
+module.exports = { serverOrigin, restoreWorkspace, sharingOrigin }

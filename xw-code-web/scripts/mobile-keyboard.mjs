@@ -77,6 +77,25 @@ async function verifyRootKeyboardPan(page, resize, input) {
             'Repeated ' + eventType + ' displaced the editor: ' + JSON.stringify(latest))
         }
       } else assert.ok(opened.shareHit && opened.fromBottom <= 2, JSON.stringify(opened))
+      if (readingHistory) {
+        // WKWebView after foregrounding can keep a 233px pan while its
+        // layout height (611) still exceeds the visual height (447).
+        await resize(611)
+        await page.evaluate(() => {
+          Object.defineProperty(visualViewport, 'height', { configurable: true, value: 447 })
+          document.body.style.minHeight = '844px'
+          document.scrollingElement.scrollTop = 233
+          visualViewport.dispatchEvent(new Event('resize'))
+        })
+        await paint()
+        const partial = await snapshot()
+        assert.ok(partial.rootY === 233 && Math.abs(partial.top) <= 1 && Math.abs(partial.bottom - 447) <= 1 &&
+          partial.focused && partial.editorHit && Math.abs(partial.historyY - 60) <= 2, JSON.stringify(partial))
+        await page.evaluate(() => {
+          delete visualViewport.height
+          document.body.style.minHeight = '793px'
+        })
+      }
       // The iOS Done control can dismiss the keyboard while the field retains focus.
       await resize(793)
       await page.waitForFunction(() => visualViewport.height === 793 && !document.documentElement.hasAttribute('data-keyboard-open'))
@@ -92,7 +111,7 @@ async function verifyRootKeyboardPan(page, resize, input) {
   } finally {
     await page.evaluate((style, scrollTo) => {
       window.scrollTo = scrollTo
-      for (const key of ['offsetTop', 'pageTop']) delete visualViewport[key]
+      for (const key of ['offsetTop', 'pageTop', 'height']) delete visualViewport[key]
       if (style === null) document.body.removeAttribute('style')
       else document.body.setAttribute('style', style)
       window.scrollTo(0, 0)
@@ -303,9 +322,45 @@ export async function verifyMobileKeyboard(page) {
     const readingPosition = await page.$eval('.chat-scroll', el => el.scrollTop)
     assert.ok(Math.abs(readingPosition - 60) <= 2, 'Keyboard moved the history reader: ' + readingPosition)
     await verifyRootKeyboardPan(page, resize, input)
+    // Rotate with a Chinese candidate bar and keyboard accessory row. The
+    // layout stays 844 × 390 even though only the top 98px are touchable.
+    await cdp.send('Emulation.setDeviceMetricsOverride', {
+      mobile: true, width: 844, height: 390, deviceScaleFactor: 2, screenWidth: 844, screenHeight: 390,
+      screenOrientation: { type: 'landscapePrimary', angle: 90 },
+    })
+    await cdp.send('Emulation.setSafeAreaInsetsOverride', { insets: { top: 0, bottom: 21, left: 47, right: 47 } })
+    await page.focus(input)
+    await page.evaluate(() => {
+      Object.defineProperty(visualViewport, 'height', { configurable: true, value: 98 })
+      visualViewport.dispatchEvent(new Event('resize'))
+    })
+    await page.waitForFunction(() => document.querySelector('.shell').offsetHeight === 98)
+    const touch = await page.evaluate(() => ['#composer-input', '.composer .send-btn'].map(selector => {
+      const el = document.querySelector(selector)
+      const r = el.getBoundingClientRect()
+      return { top: r.top, bottom: r.bottom, left: r.left, right: r.right,
+        hit: el.contains(document.elementFromPoint(r.left + r.width / 2, r.top + r.height / 2)) }
+    }))
+    assert.ok(touch.every(r => r.hit && r.top >= 0 && r.bottom <= 98 && r.left >= 47 && r.right <= 797), JSON.stringify(touch))
+    // WebKit blurs before dispatching click. The button must not jump away
+    // from the finger synchronously when the editor loses focus.
+    const stillHit = await page.evaluate(rect => {
+      document.activeElement.blur()
+      const hit = document.elementFromPoint((rect.left + rect.right) / 2, (rect.bottom + rect.top) / 2)
+      return !!hit?.closest('.send-btn')
+    }, touch[1])
+    assert.ok(stillHit, 'Send moved before the click was delivered')
+    await page.evaluate(() => {
+      delete visualViewport.height
+      visualViewport.dispatchEvent(new Event('resize'))
+    })
+    await page.waitForFunction(() => !document.documentElement.hasAttribute('data-keyboard-open') &&
+      document.querySelector('.topbar-wrap').offsetHeight > 0)
+    assert.equal(await page.$eval(input, el => el.value), committedText)
     console.log('  iPhone PWA viewport, gaps in CSS px:', { reading, typing, restored })
   } finally {
     await page.evaluate(() => {
+      delete visualViewport.height
       delete navigator.standalone
       document.documentElement.removeAttribute('data-ios-standalone')
       document.activeElement.blur()

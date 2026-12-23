@@ -2,9 +2,18 @@
 
 Run the Host on the computer that owns the agent workspaces. It connects out to a self-hosted Relay and exposes authorized sessions to the XW Code web and desktop clients. Codex uses the locally installed App Server. With an authorized Claude CLI and a compatible ACP adapter, the Web client can create, read and continue Claude conversations on a Host that advertises Claude input. For DSH sessions, use a desktop installation that can load DeepSeek Harness, or pair the upstream DSH Remote plugin with the same Relay. [Compatibility](../docs/COMPATIBILITY.md)
 
+## Choose how to join
+
+Deploy Web and Relay once. Use the same origin and account on every computer. Public access requires HTTPS. Use HTTP only for loopback or an IP on a trusted private network, including a verified tailnet. Keep credentials out of the URL.
+
+- On the computer you want to access, choose Add this computer (添加这台电脑) in the desktop app. Sign in, review the computer name, address and account, then confirm Allow remote access to this computer (允许远程访问这台电脑). If already signed in, open Settings → My computers (我的电脑) → Add this computer. Wait for the computer to come online. Each enrollment has a distinct Host identity protected by the system key store. The desktop uses the client's short-lived device authorization and starts the Host independently of the local Web and Relay services.
+- For a standalone Node Host, follow the build instructions below. Keep its data directory private and separate from the desktop's encrypted identities. Remove the account password from the launch environment after initial authorization. The saved device credentials are sufficient for normal restarts.
+
+Each Host connects outbound. Desktop Hosts can use the bundled Electron browser engine for WebRTC. A standalone Host probes the local runtime for a compatible RTC provider and advertises only Relay if none loads. Set `DSH_HOST_FORCE_RELAY=1` to force Relay. The standalone package does not include a fixed `werift` build. [Network setup](../xw-code-web/DEPLOYMENT.md)
+
 ## Build and connect
 
-Use Node.js 22.18 or newer. Run these commands from this directory. The sibling `xw-code-web/app/src/vendor` directory is part of the build inputs.
+Use Node.js 22.18 or newer. Run these commands from this directory. Build from a full checkout with the sibling `xw-code-web/app/src/vendor` sources and `xw-code-desktop/src/claude-native-session.cjs` available.
 
 ```sh
 npm ci

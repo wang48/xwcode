@@ -71,6 +71,7 @@ test('DSH background history is a bounded peer-scoped text read', async t => {
     row('user/message', 8, {content:[{type:'text',text:frame},{type:'text',text:'@sample Review this file'}]}),
     row('user/message', 9, {message:{source:{kind:'user'},content:frame}}),
     row('assistant/message', 10, {content:frame}),
+    row('user/message', 11, {source:{kind:'ptc-mode'}, content:'fresh PTC environment'}),
   )
   const preview = await bridge.call({endpoint:'xw/sessionTextPreview',payload:{args:{sessionId:'target',maxMessages:16}}})
   const extra = preview.value.records.filter((row: any) => row.event.seq >= 5)

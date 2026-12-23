@@ -1,6 +1,7 @@
 import { useEffect, useLayoutEffect, useRef, useState } from 'react'
-import type { ConnectionState, HostRuntimeCapabilities, RemoteClient, RemoteHostInfo } from '../lib/types.js'
-import { HostDetails } from './HostDetails'
+import type { AccountInfo, ConnectionState, RemoteHostInfo } from '../lib/types.js'
+import { sameHost, type HostChannel } from './host-connections'
+import { HostDetails, HostTransport } from './HostDetails'
 import { CONNECTION_LABEL } from './host-connection'
 import { formatLastSeen } from './format'
 import type { ServerHealth } from './useServerHealth'
@@ -8,31 +9,121 @@ import { hostMenuButton, useHostPopoverPosition } from './useHostPopoverPosition
 import { useMediaQuery } from './useMediaQuery'
 import { isDialogBackdrop } from './dialog-backdrop'
 import { ServerEndpoints } from './ServerEndpoints'
+import { serverOrigin } from './login-history'
 import { PwaInstallAction } from './PwaInstallAction'
 import {
   IconAlertCircle,
   IconCheck,
+  IconChevronLeft,
   IconChevronRight,
   IconGlobe,
   IconInfo,
+  IconList,
   IconMonitor,
+  IconPlus,
   IconRefresh,
-  IconSettings,
+  IconSmartphone,
   IconX,
 } from './icons'
 
 import { defaultHostPreferences, type HostPreferences } from './host-preferences'
 import type { CatalogSnapshot } from './session-groups'
+import './host-picker.css'
 
 function displayPlatform(platform: string) {
   return platform.replace(/^win32\b/i, 'Windows').replace(/^darwin\b/i, 'macOS').replace(/^linux\b/i, 'Linux')
 }
 
-type DetailView = { id: string; settings: boolean }
+type PickerPage = 'guide' | { id: string; settings: boolean }
+
+function localAddress(origin: string) {
+  // URL canonicalizes shorthand IPv4 and IPv4-mapped IPv6 literals.
+  const host = new URL(origin).hostname.replace(/\.$/, '')
+  return host === 'localhost' || host.endsWith('.localhost') || host === '0.0.0.0' || /^127(?:\.\d+){3}$/.test(host) ||
+    host === '[::]' || host === '[::1]' || /^\[::ffff:(?:7f[\da-f]{2}:[\da-f]+|0:0)\]$/.test(host)
+}
+
+function GuideAddress({ address }: { address: string }) {
+  const value = useRef<HTMLSpanElement>(null)
+  const [feedback, setFeedback] = useState('')
+  async function copyAddress() {
+    let copied = false
+    try {
+      if (navigator.clipboard?.writeText) {
+        await navigator.clipboard.writeText(address)
+        copied = true
+      } else if (value.current) {
+        // On HTTP, select the actual address. A temporary field appended to body
+        // would be inert outside the modal sheet.
+        const selection = window.getSelection()
+        selection?.selectAllChildren(value.current)
+        copied = selection?.toString() === address && document.execCommand('copy')
+        if (copied) selection?.removeAllRanges()
+      }
+    } catch { /* The visible address remains selectable when copying is denied. */ }
+    setFeedback(copied ? '已复制登录地址' : '无法自动复制，请选中地址手动复制。')
+  }
+  return <>
+    <div className="guide-address">
+      <span ref={value} dir="ltr">{address}</span>
+      <button type="button" className="link-btn" onClick={copyAddress}>复制地址</button>
+    </div>
+    <span role="status">{feedback}</span>
+  </>
+}
+
+function AddComputerGuide({ address, account, hosts, loading, onBack, onDismiss, onRefresh, onDiscover }: {
+  address?: string; account?: string; hosts: RemoteHostInfo[]; loading: boolean
+  onBack: () => void; onDismiss: () => void; onRefresh: () => void; onDiscover?: () => void
+}) {
+  const [initial] = useState(() => hosts.filter(host => host.online))
+  const found = hosts.find(host => host.online && !initial.some(previous => sameHost(previous, host)))
+  useEffect(() => {
+    if (!onDiscover || found) return
+    const timer = window.setInterval(onDiscover, 5000)
+    document.addEventListener('visibilitychange', onDiscover)
+    return () => {
+      window.clearInterval(timer)
+      document.removeEventListener('visibilitychange', onDiscover)
+    }
+  }, [onDiscover, found])
+  return <section id="add-computer-guide" className="computer-guide" aria-labelledby="picker-title">
+    <header>
+      <button type="button" className="guide-back" data-testid="add-computer-back" aria-label="返回电脑列表" onClick={onBack}>
+        <IconChevronLeft size={18}/>返回
+      </button>
+      <strong id="picker-title">添加电脑</strong>
+      <button type="button" className="icon-btn" aria-label="关闭电脑列表" onClick={onDismiss}><IconX size={19}/></button>
+    </header>
+    <ol tabIndex={0} aria-label="添加步骤">
+      <li>在要添加的电脑上打开 XW Code 桌面版
+        <p>点「添加这台电脑」。</p>
+      </li>
+      <li>用同一个地址和账号登录
+        <div className="guide-login">
+          {!address ? <p>请向提供登录服务的人确认登录地址。</p> : localAddress(address)
+            ? <p>当前地址只在本机有效。请在第一台电脑的「设置 → 我的电脑」里点「添加另一台电脑」，查看可用地址。</p>
+            : <GuideAddress key={address} address={address} />}
+          {account && <div className="guide-account">账号 <bdi>{account}</bdi></div>}
+        </div>
+      </li>
+      <li>在那台电脑上允许远程访问
+        <p>点「允许远程访问这台电脑」并确认。保持 XW Code 运行。</p>
+      </li>
+    </ol>
+    {found && <p role="status" className="guide-found">已发现在线电脑「{found.name}」</p>}
+    <button type="button" className="btn-ghost" data-testid="host-refresh" disabled={loading}
+      onClick={() => { onBack(); if (!found) onRefresh() }}>
+      {found ? '查看电脑列表' : <><IconRefresh size={16}/>刷新电脑列表</>}
+    </button>
+  </section>
+}
 
 export interface HostPickerProps {
-  client: RemoteClient
-  capabilities?: HostRuntimeCapabilities
+  fromSidebar?: boolean
+  account?: AccountInfo
+  channels: HostChannel[]
+  onDisconnect: (id: string) => void
   serverHealth: ServerHealth
   preferences: Record<string, HostPreferences>
   catalogs: Record<string, CatalogSnapshot>
@@ -47,8 +138,11 @@ export interface HostPickerProps {
   hosts: RemoteHostInfo[]
   loading: boolean
   retryConnection: boolean
-  error?: string
+  directoryError?: string
+  localNotice?: string
+  switchError?: { host: RemoteHostInfo; message: string }
   connectingHostId?: string
+  onDiscover?: () => void
   onConnect: (host: RemoteHostInfo, keepPickerOpen?: boolean) => void
   onDismiss: () => void
   onRefresh: () => void
@@ -56,68 +150,145 @@ export interface HostPickerProps {
 }
 
 export function HostPicker({
-  client, activeId, currentHost, connection, onReconnectHost, isMock, sessionFilter, onShowAll, serverHealth,
-  preferences, catalogs, onSave, capabilities,
+  fromSidebar, account, channels, onDisconnect, activeId, currentHost, connection, onReconnectHost, isMock, sessionFilter, onShowAll, serverHealth,
+  preferences, catalogs, onSave,
   hosts,
   loading,
   retryConnection,
-  error,
+  directoryError,
+  localNotice,
+  switchError,
   connectingHostId,
+  onDiscover,
   onConnect,
   onDismiss,
   onRefresh,
   onSignIn,
 }: HostPickerProps) {
-  const [view, setView] = useState<DetailView>()
+  const [page, setPage] = useState<PickerPage>()
+  const view = page === 'guide' ? undefined : page
   const [manageError, setManageError] = useState(false)
+  const desktop = !!window.desktopSettings?.onReadHostDirectory
+  const localConsole = desktop && 'desktopLocalLogin' in window
+  const mobile = useMediaQuery('(max-width: 719px)')
+  // The first handshake sets currentHost while the details page is still open.
+  const [openedCentered] = useState(!currentHost && !fromSidebar)
+  const centered = !mobile && openedCentered
+  const Surface = mobile ? 'dialog' : 'div'
   const panel = useRef<HTMLElement>(null)
   const restoreSheet = useRef(false)
-  const mobile = useMediaQuery('(max-width: 719px)')
-  const Surface = mobile ? 'dialog' : 'div'
   const listScroll = useRef(0)
-  const previousView = useRef<DetailView>(undefined)
-  useHostPopoverPosition(panel, !mobile)
+  const previousPage = useRef<PickerPage>(undefined)
+
+  async function openSettings(section: 'join' | 'invite' | 'setup' | 'hosts') {
+    try {
+      setManageError(false)
+      await window.desktopSettings!.open(section)
+    } catch { setManageError(true) }
+  }
+
+  useHostPopoverPosition(panel, !mobile && !centered, undefined, fromSidebar)
+  useLayoutEffect(() => {
+    const picker = panel.current
+    if (!centered || !picker) return
+    // Measure the canvas below the toolbar so the window controls, rail and
+    // collapsible sidebar stay accessible even in a short desktop window.
+    const workspace = document.querySelector('.shell-main') ?? document.documentElement
+    const toolbar = workspace.querySelector('.topbar-wrap')
+    const position = () => {
+      const bounds = workspace.getBoundingClientRect()
+      const top = toolbar?.getBoundingClientRect().bottom ?? bounds.top
+      picker.style.left = `${bounds.left + bounds.width / 2}px`
+      picker.style.top = `${(top + bounds.bottom) / 2}px`
+      picker.style.maxWidth = `${Math.max(0, bounds.width - 32)}px`
+      picker.style.maxHeight = `${Math.max(0, Math.min(620, bounds.bottom - top - 24))}px`
+      picker.style.translate = '-50% -50%'
+      picker.dataset.positioned = ''
+    }
+    position()
+    const observer = new ResizeObserver(position)
+    observer.observe(workspace)
+    if (toolbar) observer.observe(toolbar)
+    return () => observer.disconnect()
+  }, [centered, currentHost?.deviceId, currentHost?.membershipId])
   useLayoutEffect(() => {
     const sheet = panel.current
     if (!(sheet instanceof HTMLDialogElement)) return
-    sheet.showModal()
-    return () => sheet.close()
+    // A hidden modal would still make the desktop controls inert at phone widths.
+    if (!document.querySelector('.shell[data-settings-visible]')) sheet.showModal()
+    const unsubscribe = window.desktopSettings?.onVisibilityChange?.(section => {
+      if (section !== null) sheet.close()
+      else if (sheet.isConnected && !sheet.open) sheet.showModal()
+    })
+    return () => { unsubscribe?.(); sheet.close() }
   }, [mobile])
-  const missingHost = currentHost && !hosts.some(host => host.deviceId === currentHost.deviceId) ? currentHost : undefined
-  const visibleHosts = missingHost ? [missingHost, ...hosts] : hosts
+  // A directory refresh may omit a channel that is still connected or retrying.
+  // Keep its disconnect action, but never carry over a stale online flag or
+  // replace a newly paired identity with the same device ID.
+  const listed = new Set(hosts.map(host => host.deviceId))
+  const retained = channels.filter(entry => !listed.has(entry.host.deviceId)).map(entry => entry.host)
+  if (currentHost && !listed.has(currentHost.deviceId) && !retained.some(host => host.deviceId === currentHost.deviceId)) {
+    retained.unshift(currentHost)
+  }
+  const visibleHosts = [...retained.map(host => ({ ...host, online: false, lastSeenAt: undefined })), ...hosts]
   const detailHost = view && visibleHosts.find(host => host.deviceId === view.id)
   const detailId = detailHost?.deviceId
+  const detailChannel = detailHost && channels.find(entry => sameHost(entry.host, detailHost))
+  const detailClient = detailChannel?.state === 'connected' ? detailChannel.client : undefined
+  const connectedCount = channels.filter(entry => entry.state === 'connected').length
+  const currentError = currentHost && channels.find(entry => sameHost(entry.host, currentHost))?.error
+  const error = directoryError ?? (detailHost
+    ? detailChannel?.error ?? (switchError && sameHost(switchError.host, detailHost) ? switchError.message : undefined)
+    : switchError?.message ?? currentError)
+  const retryServer = retryConnection || serverHealth.state === 'error'
+  const ready = !loading && !error && !retryServer
+  const empty = ready && !visibleHosts.length
+  const offline = ready && visibleHosts.length > 0 && !connectingHostId && !hosts.some(host => host.online) &&
+    !channels.some(entry => entry.state === 'connected' || entry.state === 'connecting')
 
   function deviceLabel(id: string) {
     const suffix = id.slice(-6)
     return visibleHosts.some(other => other.deviceId !== id && other.deviceId.endsWith(suffix)) ? id : suffix
   }
 
+  function openPage(next: PickerPage) {
+    listScroll.current = panel.current?.scrollTop ?? 0
+    setPage(next)
+  }
   function back() {
-    setView(value => value?.settings ? { ...value, settings: false } : undefined)
+    setPage(view?.settings ? { ...view, settings: false } : undefined)
   }
   useLayoutEffect(() => {
     const root = panel.current
     if (!root) return
-    const previous = previousView.current
-    previousView.current = view
-    if (view && !detailId) { setView(undefined); return }
-    root.scrollTop = view ? 0 : listScroll.current
-    const selector = view
-      ? previous?.settings && !view.settings ? '[data-testid=host-details-settings]' : '[data-testid=host-details-back]'
-      : previous && `[data-details-for="${CSS.escape(previous.id)}"]`
+    const previous = previousPage.current
+    previousPage.current = page
+    if (view && !detailId) { setPage(undefined); return }
+    root.scrollTop = page ? 0 : listScroll.current
+    let selector: string | undefined
+    if (page === 'guide') selector = '[data-testid=add-computer-back]'
+    else if (view) selector = previous !== 'guide' && previous?.settings && !view.settings
+      ? '[data-testid=host-details-settings]' : '[data-testid=host-details-back]'
+    else if (previous === 'guide') selector = '[data-testid=add-computer]'
+    else if (previous) selector = `[data-details-for="${CSS.escape(previous.id)}"]`
     const target = (selector && root.querySelector<HTMLButtonElement>(selector)) || root
     target.focus({ preventScroll: true })
-  }, [view, detailId, mobile])
+  }, [page, view, detailId, mobile])
+  function dismiss() {
+    onDismiss()
+    if (!mobile) hostMenuButton(fromSidebar)?.focus({ preventScroll: true })
+  }
   useEffect(() => {
     if (mobile) return
     const outside = (event: PointerEvent) => {
-      if (event.target instanceof Node && !panel.current?.contains(event.target) && !hostMenuButton()?.contains(event.target)) onDismiss()
+      if (document.querySelector('.shell[data-settings-visible]')) return
+      if (event.target instanceof Node && !panel.current?.contains(event.target) && !hostMenuButton()?.contains(event.target) &&
+          !(event.target instanceof Element && event.target.closest('[data-testid=computer-switch], [data-testid=start-open-computers]'))) onDismiss()
     }
     const escape = (event: KeyboardEvent) => {
-      if (event.key !== 'Escape') return
-      if (view) back()
-      else { onDismiss(); hostMenuButton()?.focus({ preventScroll: true }) }
+      if (event.key !== 'Escape' || event.defaultPrevented || document.querySelector('.shell[data-settings-visible]')) return
+      if (page) back()
+      else dismiss()
     }
     document.addEventListener('pointerdown', outside)
     document.addEventListener('keydown', escape)
@@ -125,7 +296,7 @@ export function HostPicker({
       document.removeEventListener('pointerdown', outside)
       document.removeEventListener('keydown', escape)
     }
-  }, [view, onDismiss, mobile])
+  }, [page, onDismiss, mobile, fromSidebar])
   const errorBanner = error ? <div className="banner-error" role="alert" data-testid="host-error">
     <IconAlertCircle size={15} /><span>{error}</span>
     {onSignIn && <button type="button" className="connection-retry" onClick={onSignIn}>重新登录</button>}
@@ -134,19 +305,21 @@ export function HostPicker({
   return (
     <Surface ref={(element: HTMLElement | null) => { panel.current = element }} tabIndex={-1} role="dialog"
       className="host-picker-dropdown" aria-labelledby="picker-title" data-testid="host-picker"
+      data-placement={mobile ? 'sheet' : centered ? 'center' : 'popover'}
+      data-page={page === 'guide' ? 'guide' : view ? 'details' : 'list'}
       onKeyDown={event => {
         if (!mobile || event.key !== 'Escape' || event.defaultPrevented) return
         event.preventDefault()
         event.stopPropagation()
-        if (view) back()
+        if (page) back()
         else onDismiss()
       }}
       onCancel={event => {
         event.preventDefault()
         // Repeated system back requests can force a native close. Finish the
         // inner navigation in the same sheet as a tap on its back button.
-        restoreSheet.current = Boolean(view) && !event.cancelable
-        if (view) back()
+        restoreSheet.current = Boolean(page) && !event.cancelable
+        if (page) back()
         else onDismiss()
       }}
       onClose={event => {
@@ -160,130 +333,149 @@ export function HostPicker({
       {detailHost && view ? <HostDetails key={detailHost.deviceId} host={detailHost} platform={displayPlatform(detailHost.platform)}
         deviceLabel={deviceLabel(detailHost.deviceId)}
         preferences={preferences[view.id] ?? defaultHostPreferences} catalog={catalogs[view.id]}
-        client={activeId === view.id && connection === 'connected' && !connectingHostId ? client : undefined}
-        capabilities={capabilities} settingsOpen={view.settings} error={errorBanner}
-        canConnect={(detailHost !== missingHost && detailHost.online) || (detailHost.deviceId === currentHost?.deviceId && !!onReconnectHost)}
-        connecting={connectingHostId ? connectingHostId === view.id : connection === 'connecting' && currentHost?.deviceId === view.id}
+        client={detailClient} onDisconnect={detailChannel ? () => { back(); onDisconnect(view.id) } : undefined}
+        capabilities={detailClient?.hostRuntimeCapabilities?.()} settingsOpen={view.settings} error={errorBanner}
+        canConnect={detailHost.online || !!detailChannel || (!!currentHost && sameHost(detailHost, currentHost) && !!onReconnectHost)}
+        checking={loading} onRefresh={onRefresh}
+        connecting={connectingHostId === view.id || detailChannel?.state === 'connecting'}
         switchingHost={!!connectingHostId}
-        onConnect={() => onConnect(detailHost, true)} onSettings={() => setView({ ...view, settings: true })}
+        onConnect={() => onConnect(detailHost, true)} onSettings={() => setPage({ ...view, settings: true })}
         onBack={back} onSave={onSave} onDismiss={onDismiss} /> : <>
-      <header><strong id="picker-title">{sessionFilter === undefined ? '选择主机' : '会话范围'}</strong>
-        {isMock && <span className="dev-badge">演示</span>}
-        <span className="picker-relay-state connection-indicator" role="status" data-state={serverHealth.state}>
-          <span className="state-dot" aria-hidden="true" />{serverHealth.label}
-        </span>
-        {retryConnection || serverHealth.state === 'error' ? (
-          <button type="button" className="connection-retry" data-testid="host-refresh" disabled={loading}
-            aria-label="重新检查服务器并刷新主机列表" onClick={onRefresh}>{loading ? '正在重连…' : '重连'}</button>
-        ) : (
-          <button type="button" className="icon-btn" data-testid="host-refresh" aria-label="刷新主机列表" title="刷新主机列表"
-            disabled={loading} onClick={onRefresh}><IconRefresh size={15}/></button>
-        )}
-        {mobile && <button type="button" className="icon-btn" aria-label="关闭主机列表" onClick={onDismiss}><IconX size={20}/></button>}
-      </header>
-      {!isMock && <PwaInstallAction placement="workspace" />}
-      <ServerEndpoints current={serverHealth.target} />
-      {errorBanner}
-
-        <div className="host-list" data-testid="host-list" aria-busy={loading}>
+        {page === 'guide' ? <AddComputerGuide
+          address={serverOrigin(account?.serverUrl || serverHealth.target)} account={account?.account}
+          hosts={hosts} loading={loading} onBack={back} onDismiss={dismiss} onRefresh={onRefresh} onDiscover={onDiscover} /> : <>
+          <header className="picker-header">
+            <strong id="picker-title">{!currentHost && visibleHosts.length ? '选择电脑' : sessionFilter === undefined ? '我的电脑' : '切换电脑'}</strong>
+            {isMock && <span className="dev-badge">演示</span>}
+            {desktop && <button type="button" className="picker-manage" data-testid="manage-computers"
+              aria-label="管理电脑" title="管理电脑与远程访问" onClick={() => void openSettings('hosts')}>管理</button>}
+            {retryServer ? (
+              <button type="button" className="connection-retry" data-testid="host-refresh" disabled={loading}
+                aria-label="重新检查服务器并刷新电脑列表" onClick={onRefresh}>{loading ? '重连中' : '重连'}</button>
+            ) : (
+              <button type="button" className="icon-btn" data-testid="host-refresh" aria-label="刷新电脑列表" title="刷新电脑列表"
+                disabled={loading} onClick={onRefresh}><IconRefresh size={17}/></button>
+            )}
+            <button type="button" className="icon-btn" aria-label="关闭电脑列表" onClick={dismiss}><IconX size={19}/></button>
+          </header>
+          {serverHealth.state === 'error' && <span className="picker-relay-state connection-indicator" role="status" data-state={serverHealth.state}>
+            <span className="state-dot" aria-hidden="true" />{serverHealth.label}
+          </span>}
+          {errorBanner}
+        </>}
+        <div className="host-list" data-testid="host-list" aria-busy={loading} hidden={page === 'guide'}>
           {sessionFilter !== undefined && <button
             type="button" className="host-card host-scope-all" data-testid="host-scope-all"
             aria-pressed={sessionFilter === 'all'} disabled={Boolean(connectingHostId)} onClick={onShowAll}
           >
-            <span className="host-icon"><IconMonitor size={19}/></span>
-            <span className="host-meta"><span className="host-name">全部主机</span></span>
-            {sessionFilter === 'all' && <IconCheck size={15}/>}
+            <span className="host-icon">{sessionFilter === 'all' ? <IconCheck size={19}/> : <IconList size={19}/>}</span>
+            <span className="host-meta"><span className="host-name">全部电脑</span>
+              <span className="host-sub">{connectedCount > 1 ? `已连接 ${connectedCount} 台` : '查看所有已连接电脑的会话'}</span>
+            </span>
           </button>}
-          {loading && !visibleHosts.length ? (
-            <>
-              <div className="host-skeleton" />
-              <div className="host-skeleton" />
-            </>
-          ) : visibleHosts.length === 0 && error ? null : visibleHosts.length === 0 ? (
-            <div className="empty-state" data-testid="host-empty">
-              <h3>还没有可用主机</h3>
-              <p>
-                在电脑上启动主机服务，并用同一账号连接上方的服务器。主机上线后会自动出现在这里。
-              </p>
+          {localNotice && !error && !retryServer && <p className="picker-message" role="status" data-testid="local-computer-status">{localNotice}</p>}
+          {loading && !visibleHosts.length && !localNotice ? (
+            <p className="picker-message" role="status">正在查找电脑…</p>
+          ) : empty && !localNotice ? (
+            <div className="picker-empty" data-testid="host-empty">
+              <h3>还没有添加电脑</h3>
+              {!desktop && <p>添加后，就能在这里继续电脑上的会话。</p>}
             </div>
           ) : (
             visibleHosts.map(host => {
-              const platform = displayPlatform(host.platform)
+              const platform = displayPlatform(host.platform).split(' · ')[0]
               const HostIcon = /windows|mac|linux/i.test(platform) ? IconMonitor : IconGlobe
-              const connecting = connectingHostId ? connectingHostId === host.deviceId
-                : connection === 'connecting' && host.deviceId === currentHost?.deviceId
-              const current = connection === 'connected' && host.deviceId === activeId
-              const online = host !== missingHost && host.online
-              const retry = host.deviceId === currentHost?.deviceId && !!onReconnectHost && (connection === 'disconnected' || connection === 'error')
+              const channel = channels.find(entry => sameHost(entry.host, host))
+              const connected = channel?.state === 'connected'
+              const connecting = connectingHostId === host.deviceId || channel?.state === 'connecting'
+              const current = connected && host.deviceId === activeId
+              const online = host.online
+              const retry = !!channel && !connected && !connecting || !channel && !!currentHost && sameHost(host, currentHost) && !!onReconnectHost && (connection === 'disconnected' || connection === 'error')
+              const state = channel?.state ?? connection
               const settings = preferences[host.deviceId] ?? defaultHostPreferences
               const name = settings.alias || host.name
               const sameName = visibleHosts.some(other => other.deviceId !== host.deviceId && (preferences[other.deviceId]?.alias || other.name) === name)
               const identifier = sameName ? deviceLabel(host.deviceId) : ''
               const selected = sessionFilter === host.deviceId
+              const detailsLabel = `${name}${sameName ? ' ' + identifier : ''} 的电脑详情`
               return (
                 <div key={host.deviceId} className="host-settings-row" data-selected={(sessionFilter === undefined ? current : selected) || undefined}>
-                <button
-                  type="button"
-                  className={
-                    online || current ? 'host-card online' : 'host-card offline'
-                  }
-                  data-testid="host-item"
-                  data-host-id={host.deviceId}
-                  data-online={online}
-                  data-reconnect={retry || undefined}
-                  disabled={(!online && !current && !retry) || connecting || Boolean(connectingHostId)}
-                  aria-label={retry ? `重连主机 ${name} · ${sameName ? identifier + ' · ' : ''}${CONNECTION_LABEL[connection]}` : undefined}
-                  aria-pressed={sessionFilter === undefined ? undefined : selected}
-                  title={current ? `${name} · 已连接` : retry ? `重连主机 ${name}` : online ? `连接到 ${name}` : `${name} · 离线`}
-                  onClick={() => {
-                    if (retry) onReconnectHost?.()
-                    else if (current && sessionFilter === undefined) onDismiss()
-                    else onConnect(host)
-                  }}
-                >
-                  <span className="host-icon">
-                    <HostIcon size={19} />
-                  </span>
-                  <span className="host-meta">
-                    <span className="host-name">{name}</span>
-                    <span className="host-sub" title={sameName ? host.deviceId : undefined}>{sameName ? `${identifier} · ${platform}` : platform}
-                      {retry && <> · <span className="connection-indicator" data-state={connection}>{CONNECTION_LABEL[connection]}</span></>}
+                  <button
+                    type="button"
+                    className={online || connected ? 'host-card online' : 'host-card offline'}
+                    data-testid="host-item"
+                    data-host-id={host.deviceId}
+                    data-online={online}
+                    data-reconnect={retry || undefined}
+                    disabled={connecting || (!connected && (Boolean(connectingHostId) || (!online && !retry)))}
+                    aria-label={retry ? `重新连接 ${name} · ${sameName ? identifier + ' · ' : ''}${CONNECTION_LABEL[state]}` : undefined}
+                    aria-pressed={sessionFilter === undefined ? undefined : selected}
+                    title={current ? `${name} · 正在使用` : connected ? `切换到 ${name}` : retry ? `重新连接 ${name}` : online ? `连接到 ${name}` : `${name} · 离线`}
+                    onClick={() => {
+                      if (retry && currentHost && sameHost(host, currentHost)) onReconnectHost?.()
+                      else if (current && sessionFilter === undefined && !connectingHostId) onDismiss()
+                      else onConnect(host)
+                    }}
+                  >
+                    <span className="host-icon">{selected ? <IconCheck size={19}/> : <HostIcon size={19}/>}</span>
+                    <span className="host-meta">
+                      <span className="host-name">{name}</span>
+                      <span className="host-sub" title={sameName ? host.deviceId : undefined}>{sameName ? `${identifier} · ${platform}` : platform}
+                        {connected && <HostTransport compact client={channel.client} hostId={host.deviceId} />}
+                        {retry && <> · <span className="connection-indicator" data-state={state}>{CONNECTION_LABEL[state]}</span></>}
+                        {online && !connected && !connecting && !retry && ' · 在线'}
+                      </span>
+                      {!connected && !online && host.lastSeenAt !== undefined && (
+                        <span className="host-sub">上次在线 {formatLastSeen(host.lastSeenAt)}</span>
+                      )}
                     </span>
-                    {!current && host !== missingHost && !online && host.lastSeenAt !== undefined && (
-                      <span className="host-sub">上次在线 {formatLastSeen(host.lastSeenAt)}</span>
-                    )}
-                  </span>
-                  <span className="host-status connection-indicator" data-current={current} data-state={connecting ? 'connecting' : current ? 'connected' : undefined}>
-                    {connecting ? (
-                      <><span className="spinner" aria-hidden="true" />连接中</>
-                    ) : current ? (
-                      <>{(sessionFilter === undefined || selected) && <IconCheck size={13} />}已连接</>
-                    ) : retry ? (
-                      <><IconRefresh size={13} />重连</>
-                    ) : online ? (
-                      '在线'
-                    ) : '离线'}
-                  </span>
-                </button>
-                <button type="button" className="host-detail-link" data-testid="host-settings" data-details-for={host.deviceId}
-                  title={name + ' 的主机详情'} aria-label={name + ' 的主机详情'} onClick={() => {
-                    listScroll.current = panel.current?.scrollTop ?? 0
-                    setView({ id: host.deviceId, settings: false })
-                  }}><IconInfo size={17}/></button>
+                    <span className="host-status connection-indicator" data-current={!!current} data-state={connecting ? 'connecting' : connected ? 'connected' : undefined}>
+                      {connecting ? (
+                        <><span className="spinner" aria-hidden="true" />连接中</>
+                      ) : connected ? (
+                        <><span className="state-dot" aria-hidden="true" />{current ? '正在使用' : '已连接'}</>
+                      ) : retry ? '重连' : online ? '连接' : '离线'}
+                    </span>
+                  </button>
+                  <button type="button" className="host-detail-link" data-testid="host-settings" data-details-for={host.deviceId}
+                    title={detailsLabel} aria-label={detailsLabel} onClick={() => openPage({ id: host.deviceId, settings: false })}>
+                    <IconInfo size={18}/>
+                  </button>
                 </div>
               )
             })
           )}
+          {offline && !localNotice && <p className="picker-message" role="status">电脑离线。请在要连接的电脑上打开 XW Code 并保持联网。</p>}
         </div>
-        {window.desktopSettings?.onReadHostDirectory && <div className="host-manager-link">
-          <button type="button" className="link-btn" onClick={async () => {
-            try {
-              await window.desktopSettings!.open('hosts')
-              onDismiss()
-            } catch { setManageError(true) }
-          }}><IconSettings size={16}/>管理主机<IconChevronRight size={14}/></button>
-          {manageError && <span role="alert">无法打开主机设置，请重试。</span>}
-        </div>}
+        {page !== 'guide' && <>
+          <div className="picker-actions" data-empty={empty || undefined}>
+            {desktop ? <>
+              <button type="button" data-testid="add-computer" aria-labelledby="picker-local" aria-describedby="picker-local-hint"
+                onClick={() => void openSettings(localConsole ? 'setup' : 'join')}>
+                {localConsole ? <IconSmartphone size={20}/> : <IconMonitor size={20}/>}
+                <span>
+                  <span id="picker-local">{localConsole ? '连接手机' : '添加这台电脑'}</span>
+                  <small id="picker-local-hint">{localConsole ? '在手机上继续会话' : '从其他设备访问这里的会话'}</small>
+                </span>
+                <IconChevronRight size={15}/>
+              </button>
+              <button type="button" data-testid="invite-computer" aria-labelledby="picker-invite" aria-describedby="picker-invite-hint"
+                onClick={() => void openSettings('invite')}>
+                <IconPlus size={20}/>
+                <span>
+                  <span id="picker-invite">添加另一台电脑</span>
+                  <small id="picker-invite-hint">在这里访问另一台电脑的会话</small>
+                </span>
+                <IconChevronRight size={15}/>
+              </button>
+            </> : <button type="button" data-testid="add-computer" onClick={() => openPage('guide')}>
+              <IconPlus size={18}/>添加电脑{!empty && <IconChevronRight size={15}/>}
+            </button>}
+            {manageError && <p role="alert">无法打开设置，请重试。</p>}
+          </div>
+          <ServerEndpoints current={serverOrigin(serverHealth.target)} />
+          {!isMock && <PwaInstallAction placement="workspace" />}
+        </>}
       </>}
     </Surface>
   )

@@ -32,6 +32,7 @@ const { currentTurnActivity } = await import(new URL('turn-activity.ts', lib))
 const { codexQuestionHistory, codexQuestionReplies, encodeCodexQuestionReplies } = await import(new URL('codex-question-reply.ts', lib))
 const { codexMessageText } = await import(new URL('../ui/codex-message-text.ts', lib))
 const { HostReconnect, connectionIssue } = await import(new URL('../ui/host-reconnect.ts', lib))
+const { HostConnections } = await import(new URL('../ui/host-connections.ts', lib))
 const { toReadableError, SignInRequiredError } = await import(new URL('errors.ts', lib))
 const { ServerApi, ServerApiError } = await import(new URL('server-api.ts', lib))
 const { CodexRemoteClient, codexUsageLimit, codexObservedState, createCodexTimelineState, projectCodexHistory, reduceCodexTimelineFrame } = await import(new URL('../vendor/client-core/codex-client.ts', lib))
@@ -2940,6 +2941,8 @@ check('DSH hides generated context on live and history paths, retaining human te
     [{ content: 'runtime facts', source: {kind:'plugin', plugin:'@deepseek-ai/dsh-system-prompt'} }, undefined],
     [{ content: 'clock reading', source: {kind:'plugin', plugin:'time-context'} }, undefined],
     [{ message: {content:'catalog update', source:{kind:'skill-catalog'}} }, undefined],
+    [{ content: 'fresh PTC environment', source: {kind:'ptc-mode'} }, undefined],
+    [{ content: 'fresh PTC environment', source: {kind:'user'} }, 'fresh PTC environment'],
     [{ content: [{ type:'text', text:injected }, image] }, ''],
   ]) {
     const event = {type:'user/message', seq:12, time:101, data}
@@ -5406,11 +5409,89 @@ await checkAsync('connection guards agent sessions from Harness-only APIs', asyn
 })
 
 check('connection failures explain which side to check in Chinese', () => {
-  assert.match(connectionIssue(new Error('Failed to fetch'), 'directory'), /服务器/)
-  assert.match(connectionIssue(new Error('The Host did not answer in time.'), 'host'), /主机响应超时/)
-  assert.match(connectionIssue(new Error('Connection timed out'), 'directory'), /服务器响应超时/)
+  assert.match(connectionIssue(new Error('Failed to fetch'), 'directory'), /登录地址/)
+  assert.match(connectionIssue(new Error('The Host did not answer in time.'), 'host'), /电脑响应超时/)
+  assert.match(connectionIssue(new Error('Connection timed out'), 'directory'), /电脑列表超时/)
   assert.match(connectionIssue(new Error('Your session expired. Sign in again.'), 'host'), /重新登录/)
-  assert.match(connectionIssue(new Error('noise handshake failed'), 'host'), /主机服务/)
+  assert.match(connectionIssue(new Error('noise handshake failed'), 'host'), /无法连接这台电脑.*XW Code/)
+})
+
+function hostPoolFixture() {
+  const hosts = ['studio', 'office'].map(deviceId => ({ deviceId, name: deviceId, online: true, membershipId: 'm', identityKey: deviceId }))
+  const calls = []
+  function channel() {
+    const listeners = new Set()
+    let state = 'disconnected'
+    const emit = next => { state = next; listeners.forEach(fn => fn(next)) }
+    return {
+      getState: () => state,
+      onState(fn) { listeners.add(fn); return () => listeners.delete(fn) },
+      async connect(host) { calls.push(host.deviceId); emit('connecting'); await this.gate; emit('connected') },
+      async disconnect() { calls.push('disconnect'); await this.closing; emit('disconnected') },
+      dispose() { calls.push('dispose'); assert.equal(listeners.size, 0) },
+    }
+  }
+  const root = { ...channel(), supportsMultiHost: true, createHostClient() { if (this.supportsMultiHost) return channel() } }
+  const pool = new HostConnections(root, async () => hosts, () => {})
+  return { root, pool, hosts, calls }
+}
+
+await checkAsync('a pending Host does not block another, duplicate opens share the pending connection', async () => {
+  const { root, pool, hosts: [a, b], calls } = hostPoolFixture()
+  const gate = Promise.withResolvers()
+  root.gate = gate.promise
+  const first = pool.open(a)
+  const again = pool.open(a)
+  const second = await pool.open(b)
+  assert.notEqual(root, second)
+  assert.deepEqual(pool.snapshot().map(row => row.state), ['connecting', 'connected'])
+  gate.resolve()
+  assert.equal(await first, root)
+  assert.equal(await again, root)
+  await pool.remove(a.deviceId)
+  assert.equal(await pool.open(b), second)
+  assert.deepEqual(calls, ['studio', 'office', 'disconnect'])
+  await pool.clear()
+  assert.equal(pool.snapshot().length, 0)
+  assert.equal(calls.at(-1), 'dispose')
+})
+
+await checkAsync('a new pairing retires its previous channel and ignores late handshake events', async () => {
+  const { root, pool, hosts: [a, b] } = hostPoolFixture()
+  await pool.open(a)
+  const gate = Promise.withResolvers()
+  const pending = pool.open(b)
+  const old = pool.snapshot()[1].client
+  old.gate = gate.promise
+  await Promise.resolve()
+  const next = { ...b, membershipId: 'replacement' }
+  const replacement = await pool.open(next)
+  assert.notEqual(replacement, old)
+  gate.resolve()
+  await assert.rejects(pending, /中断/)
+  assert.equal(pool.has(b), false)
+  assert.equal(await pool.open(next), replacement)
+  assert.equal(await pool.open(a), root)
+  await pool.clear()
+})
+
+await checkAsync('a Relay downgrade retains only the selected Host and serializes legacy switches', async () => {
+  const { root, pool, hosts: [a, b], calls } = hostPoolFixture()
+  await pool.open(a)
+  await pool.open(b)
+  const closing = Promise.withResolvers()
+  root.closing = closing.promise
+  root.supportsMultiHost = false
+  pool.reconcileRelay(b)
+  const selected = pool.open(b)
+  await Promise.resolve()
+  assert.deepEqual(calls, ['studio', 'office', 'disconnect', 'dispose'])
+  closing.resolve()
+  assert.equal(await selected, root)
+  assert.equal(await pool.open(a), root)
+  assert.deepEqual(calls.slice(4), ['office', 'disconnect', 'studio'])
+  assert.deepEqual(pool.snapshot().map(row => row.host.deviceId), ['studio'])
+  await pool.clear()
 })
 
 await checkAsync('host recovery refreshes the exact device and coalesces clicks during a handshake', async () => {

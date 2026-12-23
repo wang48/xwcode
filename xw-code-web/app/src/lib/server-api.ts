@@ -1,8 +1,7 @@
 /**
  * Minimal browser REST client for a self-hosted ds-harness-remote Server.
  *
- * Ported from the MIT VS Code client (`apps/vscode/src/server-api.ts`) minus
- * the QR login / TURN helpers that the self-hosted Server does not expose.
+ * Ported from the MIT VS Code client (`apps/vscode/src/server-api.ts`).
  * Only the endpoints needed by this app are kept:
  *
  *   POST   /api/v1/auth/login          account login (email + password)
@@ -12,8 +11,10 @@
  *   GET    /api/v1/devices/:id         full host descriptor (identityKey, membershipId)
  *   GET    /api/v1/devices/:id/presence authoritative online state
  *   DELETE /api/v1/devices/self        revoke this browser device
+ *   GET    /api/v1/turn/credentials    ICE servers for an authorized link
  */
 import { deviceTokenPairSchema, type DeviceTokenPair } from '@dsh-remote/protocol'
+import type { RtcIceServer } from '@dsh-remote/webrtc'
 import type { HostDirectoryEntry, RemoteHostInfo } from './types.js'
 
 /** Reported as `clientVersion` on device registration; the Server only records it. */
@@ -58,19 +59,24 @@ export class ServerApiError extends Error {
   }
 }
 
+const LOOPBACK = new Set(['localhost', '127.0.0.1', '[::1]'])
+
 export function requiresServerPage(url: URL): boolean {
-  const loopback = ['localhost', '127.0.0.1', '[::1]', '::1'].includes(url.hostname)
   const current = typeof location === 'object' && location !== null ? location.origin : undefined
-  return url.protocol === 'http:' && !loopback && url.origin !== current
+  return url.protocol === 'http:' && !LOOPBACK.has(url.hostname) && url.origin !== current
 }
 
-/**
- * Parse and validate a Server origin. HTTPS is always accepted. Plain HTTP is
- * accepted only for loopback (`localhost` / `127.0.0.1` / `::1`) or when the
- * Server origin is exactly the origin this page was loaded from (the
- * self-hosted Server enforces same-origin, so such a deployment cannot use
- * mixed content anyway).
- */
+// Check the URL parser's canonical literal, not a DNS suffix. The shared
+// 100.64/10 range can be used by a tailnet but does not prove VPN membership.
+export function privateAddress(hostname: string): boolean {
+  if (/^\[(?:f[cd][\da-f]{2}|fe[89ab][\da-f]):/.test(hostname)) return true
+  if (!/^\d+\.\d+\.\d+\.\d+$/.test(hostname)) return false
+  const [a, b] = hostname.split('.').map(Number)
+  return a === 10 || a === 172 && b >= 16 && b <= 31 || a === 192 && b === 168
+    || a === 169 && b === 254 || a === 100 && b >= 64 && b <= 127
+}
+
+/** Plain HTTP is limited to loopback and same-origin private network literals. */
 export function normalizeServerUrl(value: string): string {
   let url: URL
   try {
@@ -78,8 +84,12 @@ export function normalizeServerUrl(value: string): string {
   } catch {
     throw new Error('请填写完整的 HTTP 或 HTTPS 服务器地址。')
   }
+  if (url.username || url.password) throw new Error('服务器地址不能包含用户名或密码。')
   if (url.protocol === 'https:') return url.origin
   if (url.protocol === 'http:') {
+    if (!LOOPBACK.has(url.hostname) && !privateAddress(url.hostname)) {
+      throw new Error('公网服务器请使用 HTTPS 地址。仅可信内网 IP 和本机地址可使用 HTTP。')
+    }
     if (!requiresServerPage(url)) return url.origin
     throw new Error('请直接打开这台服务器的网页，或使用它的 HTTPS 地址。')
   }
@@ -176,8 +186,30 @@ export class ServerApi {
       : { method: 'DELETE' })
   }
 
+  /** Issued for one accepted connection, never cached or reused on a new link. */
+  async turnCredentials(connectionId: string, signal?: AbortSignal): Promise<RtcIceServer[]> {
+    const value = await this.request(`/api/v1/turn/credentials?connection_id=${encodeURIComponent(connectionId)}`,
+      { cache: 'no-store', signal })
+    if (!isRecord(value) || !Array.isArray(value.iceServers)) return []
+    const servers: RtcIceServer[] = []
+    for (const row of value.iceServers) {
+      if (!isRecord(row)) continue
+      const urls = Array.isArray(row.urls) ? row.urls : [row.urls]
+      const stun = urls.filter((url): url is string => typeof url === 'string' && /^stuns?:[^\s@]+$/i.test(url))
+      if (stun.length) servers.push({ urls: stun })
+      const turn = urls.filter((url): url is string => typeof url === 'string' && /^turns?:[^\s@]+$/i.test(url))
+      if (turn.length && typeof row.username === 'string' && row.username && typeof row.credential === 'string' && row.credential) {
+        servers.push({ urls: turn, username: row.username, credential: row.credential })
+      }
+    }
+    return servers
+  }
+
+  multiHost = false
+
   private async directoryRows() {
     const value = record(await this.request('/api/v1/devices'), 'device list')
+    this.multiHost = value.multiHost === true
     if (!Array.isArray(value.items)) throw new Error('The Server returned an invalid device list.')
     return value.items.filter((item): item is Record<string, unknown> & {deviceId: string} =>
       isRecord(item) && item.role === 'host' && typeof item.deviceId === 'string')
@@ -222,6 +254,7 @@ export class ServerApi {
         platform: typeof descriptor.platform === 'string' ? descriptor.platform : 'unknown',
         identityKey: descriptor.identityKey,
         membershipId: descriptor.membershipId,
+        ...(typeof item.webRtcEnabled === 'boolean' ? { webRtcEnabled: item.webRtcEnabled } : {}),
         // Presence is authoritative; descriptor snapshots can keep a stale
         // online flag after the Host disconnects.
         online: presence.online,
@@ -262,7 +295,8 @@ export class ServerApi {
           ...(init.body === undefined ? {} : { 'Content-Type': 'application/json' }),
           ...(token ? { Authorization: `Bearer ${token}` } : {}),
         },
-        signal: timeoutSignal(REQUEST_TIMEOUT_MS),
+        redirect: 'error',
+        signal: init.signal ?? timeoutSignal(REQUEST_TIMEOUT_MS),
       })
     } catch (error) {
       throw new Error(error instanceof Error && error.name === 'TimeoutError'

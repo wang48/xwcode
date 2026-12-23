@@ -1,5 +1,5 @@
-// Windows, with desktop resources prepared and DSH_VERIFY_HARNESS_DIR set if needed:
-// node --experimental-transform-types verify/dsh-shared-window.mjs
+// Windows or macOS. DSH_VERIFY_HARNESS_DIR may point to the installation folder or .app.
+// node --experimental-transform-types verify/dsh-shared-window.mjs [--published]
 import assert from 'node:assert/strict'
 import { spawn } from 'node:child_process'
 import { randomUUID } from 'node:crypto'
@@ -13,16 +13,22 @@ import { createInterface } from 'node:readline'
 import { setTimeout as pause } from 'node:timers/promises'
 import { pathToFileURL } from 'node:url'
 import { createDshModel } from './plugin-chat.mjs'
+import { attachUnlock, authorizeHost, publishedEnv, sharingStore } from '../src/host-sharing.cjs'
 
 // Run the actual browser client, including Noise and retry handling, with memory-only storage.
 register(new URL('../../xw-code-web/app/scripts/ts-resolve-hooks.mjs', import.meta.url))
 Object.defineProperty(globalThis, 'localStorage', { value: undefined })
 const { createRemoteClient } = await import('../../xw-code-web/app/src/lib/index.ts')
+const { loadCredentials } = await import('../../xw-code-web/app/src/lib/identity.ts')
 const client = createRemoteClient()
-assert.equal(process.platform, 'win32')
-const install = process.env.DSH_VERIFY_HARNESS_DIR || path.join(process.env.LOCALAPPDATA, 'Programs', 'DeepSeek Harness')
-const executable = path.resolve(install, 'DeepSeek Harness.exe')
-const cli = path.resolve(install, 'resources/app.asar/dsh/node_modules/@deepseek-ai/dsh-desktop-host/lib/cli.js')
+const published = process.argv.includes('--published')
+let enrollment
+assert.ok(['darwin', 'win32'].includes(process.platform), 'Requires DeepSeek Harness Desktop on macOS or Windows')
+const mac = process.platform === 'darwin'
+const install = process.env.DSH_VERIFY_HARNESS_DIR || (mac ? '/Applications/DeepSeek Harness.app'
+  : path.join(process.env.LOCALAPPDATA, 'Programs', 'DeepSeek Harness'))
+const executable = path.resolve(install, mac ? 'Contents/MacOS/DeepSeek Harness' : 'DeepSeek Harness.exe')
+const cli = path.resolve(install, mac ? 'Contents/Resources' : 'resources', 'app.asar/dsh/node_modules/@deepseek-ai/dsh-desktop-host/lib/cli.js')
 const resources = path.resolve(import.meta.dirname, '../resources')
 const relay = path.join(resources, 'server/dist/main.js')
 const WebSocket = createRequire(relay)('ws')
@@ -30,7 +36,8 @@ const adapter = path.join(resources, 'host/dsh-host.mjs')
 await Promise.all([executable, relay, adapter, path.join(resources, 'host/standalone.cjs')].map(file => access(file)))
 const root = await mkdtemp(path.join(tmpdir(), 'xw-shared-dsh-'))
 const cwd = path.join(root, 'project')
-const model = createDshModel()
+const modelInputs = []
+const model = createDshModel(messages => modelInputs.push(JSON.stringify(messages)))
 const children = []
 const deadline = AbortSignal.timeout(110_000)
 const timeout = ms => AbortSignal.any([deadline, AbortSignal.timeout(ms)])
@@ -50,7 +57,10 @@ function start(file, args, vars = {}) {
   for (const key of ['SystemRoot', 'SystemDrive', 'WINDIR', 'ComSpec', 'PATH', 'PATHEXT', 'ProgramFiles']) {
     if (process.env[key]) env[key] = process.env[key]
   }
-  const child = spawn(file, args, { cwd, env, windowsHide: true, stdio: ['ignore', 'pipe', 'ignore'] })
+  const stdio = ['ignore', 'pipe', 'ignore']
+  if (env.XW_DESKTOP_HOST === '1') stdio.push('ipc')
+  const child = spawn(file, args, { cwd, env, windowsHide: true, stdio })
+  if (child.connected) attachUnlock(child, enrollment)
   children.push(child)
   return child
 }
@@ -90,8 +100,11 @@ async function startDsh(profile, serverUrl) {
   }
   args.push('--no-open', '--host', loopback, '--port', '0')
   const child = start(executable, args, serverUrl && {
-    DSH_SERVER_URL: serverUrl, DSH_SERVER_ACCOUNT: account, DSH_SERVER_PASSWORD: password,
-    DSH_HOST_NAME: profile, DSH_HOST_FORCE_RELAY: '1', DSH_HOST_DATA_DIR: path.join(root, 'host'),
+    ...(enrollment ? publishedEnv(enrollment) : {
+      DSH_SERVER_URL: serverUrl, DSH_SERVER_ACCOUNT: account, DSH_SERVER_PASSWORD: password,
+      DSH_HOST_DATA_DIR: path.join(root, 'host'),
+    }),
+    DSH_HOST_NAME: profile, DSH_HOST_FORCE_RELAY: '1',
     DSH_HOST_CODEX: '0', DSH_HOST_CLAUDE: '0',
   })
   const lines = createInterface({ input: child.stdout, signal: timeout(40_000) })
@@ -158,7 +171,10 @@ async function turn(web, sessionId, text, send) {
   assert.ok(JSON.stringify(reply.output.records).includes('REMOTE_DSH_OK'))
 }
 
-async function inspectWorkspace(web, workspaceId, sessionId, live = false) {
+async function inspectWorkspace(web, workspaceId, sessionId, firstInput, live = false) {
+  // After a restart 0.3.0-rc.4 can reconstruct the title from the first
+  // user message even when the original process showed the generated title.
+  const titles = new Set(['REMOTE_DSH_OK', firstInput])
   const workspace = (await web.workspaces()).find(row => row.workspaceId === workspaceId)
   assert.ok(workspace, 'Missing original workspace')
   let item, title
@@ -166,7 +182,7 @@ async function inspectWorkspace(web, workspaceId, sessionId, live = false) {
     const { items } = await web.call('session/list')
     item = items.find(row => row.sessionId === sessionId)
     title = item?.projections?.values?.title ?? item?.projections?.values?.sessionTitle
-    if (item && (live || title === 'REMOTE_DSH_OK')) break
+    if (item && (live || titles.has(title))) break
     await pause(125)
   }
   assert.ok(item, 'Missing session in the native DSH session list')
@@ -175,7 +191,37 @@ async function inspectWorkspace(web, workspaceId, sessionId, live = false) {
   if (live) console.log('PASS independent DSH lists the XW session while running', { attached, title })
   else {
     assert.ok(attached, 'Missing session in the native DSH workspace')
-    assert.equal(title, 'REMOTE_DSH_OK')
+    assert.ok(typeof title === 'string' && titles.has(title), 'Missing generated or first-message title for this session')
+  }
+}
+
+async function connectShared(previous) {
+  let host
+  for (let i = 0; !host && i < 60; i++) {
+    host = (await client.listHosts()).find(row => row.online &&
+      (enrollment ? row.deviceId === enrollment.deviceId : row.name === 'shared'))
+    if (!host) await pause(200)
+  }
+  assert.ok(host, 'The bundled XW Host did not come online')
+  if (previous) {
+    assert.equal(host.deviceId, previous.deviceId)
+    assert.equal(host.identityKey, previous.identityKey)
+  }
+  await client.connect(host)
+  return host
+}
+
+// Check the model's actual request as well as the history displayed afterwards.
+async function continueWithContext(web, id, earlier, next, viaClient) {
+  const start = modelInputs.length
+  await turn(web, id, next, viaClient ? text => client.prompt(id, text) : undefined)
+  const request = modelInputs.slice(start).find(body => body.includes(next) && body.includes(earlier[0]))
+  assert.ok(request, 'Resuming must pass the original user turn to the model')
+  let offset = -1
+  for (const text of [...earlier, next]) {
+    const at = request.indexOf(text, offset + 1)
+    assert.ok(at > offset, 'Missing or reordered user context after handoff')
+    offset = at
   }
 }
 
@@ -189,16 +235,19 @@ async function verify() {
   const { sessionId } = await first.call('session/create', { workspaceId })
   const turns = ['independent start', 'XW resume', 'shared web reply', 'XW follow-up']
   await turn(first, sessionId, turns[0])
-  await inspectWorkspace(first, workspaceId, sessionId)
-  const shared = await startDsh('shared', serverUrl)
+  await inspectWorkspace(first, workspaceId, sessionId, turns[0])
   await client.login({ serverUrl, email: account, password })
-  let host
-  for (let i = 0; !host && i < 60; i++) {
-    host = (await client.listHosts()).find(row => row.online && row.name === 'shared')
-    if (!host) await pause(200)
+  if (published) {
+    // Test the desktop enrollment and IPC paths. Keep the binding in memory
+    // for this run, without touching the real OS key store or a user profile.
+    const store = sharingStore(root, { isEncryptionAvailable: () => true })
+    enrollment = store.create(serverUrl, account)
+    enrollment.deviceId = await authorizeHost(path.join(resources, 'host/standalone.mjs'), enrollment,
+      'authorize', loadCredentials().accessToken)
   }
-  assert.ok(host, 'The bundled XW Host did not come online')
-  await client.connect(host)
+  const shared = await startDsh('shared', serverUrl)
+  const host = await connectShared()
+  if (published) console.log('PASS Harness unlocked the enrolled desktop Host over IPC without an account password')
   const created = await client.createSession({ backend: 'harness', cwd })
   assert.equal(created.workspaceId, workspaceId, 'XW should resolve cwd to the existing native workspace')
   const added = created.sessionId
@@ -206,8 +255,8 @@ async function verify() {
   await client.openSession(added)
   await turn(shared, added, input, text => client.prompt(added, text))
   await client.closeSession()
-  await inspectWorkspace(shared, workspaceId, added)
-  await inspectWorkspace(first, workspaceId, added, true)
+  await inspectWorkspace(shared, workspaceId, added, input)
+  await inspectWorkspace(first, workspaceId, added, input, true)
   // Exercise the installed gateway through the bundled bridge (0.3 moved
   // the catalog endpoint). Never change a real profile or call a paid model.
   const fresh = await shared.call('session/create', { cwd })
@@ -252,7 +301,7 @@ async function verify() {
   assert.equal(await hasAgent(), true)
   console.log('PASS XW resumed the original session after the independent DSH writer exited')
   const restarted = await startDsh('independent')
-  await inspectWorkspace(restarted, workspaceId, added)
+  await inspectWorkspace(restarted, workspaceId, added, input)
   const saved = await restarted.call('session/events', { address: { kind: 'session', sessionId: added }, maxMessages: 30 })
   assert.ok(JSON.stringify(saved.records).includes(input))
   assert.ok(JSON.stringify(saved.records).includes('REMOTE_DSH_OK'))
@@ -270,6 +319,37 @@ async function verify() {
   assert.deepEqual(messages.filter(item => item.role === 'user').map(item => item.text), turns)
   assert.equal(messages.filter(item => item.role === 'assistant' && item.text.includes('REMOTE_DSH_OK')).length, turns.length)
   console.log('PASS DSH Web and XW Host alternated in one process, both histories contain each input exactly once')
+
+  // Actually write through an independent, unpatched Harness. Testing the
+  // shared web endpoint alone would leave the original writer in memory.
+  await client.closeSession()
+  await client.disconnect()
+  await stop(shared.child)
+  await stop(restarted.child)
+  const native = await startDsh('independent')
+  const cases = [[sessionId, turns], [added, [input]]]
+  for (const [id, earlier] of cases) {
+    await inspectWorkspace(native, workspaceId, id, earlier[0])
+    await continueWithContext(native, id, earlier, 'Independent resume ' + id, false)
+  }
+  await stop(native.child)
+  console.log('PASS independent Harness wrote to both original session IDs with their earlier context')
+
+  const returning = await startDsh('shared', serverUrl)
+  await connectShared(host)
+  for (const [id, earlier] of cases) {
+    const expected = [...earlier, 'Independent resume ' + id]
+    const next = 'XW after restart ' + id
+    await client.openSession(id)
+    const inputs = async () => (await client.history(id)).filter(row => row.role === 'user').map(row => row.text)
+    assert.deepEqual(await inputs(), expected)
+    await continueWithContext(returning, id, expected, next, true)
+    await client.closeSession()
+    await client.openSession(id)
+    assert.deepEqual(await inputs(), [...expected, next])
+    await client.closeSession()
+  }
+  console.log('PASS XW reconnected to the same Host and continued both sessions in order without duplicate inputs')
 }
 
 try {

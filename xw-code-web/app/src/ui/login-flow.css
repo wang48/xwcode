@@ -1,0 +1,23 @@
+dialog.server-login .login-address-summary {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 10px 14px;
+  border-radius: 12px;
+  background: var(--workspace-input);
+  overflow-wrap: anywhere;
+  user-select: text;
+}
+.login-address-summary small { display: block; color: var(--text-secondary); margin-bottom: 3px; }
+.login-address-summary button { flex: none; min-height: 36px; }
+dialog.server-login .auth-card > .btn-primary, .mobile-connect .auth-card > .btn-primary {
+  min-height: 46px;
+  border-radius: var(--radius-md);
+}
+dialog.server-login .login-new-address { align-self: center; min-height: 36px; margin-top: -6px; }
+@media (min-width: 720px) {
+  .shell:has(~ dialog.server-connect-dialog[open]) .computer-start > section { visibility: hidden; }
+  dialog.server-login.server-connect-dialog { --login-gutter: 26px; border-radius: 21px; }
+  dialog.server-connect-dialog .auth-card .login-header p { font-size: 14px; line-height: 1.6; }
+}

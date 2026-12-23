@@ -18,7 +18,7 @@ export function SessionStart({ recentSessions, onOpenRecent, onNewSession, newSe
     <div className="chat-empty" data-testid="session-start">
       <section className="session-start" aria-labelledby="session-start-title">
         <div className="session-start-heading">
-          <h1 id="session-start-title">{hasRecent ? '最近会话' : '已连接主机'}</h1>
+          <h1 id="session-start-title">{hasRecent ? '最近会话' : '已连接电脑'}</h1>
           <button type="button" className="session-start-new" onClick={onNewSession} disabled={newSessionBusy}
             data-testid="session-start-new">
             <IconPlus size={16} />新建会话

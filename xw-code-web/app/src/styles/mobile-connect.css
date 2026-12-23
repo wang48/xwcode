@@ -3,7 +3,7 @@
   box-sizing: border-box;
   position: fixed;
   inset-inline: 0;
-  top: var(--mobile-viewport-top, 0px);
+  top: calc(var(--mobile-viewport-top, 0px) + var(--pwa-keyboard-pan, 0px));
   height: var(--mobile-viewport-height, 100dvh);
   overflow-y: auto;
   display: flex;
@@ -27,3 +27,21 @@
 .mobile-connect .input-wrap, .mobile-connect .btn-primary { min-height: 46px; }
 .mobile-connect .login-theme-choice { align-self: flex-end; }
 .mobile-connect .login-theme-choice select { background: var(--workspace-canvas); }
+
+/* Keep the address and its action together above a landscape keyboard. */
+@media (min-width: 560px) and (max-height: 540px) and (pointer: coarse) {
+  html[data-keyboard-open] .mobile-connect { padding-block: 4px; }
+  html[data-keyboard-open] .mobile-connect .auth-card {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) auto;
+    align-items: end;
+    width: 100%;
+    max-width: 660px;
+    gap: 8px 12px;
+  }
+  html[data-keyboard-open] .mobile-connect :is(.login-header, .login-theme-choice) { display: none; }
+  html[data-keyboard-open] .mobile-connect .field { flex-direction: row; align-items: center; }
+  html[data-keyboard-open] .mobile-connect .input-wrap { flex: 1; min-width: 0; }
+  html[data-keyboard-open] .mobile-connect .btn-primary { grid-area: 1 / 2; padding-inline: 16px; }
+  html[data-keyboard-open] .mobile-connect .form-error { grid-column: 1 / -1; padding-block: 3px; }
+}

@@ -67,12 +67,12 @@ export function ServerConnectionStatus({ health, serviceSelected, beforeOpen }: 
   const { info, refreshing, refresh } = useLocalService(open)
   const local = localStates[info?.status ?? 'unknown']
   const state = settings ? local.state : health.state
-  const label = settings ? '本机服务' + local.label : health.label
+  const label = settings ? '自建服务' + local.label : health.label
   const { retry, target } = health
   const relayRetry = !settings && state === 'error'
   return <div className="rail-server">
     <button type="button" className="rail-button" data-testid="server-menu" ref={trigger}
-      aria-label={label + (settings ? '，查看本机服务' : '，查看服务器状态')}
+      aria-label={label + (settings ? '，查看自建服务' : '，查看服务器状态')}
       title={'服务 · ' + label} aria-current={serviceSelected ? 'page' : undefined}
       aria-haspopup="dialog" aria-expanded={open}
       aria-controls={open ? panelId : undefined}
@@ -94,34 +94,34 @@ export function ServerConnectionStatus({ health, serviceSelected, beforeOpen }: 
       <IconRefresh size={17} />
     </button>}
     {open && createPortal(
-      <div ref={panel} id={panelId} role="dialog" aria-label={settings ? '本机服务' : '服务器状态'} tabIndex={-1}
+      <div ref={panel} id={panelId} role="dialog" aria-label={settings ? '自建服务' : '服务器状态'} tabIndex={-1}
         className="menu-panel rail-menu-panel rail-server-panel" data-testid="server-popover">
         {settings ? <>
           <header>
-            <strong>本机服务</strong>
+            <strong>自建服务</strong>
             <span className="connection-indicator" data-state={state} role="status">
               <span className="state-dot" aria-hidden="true" />{local.label}
             </span>
             {(settings.localServerState || settings.localServiceInfo) &&
-              <button type="button" className="icon-btn" aria-label="刷新本机服务状态" title="刷新本机服务状态"
+              <button type="button" className="icon-btn" aria-label="刷新自建服务状态" title="刷新自建服务状态"
                 aria-disabled={refreshing} onClick={() => refresh.current?.()}><IconRefresh size={15}/></button>}
           </header>
           {info?.status === 'online' ? <dl>
-            {info.webOnline !== undefined && <div><dt>Web 控制台</dt><dd>{info.webOnline ? '可访问' : '不可达'}</dd></div>}
-            {info.hostOnline !== undefined && <div><dt>本机 Host</dt><dd>{info.hostOnline ? '在线' : '离线'}</dd></div>}
+            {info.webOnline !== undefined && <div><dt>登录网页</dt><dd>{info.webOnline ? '可访问' : '不可达'}</dd></div>}
+            {info.hostOnline !== undefined && <div><dt>这台电脑</dt><dd>{info.hostOnline ? '在线' : '离线'}</dd></div>}
             {info.urls && <div><dt>访问地址</dt><dd>{info.urls.length
               ? info.urls.map(url => <span key={url}>{url}</span>) : '暂无可用地址'}</dd></div>}
-          </dl> : <p>{info?.status === 'stopped' ? '可在设置中启动本机服务，供其他设备连接。'
+          </dl> : <p>{info?.status === 'stopped' ? '已有登录地址时无需开启。要添加电脑，请打开「我的电脑」。'
             : info?.status === 'starting' ? '启动完成后将自动刷新。'
-            : '请刷新状态或在设置中检查本机服务。'}</p>}
+            : '请刷新状态或在设置中检查自建服务。'}</p>}
           <div className="host-manager-link">
             <button type="button" className="link-btn" data-testid="local-service-settings" onClick={async () => {
               try {
                 await settings.open('network')
                 setOpen(false)
               } catch { setSettingsError(true) }
-            }}><IconSettings size={16}/>本机服务设置<IconChevronRight size={14}/></button>
-            {settingsError && <span role="alert">无法打开本机服务设置，请重试。</span>}
+            }}><IconSettings size={16}/>自建登录地址<IconChevronRight size={14}/></button>
+            {settingsError && <span role="alert">无法打开自建登录地址，请重试。</span>}
           </div>
         </> : <>
           <span className="connection-indicator" data-state={state}><span className="state-dot" aria-hidden="true" />{label}</span>

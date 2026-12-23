@@ -61,7 +61,7 @@ export async function verifyPluginChat({ home, serverUrl, credentials, port, cdp
 
 
 
-export function createDshModel() {
+export function createDshModel(onMessages) {
   return createServer(async (req, res) => {
     if (req.url?.includes('/models')) {
       res.setHeader('Content-Type', 'application/json')
@@ -76,7 +76,9 @@ export function createDshModel() {
       res.end(JSON.stringify({ type: 'error', error: { type: 'authentication_error', message: 'test-private-diagnostic' } }))
       return
     }
-    const marker = modelReceivedPhoto(JSON.parse(body).messages) ? photoReply : 'REMOTE_DSH_OK'
+    const messages = JSON.parse(body).messages
+    onMessages?.(messages)
+    const marker = modelReceivedPhoto(messages) ? photoReply : 'REMOTE_DSH_OK'
     const message = { id: 'msg_' + randomUUID(), type: 'message', role: 'assistant', model: 'deepseek-v4-flash', content: [], stop_reason: null, usage: {input_tokens: 5, output_tokens: 0} }
     res.writeHead(200, {'Content-Type':'text/event-stream'})
     for (const event of [

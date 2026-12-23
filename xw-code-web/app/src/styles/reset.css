@@ -82,19 +82,14 @@ svg {
 }
 
 ::selection {
-  background: var(--accent-soft);
+  background: color-mix(in srgb, var(--text) 22%, var(--workspace-canvas));
   color: var(--text);
 }
 
-button:focus-visible,
-a:focus-visible,
 input:focus-visible,
 textarea:focus-visible,
-summary:focus-visible,
-[role='button']:focus-visible {
-  outline: 2px solid transparent;
+select:focus-visible {
   box-shadow: var(--focus-ring);
-  border-radius: var(--radius-sm);
 }
 
 /* Scrollbars: thin and quiet, reveal on hover of the scroll container. */

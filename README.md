@@ -3,7 +3,7 @@
   XW Code
 </h1>
 
-<p align="center">在手机上查看进度、接着聊。Codex 和 DeepSeek Harness（DSH）继续在你的电脑上运行。</p>
+<p align="center">用一个自建账号管理多台电脑，在手机上接着聊。Codex、Claude Code 和 DeepSeek Harness（DSH）在各自的电脑上运行。</p>
 
 <p align="center">
   <a href="https://github.com/wang48/xwcode/releases"><strong>下载桌面版</strong></a> ·
@@ -14,9 +14,17 @@
 
 ## 用手机接着聊
 
-1. 在运行 Codex 或 DSH 的电脑（Windows 或 macOS）上打开 XW Code。在「设置 → 本机服务」开启服务，允许局域网设备连接并保存。
-2. 手机连上同一可信局域网，扫描「设置 → 设备配对」里的二维码，用「本机服务」里显示的账号和密码登录。
-3. 在手机上选择在线的电脑，打开已有会话就能继续发消息。使用期间保持电脑和 XW Code 运行。
+1. 在一台常开的电脑上点 **「设置第一台电脑」**，选「连接手机和其他电脑」，核对可信网络后创建账号。默认选项「仅在这台电脑上使用」不会开放网络访问。[查看设置图解](docs/SERVER-MANAGEMENT.md#设置第一台电脑并连接手机)
+2. 让手机和电脑连上同一个可信 Wi-Fi 或 Tailscale 网络。用手机相机扫码，核对地址、账号和网络。电脑上点「显示密码」，在手机上输入密码登录。二维码不含密码。
+3. 电脑显示 **「已上线」** 后，在手机上点电脑名，按项目打开原会话。保持电脑开机并运行 XW Code。
+
+### 已有登录地址
+
+**要让手机访问第二台电脑**，在已登录的电脑上打开[「设置 → 我的电脑」](docs/screenshots/desktop-settings.png)，点右上角的「添加另一台电脑」复制地址。在第二台电脑上点「添加这台电脑」，用同一地址和账号登录，核对信息后点「允许远程访问这台电脑」并确认。已有[独立部署的服务](#用-docker-compose-部署服务端)也可以直接用这一步。
+
+**只想打开其他电脑的会话**，选「使用其他电脑」。登录不会开启本机共享。点手机上的电脑图标或桌面侧栏的电脑名即可切换。同一页面内各台电脑保留各自的会话和草稿。[切换电脑](docs/SERVER-MANAGEMENT.md#同时连接多台电脑) · [断开与停止共享的区别](docs/SERVER-MANAGEMENT.md#断开停止共享与解除配对)
+
+每台电脑独立尝试 WebRTC 直连，必要时走中继。电脑详情显示实际路径。退出登录会保留已开启的共享。要停止远程访问，在已加入账号的那台电脑上点「停止共享」。
 
 如果服务使用 HTTPS，还可以把 XW Code 添加到手机主屏幕，开启任务完成和待批准提醒。[主屏幕安装与通知](xw-code-web/DEPLOYMENT.md#手机主屏应用与通知)
 
@@ -26,12 +34,14 @@
 
 ## 用 Docker Compose 部署服务端
 
-Compose 提供 Web 和 Relay 服务。克隆仓库，创建 `xw-code-web/app/deploy/.env`。填入账号和至少 12 个字符的密码，把示例地址换成浏览器实际访问的地址（含协议和端口）。
+在 `xw-code-web/app/deploy/.env` 填入账号和至少 12 个字符的密码。下面以可信 Tailscale 内网为例，将两处 IP 换成服务器自己的 Tailscale IPv4，并限制允许访问的设备。两种 Compose 配置默认只监听 `127.0.0.1`，旧部署升级时也要检查 `DSH_WEB_BIND`。
 
 ```dotenv
 DSH_SERVER_ACCOUNT=you@example.com
 DSH_SERVER_PASSWORD=
-DSH_SERVER_PUBLIC_URL=http://192.168.1.10:8080
+DSH_WEB_BIND=100.75.10.2
+DSH_WEB_PORT=8080
+DSH_SERVER_PUBLIC_URL=http://100.75.10.2:8080
 ```
 
 从仓库根目录启动服务。
@@ -45,6 +55,6 @@ docker compose up -d --build
 
 ## 项目说明
 
-要接入 Claude Code，先在主机上登录 Claude CLI，安装 ACP 适配器并启用输入。[Agent 兼容性](docs/COMPATIBILITY.md)
+Claude Code 需要主机已登录的官方 CLI 和独立安装的 ACP 适配器。Claude Desktop 适配限 Code 标签页中可核对的本地会话。手机可交还输入，在原电脑上确认恢复。各官方客户端的支持条件和未实测范围见[原生会话交接](docs/COMPATIBILITY.md#在原电脑继续)。
 
 XW Code 使用 DSH Remote 的 Host 运行时、协议和 Relay。项目自身代码采用 MIT 许可。[上游与归属](docs/UPSTREAM.md) · [许可证](LICENSE) · [参与开发](CONTRIBUTING.md)

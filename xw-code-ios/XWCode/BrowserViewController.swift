@@ -122,6 +122,7 @@ final class BrowserViewController: UIViewController, WKNavigationDelegate {
                 return
             }
             let alert = UIAlertController(title: "离开当前页面？", message: "离开会丢失未发送的文字、图片和其他草稿。", preferredStyle: .alert)
+            alert.view.tintColor = .label
             alert.addAction(UIAlertAction(title: "取消", style: .cancel))
             alert.addAction(UIAlertAction(title: "离开", style: .destructive) { [weak self, weak web] _ in
                 guard let self, let web, web === self.browser, web.url == url else { return }
@@ -137,12 +138,16 @@ final class BrowserViewController: UIViewController, WKNavigationDelegate {
     }
 
     private func loadPicker(address: String? = nil, error: String? = nil) {
+        // Keep the full retry URL in memory only. A failed connection must
+        // show its own origin, even if a different server worked last time.
+        let failedOrigin = error == nil ? nil : serverOrigin
         serverOrigin = nil
-        if error == nil { retryURL = nil }
+        if failedOrigin == nil { retryURL = nil }
         var parameters = URLComponents()
         parameters.queryItems = [
-            URLQueryItem(name: "address", value: address ?? savedServer?.origin.absoluteString ?? ""),
-            URLQueryItem(name: "error", value: error ?? "")
+            URLQueryItem(name: "address", value: address ?? failedOrigin?.absoluteString ?? savedServer?.origin.absoluteString ?? ""),
+            URLQueryItem(name: "error", value: error ?? ""),
+            URLQueryItem(name: "retry", value: retryURL == nil ? "0" : "1")
         ]
         var page = URLComponents(url: pickerFile, resolvingAgainstBaseURL: false)!
         page.percentEncodedFragment = parameters.percentEncodedQuery?.replacingOccurrences(of: "+", with: "%2B")

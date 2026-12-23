@@ -21,10 +21,7 @@ a,
   min-height: 100dvh;
   padding: 24px;
   overflow-y: auto;
-  background:
-    radial-gradient(1100px 480px at 50% -12%, var(--accent-soft), transparent 62%),
-    radial-gradient(900px 420px at 85% 110%, var(--accent-soft), transparent 60%),
-    var(--bg);
+  background: var(--bg);
 }
 
 .auth-topbar {
@@ -172,6 +169,7 @@ a,
   align-items: center;
   justify-content: center;
   gap: 8px;
+  padding-inline: 12px;
   height: 42px;
   border-radius: 11px;
   background: var(--accent);
@@ -255,16 +253,18 @@ a,
   align-items: flex-start;
   gap: 8px;
   padding: 9px 11px;
-  border-radius: 10px;
-  background: var(--danger-soft);
-  color: var(--danger);
-  font-size: 12.5px;
+  border-radius: var(--radius-md);
+  background: var(--workspace-input);
+  color: var(--connection-failed);
+  font-size: var(--type-control);
   line-height: 1.45;
+  overflow-wrap: anywhere;
+  text-wrap: balance;
 }
 
 .form-error svg {
   flex: 0 0 auto;
-  margin-top: 1px;
+  margin-top: calc((1.45em - 15px) / 2);
 }
 
 .demo-hint {

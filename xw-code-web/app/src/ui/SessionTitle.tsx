@@ -1,7 +1,7 @@
-import { useId } from 'react'
+import { useId, type ReactNode } from 'react'
 import { IconFolder } from './icons'
 
-export function SessionTitle({ title, subtitle, path, singleLine }: { title: string; subtitle: string; path?: string; singleLine: boolean }) {
+export function SessionTitle({ title, subtitle, path, singleLine, children }: { title: string; subtitle: string; path?: string; singleLine: boolean; children?: ReactNode }) {
   const popoverId = useId()
   const details = [title, subtitle, path].filter(Boolean).join('\n')
   return (
@@ -17,6 +17,7 @@ export function SessionTitle({ title, subtitle, path, singleLine }: { title: str
         {title}
         {subtitle && <div className="session-title-meta">{subtitle}</div>}
         {path && <div className="session-title-path">{path}</div>}
+        {children}
       </div>
     </>
   )

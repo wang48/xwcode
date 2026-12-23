@@ -1,5 +1,19 @@
 import assert from 'node:assert/strict'
 
+// Primary actions use the same foreground/background pair as New conversation.
+// Check the rendered colors so a more specific dialog or mobile rule cannot override it.
+export async function assertWorkspaceAction(page, selector) {
+  const [theme, fill, ink] = await page.$eval(selector, button => {
+    const style = getComputedStyle(button)
+    return [document.documentElement.dataset.theme, style.backgroundColor, style.color]
+  })
+  const expected = {
+    dark: ['rgb(242, 242, 247)', 'rgb(28, 28, 30)'],
+    light: ['rgb(28, 28, 30)', 'rgb(255, 255, 255)'],
+  }
+  assert.deepEqual([fill, ink], expected[theme], `${selector} in ${theme} appearance`)
+}
+
 export async function verifyLoginServerPicker(browser, url) {
   const context = await browser.createBrowserContext()
   try {
@@ -99,7 +113,7 @@ export async function verifyFirstConnection(browser, url) {
     await page.$eval('#login-server', input => input.select())
     await page.type('#login-server', destination.origin)
     const submit = '[data-testid=login-submit]'
-    await page.waitForFunction(() => document.querySelector('[data-testid=login-submit]')?.textContent.includes('打开服务器登录页'))
+    await page.waitForFunction(() => document.querySelector('[data-testid=login-submit]')?.textContent.includes('打开登录页'))
     assert.equal(await page.$('#login-password'), null)
     await Promise.all([page.waitForNavigation(), page.tap(submit)])
     assert.equal(page.url(), destination.href)
@@ -118,13 +132,173 @@ export async function verifyFirstConnection(browser, url) {
     await page.type('#login-password', 'local-fixture')
     await page.tap(submit)
     await page.waitForSelector('[data-testid=host-empty]')
+    assert.match(await page.$eval('[data-testid=host-empty]', el => el.innerText), /还没有添加电脑/)
+    await assertWorkspaceAction(page, '[data-testid=add-computer]')
+    await page.tap('[data-testid=add-computer]')
+    await assertWorkspaceAction(page, '#add-computer-guide [data-testid=host-refresh]')
+    const guide = await page.$eval('#add-computer-guide', el => el.innerText)
+    assert.match(guide, /添加这台电脑/)
+    assert.doesNotMatch(guide, /已有账号/)
+    assert.equal((await page.$$('[data-testid=host-refresh]')).length, 1)
+    assert.match(guide, /允许远程访问这台电脑/)
+    assert.match(guide, /reader@example.test/)
+    assert.match(guide, /只在本机有效/)
+    assert.doesNotMatch(guide, /localhost|127\.0\.0\.1|local-fixture|PowerShell/)
+    assert.equal(await page.$('#add-computer-guide .guide-address'), null)
+    assert.equal(await page.$eval('[data-testid=host-list]', el => el.checkVisibility()), false)
+    assert.ok(await page.$eval('#add-computer-guide .btn-ghost', el => el.getBoundingClientRect().bottom <= innerHeight))
+    await page.tap('#add-computer-guide .btn-ghost')
+    await page.waitForSelector('#add-computer-guide', { hidden: true })
+    await page.waitForSelector('[data-testid=host-empty]')
+    await page.tap('[data-testid=add-computer]')
     await page.evaluate(() => { window.firstHostReady = true })
+    await page.waitForSelector('.guide-found', { visible: true })
+    assert.match(await page.$eval('#add-computer-guide .btn-ghost', el => el.innerText), /查看电脑列表/)
+    await page.tap('#add-computer-guide .btn-ghost')
     const onlineHost = '[data-testid=host-item][data-online=true]'
-    await page.waitForSelector(onlineHost)
+    await page.waitForSelector(onlineHost, { visible: true })
     await page.tap(onlineHost)
     await page.waitForSelector('[data-testid=host-picker]', { hidden: true })
     await page.waitForSelector('[data-testid=app-shell]', { visible: true })
   } finally {
     await context.close()
   }
+}
+
+export async function verifyLocalComputer(browser, url) {
+  const context = await browser.createBrowserContext()
+  try {
+    const page = await context.newPage()
+    page.setDefaultTimeout(8000)
+    await page.evaluateOnNewDocument(() => {
+      window.desktopLocalLogin = async () => undefined
+      window.desktopSettings = { onReadHostDirectory() {} }
+      window.localComputer = { hostStatus: 'disabled' }
+      window.desktopShell = { getHostStatus: async () => window.localComputer }
+    })
+    await page.goto(url)
+    await page.waitForSelector('#login-email')
+    await page.type('#login-email', 'local@example.test')
+    await page.type('#login-password', 'local-fixture')
+    await page.click('[data-testid=login-submit]')
+    const status = '[data-testid=local-computer-status]'
+    const checkStatus = async expected => {
+      await page.waitForSelector(status, { visible: true })
+      assert.match(await page.$eval(status, el => el.innerText), expected)
+      assert.equal(await page.$('[data-testid=host-error], [data-testid=host-refresh].connection-retry'), null)
+      assert.ok(await page.$('[data-host-id=host-office]:enabled'))
+    }
+    await checkStatus(/已停用/)
+    for (const [state, expected] of [
+      [{ hostStatus: 'missing' }, /安装完整/],
+      [{ hostStatus: 'error' }, /重试启动/],
+      [{ hostStatus: 'ready', localHost: false, hostDeviceId: 'host-studio' }, /其他共享设置/],
+    ]) {
+      await page.evaluate(next => { window.localComputer = next }, state)
+      await page.click('[data-testid=host-refresh]')
+      await page.waitForSelector('[data-testid=host-list][aria-busy=false]')
+      await checkStatus(expected)
+    }
+    await page.evaluateOnNewDocument(() => { window.localComputer = { hostStatus: 'starting' } })
+    await page.reload()
+    await checkStatus(/正在等待/)
+    await page.evaluate(() => { window.localComputer = { hostStatus: 'ready', hostDeviceId: 'host-studio' } })
+    await page.waitForSelector('[data-testid=host-picker]', { hidden: true })
+    await page.waitForSelector('[data-testid=computer-switch]')
+    assert.match(await page.$eval('[data-testid=computer-switch]', el => el.innerText), /Mac Studio/)
+  } finally { await context.close() }
+}
+
+export async function verifyAddComputer(browser, url) {
+  const context = await browser.createBrowserContext()
+  try {
+    const page = await context.newPage()
+    page.setDefaultTimeout(8000)
+    await page.evaluateOnNewDocument(() => {
+      window.openedSections = []
+      window.desktopSettings = {
+        open: async section => { window.openedSections.push(section) },
+        onReadHostDirectory: handler => { window.readDirectory = handler },
+      }
+    })
+    const login = async () => {
+      await page.waitForSelector('#login-email')
+      await page.type('#login-email', 'reader@example.test')
+      await page.type('#login-password', 'local-fixture')
+      await page.click('[data-testid=login-submit]')
+      await page.waitForSelector('[data-testid=host-item][data-online=true]')
+    }
+    const sections = () => page.evaluate(() => [location.hash, window.openedSections])
+    await page.goto(url + '#settings-add-computer')
+    await page.waitForSelector('#login-email', { visible: true })
+    assert.equal(await page.$eval('#login-title', title => title.textContent), '添加这台电脑')
+    await page.keyboard.press('Escape')
+    await page.waitForFunction(() => window.openedSections.length === 1)
+    assert.deepEqual(await sections(), ['', ['hosts']])
+    // The same origin can stay mounted between cancel and the next attempt.
+    await page.goto(url + '#settings-use-computer')
+    await page.waitForSelector('#login-email', { visible: true })
+    assert.notEqual(await page.$eval('#login-title', title => title.textContent), '添加这台电脑')
+    await page.click('[aria-label="关闭登录"]')
+    assert.deepEqual(await sections(), ['', ['hosts', 'hosts']])
+    await page.click('[data-testid=start-open-computers]')
+    await login()
+    assert.deepEqual(await sections(), ['', ['hosts', 'hosts']])
+    await page.evaluate(() => { window.openedSections = [] })
+    const centered = '[data-testid=host-picker][data-placement=center]'
+    await page.click(centered + ' [data-details-for=host-studio]')
+    await page.click('[data-testid=host-details-connect]')
+    await page.waitForSelector('[data-testid=host-details-disconnect]')
+    await page.waitForSelector(centered + ' [data-testid=account-quota]')
+    assert.ok(await page.$eval(centered, el => {
+      const rect = el.getBoundingClientRect()
+      const main = document.querySelector('.shell-main').getBoundingClientRect()
+      return Math.abs(rect.left + rect.width / 2 - (main.left + main.width / 2)) <= 1
+    }))
+    await page.keyboard.press('Escape')
+    await page.waitForSelector(centered + '[data-page=list]')
+    await page.keyboard.press('Escape')
+    await page.waitForSelector('[data-testid=computer-switch]', { visible: true })
+    await page.click('[data-testid=computer-switch]')
+    await page.waitForSelector('[data-testid=add-computer]')
+    await page.click('[data-testid=add-computer]')
+    assert.deepEqual(await page.evaluate(() => window.openedSections), ['join'])
+    await page.click('[data-testid=invite-computer]')
+    assert.deepEqual(await page.evaluate(() => window.openedSections), ['join', 'invite'])
+    // An explicit add request takes priority over restoring the previous computer.
+    await page.goto(url + '#add-computer')
+    await page.reload()
+    await page.waitForFunction(() => window.openedSections.length || document.querySelector('#login-email'))
+    if (await page.$('#login-email')) await login()
+    await page.waitForFunction(() => window.openedSections.length === 1)
+    assert.deepEqual(await page.evaluate(() => [location.hash, window.openedSections]), ['', ['join']])
+    assert.equal(await page.$('[data-testid=host-item] [data-current=true]'), null)
+    assert.equal(await page.evaluate(async () => !!(await window.readDirectory()).account), true)
+    // Restored accounts use the same settings parent and never replay an add on refresh.
+    await page.goto(url + '#settings-add-computer')
+    await page.reload()
+    await page.waitForFunction(() => window.openedSections.length === 1)
+    assert.deepEqual(await sections(), ['', ['hosts-join']])
+    await page.reload()
+    await page.waitForSelector('[data-testid=computer-switch]')
+    assert.deepEqual(await sections(), ['', []])
+
+    for (const [hash, expected] of [['#settings-add-computer', ['hosts-join']], ['#settings-use-computer', []]]) {
+      await page.evaluate(() => localStorage.clear())
+      await page.goto(url + hash)
+      await page.reload()
+      await page.waitForSelector('#login-email', { visible: true })
+      await page.type('#login-email', 'reader@example.test')
+      await page.type('#login-password', 'wrong')
+      await page.click('[data-testid=login-submit]')
+      await page.waitForSelector('[data-testid=login-error]')
+      assert.deepEqual(await sections(), [hash, []])
+      await page.$eval('#login-password', input => input.select())
+      await page.keyboard.type('local-fixture')
+      await page.click('[data-testid=login-submit]')
+      await page.waitForSelector('[data-testid=host-item][data-online=true]')
+      await page.waitForFunction(() => !location.hash)
+      assert.deepEqual(await sections(), ['', expected])
+    }
+  } finally { await context.close() }
 }

@@ -3,7 +3,7 @@
   XW Code
 </h1>
 
-<p align="center">Follow progress and reply from your phone while Codex or DeepSeek Harness (DSH) runs on your computer.</p>
+<p align="center">Use one self-hosted account to switch computers and reply from your phone. Codex, Claude Code and DeepSeek Harness (DSH) run on the computers that own the sessions.</p>
 
 <p align="center">
   <a href="https://github.com/wang48/xwcode/releases"><strong>Download the desktop app</strong></a> ·
@@ -14,9 +14,17 @@
 
 ## Connect your phone
 
-1. Open XW Code on the Windows PC or Mac running Codex or DSH. Under **Settings → Local Service (本机服务)**, start the service, enable LAN access, and save.
-2. Connect your phone to the same trusted network. Scan the QR code under **Settings → Device Pairing (设备配对)** and sign in with the credentials shown under Local Service.
-3. Select the online computer on your phone and open an existing session to send a message. Keep the computer and XW Code running.
+1. On a computer you can leave on, choose **Set up the first computer** (设置第一台电脑). Choose Connect a phone and other computers (连接手机和其他电脑), check the network and create the account. The default keeps access local to this computer. [See the first two screens](docs/screenshots/desktop-first-setup.png)
+2. Connect your phone to the same trusted Wi-Fi or Tailscale network. Scan the QR code with the phone camera and check the address and account. Choose Show password (显示密码) on the computer and type it on the phone. The QR code contains no password.
+3. Once the computer shows **Online** (已上线), tap its name on the phone and open your conversation. Tap the conversation title to check its project and session ID.
+
+### Already have a sign-in address?
+
+**To add a second computer**, open [Settings → My computers](docs/screenshots/desktop-settings.png) on a computer where you’re signed in. Select Add another computer (添加另一台电脑) in the top right and copy the address. On the new computer, choose Add this computer (添加这台电脑), sign in to the same account, review the details and confirm Allow remote access to this computer (允许远程访问这台电脑). You can also use an address from an [existing deployment](#deploy-the-server-with-docker-compose).
+
+**To work on another computer without sharing yours**, choose Use other computers (使用其他电脑). Tap the computer icon on mobile or a computer name in the desktop sidebar to switch. Each keeps its own session and draft while the page stays open.
+
+Keep XW Code running on each host. Each connection tries WebRTC directly and can fall back to a relay. Host details show the current route. Signing out leaves sharing enabled. To disable access, choose Stop sharing (停止共享) on the original computer.
 
 If the service uses HTTPS, you can also add XW Code to your home screen and enable alerts when a task finishes or needs approval. [Home screen setup and notifications](xw-code-web/DEPLOYMENT.md#手机主屏应用与通知)
 
@@ -26,12 +34,14 @@ The Android and iPhone apps open the mobile web client at your own server addres
 
 ## Deploy the server with Docker Compose
 
-Compose runs the Web and Relay services. Clone the repository and create `xw-code-web/app/deploy/.env`. Set your login and a password of at least 12 characters. Replace the example URL with the address you’ll open in your browser, including the scheme and port.
+Create `xw-code-web/app/deploy/.env` and set a password of at least 12 characters. For HTTP on a trusted tailnet, replace both example IPs with the server’s actual Tailscale IPv4 address and restrict access to trusted devices. Both Compose configurations now bind to `127.0.0.1` by default. Check `DSH_WEB_BIND` before upgrading an existing deployment.
 
 ```dotenv
 DSH_SERVER_ACCOUNT=you@example.com
 DSH_SERVER_PASSWORD=
-DSH_SERVER_PUBLIC_URL=http://192.168.1.10:8080
+DSH_WEB_BIND=100.75.10.2
+DSH_WEB_PORT=8080
+DSH_SERVER_PUBLIC_URL=http://100.75.10.2:8080
 ```
 
 Run from the repository root.
@@ -45,6 +55,6 @@ Sign in at the configured address, then pair the computer running your agent wit
 
 ## Project notes
 
-To connect Claude Code, sign in to the Claude CLI on the host, install the ACP adapter, and enable input. [Agent compatibility](docs/COMPATIBILITY.md)
+Claude Code requires a signed-in CLI and a separately installed ACP adapter on the host. Claude Desktop integration is limited to verifiable local Code tab sessions. Release input on the phone and confirm the resume request on the original computer. [Agent requirements and testing limits](docs/COMPATIBILITY.md#在原电脑继续)
 
 XW Code uses the DSH Remote Host runtime, protocol, and Relay. XW Code’s own code is MIT-licensed. [Upstream credits](docs/UPSTREAM.md) · [License](LICENSE) · [Contributing](CONTRIBUTING.md)

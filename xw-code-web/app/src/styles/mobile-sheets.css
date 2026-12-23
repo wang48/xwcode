@@ -184,6 +184,9 @@
     scroll-padding-block: 8px var(--sheet-bottom);
   }
   .server-connect-dialog .login-header { padding-top: 12px; gap: 4px; }
+  /* Keep the submit button above the keyboard when entering credentials. */
+  html[data-keyboard-open] .server-connect-dialog .auth-card { gap: 10px; padding-block-end: 10px; }
+  html[data-keyboard-open] .server-connect-dialog .login-header { padding-top: 4px; }
   .server-connect-dialog .login-title-row { min-height: var(--mobile-target); }
   .server-connect-dialog .input-wrap { min-height: 48px; border-radius: 12px; }
   .server-connect-dialog .input-action { width: var(--mobile-target); height: var(--mobile-target); }

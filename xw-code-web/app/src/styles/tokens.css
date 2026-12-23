@@ -15,8 +15,6 @@
     monospace;
 
   /* Apple palette */
-  --apple-blue: #007aff;
-  --apple-blue-dark: #0a84ff;
   --apple-green: #34c759;
   --apple-orange: #ff9f0a;
   --apple-red: #ff3b30;
@@ -40,7 +38,6 @@
   --workspace-input: #f3f3f2;
   --workspace-input-edge: #dededb;
   --composer-surface: #fff;
-  --composer-send: #366de0;
   --bg: var(--workspace-shell);
   --bg-content: var(--workspace-canvas);
   --bg-sidebar: var(--workspace-shell);
@@ -49,7 +46,7 @@
   --bg-subtle: #f2f2f7;
   --selection-fill: var(--workspace-selection);
   --bg-hover: rgba(120, 120, 128, 0.1);
-  --bg-active: rgba(0, 122, 255, 0.12);
+  --bg-active: var(--workspace-selection);
   --bg-user: #f2f2f7;
   --bg-user-bubble: #eef0f3;
   --bg-code: #f5f5f7;
@@ -71,12 +68,12 @@
   --type-heading: 16px;
   --type-page: 20px;
 
-  /* accent */
-  --accent: #007aff;
-  --accent-hover: #006ee6;
-  --accent-soft: rgba(0, 122, 255, 0.12);
-  --accent-contrast: #ffffff;
-  --accent-grad: linear-gradient(180deg, #0a84ff 0%, #007aff 100%);
+  /* Actions follow the workspace ink in both themes, including native controls. */
+  --accent: var(--text);
+  --accent-contrast: var(--text-inverse);
+  --accent-hover: color-mix(in srgb, var(--accent) 85%, var(--workspace-canvas));
+  --accent-soft: color-mix(in srgb, var(--accent) 10%, transparent);
+  accent-color: var(--accent);
 
   /* states */
   --success: #34c759;
@@ -98,7 +95,7 @@
   --shadow-sm: 0 1px 2px rgba(0, 0, 0, 0.04);
   --shadow-md: 0 8px 24px rgba(0, 0, 0, 0.08), 0 1px 2px rgba(0, 0, 0, 0.04);
   --shadow-lg: 0 20px 48px rgba(0, 0, 0, 0.14), 0 2px 6px rgba(0, 0, 0, 0.05);
-  --focus-ring: 0 0 0 3px rgba(0, 122, 255, 0.25);
+  --focus-ring: 0 0 0 2px var(--text-secondary);
 
   /* metrics */
   --sidebar-w: clamp(224px, 25vw, 328px);
@@ -115,7 +112,6 @@
   --apple-material: var(--apple-material-dark);
   --apple-material-sidebar: var(--apple-material-sidebar-dark);
   --material-popover: rgba(44, 44, 46, 0.96);
-  --apple-blue: #0a84ff;
   --apple-grouped-bg: #1c1c1e;
 
   --workspace-shell: #1b1c1d;
@@ -126,12 +122,10 @@
   --workspace-input: #363636;
   --workspace-input-edge: #454545;
   --composer-surface: var(--workspace-input);
-  --composer-send: #426ed0;
   --bg-header: var(--apple-material-dark);
   --bg-elevated: #2c2c2e;
   --bg-subtle: #2c2c2e;
   --bg-hover: rgba(255, 255, 255, 0.08);
-  --bg-active: rgba(10, 132, 255, 0.18);
   --bg-user: #2c2c2e;
   --bg-user-bubble: #303033;
   --bg-code: #242426;
@@ -146,12 +140,6 @@
   --text-tertiary: #a2a2ab;
   --text-inverse: #1c1c1e;
 
-  --accent: #0a84ff;
-  --accent-hover: #409cff;
-  --accent-soft: rgba(10, 132, 255, 0.2);
-  --accent-contrast: #ffffff;
-  --accent-grad: linear-gradient(180deg, #409cff 0%, #0a84ff 100%);
-
   --success: #30d158;
   --connection-ok: #79c897;
   --connection-wait: #e9b962;
@@ -165,5 +153,4 @@
   --shadow-sm: 0 1px 2px rgba(0, 0, 0, 0.35);
   --shadow-md: 0 10px 30px rgba(0, 0, 0, 0.38), 0 1px 2px rgba(0, 0, 0, 0.3);
   --shadow-lg: 0 24px 56px rgba(0, 0, 0, 0.5), 0 2px 8px rgba(0, 0, 0, 0.35);
-  --focus-ring: 0 0 0 3px rgba(10, 132, 255, 0.35);
 }

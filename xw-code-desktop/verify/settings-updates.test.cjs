@@ -34,7 +34,11 @@ test('standalone settings rail requests the same versioned actions as About', as
   await nextTick()
   const rail = el('rail-update')
   assert.equal(rail.hidden, true)
+  publish({ phase: 'available' })
+  assert.equal(el('update-status').textContent, '有可用更新')
+  assert.equal(rail.hidden, true)
   publish({ phase: 'available', latestVersion })
+  assert.equal(el('update-status').textContent, '新版本 v' + latestVersion)
   assert.equal(rail.hidden, false)
   assert.match(rail.ariaLabel, /下载更新/)
   assert.equal(rail.ariaHasPopup, null)
@@ -163,7 +167,7 @@ test('workspace update requests require a user gesture before invoking the nativ
   vm.runInNewContext(fs.readFileSync(require.resolve('../preload.js'), 'utf8'), {
     require: () => ({
       contextBridge: { exposeInMainWorld: (name, api) => { exposed[name] = api } },
-      ipcRenderer: { invoke: async (...args) => { requests.push(args) } },
+      ipcRenderer: { on() {}, invoke: async (...args) => { requests.push(args) } },
     }),
     process: { argv: ['--dsh-workspace-settings', '--xw-mac-titlebar'], isMainFrame: true, platform: 'darwin' },
     window: { addEventListener() {} },

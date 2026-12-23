@@ -2,7 +2,9 @@ const assert = require('node:assert/strict')
 const fs = require('node:fs')
 const path = require('node:path')
 const test = require('node:test')
-const { resolveClaudeExecutable, resolveNodeExecutable } = require('../src/claude-runtime.cjs')
+const { EventEmitter } = require('node:events')
+const { tmpdir } = require('node:os')
+const { createClaudeDesktopRuntime, resolveClaudeExecutable, resolveNodeExecutable } = require('../src/claude-runtime.cjs')
 
 function fixture(t) {
   const root = path.resolve('test-home')
@@ -71,4 +73,140 @@ test('Node skips the current executable and falls back to it only after searchin
   assert.equal(resolveNodeExecutable(options), execPath)
   const system = install('system', 'node.exe')
   assert.equal(resolveNodeExecutable(options), system)
+})
+
+const nativeId = '457ad48d-622c-4726-bbaa-ab88e711b876'
+const otherId = '12345678-4321-4000-8000-111111111111'
+
+function desktopFixture(t, platform = 'darwin') {
+  const home = fs.realpathSync.native(fs.mkdtempSync(path.join(tmpdir(), 'xw-claude-test-')))
+  t.after(() => fs.rmSync(home, { recursive: true, force: true }))
+  const env = { CLAUDE_CONFIG_DIR: path.join(home, 'config'), LOCALAPPDATA: path.join(home, 'Local') }
+  const cwd = path.join(home, 'work tree & code')
+  fs.mkdirSync(cwd)
+  const transcript = path.join(env.CLAUDE_CONFIG_DIR, 'projects', cwd.replace(/[^a-z0-9]/gi, '-'), nativeId + '.jsonl')
+  const applications = path.join(home, 'Applications')
+  const binary = path.join(home, '.local', 'bin', platform === 'win32' ? 'claude.exe' : 'claude')
+  const app = platform === 'win32' ? path.join(env.LOCALAPPDATA, 'AnthropicClaude', 'app-1.2.3', 'claude.exe')
+    : path.join(applications, 'Claude.app', 'Contents', 'MacOS', 'Claude')
+  const write = (file, text = '') => {
+    fs.mkdirSync(path.dirname(file), { recursive: true })
+    fs.writeFileSync(file, text)
+  }
+  const run = t.mock.fn(async () => ({ stdout: '  --desktop  Open\n  -r, --resume [value]  Resume' }))
+  const launch = t.mock.fn(() => {
+    const child = new EventEmitter()
+    queueMicrotask(() => child.emit('exit', 0))
+    return child
+  })
+  const runtime = createClaudeDesktopRuntime({ home, env, platform, applicationDirs: [applications], run, launch })
+  const message = { type: 'user', cwd, sessionId: nativeId, isSidechain: false, message: { role: 'user', content: 'fixture' } }
+  return { ...runtime, home, env, app, cwd, binary, write, transcript, message, run, launch }
+}
+
+for (const platform of ['darwin', 'win32']) {
+  test(`Claude Desktop detects ${platform} app, CLI and help flags separately`, async t => {
+    const f = desktopFixture(t, platform)
+    const unavailable = async reason => {
+      const status = await f.claudeDesktopStatus()
+      assert.equal(status.available, false)
+      assert.match(status.reason, reason)
+    }
+    await unavailable(/桌面端/)
+    f.write(f.app)
+    await unavailable(/CLI/)
+    assert.equal(f.run.mock.callCount(), 0)
+    f.write(f.binary)
+    for (const stdout of ['--desktop-preview\n--resume', '--desktop', 'Usage: claude --desktop --resume']) {
+      f.run.mock.mockImplementationOnce(async () => ({ stdout }))
+      await unavailable(/不支持/)
+    }
+    f.run.mock.mockImplementationOnce(async () => { throw new Error('private diagnostic') })
+    await unavailable(/^无法检查[^a-z]*Claude Code CLI 的桌面恢复能力。$/)
+    assert.deepEqual(await f.claudeDesktopStatus(), { available: true })
+    const [file, args, options] = f.run.mock.calls[0].arguments
+    assert.equal(file, f.binary)
+    assert.deepEqual(args, ['--help'])
+    assert.equal(options.shell, false)
+    assert.equal(f.launch.mock.callCount(), 0)
+  })
+}
+
+test('Claude Desktop rejects unsupported systems, relative PATH overrides and Windows shell shims', async t => {
+  const f = desktopFixture(t, 'linux')
+  assert.equal((await f.claudeDesktopStatus()).available, false)
+  assert.equal(f.run.mock.callCount(), 0)
+  const { root, install } = fixture(t)
+  const env = { PATH: '.', CLAUDE_CODE_EXECUTABLE: install('claude.cmd') }
+  assert.equal(resolveClaudeExecutable({ platform: 'win32', env, home: root }), '')
+})
+
+test('native resume uses only the matched UUID, exact workspace and the CLI that advertised both options', async t => {
+  const f = desktopFixture(t)
+  f.write(f.app)
+  f.write(f.binary)
+  f.write(f.transcript, [{ type: 'file-history-snapshot' }, f.message].map(row => JSON.stringify(row)).join('\n'))
+  await f.resumeClaudeDesktop(nativeId, f.cwd)
+  assert.equal(f.launch.mock.callCount(), 1)
+  const [binary, args, options] = f.launch.mock.calls[0].arguments
+  assert.equal(binary, f.binary)
+  assert.deepEqual(args, ['--desktop', '--resume', nativeId])
+  assert.equal(options.cwd, f.cwd)
+  assert.equal(options.shell, false)
+  assert.equal(options.stdio, 'ignore')
+  f.launch.mock.mockImplementationOnce(() => { throw new Error('private error') })
+  await assert.rejects(f.resumeClaudeDesktop(nativeId, f.cwd), /未能打开桌面端/)
+  f.launch.mock.mockImplementationOnce(() => {
+    const child = new EventEmitter()
+    queueMicrotask(() => child.emit('exit', 1))
+    return child
+  })
+  await assert.rejects(f.resumeClaudeDesktop(nativeId, f.cwd), /未能打开桌面端/)
+})
+
+test('native resume rejects guessed IDs, ambiguous worktrees, sidechains and untrusted transcript paths', async t => {
+  const f = desktopFixture(t)
+  f.write(f.app)
+  f.write(f.binary)
+  const reject = (id, cwd) => assert.rejects(f.resumeClaudeDesktop(id, cwd), /无法核对/)
+  await reject(nativeId, f.cwd)
+  f.write(f.transcript, JSON.stringify(f.message))
+  for (const id of [otherId, '--continue', nativeId + '\n', '../' + nativeId, 'claude:' + nativeId, null]) await reject(id, f.cwd)
+  const collision = path.join(f.home, 'work-tree-&-code')
+  fs.mkdirSync(collision)
+  for (const cwd of ['.', f.cwd + path.sep + '.', collision, f.home, null]) await reject(nativeId, cwd)
+  for (const invalid of [{ sessionId: otherId }, { cwd: collision }, { type: 'summary' }, { isSidechain: true },
+    { isRemote: true }, { entrypoint: 'ssh' }, { agentId: 'worker' }, { message: undefined }]) {
+    f.write(f.transcript, JSON.stringify({ ...f.message, ...invalid }))
+    await reject(nativeId, f.cwd)
+  }
+  if (process.platform !== 'win32') {
+    const untrusted = path.join(f.cwd, 'fake.jsonl')
+    f.write(untrusted, JSON.stringify(f.message))
+    fs.unlinkSync(f.transcript)
+    fs.symlinkSync(untrusted, f.transcript)
+    await reject(nativeId, f.cwd)
+  }
+  assert.equal(f.run.mock.callCount(), 0)
+  assert.equal(f.launch.mock.callCount(), 0)
+})
+
+test('only a live process registered for the same native session blocks handoff', async t => {
+  const f = desktopFixture(t)
+  f.write(f.app)
+  f.write(f.binary)
+  f.write(f.transcript, JSON.stringify(f.message))
+  const marker = (pid, sessionId) => f.write(path.join(f.env.CLAUDE_CONFIG_DIR, 'sessions', `${pid}.json`), JSON.stringify({ pid, sessionId }))
+  t.mock.method(process, 'kill', (pid, signal) => {
+    assert.equal(signal, 0)
+    if (pid === 10) throw Object.assign(new Error('gone'), { code: 'ESRCH' })
+    assert.equal(pid, 11)
+    return true
+  })
+  marker(10, nativeId)
+  marker(11, otherId)
+  await f.resumeClaudeDesktop(nativeId, f.cwd)
+  marker(11, nativeId)
+  await assert.rejects(f.resumeClaudeDesktop(nativeId, f.cwd), /释放会话/)
+  assert.equal(f.launch.mock.callCount(), 1)
 })

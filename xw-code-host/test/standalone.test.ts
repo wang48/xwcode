@@ -44,6 +44,7 @@ function fixture(options: {
   const mocks = {
     existsSync: () => false, mkdir: async () => {}, hostPath: () => '/',
     createServer: () => server, DEFAULT_REMOTE_SERVER_URL: 'https://example.invalid',
+    normalizeServerUrl: (url: string) => new URL(url).origin,
     diagnosticOutput: () => (line: string) => output.push(line),
     createLog: () => ({ async end() {
       events.push('log.end')

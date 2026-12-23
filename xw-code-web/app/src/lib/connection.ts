@@ -1,12 +1,7 @@
 /**
- * One authenticated Remote connection: Server Relay WebSocket
- * (`AdaptiveTransport`, forceRelay) -> Noise IK (`SecureTransport`) ->
- * `RemoteClientCore` -> feature probe -> `HarnessAlphaClient` (Typert Remote).
- *
- * This mirrors the verified Node smoke stack
- * (`xw-code-web/research/smoke-node/run-relay-connect.mjs`) and the MIT VS
- * Code client (`apps/vscode/src/remote.ts`), with the Node-only WebRTC/werift
- * branch removed: this browser client is Relay-only in the first version.
+ * One authenticated Remote connection: WebRTC or Relay (`AdaptiveTransport`)
+ * -> Noise IK (`SecureTransport`) -> `RemoteClientCore` -> feature probe ->
+ * `HarnessAlphaClient` (Typert Remote).
  */
 import {
   AgentAcpClient,
@@ -32,7 +27,8 @@ import {
   type HarnessRemoteSession,
   type RemoteHostFeatures,
 } from '@dsh-remote/client-core'
-import { AdaptiveTransport } from '@dsh-remote/webrtc'
+import type { AdaptiveTransport } from '@dsh-remote/webrtc'
+import { authorizationFailure, connectHostTransport, hostConnectionDetails } from './host-transport.js'
 import appPackage from '../../package.json' with { type: 'json' }
 import { codexAccountQuota, dshAccountQuota, isDshQuotaFailure } from './account-quota.js'
 import { AccountQuotaCache } from './account-quota-cache.js'
@@ -78,7 +74,7 @@ import { sha256 } from '@noble/hashes/sha256'
 import { bytesToHex } from '@noble/hashes/utils'
 import { SecureTransport } from './secure-transport.js'
 import { createdSessionInfo, harnessTitle, toCodexModelOptions, toModelSelection, toSessionModels, withSessionModel } from './session-models.js'
-import { FRAME_TRANSFER_CAPABILITIES, withFrameTransfers } from './transfer-core.js'
+import { withFrameTransfers } from './transfer-core.js'
 import {
   codexSessionUsage,
   latestUsageContextTokens,
@@ -146,6 +142,8 @@ export interface RemoteConnectionOptions {
   identity: DeviceIdentity
   host: RemoteHostInfo
   accessToken: string
+  clientGroup?: string
+  forceRelay?: boolean
   /** Called by the transport on control-channel recovery to rotate the token. */
   refreshAccessToken?: () => Promise<string>
   onEvent: (event: ChatEvent) => void
@@ -182,6 +180,7 @@ export class RemoteConnection {
   private core?: RemoteClientCore
   private alpha?: HarnessAlphaClient
   private transport?: AdaptiveTransport
+  private connecting?: AbortController
   private features?: RemoteHostFeatures
   private readonly mapper = new MuxFrameMapper()
   private state: ConnectionState = 'idle'
@@ -189,6 +188,8 @@ export class RemoteConnection {
   private codexStream?: CodexStream
   private question?: CodexQuestionRequest
   private claudeSession?: ClaudeSession
+  private readonly claudeSubmitting = new WeakSet<ClaudeSession>()
+  private readonly claudePermissions = new Set<string>()
   private claudeBackground = new Map<string, ClaudeSession>()
   private newClaudeSessions = new Set<string>()
   private ownedClaudeSessions = new Set<string>()
@@ -265,30 +266,39 @@ export class RemoteConnection {
     return readHostRuntimeCapabilities(this.options.host.deviceId, this.features.capabilities)
   }
 
-  /** Open the Relay + Noise + Typert Remote stack. Throws a readable Error. */
+  async connectionDetails() {
+    const transport = this.transport
+    if (!transport || this.state !== 'connected' || this.closedByUser) return
+    const details = await hostConnectionDetails(transport, this.options.host.deviceId)
+    if (transport === this.transport && !this.closedByUser) return details
+  }
+
+  cancelConnecting(): void {
+    if (!this.connecting || this.state !== 'connecting') return
+    this.closedByUser = true
+    this.connecting.abort()
+    // After carrier selection, the Noise handshake and feature probe also
+    // need to settle immediately, without waiting for their own deadlines.
+    void this.transport?.close()
+  }
+
   async connect(): Promise<void> {
-    if (this.core !== undefined) return
+    if (this.core || this.connecting) return
+    const attempt = this.connecting = new AbortController()
     this.accountQuotas.clear()
     this.unsupportedCodexTails.clear()
     this.closedByUser = false
     this.setState('connecting')
-    const { serverUrl, identity, host, accessToken } = this.options
+    const { identity, host } = this.options
     let core: RemoteClientCore | undefined
     try {
-      const wsUrl = new URL('/ws/v1/connect', serverUrl)
-      wsUrl.protocol = wsUrl.protocol === 'https:' ? 'wss:' : 'ws:'
-      const transport = new AdaptiveTransport(wsUrl.toString(), {
-        role: 'client',
-        deviceId: identity.deviceId,
-        accessToken,
-        // First version keeps the pure WebSocket Relay data plane: no WebRTC
-        // negotiation, no TURN credentials, no werift.
-        targetDeviceId: host.deviceId,
-        capabilities: ['transport.relay', 'transport.relay.attach', 'harness.api.v1', ...FRAME_TRANSFER_CAPABILITIES],
-        preferredTransports: ['relay'],
-        forceRelay: true,
-        ...(this.options.refreshAccessToken === undefined ? {} : { refreshAccessToken: this.options.refreshAccessToken }),
-      })
+      const transport = await connectHostTransport(this.options, attempt.signal)
+      // AdaptiveTransport.connect() is idempotent while open. Don't let the
+      // secure stack reopen a carrier lost in between the two awaits.
+      if (attempt.signal.aborted || !transport.getStats().connected) {
+        await transport.close()
+        throw new Error('The remote connection closed during initialization.')
+      }
       this.transport = transport
       core = new RemoteClientCore(new SecureTransport(transport, identity, host), RPC_TIMEOUT_MS)
       this.core = core
@@ -298,10 +308,27 @@ export class RemoteConnection {
         if (event.event === 'xw.accountQuota.changed' && backend === 'codex') this.invalidateAccountQuota(backend)
         if (event.event === 'xw.catalog.changed' && (backend === 'codex' || backend === 'harness')) this.options.onEvent({ type: 'catalog/changed', backend })
       })
-      core.onClose(error => this.handleCoreClose(core!, error))
-      await core.connect()
-
-      const features = await probeRemoteHostFeatures(core, host.clientVersion)
+      let closed: Error | undefined
+      const disconnected = new Promise<never>((_, reject) => {
+        core!.onClose(error => {
+          if (this.connecting !== attempt || this.state !== 'connecting') return this.handleCoreClose(core!, error)
+          closed = error ?? new Error('The remote connection closed during initialization.')
+          reject(closed)
+        })
+      })
+      try {
+        await Promise.race([core.connect(), disconnected])
+      } catch (error) {
+        // With the carrier still up, only Noise ran here. Fail closed on a
+        // malformed handshake or pin mismatch, never retry it on another path.
+        if (!closed && transport.getStats().connected && !(error instanceof Error && /timed out/i.test(error.message))) {
+          throw new Error('Host identity mismatch.')
+        }
+        throw closed ?? error
+      }
+      const features = await Promise.race([probeRemoteHostFeatures(core, host.clientVersion), disconnected])
+      if (closed) throw closed
+      attempt.signal.throwIfAborted()
       this.features = features
       if (!features.remoteGateway) {
         const agentOnly = features.capabilities.some(capability => capability === 'codex.appserver.v1'
@@ -342,13 +369,16 @@ export class RemoteConnection {
         this.transport = undefined
         await core?.close().catch(() => undefined)
       }
-      const readable = toReadableError(error)
-      this.setState('error', readable)
+      const readable = authorizationFailure(error) ?? toReadableError(error)
+      if (!this.closedByUser) this.setState('error', readable)
       throw readable
+    } finally {
+      this.connecting = undefined
     }
   }
 
   async close(): Promise<void> {
+    this.cancelConnecting()
     this.closedByUser = true
     this.accountQuotas.clear()
     this.abortHarnessWaits()
@@ -356,6 +386,7 @@ export class RemoteConnection {
     this.claudeSession = undefined
     await Promise.allSettled([...this.claudeBackground.values()].map(session => session.close()))
     this.claudeBackground.clear()
+    this.claudePermissions.clear()
     this.newClaudeSessions.clear()
     this.ownedClaudeSessions.clear()
     this.lastClaudeFailure.clear()
@@ -749,6 +780,7 @@ export class RemoteConnection {
   private async leaveClaudeSession(): Promise<void> {
     const session = this.claudeSession
     this.claudeSession = undefined
+    this.claudePermissions.clear()
     if (!session) return
     session.setForeground(false)
     if (session.running) this.claudeBackground.set(session.id, session)
@@ -757,6 +789,36 @@ export class RemoteConnection {
 
   async respondClaudePermission(id: string, handle: string, allow: boolean): Promise<void> {
     await this.requireClaudeSession(id).respond(handle, allow)
+  }
+
+  async releaseClaudeForDesktop(sessionId: string): Promise<string | undefined> {
+    const session = this.requireClaudeSession(sessionId)
+    if (session.running || this.claudeSubmitting.has(session) || this.claudePermissions.size) {
+      throw new Error('Claude 正在处理消息或等待审批，请结束后再交还输入。')
+    }
+    const { nativeId } = splitAgentSessionId(sessionId)
+    const acp = this.acpClient()
+    // Detach before awaiting the Host. Neither a prompt nor a late history
+    // result may reuse the retired selection, even when acknowledgement fails.
+    const generation = ++this.selectionGeneration
+    this.claudeSession = undefined
+    this.currentSessionId = undefined
+    this.historyController?.abort()
+    this.historyController = undefined
+    this.historyCache.delete(sessionId)
+    this.newClaudeSessions.delete(nativeId)
+    this.ownedClaudeSessions.delete(nativeId)
+    this.lastClaudeFailure.delete(sessionId)
+    await session.close()
+    if (this.selectionGeneration !== generation || this.closedByUser) throw new Error('会话已切换，请重新选择。')
+    // Normal stream cleanup releases best-effort. An explicit desktop handoff
+    // additionally requires positive confirmation, never an old Host's {}.
+    const confirmation = await acp.call('xw/releaseClaudeInput', { sessionId: nativeId, forDesktop: true })
+    if (this.selectionGeneration !== generation || this.closedByUser) throw new Error('会话已切换，请重新选择。')
+    if (!isRecord(confirmation) || confirmation.released !== true) {
+      throw new Error('主机未确认交还 Claude 输入，请检查是否仍有任务或审批，或更新主机服务。')
+    }
+    return typeof confirmation.receipt === 'string' ? confirmation.receipt : undefined
   }
 
   /**
@@ -1343,6 +1405,11 @@ export class RemoteConnection {
           this.claudeSession = this.claudeBackground.get(sessionId) ?? new ClaudeSession(sessionId, splitAgentSessionId(sessionId).nativeId,
             this.acpClient(), event => {
               this.historyCache.delete(sessionId)
+              if (this.currentSessionId === sessionId && (event.type === 'message/added' || event.type === 'message/updated')
+                && event.message.noticeKind === 'claude-permission') {
+                if (event.message.claudePermission) this.claudePermissions.add(event.message.id)
+                else this.claudePermissions.delete(event.message.id)
+              }
               if (event.type === 'message/added' && event.message.noticeKind === 'claude-error') this.lastClaudeFailure.set(sessionId, event.message)
               if (event.type === 'session/updated' && event.running) this.lastClaudeFailure.delete(sessionId)
               if (this.currentSessionId === sessionId || event.type === 'session/updated') this.options.onEvent(event)
@@ -1829,10 +1896,17 @@ export class RemoteConnection {
     const backend = sessionBackendFromId(sessionId)
     if (backend === 'claude') {
       if (images.length) throw new Error('Claude 的远程连接目前支持文字消息。')
-      await this.requireClaudeSession(sessionId).prompt(text)
-      const { nativeId } = splitAgentSessionId(sessionId)
-      this.newClaudeSessions.delete(nativeId)
-      this.ownedClaudeSessions.add(nativeId)
+      const session = this.requireClaudeSession(sessionId)
+      if (this.claudeSubmitting.has(session)) throw new Error('Claude 正在接收上一条消息。')
+      this.claudeSubmitting.add(session)
+      try {
+        await session.prompt(text)
+        const { nativeId } = splitAgentSessionId(sessionId)
+        this.newClaudeSessions.delete(nativeId)
+        this.ownedClaudeSessions.add(nativeId)
+      } finally {
+        this.claudeSubmitting.delete(session)
+      }
       return
     }
     if (backend === 'codex') {
@@ -2628,6 +2702,7 @@ export class RemoteConnection {
     this.claudeSession = undefined
     for (const session of this.claudeBackground.values()) void session.close()
     this.claudeBackground.clear()
+    this.claudePermissions.clear()
     this.newClaudeSessions.clear()
     this.ownedClaudeSessions.clear()
     this.lastClaudeFailure.clear()
@@ -2657,7 +2732,7 @@ export class RemoteConnection {
     this.codexTurnByThread.clear()
     this.hiddenSessionIds.clear()
     if (this.closedByUser) return
-    const readable = toReadableError(error ?? new Error('The remote connection closed.'))
+    const readable = authorizationFailure(error) ?? toReadableError(error ?? new Error('The remote connection closed.'))
     this.setState('disconnected', readable)
     try {
       this.options.onEvent({ type: 'error', message: readable.message })

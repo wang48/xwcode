@@ -30,6 +30,7 @@ export interface TopbarProps {
   serverHealth: ServerHealth
   session: SessionInfo | undefined
   sharedDshWindow?: ReactNode
+  continuation?: ReactNode
   syncStatus: string
   workspace: WorkspaceInfo | undefined
   account: AccountInfo | undefined
@@ -61,6 +62,7 @@ export function Topbar({
   serverHealth,
   session,
   sharedDshWindow,
+  continuation,
   syncStatus,
   workspace,
   account,
@@ -88,14 +90,14 @@ export function Topbar({
   }, [searchOpen])
   const isChatScreen = isMobile && screen === 'chat'
   const showScope = isMobile && screen === 'sessions' && Boolean(host && account)
-  const hostLabel = (showScope ? scopeLabel : host?.name) ?? (account ? '选择主机' : '连接服务器')
-  const hostDescription = showScope ? '选择会话范围与主机，当前范围：' + hostLabel : host ? '切换主机，当前主机：' + host.name : hostLabel
-  const hostStatus = isMobile && connection !== 'connected' && host ? '主机' + CONNECTION_LABEL[connection] : undefined
+  const hostLabel = (showScope ? scopeLabel : host?.name) ?? (account ? '我的电脑' : '登录 XW Code')
+  const hostDescription = showScope ? '切换电脑，当前显示' + hostLabel + '的会话' : host ? '切换电脑，正在使用 ' + host.name : hostLabel
+  const hostStatus = isMobile && connection !== 'connected' && host ? '电脑' + CONNECTION_LABEL[connection] : undefined
   const subtitle = [isChatScreen && previewInstance && '预览', workspace?.title,
     isChatScreen && host?.name, session && backendLabel(backendOf(session)), hostStatus].filter(Boolean).join(' · ')
   const hostState = host ? connection : 'idle'
   const indicatorState = !host || serverHealth.state === 'error' ? serverHealth.state : hostState
-  const indicatorLabel = host ? `${serverHealth.label}，主机${CONNECTION_LABEL[hostState]}` : serverHealth.label
+  const indicatorLabel = host ? `${serverHealth.label}，电脑${CONNECTION_LABEL[hostState]}` : serverHealth.label
 
   return (
     <header className={isChatScreen ? 'topbar topbar-chat' : 'topbar'} data-mobile-home={isMobile && !isChatScreen || undefined}>
@@ -134,10 +136,12 @@ export function Topbar({
           </div>
         ) : session && !settingsVisible ? (
           <div className="topbar-chat-title" data-testid="chat-header">
-            <SessionTitle title={session.title} subtitle={subtitle} path={workspace?.path ?? session.cwd} singleLine={!isMobile} />
+            <SessionTitle title={session.title} subtitle={subtitle} path={session.cwd ?? workspace?.path} singleLine={!isMobile}>
+              {continuation}
+            </SessionTitle>
             {backendOf(session) === 'harness' && syncStatus === '已同步' ? (
               <span className="session-sync-label" data-testid="session-sync-status" role="status"
-                title="已同步到当前主机。独立 DSH 窗口可能不会立即显示新会话，请在任务结束后完全退出并重新打开 DSH。">已同步到主机</span>
+                title="已同步到当前电脑。独立 DSH 窗口可能不会立即显示新会话，请在任务结束后完全退出并重新打开 DSH。">已同步到电脑</span>
             ) : <span className="session-sync-label" data-testid="session-sync-status" role="status">{syncStatus}</span>}
           </div>
         ) : null}

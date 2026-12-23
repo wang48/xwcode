@@ -27,12 +27,12 @@ export function HostQuotaButton({ client, hostName, beforeOpen }: {
   const windowLabel = allowance?.windowMinutes === 7 * 24 * 60 ? '每周额度' :
     [allowance?.label, quotaWindowDuration(allowance?.windowMinutes)].filter(Boolean).join(' · ')
   const allowanceLabel = allowance ? `Codex ${windowLabel}剩余 ${percentLabel}` : undefined
-  const title = hostName === undefined ? '连接主机后可查看用量' :
+  const title = hostName === undefined ? '连接电脑后可查看用量' :
     [hostName, allowanceLabel ?? (quota.loading ? '正在读取套餐额度…' : '暂无套餐百分比，点击查看用量')].join(' · ')
 
   return <>
     <button type="button" className="rail-button host-quota-button" ref={trigger} data-testid="host-quota-button"
-      aria-label={allowanceLabel ? `当前主机用量，${allowanceLabel}` : '当前主机用量'} disabled={hostName === undefined}
+      aria-label={allowanceLabel ? `当前电脑用量，${allowanceLabel}` : '当前电脑用量'} disabled={hostName === undefined}
       title={title} aria-haspopup="dialog"
       aria-expanded={open} aria-controls={open ? panelId : undefined}
       onClick={async () => {
@@ -50,7 +50,7 @@ export function HostQuotaButton({ client, hostName, beforeOpen }: {
     </button>
     {open && hostName !== undefined && createPortal(
       <div className="menu-panel rail-menu-panel host-quota-popover" id={panelId} ref={panel} tabIndex={-1}
-        role="dialog" aria-label={`当前主机用量 · ${hostName}`} data-testid="host-quota-popover">
+        role="dialog" aria-label={`当前电脑用量 · ${hostName}`} data-testid="host-quota-popover">
         <HostAccountQuota client={client} provider={provider} onProviderChange={setProvider} heading={`${hostName} · 账户额度`} codexQuota={quota} />
       </div>, document.body)}
   </>

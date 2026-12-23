@@ -33,13 +33,13 @@
   min-height: 34px;
   padding: 6px 12px;
   border-radius: var(--radius-md);
-  background: var(--text);
-  color: var(--text-inverse);
+  background: var(--accent);
+  color: var(--accent-contrast);
   font-size: var(--type-control);
   font-weight: 500;
 }
 
-.session-start-new:not(:disabled):hover { opacity: .85; }
+.session-start-new:not(:disabled):hover { background: var(--accent-hover); }
 .session-start-new:disabled { opacity: .5; }
 
 .session-start-heading + .session-start-row { margin-top: 14px; }

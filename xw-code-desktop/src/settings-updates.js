@@ -14,13 +14,12 @@
     const { phase, latestVersion, downloadedBytes = 0, totalBytes } = state
     const version = latestVersion ? 'v' + latestVersion.replace(/^v/, '') : '新版本'
     const summaries = {
-      idle: state.hint || '自动检查更新，安装前会请你确认。',
+      idle: state.hint || '自动检查，安装前需确认。',
       checking: '正在检查更新…',
-      available: '发现新版本 ' + version + '，下载期间可以继续工作。',
-      current: state.recentOnly ? '近期发布中没有发现更新版本。' :
-        latestVersion ? '当前已是最新版本。' : '暂时没有适用于此版本的发布。',
-      downloading: '正在下载 ' + version + '，可以继续使用。',
-      ready: version + ' 已下载。确认后将重启并安装，也可稍后更新。',
+      available: latestVersion ? '新版本 ' + version : '有可用更新',
+      current: state.recentOnly ? '近期未发现更新' : latestVersion ? '已是最新版本' : '暂无适用版本',
+      downloading: '正在下载 ' + version,
+      ready: version + ' 已下载。确认后重启安装，也可稍后更新。',
       installing: '正在重启并应用更新…',
       manual: version + ' ' + (state.message || '可从发布页下载安装。'),
       error: state.message || '更新失败，请重试。',

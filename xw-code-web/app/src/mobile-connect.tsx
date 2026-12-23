@@ -14,7 +14,7 @@ function MobileConnect() {
     mobileConnect={{
       address: state.get('address') ?? '',
       open: url => location.assign('xwcode://connect?url=' + encodeURIComponent(url)),
-      retry: () => location.assign('xwcode://retry'),
+      retry: state.get('retry') === '1' ? () => location.assign('xwcode://retry') : undefined,
     }} />
 }
 

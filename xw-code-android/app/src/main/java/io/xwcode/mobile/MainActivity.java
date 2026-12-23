@@ -179,12 +179,31 @@ public final class MainActivity extends Activity {
         });
         String fragment = "address=" + Uri.encode(initial);
         if (failure != null) fragment += "&error=" + Uri.encode(failure);
+        if (retry != null) fragment += "&retry=1";
         picker.loadUrl(PICKER + "#" + fragment);
     }
 
     private void open(ServerAddress target) {
         replacePage(target);
         page.setWebViewClient(new WebViewClient() {
+            // A failed main-frame request can still deliver onPageFinished
+            // before the posted transition to the picker runs.
+            private boolean failedLoad;
+
+            private void failed(WebView view, String message) {
+                if (view != page || failedLoad) return;
+                failedLoad = true;
+                boolean guard = hasRemoteDocument;
+                view.post(() -> {
+                    if (view != page) return;
+                    Runnable show = () -> showAddresses(target.origin, message, target);
+                    if (guard) {
+                        failedLoad = false;
+                        requestLeave(view, false, show);
+                    } else show.run();
+                });
+            }
+
             @Override public boolean shouldOverrideUrlLoading(WebView view, WebResourceRequest request) {
                 if (!request.isForMainFrame()) return false;
                 if (view != page) return true;
@@ -221,14 +240,14 @@ public final class MainActivity extends Activity {
             }
 
             @Override public void onPageCommitVisible(WebView view, String url) {
-                if (view == page && sameOrigin(url)) {
+                if (view == page && !failedLoad && sameOrigin(url)) {
                     hasRemoteDocument = true;
                     configureDocument(view, remoteScript);
                 }
             }
 
             @Override public void onPageFinished(WebView view, String url) {
-                if (view == page && sameOrigin(url)) {
+                if (view == page && !failedLoad && sameOrigin(url)) {
                     getPreferences(MODE_PRIVATE).edit().putString("origin", target.origin).apply();
                     hasRemoteDocument = true;
                     configureDocument(view, remoteScript);
@@ -251,17 +270,6 @@ public final class MainActivity extends Activity {
         });
 
         page.loadUrl(target.url);
-    }
-
-    private void failed(WebView view, String message) {
-        // A blocked redirect can leave the original document fully usable.
-        boolean guard = hasRemoteDocument;
-        view.post(() -> {
-            if (view != page) return;
-            Runnable show = () -> showAddresses(server.url, message, server);
-            if (guard) requestLeave(view, false, show);
-            else show.run();
-        });
     }
 
     @Override protected void onActivityResult(int request, int result, Intent data) {

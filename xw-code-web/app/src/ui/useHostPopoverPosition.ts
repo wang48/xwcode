@@ -1,9 +1,13 @@
 import { useLayoutEffect, type RefObject } from 'react'
 
-export const hostMenuButton = () => document.querySelector<HTMLButtonElement>('[data-testid=host-menu]')
+export function hostMenuButton(fromSidebar = false) {
+  const shortcut = fromSidebar && document.querySelector<HTMLButtonElement>('[data-testid=computer-switch]')
+  if (shortcut && shortcut.getBoundingClientRect().width > 0 && !shortcut.closest('[inert]')) return shortcut
+  return document.querySelector<HTMLButtonElement>('[data-testid=host-menu]')
+}
 
 export function useHostPopoverPosition(ref: RefObject<HTMLElement | null>, enabled = true,
-  triggerRef?: RefObject<HTMLButtonElement | null>) {
+  triggerRef?: RefObject<HTMLButtonElement | null>, fromSidebar = false) {
   useLayoutEffect(() => {
     const panel = ref.current
     if (!enabled || !panel) return
@@ -17,7 +21,7 @@ export function useHostPopoverPosition(ref: RefObject<HTMLElement | null>, enabl
     const anchorChanges = new MutationObserver(position)
     function position() {
       if (!panel) return
-      const trigger = triggerRef ? triggerRef.current : hostMenuButton()
+      const trigger = triggerRef ? triggerRef.current : hostMenuButton(fromSidebar)
       if (trigger !== anchor) {
         if (anchor) observer.unobserve(anchor)
         anchor = trigger
@@ -85,5 +89,5 @@ export function useHostPopoverPosition(ref: RefObject<HTMLElement | null>, enabl
       viewport?.removeEventListener('resize', position)
       viewport?.removeEventListener('scroll', position)
     }
-  }, [ref, enabled, triggerRef])
+  }, [ref, enabled, triggerRef, fromSidebar])
 }
