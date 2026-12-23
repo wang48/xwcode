@@ -34,23 +34,36 @@ static BOOL anotherInstance(NSString *installed, pid_t parent) {
 typedef NS_ENUM(NSInteger, LaunchResult) { LaunchFailed, LaunchStarted, LaunchPending };
 
 static LaunchResult launch(NSString *installed, NSString *profile) {
+    // LaunchServices can open a different installation by bundle ID if this one
+    // is incomplete. Never hand it a missing executable or discard the backup
+    // on the strength of a successful launch elsewhere.
+    NSString *binary = [installed stringByAppendingPathComponent:@"Contents/MacOS/XW Code"];
+    struct stat info;
+    const char *path = binary.fileSystemRepresentation;
+    if (lstat(path, &info) != 0 || !S_ISREG(info.st_mode) || access(path, X_OK) != 0) return LaunchFailed;
+
     NSWorkspaceOpenConfiguration *config = NSWorkspaceOpenConfiguration.configuration;
     config.createsNewApplicationInstance = YES;
     config.environment = @{ @"DSH_DESKTOP_USER_DATA": profile };
     __block BOOL done = NO;
-    __block BOOL started = NO;
+    __block LaunchResult result = LaunchPending;
     [NSWorkspace.sharedWorkspace openApplicationAtURL:[NSURL fileURLWithPath:installed]
                                        configuration:config
                                    completionHandler:^(NSRunningApplication *app, NSError *error) {
         dispatch_async(dispatch_get_main_queue(), ^{
-            started = app != nil && error == nil;
+            char resolved[PATH_MAX];
+            const char *actual = app.executableURL.fileSystemRepresentation;
+            if (!app || error) result = LaunchFailed;
+            else if (actual && realpath(actual, resolved))
+                result = strcmp(resolved, binary.fileSystemRepresentation) == 0 ? LaunchStarted : LaunchFailed;
+            // If the process path is unavailable, keep both bundles as on timeout.
             done = YES;
         });
     }];
     NSDate *deadline = [NSDate dateWithTimeIntervalSinceNow:60];
     while (!done && deadline.timeIntervalSinceNow > 0)
         [NSRunLoop.currentRunLoop runUntilDate:[NSDate dateWithTimeIntervalSinceNow:0.1]];
-    return !done ? LaunchPending : started ? LaunchStarted : LaunchFailed;
+    return result;
 }
 
 static void report(NSString *profile, NSString *message) {
