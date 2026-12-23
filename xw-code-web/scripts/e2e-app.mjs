@@ -487,6 +487,23 @@ try {
   console.log('frame transfer stats:', JSON.stringify(transferStats))
   console.log('frame transfer notes:', JSON.stringify(consoleNotes))
   if (chatMessageCount === 0) throw new Error('no chat messages rendered after opening a session')
+  if (SEND) {
+    // Back unmounts the mobile composer. Replace the goal-menu probe before
+    // sending, then verify a new user message appeared in this conversation.
+    const input = '[data-testid="composer-input"]'
+    const prompt = 'E2E smoke: reply with OK only.'
+    const previous = await page.$$eval('[data-role=user]', rows => rows.map(row => row.dataset.messageId))
+    await page.$eval(input, field => field.select())
+    await page.type(input, prompt, { delay: 10 })
+    await page.waitForFunction(text => document.querySelector('#composer-input')?.value === text &&
+      document.querySelector('[data-testid="composer-send"]:enabled'), {}, prompt)
+    await click('[data-testid="composer-send"]')
+    await page.waitForFunction((text, ids) => document.querySelector('#composer-input')?.value === '' &&
+      [...document.querySelectorAll('[data-role=user]')].some(row => !ids.includes(row.dataset.messageId) && row.textContent.includes(text)),
+    { timeout: 30000 }, prompt, previous)
+    await shot('07e-after-send')
+    console.log('New user message rendered and composer cleared')
+  }
   if (VIEWPORT[0] < 720) {
     if (await exists('[data-testid="back-button"]')) {
       // The chat header auto-hides while scrolled down; click through the DOM.
@@ -505,15 +522,6 @@ try {
   }))
   state.messages = chatMessageCount
   console.log('state:', JSON.stringify(state))
-
-  if (SEND) {
-    await page.click('[data-testid="composer-input"]')
-    await page.type('[data-testid="composer-input"]', 'E2E smoke: reply with OK only.', { delay: 10 })
-    await click('[data-testid="composer-send"]')
-    await sleep(12000)
-    await shot('09-after-send')
-    console.log('after send:', (await text()).slice(0, 600))
-  }
 
   console.log('\nAPI calls:\n' + [...new Set(apiCalls)].join('\n'))
   console.log('\nconsole errors:\n' + ([...new Set(consoleErrors)].join('\n') || '(none)'))

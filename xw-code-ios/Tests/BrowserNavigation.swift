@@ -44,9 +44,13 @@ final class SceneDelegate: UIResponder, UIWindowSceneDelegate {
         parameters.requiredLocalEndpoint = .hostPort(host: "127.0.0.1", port: .any)
         let listener = try NWListener(using: parameters)
         var request: NWConnection?
+        var requestLine = ""
         listener.newConnectionHandler = { connection in
             connection.start(queue: .main)
-            connection.receive(minimumIncompleteLength: 1, maximumLength: 4096) { _, _, _, _ in request = connection }
+            connection.receive(minimumIncompleteLength: 1, maximumLength: 4096) { data, _, _, _ in
+                requestLine = String(decoding: data ?? Data(), as: UTF8.self).components(separatedBy: "\r\n")[0]
+                request = connection
+            }
         }
         listener.start(queue: .main)
         defer { listener.cancel() }
@@ -66,8 +70,11 @@ final class SceneDelegate: UIResponder, UIWindowSceneDelegate {
         respond("503 Unavailable")
         try await wait("error picker") { web !== picker && web.url?.isFileURL == true && !web.isLoading }
         precondition(saved == previous, "failed server must not become the next launch target")
-        _ = try await web.evaluateJavaScript("location.assign('xwcode://retry')")
+        let failedAddress = try await web.evaluateJavaScript("document.querySelector('#login-server').value") as? String
+        precondition(failedAddress == origin, "show the failed origin without pairing data, not the saved server")
+        _ = try await web.evaluateJavaScript("document.querySelector('[data-testid=login-submit]').click()")
         try await wait("retry") { request != nil }
+        precondition(requestLine.hasPrefix("GET /?pair=test "), "retry must retain the original pairing request")
         precondition(saved == previous)
         respond("200 OK")
         try await wait("only the successful origin, without pairing arguments") { saved == origin }

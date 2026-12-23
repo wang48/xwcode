@@ -207,8 +207,49 @@ if (process.isMainFrame && !settingsDocument && supportsWorkspaceSettings) {
     contextBridge.exposeInMainWorld('desktopChrome', { platform: 'darwin', ...updates })
   }
 }
+// No exposed token getter: only a main-process port created after native
+// confirmation may request the current login's device access token.
+if (process.isMainFrame && supportsWorkspaceSettings && location.pathname === '/__dsh_console__/index.html') {
+  let grant
+  ipcRenderer.on('desktop:host-grant', (event, target) => {
+    const [reply] = event.ports
+    if (!reply) return
+    try {
+      const session = JSON.parse(localStorage.getItem('dshRemote.credentials.v1') || 'null')
+      if (target.endpoint === location.origin && session?.serverUrl === location.origin &&
+          session.account === target.account && session.accessTokenExpiresAt > Date.now()) {
+        const identity = { endpoint: location.origin, account: session.account, deviceId: session.deviceId }
+        if (!target.generation) {
+          const generation = Array.from(crypto.getRandomValues(new Uint32Array(4))).join('-')
+          grant = { generation, token: session.accessToken, deviceId: session.deviceId, expires: Date.now() + 120000, used: false }
+          setTimeout(() => { if (grant?.generation === generation) grant = undefined }, 120000)
+          reply.postMessage({ ...identity, generation })
+        } else if (grant?.generation === target.generation && grant.deviceId === session.deviceId &&
+            grant.token === session.accessToken && grant.expires > Date.now() && grant.used === !!target.verifyOnly) {
+          const response = { ...identity, generation: grant.generation }
+          if (target.verifyOnly) grant = undefined
+          else {
+            grant.used = true
+            response.accessToken = session.accessToken
+          }
+          reply.postMessage(response)
+        } else { grant = undefined; reply.postMessage(null) }
+      } else { grant = undefined; reply.postMessage(null) }
+    } catch { reply.postMessage(null) } finally { reply.close() }
+  })
+}
+if (process.isMainFrame && supportsWorkspaceSettings && !settingsDocument &&
+    (location.pathname === '/' || location.pathname === '/__dsh_console__/index.html')) {
+  // The native dialog is the final consent boundary. No general shell bridge
+  // or local service information is exposed to a connected server.
+  contextBridge.exposeInMainWorld('desktopHandoff', {
+    claudeStatus: hostId => ipcRenderer.invoke('desktop:claude-status', hostId),
+    resumeClaude: (hostId, id, cwd, receipt) => ipcRenderer.invoke('desktop:resume-claude', hostId, id, cwd, receipt),
+  })
+}
 if (process.isMainFrame) contextBridge.exposeInMainWorld('desktopSettings', {
   open: openSettings,
+  confirmLogout: () => ipcRenderer.invoke('desktop:confirm-logout'),
   ...(!settingsDocument && supportsWorkspaceSettings && {
     onReadHostDirectory: callback => {
       const listener = async event => {
@@ -295,7 +336,7 @@ if (location.protocol === 'file:' || (!location.pathname.startsWith('/__dsh_cons
   openServerManager: () => openSettings(),
   connectionSettings: () => ipcRenderer.invoke('desktop:connection-settings'),
   serviceHealth: () => ipcRenderer.invoke('desktop:service-health'),
-  openSetupGuide: () => ipcRenderer.invoke('desktop:setup-guide'),
+  openSetupGuide: addComputer => ipcRenderer.invoke('desktop:setup-guide', addComputer === true),
   openSettingsMenu: () => ipcRenderer.invoke('desktop:settings-menu'),
   getServerInfo: () => ipcRenderer.invoke('desktop:server-info'),
   getClientConnections: () => ipcRenderer.invoke('desktop:client-connections'),
@@ -303,6 +344,8 @@ if (location.protocol === 'file:' || (!location.pathname.startsWith('/__dsh_cons
   ...(settingsDocument && process.isMainFrame ? {
     setDshPaused: paused => ipcRenderer.invoke('desktop:set-dsh-paused', paused),
     getManagedHosts: () => ipcRenderer.invoke('desktop:managed-hosts'),
+    getHostSharing: () => ipcRenderer.invoke('desktop:host-sharing'),
+    changeHostSharing: (action, target) => ipcRenderer.invoke('desktop:change-host-sharing', action, target),
     removeManagedHost: target => ipcRenderer.invoke('desktop:remove-managed-host', target),
     getServerEndpoints: () => ipcRenderer.invoke('desktop:list-endpoints'),
     forgetServerEndpoint: origin => ipcRenderer.invoke('desktop:forget-endpoint', origin),

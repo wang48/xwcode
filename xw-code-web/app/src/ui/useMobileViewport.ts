@@ -18,6 +18,7 @@ export function useMobileViewport() {
         ['text', 'email', 'search', 'tel', 'url', 'number', 'password'].includes(el.type))
     function clear() {
       root.removeAttribute('data-keyboard-open')
+      root.removeAttribute('data-composer-keyboard')
       style.removeProperty('--mobile-viewport-height')
       style.removeProperty('--mobile-viewport-top')
       style.removeProperty('--mobile-viewport-bottom')
@@ -64,6 +65,9 @@ export function useMobileViewport() {
           return
         }
         root.toggleAttribute('data-keyboard-open', keyboardOpen)
+        // Apply the compact layout on the same frame as the viewport. A :focus
+        // selector would move the send button between touch-down and click.
+        root.toggleAttribute('data-composer-keyboard', keyboardOpen && field?.id === 'composer-input')
         // Fixed UI uses layout-viewport coordinates. WebKit can still report
         // offsets from before the caret pan after its layout has already shrunk.
         const availableOffset = innerHeight - height
@@ -78,10 +82,10 @@ export function useMobileViewport() {
         style.setProperty('--mobile-viewport-top', top + 'px')
         style.setProperty('--mobile-viewport-bottom', (availableOffset - top) + 'px')
 
-        // In an installed iPhone app the caret pan can carry the fixed shell
-        // with the document, even after both viewports have finished shrinking.
-        const shell = standalone && keyboardOpen && availableOffset <= 1 && field?.closest('.composer-dock')
-          ? field.closest<HTMLElement>('.shell') : null
+        // WKWebView can pan a fixed root with the document even when the layout
+        // viewport only partially shrinks. A modal dialog has its own positioning.
+        const shell = standalone && keyboardOpen && !field?.closest('dialog')
+          ? field?.closest<HTMLElement>('.shell, .mobile-connect') : null
         let correction = 0
         if (shell && (window.scrollY > 0 || shellCorrection > 0)) {
           const missing = () => top + shellCorrection - shell.getBoundingClientRect().top

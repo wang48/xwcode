@@ -1,6 +1,6 @@
 let dshPending = false
 
-function renderDsh({ dsh, phase }) {
+function renderDsh({ dsh, phase, hostEnabled = phase === 'ready' }) {
   const button = el('toggle-dsh')
   const busy = dshPending || dsh?.changing
   const paused = Boolean(dsh?.paused)
@@ -9,11 +9,11 @@ function renderDsh({ dsh, phase }) {
   button.textContent = paused ? '恢复 DSH' : '暂停 DSH'
   const status = el('dsh-status')
   status.textContent = busy ? '正在切换本机会话服务…'
-    : paused && phase !== 'ready' ? 'DSH 已暂停。请先开启本机服务，再恢复 DSH。'
-    : paused ? 'DSH 已暂停。更新后可手动恢复，重启 XW Code 也会重新检测。'
-    : phase !== 'ready' ? '本机服务未启动。'
-    : dsh?.active ? 'DSH 已接入。更新 DeepSeek Harness 前请先暂停。'
-    : '本机会话服务未接入 DSH。'
+    : paused && !hostEnabled ? '已暂停。请先在「我的电脑」恢复共享。'
+    : paused ? '已暂停，重启 XW Code 后重新检测。'
+    : !hostEnabled ? '本机会话服务未启动'
+    : dsh?.active ? '已连接，更新前请先暂停。'
+    : '未连接'
   button.onclick = () => run(async () => {
     if (button.disabled || dshPending) return
     dshPending = true

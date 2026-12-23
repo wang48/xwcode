@@ -19,12 +19,12 @@ function BrowserEndpoints({ current }: { current?: string }) {
       setError('')
       if (add) setAddress('')
     } catch {
-      setError('浏览器未能保存服务器列表，请检查站点存储设置。')
+      setError('浏览器未能保存地址列表，请检查站点存储设置。')
     }
   }
 
   return <div className="endpoint-bookmarks">
-    <ul aria-label="已保存的服务器">
+    <ul aria-label="已保存的地址">
       {saved.filter(origin => origin !== current).map(origin => <li key={origin}>
         <a href={origin} target="_blank" rel="noopener noreferrer" title={'在新标签页打开 ' + origin}>
           <span>{origin}</span><IconArrowUpRight size={15} />
@@ -38,10 +38,10 @@ function BrowserEndpoints({ current }: { current?: string }) {
       event.preventDefault()
       const origin = serverOrigin(address)
       if (!origin) setError('请输入完整的 HTTP 或 HTTPS 服务地址和端口。')
-      else if (origin === current) setError('已连接到这个服务器。')
+      else if (origin === current) setError('已经在使用这个地址。')
       else change(origin, true)
     }}>
-      <label htmlFor={field}>添加服务器</label>
+      <label htmlFor={field}>保存新地址</label>
       <div className="endpoint-address-input"><input id={field} type="text" inputMode="url" autoComplete="url"
         value={address} placeholder="http://192.168.1.10:8080" spellCheck={false}
         onChange={event => { setAddress(event.target.value); setError('') }} />
@@ -57,10 +57,10 @@ export function ServerEndpoints({ current }: { current?: string }) {
   const editor = useId()
   const settings = window.desktopSettings
   const native = nativeMobileShell()
-  return <section className="endpoint-picker" aria-label="服务器连接">
+  return <section className="endpoint-picker" aria-label="登录地址设置">
     <div className="endpoint-current">
       {current && <><IconServer size={16} /><span>
-        <small>当前服务器</small><strong title={current}>{current}</strong>
+        <small>登录地址</small><strong title={current}>{current}</strong>
       </span></>}
       <button type="button" className="link-btn" aria-expanded={settings || native ? undefined : expanded}
         aria-controls={settings || native || !expanded ? undefined : editor}
@@ -68,9 +68,9 @@ export function ServerEndpoints({ current }: { current?: string }) {
           if (native) { openNativeServers(); return }
           if (!settings) { setExpanded(!expanded); return }
           try { setFailed(false); await settings.open('endpoints') } catch { setFailed(true) }
-        }}>{current ? '切换服务器' : '管理服务器'}</button>
+        }}>{current ? '更换地址' : '已保存的地址'}</button>
     </div>
-    {failed && <p className="endpoint-error" role="alert">无法打开服务器设置，请重试。</p>}
+    {failed && <p className="endpoint-error" role="alert">无法打开地址设置，请重试。</p>}
     {!settings && expanded && <div id={editor}><BrowserEndpoints current={current} /></div>}
   </section>
 }

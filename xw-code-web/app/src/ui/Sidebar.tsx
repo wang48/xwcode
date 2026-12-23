@@ -12,6 +12,7 @@ export interface SidebarProps {
   onShowArchive: () => void
   inert: boolean
   showSettingsHeading: boolean
+  shortcuts?: ReactNode
   searchField?: ReactNode
   harnessNotice?: string | undefined
   searchEmptyText?: string | undefined
@@ -40,6 +41,7 @@ export function Sidebar({
   onShowArchive,
   inert,
   showSettingsHeading,
+  shortcuts,
   searchField,
   harnessNotice,
   searchEmptyText,
@@ -103,6 +105,7 @@ export function Sidebar({
           </button>
         </div>
 
+        {shortcuts}
         <div className="sidebar-list-head">
           <div className="side-label">
             <span className="source-order-heading">会话<SourceOrderToggle order={order} />
@@ -141,11 +144,11 @@ export function Sidebar({
             data-testid="host-connection-state" role="status" title={host ? host.name + ' · ' + CONNECTION_LABEL[connection] : undefined}>
             <span className="state-dot" aria-hidden="true" />
             {host && <span className="foot-host-name">{host.name}</span>}
-            <span className="foot-host-state">{host ? CONNECTION_LABEL[connection] : connection === 'error' ? '主机连接失败' : connection === 'connecting' ? '正在连接主机' : '尚未选择主机'}</span>
+            <span className="foot-host-state">{host ? CONNECTION_LABEL[connection] : connection === 'error' ? '电脑连接失败' : connection === 'connecting' ? '正在连接电脑' : '尚未选择电脑'}</span>
           </span>
           {onReconnectHost && (connection === 'disconnected' || connection === 'error') &&
-            <button type="button" className="connection-retry" data-testid="sidebar-reconnect" title="重连主机"
-              aria-label="重连主机" onClick={onReconnectHost}>重连</button>}
+            <button type="button" className="connection-retry" data-testid="sidebar-reconnect" title="重新连接电脑"
+              aria-label="重新连接电脑" onClick={onReconnectHost}>重连</button>}
           {isMock ? <span className="dev-badge">演示</span> : null}
         </div>}
       </div>

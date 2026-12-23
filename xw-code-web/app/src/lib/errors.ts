@@ -44,6 +44,7 @@ export function toReadableError(error: unknown): Error {
   if (error instanceof HarnessWaitCancelled) return error
   if (error instanceof SignInRequiredError) return error
   if (error instanceof Error && 'code' in error && typeof error.code === 'string') {
+    if (error.code === 'ACP_WORKSPACE_UNAVAILABLE') return Object.assign(new Error('无法核对原生会话和项目目录，请在原电脑上确认项目与工作树。'), { code: error.code })
     if (error.code.startsWith('CLAUDE_')) return new Error(claudeFailureMessage(error.code))
     if (error.code === 'CURSOR_SESSION_OWNED') return new Error('另一台设备连接着这条会话。请在那台设备断开主机后重试。')
   }

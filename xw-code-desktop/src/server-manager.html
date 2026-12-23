@@ -18,6 +18,7 @@
   const pendingSection = !initialSection && settingsView?.readSection?.().catch(() => null)
 </script>
 <link rel="stylesheet" href="server-manager.css">
+<link rel="stylesheet" href="computer-flow.css">
 <link rel="stylesheet" href="desktop-interaction.css">
 </head>
 <body>
@@ -25,8 +26,13 @@
   <symbol id="i-chat" viewBox="0 0 24 24"><path d="M21 11.8a8.2 8.2 0 0 1-8.3 8.2 9 9 0 0 1-3.4-.7L4 21l1.7-4.6a8 8 0 0 1-1-3.9A8.2 8.2 0 0 1 12.8 4 8.2 8.2 0 0 1 21 11.8Z"/></symbol>
   <symbol id="i-server" viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="7" rx="2"/><rect x="3" y="13" width="18" height="7" rx="2"/><path stroke="var(--server-light, currentColor)" d="M7 7.5h.01m-.01 9h.01"/></symbol>
   <symbol id="i-search" viewBox="0 0 24 24"><circle cx="10.5" cy="10.5" r="7"/><path d="m16 16 4.5 4.5"/></symbol>
-  <symbol id="i-status" viewBox="0 0 24 24"><rect x="2.5" y="4" width="19" height="15" rx="3"/><path d="M5.5 12h3l2-4.5 3.2 8 2.1-4H19"/></symbol>
-  <symbol id="i-phone" viewBox="0 0 24 24"><rect x="6.5" y="2.5" width="11" height="19" rx="2.5"/><path d="M11 18h2"/></symbol>
+  <symbol id="i-scan" viewBox="0 0 24 24"><path d="M4 9V5a1 1 0 0 1 1-1h4m6 0h4a1 1 0 0 1 1 1v4m0 6v4a1 1 0 0 1-1 1h-4m-6 0H5a1 1 0 0 1-1-1v-4M4 12h16"/></symbol>
+  <symbol id="i-computer" viewBox="0 0 24 24"><rect x="2" y="4" width="20" height="13.5" rx="2.5"/><path d="M8 21h8m-4-3.5V21"/></symbol>
+  <symbol id="i-plus" viewBox="0 0 24 24"><path d="M5 12h14M12 5v14"/></symbol>
+  <symbol id="i-next" viewBox="0 0 24 24"><path d="m9 5 7 7-7 7"/></symbol>
+  <symbol id="i-refresh" viewBox="0 0 24 24"><path d="M20 5v5h-5M4 19v-5h5M20 10a8.2 8.2 0 0 0-15-2m-1 6a8.2 8.2 0 0 0 15 2"/></symbol>
+  <symbol id="i-account" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9.5"/><circle cx="12" cy="9" r="3"/><path d="M5.5 19a7.3 7.3 0 0 1 13 0"/></symbol>
+  <symbol id="i-copy" viewBox="0 0 24 24"><rect x="8" y="8" width="12" height="13" rx="2.5"/><path d="M5 16H4a1 1 0 0 1-1-1V5a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2"/></symbol>
   <symbol id="i-clients" viewBox="0 0 24 24"><rect x="2" y="4" width="15" height="12" rx="2"/><path d="M6 20h6m-3-4v4"/><rect x="16" y="9" width="6" height="12" rx="1.5"/></symbol>
   <symbol id="i-tools" viewBox="0 0 24 24"><path d="M15 5.5a4 4 0 0 0-5.5 4.8L4 15.8a2.2 2.2 0 0 0 3.1 3.1l5.5-5.5a4 4 0 0 0 4.8-5.5l-2.6 2.6-2.4-2.4Z"/></symbol>
   <symbol id="i-info" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M12 11v5m0-9v.5"/></symbol>
@@ -37,31 +43,27 @@
     <svg viewBox="0 0 24 24" aria-hidden="true"><path stroke="none" fill="currentColor" fill-rule="evenodd" d="M12 0a12 12 0 1 1 0 24 12 12 0 0 1 0-24ZM11.25 5.25a.75.75 0 0 1 1.5 0v6.44l2.47-2.47a.75.75 0 0 1 1.06 1.06l-3.75 3.75a.75.75 0 0 1-1.06 0l-3.75-3.75a.75.75 0 0 1 1.06-1.06l2.47 2.47ZM4.5 13a.75.75 0 0 1 1.5 0v3.5a1.25 1.25 0 0 0 1.25 1.25h9.5A1.25 1.25 0 0 0 18 16.5V13a.75.75 0 0 1 1.5 0v3.5a2.75 2.75 0 0 1-2.75 2.75h-9.5A2.75 2.75 0 0 1 4.5 16.5Z"/></svg>
     <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M20 10a8 8 0 1 0-2 8m2-14v6h-6"/></svg>
   </button>
-  <button id="rail-network" title="本机服务" aria-label="本机服务" popovertarget="rail-service-info" aria-haspopup="dialog"><svg aria-hidden="true"><use href="#i-server"/></svg></button>
+  <button id="rail-network" title="自建服务" aria-label="自建服务" popovertarget="rail-service-info" aria-haspopup="dialog"><svg aria-hidden="true"><use href="#i-server"/></svg></button>
 </nav>
-<div id="rail-service-info" popover role="dialog" aria-label="本机服务">
-  <header><strong>本机服务</strong><span class="status" id="rail-service-status" role="status">正在检查</span></header>
+<div id="rail-service-info" popover role="dialog" aria-label="自建服务">
+  <header><strong>自建服务</strong><span class="status" id="rail-service-status" role="status">正在检查</span></header>
   <dl>
     <div><dt>Web 控制台</dt><dd id="rail-service-web"></dd></div>
-    <div><dt>本机 Host</dt><dd id="rail-service-host"></dd></div>
+    <div><dt>这台电脑</dt><dd id="rail-service-host"></dd></div>
     <div id="rail-service-urls" hidden><dt>访问地址</dt><dd id="rail-service-address"></dd></div>
   </dl>
-  <button id="rail-service-settings"><svg aria-hidden="true"><use href="#i-tools"/></svg>本机服务设置</button>
+  <button id="rail-service-settings"><svg aria-hidden="true"><use href="#i-tools"/></svg>自建登录地址</button>
 </div>
 <aside class="settings-sidebar">
   <h1>设置</h1>
   <label class="search-field"><svg aria-hidden="true"><use href="#i-search"/></svg><input id="settings-search" type="search" aria-label="搜索设置" aria-controls="categories" aria-keyshortcuts="Control+F Meta+F" placeholder="搜索设置"></label>
   <nav id="categories" aria-label="设置分类">
-    <div><h2>工作区</h2>
-      <button data-page="overview" aria-current="page"><svg aria-hidden="true"><use href="#i-status"/></svg>运行概览</button>
-      <button data-page="hosts" data-keywords="主机管理"><svg aria-hidden="true"><use href="#i-clients"/></svg>服务器与主机</button>
+    <div role="group" aria-label="设备">
+      <button data-page="hosts" data-keywords="主机管理 服务器与主机 远程访问 添加电脑 共享 配对" aria-current="page"><svg aria-hidden="true"><use href="#i-computer"/></svg>我的电脑</button>
+      <button data-page="pairing" data-keywords="设备配对 配对设备 扫一扫"><svg aria-hidden="true"><use href="#i-scan"/></svg>扫码连接</button>
     </div>
-    <div><h2>这台电脑</h2>
-      <button data-page="network" data-keywords="Web 与 Server"><svg aria-hidden="true"><use href="#i-server"/></svg>本机服务</button>
-      <button data-page="clients"><svg aria-hidden="true"><use href="#i-clients"/></svg>客户端连接</button>
-      <button data-page="pairing"><svg aria-hidden="true"><use href="#i-phone"/></svg>设备配对</button>
-    </div>
-    <div><h2>应用</h2>
+    <div role="group" aria-label="本机设置">
+      <button data-page="network" data-keywords="Web 与 Server 本机服务 自建服务 高级设置"><svg aria-hidden="true"><use href="#i-server"/></svg>自建登录地址</button>
       <button data-page="tools"><svg aria-hidden="true"><use href="#i-tools"/></svg>应用与维护</button>
       <button data-page="about"><svg aria-hidden="true"><use href="#i-info"/></svg>关于</button>
     </div>
@@ -70,122 +72,258 @@
 </aside>
 <main><div class="detail">
   <header id="settings-page-header">
-    <button type="button" id="endpoints-back" class="settings-back" hidden><svg viewBox="0 0 24 24" aria-hidden="true"><path d="m14 6-6 6 6 6"/></svg>返回服务器与主机</button>
-    <h2 id="page-title">运行概览</h2><p id="page-description">状态每 5 秒自动更新。</p>
+    <button type="button" id="section-back" class="settings-back" hidden><svg aria-hidden="true"><use href="#i-next"/></svg></button>
+    <h2 id="page-title" tabindex="-1">我的电脑</h2>
+    <div id="computer-actions" class="actions" data-search-page="hosts" hidden>
+      <button type="button" class="icon-button" id="refresh-hosts" title="刷新电脑列表" aria-label="刷新电脑列表"><svg aria-hidden="true"><use href="#i-refresh"/></svg></button>
+      <button type="button" class="primary" id="add-host" aria-haspopup="dialog" hidden><svg aria-hidden="true"><use href="#i-plus"/></svg>添加另一台电脑</button>
+    </div>
+    <div id="address-next" class="actions" data-search-page="network" hidden><button id="address-open">打开工作区</button></div>
   </header>
-  <div data-panel="overview" data-keywords="暂停 DSH 恢复 DSH" data-description="状态每 5 秒自动更新。">
-    <section><div class="section-heading"><h3>连接状态</h3><button id="refresh">刷新状态</button></div>
-      <div class="setting-row"><strong>本机 Web</strong><span class="status" id="web-health">检测中</span></div>
-      <div class="setting-row"><strong>本机 Server</strong><span class="status" id="server-health">检测中</span></div>
-      <div class="setting-row"><div><strong>工作区服务器</strong><p id="connection-target" hidden></p></div><span class="status" id="connection-health">检测中</span></div>
+  <div data-panel="overview" data-parent="tools" data-title="运行概览" data-keywords="暂停 DSH 恢复 DSH 状态" hidden>
+    <section><div class="section-heading"><h3>连接状态</h3><button id="refresh">刷新</button></div>
+      <div class="setting-row"><strong>登录网页</strong><span class="status" id="web-health">检测中</span></div>
+      <div class="setting-row"><strong>账号服务</strong><span class="status" id="server-health">检测中</span></div>
+      <div class="setting-row"><div><strong>登录地址</strong><p id="connection-target" hidden></p></div><span class="status" id="connection-health">检测中</span></div>
       <div class="setting-row"><strong>本机会话服务</strong><span class="status" id="host-health">检测中</span></div>
       <div class="setting-row">
         <div><strong>本机 DeepSeek Harness</strong><p id="dsh-status" role="status">正在检测 DSH…</p></div>
         <button id="toggle-dsh" aria-describedby="dsh-status" aria-haspopup="dialog" disabled>暂停 DSH</button>
       </div>
     </section>
-    <section><h3>控制台</h3>
-      <div class="setting-row"><div><strong>本机控制台</strong><p>访问此设备上的会话。</p></div><button id="console" aria-label="打开本机控制台" disabled>打开控制台</button></div>
-      <div class="setting-row"><strong>远程服务器</strong><button id="remote">连接其他服务器</button></div>
+    <section class="actions">
+      <button id="console" disabled>打开本机控制台</button>
+      <button id="remote">更换登录地址</button>
     </section>
   </div>
-  <div data-panel="endpoints" data-parent="hosts" data-title="切换服务器" data-keywords="服务器端点" data-description="" hidden>
-    <section><h3>服务器列表</h3>
-      <div id="endpoint-list"></div>
-      <p id="no-endpoints" hidden>还没有可用的服务器。</p>
-    </section>
-    <section><h3>添加服务器</h3>
-      <form id="endpoint-form" class="setting-row">
-        <label for="endpoint-url">服务器地址</label>
-        <div class="controls"><input type="url" id="endpoint-url" placeholder="http://192.168.1.10:8080" spellcheck="false" required>
-          <button type="submit" class="primary">连接并保存</button>
-        </div>
-      </form>
-    </section>
-  </div>
-  <div data-panel="hosts" data-description="" hidden>
-    <section id="managed-host-overview">
-      <div class="server-scope">
-        <div><h3>当前服务器</h3><p id="managed-host-scope"></p><p id="managed-host-account"></p></div>
-        <button type="button" id="manage-endpoints">切换服务器</button>
+  <div data-panel="endpoints" data-parent="hosts" data-title="更换登录地址" data-keywords="服务器端点 已保存的地址" hidden>
+    <form id="endpoint-form">
+      <label for="endpoint-url">登录地址</label>
+      <div class="setting-row">
+        <input type="url" id="endpoint-url" placeholder="https://example.com" spellcheck="false" autocomplete="off" required aria-describedby="endpoint-hint">
+        <button type="submit" id="endpoint-submit" class="primary">连接并保存</button>
       </div>
-      <div class="section-heading"><h3>主机列表</h3><div class="actions">
-        <button type="button" id="refresh-hosts">刷新</button><button type="button" class="primary" id="add-host" disabled>添加主机</button>
-      </div></div>
-      <p id="managed-host-message" role="status">正在读取主机…</p>
-      <button type="button" id="host-server-login" hidden>打开工作区登录</button>
-      <ul class="client-list" id="managed-host-list" aria-label="已授权主机"></ul>
+      <p id="endpoint-hint" hidden></p>
+    </form>
+    <section id="saved-endpoints" hidden>
+      <h3>已保存的地址</h3>
+      <div id="endpoint-list"></div>
+    </section>
+    <p id="no-endpoints" hidden>在已登录的电脑上打开「我的电脑」，点「添加另一台电脑」复制登录地址。</p>
+  </div>
+  <div data-panel="hosts" hidden>
+    <section id="managed-host-overview">
+      <div id="join-review" hidden>
+        <svg class="flow-symbol" aria-hidden="true"><use href="#i-clients"/></svg>
+        <h2 id="join-title" tabindex="-1">添加这台电脑</h2>
+        <p id="join-intro" role="status">正在核对账号和电脑信息…</p>
+        <dl class="flow-info" id="join-identity" hidden>
+          <div><dt>这台电脑</dt><dd id="join-name"></dd></div>
+          <div><dt>账号</dt><dd id="join-account"></dd></div>
+          <div><dt>登录地址</dt><dd id="join-endpoint"></dd></div>
+        </dl>
+        <p id="join-note"></p>
+      </div>
+      <div id="computer-signin" hidden>
+        <button type="button" class="navigation-row" id="host-create-address">
+          <svg aria-hidden="true"><use href="#i-computer"/></svg><span><strong id="host-create-label">设置第一台电脑</strong><small id="host-create-hint">创建登录地址和账号</small></span>
+        </button>
+        <button type="button" class="navigation-row" id="host-server-login" data-destination="add-computer">
+          <svg aria-hidden="true"><use href="#i-plus"/></svg><span><strong>添加这台电脑</strong><small>用已有地址登录，确认后共享</small></span>
+        </button>
+      </div>
+      <p id="managed-host-message" role="status">正在读取电脑列表…</p>
+      <template id="computer-icon"><svg aria-hidden="true"><use href="#i-computer"/></svg></template>
+      <ul class="client-list" id="managed-host-list" aria-label="已添加的电脑"></ul>
+      <div id="computer-sharing" class="setting-row" hidden>
+        <div class="sharing-label">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><rect x="4" y="10" width="16" height="11" rx="2.5"/><path d="M7 10V7a5 5 0 0 1 10 0v3m-5 5v2"/></svg>
+          <div><strong id="sharing-computer">远程访问</strong><p id="sharing-state" role="status"></p><p id="sharing-target" hidden></p></div>
+        </div>
+        <div class="actions">
+          <button type="button" class="primary" id="share-computer" data-keywords="添加这台电脑 恢复共享" hidden>允许远程访问这台电脑</button>
+          <button type="button" id="connect-phone" data-keywords="连接手机" hidden>连接手机</button>
+          <button type="button" id="stop-sharing" hidden>停止共享</button>
+          <button type="button" id="revoke-sharing" class="danger" hidden>解除配对</button>
+        </div>
+      </div>
+      <div id="join-actions" hidden>
+        <button type="button" id="join-retry" hidden>重新检查</button>
+        <button type="button" id="join-back" class="flow-link">取消</button>
+        <button type="button" id="join-manage" class="flow-link" hidden>管理共享</button>
+      </div>
+      <button type="button" id="manage-endpoints" class="navigation-row" data-destination="endpoints">
+        <svg aria-hidden="true"><use href="#i-account"/></svg>
+        <span><strong id="managed-host-account">使用其他电脑</strong><small id="managed-host-scope">选择或输入登录地址</small></span>
+        <span id="switch-address" hidden>更换登录地址</span>
+      </button>
     </section>
     <section id="managed-host-detail" hidden>
-      <button type="button" id="host-back" class="settings-back"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="m14 6-6 6 6 6"/></svg>返回主机列表</button>
-      <h2 id="managed-host-name"></h2>
+      <div class="detail-heading">
+        <button type="button" id="host-back" class="settings-back" title="返回电脑列表" aria-label="返回电脑列表"><svg aria-hidden="true"><use href="#i-next"/></svg></button>
+        <h2 id="managed-host-name"></h2>
+      </div>
       <p id="managed-host-detail-status" role="status" hidden></p>
       <dl class="host-properties" id="managed-host-properties"></dl>
-      <div class="actions"><button type="button" class="danger" id="remove-host" hidden>移除主机</button></div>
+      <div class="actions"><button type="button" class="danger" id="remove-host" hidden>移除电脑</button></div>
     </section>
   </div>
-  <div data-panel="network" data-description="让手机和其他电脑通过浏览器访问这台电脑上的 XW Code。" hidden>
-    <section><div class="setting-row">
-      <div><strong>开启本机服务</strong><p>首次启动时会生成登录密码。</p></div>
-      <label class="toggle"><input type="checkbox" id="server-switch" role="switch" aria-label="开启本机服务"><span aria-hidden="true"></span></label>
-    </div></section>
-    <section><div class="section-heading"><h3>登录信息</h3><button id="open-clients">查看连接记录</button></div>
-      <div class="setting-row"><label id="url-label" for="url">服务地址</label><div class="controls"><select id="url"><option value="">启动后显示</option></select><button data-copy="url" aria-label="复制服务地址">复制</button></div></div>
-      <div class="setting-row"><label for="account">登录账号</label><div class="controls"><input id="account" readonly><button data-copy="account" aria-label="复制登录账号">复制</button><button id="change-account" aria-label="修改登录账号" aria-controls="account-editor" aria-expanded="false">修改</button></div></div>
-      <div class="setting-row" id="account-editor" hidden><div><label for="new-account">新登录邮箱</label><p id="account-help">保存并重启后，下次登录时使用新邮箱。</p></div><div class="editor-actions"><input id="new-account" type="email" maxlength="254" autocomplete="off" spellcheck="false" required aria-describedby="account-help"><button id="cancel-account">取消</button></div></div>
-      <div class="setting-row"><label for="password">登录密码</label><div class="controls"><input id="password" type="password" readonly placeholder="密码已隐藏"><button id="reveal" aria-controls="password" aria-pressed="false">显示</button><button id="copy-password" aria-label="复制登录密码">复制</button><button id="change-password" aria-label="修改登录密码" aria-controls="password-editor" aria-expanded="false">修改</button></div></div>
-      <div class="setting-row" id="password-editor" hidden><div><label for="new-password">新登录密码</label><p id="password-help">至少 12 个字符。保存并重启后，其他设备需用新密码登录。</p></div><div class="editor-actions"><input id="new-password" type="password" maxlength="1024" autocomplete="new-password" aria-describedby="password-help"><button id="cancel-password">取消</button></div></div>
-    </section>
-    <section><h3>局域网访问</h3>
-      <div class="setting-row"><div><label for="enabled">允许局域网设备连接</label><p>请在可信网络中使用 HTTP，并允许该端口通过防火墙。</p></div><label class="toggle"><input id="enabled" type="checkbox" role="switch"><span aria-hidden="true"></span></label></div>
-      <div class="setting-row"><label for="address">监听地址</label><select id="address"></select></div>
-      <div class="setting-row"><label for="port">固定端口</label><input id="port" type="number" min="1024" max="65535" required></div>
-    </section>
-    <section><details class="terminal-settings"><summary>Codex 终端连接</summary>
-      <div class="setting-row"><div><label for="shared-codex">与本机终端共享会话</label><p id="shared-help">在手机、桌面或 Codex 终端继续同一条会话。</p></div><label class="toggle"><input id="shared-codex" type="checkbox" role="switch"><span aria-hidden="true"></span></label></div>
-      <div class="setting-row" id="terminal-row" hidden><div><strong>连接本机终端</strong><p>在本机终端运行命令，选择要继续的会话。</p></div><button id="copy-terminal">复制连接命令</button></div>
-    </details>
-      <div class="actions"><button id="save" class="primary">保存并启动服务</button></div>
-    </section>
+  <div data-panel="setup" data-parent="hosts" data-title="设置第一台电脑" class="computer-flow" hidden>
+    <div class="flow-body" id="setup-body">
+      <svg class="flow-symbol" aria-hidden="true"><use href="#i-clients"/></svg>
+      <h2 id="setup-title" tabindex="-1">设置第一台电脑</h2>
+      <p id="setup-intro">正在读取这台电脑的设置…</p>
+      <div id="setup-choices" hidden>
+        <fieldset class="access-options">
+          <legend>使用范围</legend>
+          <label><input id="setup-local" type="radio" name="access" checked><span><strong>仅在这台电脑上使用</strong><small>其他设备无法登录。</small></span></label>
+          <label><input id="setup-shared" type="radio" name="access"><span><strong>连接手机和其他电脑</strong><small>同一账号的设备可查看会话、发送消息和执行任务。</small></span></label>
+        </fieldset>
+        <div id="setup-network" hidden>
+          <label for="setup-interface">选择可信网络</label>
+          <select id="setup-interface"></select>
+          <p id="setup-trust">仅使用可信 Wi-Fi 或 Tailscale。HTTP 登录信息未加密。</p>
+          <p id="setup-unavailable" role="status" hidden></p>
+        </div>
+        <p id="setup-restart-note" hidden>登录服务将重启。请先保存草稿，等待任务结束。</p>
+        <button type="button" class="primary" id="setup-save" disabled>完成设置</button>
+      </div>
+      <div id="setup-result" hidden>
+        <div id="setup-reachability" role="status">
+          <strong id="setup-host-status" class="status"></strong>
+          <button type="button" id="setup-retry" hidden>重试连接</button>
+        </div>
+        <div id="setup-share" hidden>
+          <img id="setup-qr" alt="用手机相机扫描，打开登录页" width="168" height="168" hidden>
+          <div id="setup-pair-steps">
+            <ol id="setup-phone-steps">
+              <li>手机和电脑连接同一可信网络。</li>
+              <li>扫码后核对地址和账号。</li>
+              <li>输入下方密码，选择在线电脑。</li>
+            </ol>
+            <ol id="setup-invite-steps" hidden>
+              <li>在另一台电脑的 XW Code 点「添加这台电脑」。</li>
+              <li>输入下方的登录地址、账号和密码。</li>
+              <li>点「允许远程访问这台电脑」并确认。</li>
+            </ol>
+          </div>
+        </div>
+        <div class="flow-info" id="setup-logins">
+          <div id="setup-address-row" hidden><label for="setup-url">登录地址</label><select id="setup-url"></select><button type="button" id="setup-copy-url">复制地址</button></div>
+          <div><span>账号</span><strong id="setup-email"></strong><button type="button" id="setup-copy-account">复制账号</button></div>
+          <div><span>密码</span><strong id="setup-secret">••••••••</strong><button type="button" id="setup-reveal" aria-pressed="false">显示密码</button></div>
+        </div>
+        <button type="button" class="primary" id="setup-open">进入工作区</button>
+        <button type="button" class="flow-link" id="setup-enable" hidden>连接手机和其他电脑</button>
+      </div>
+      <p id="setup-error" role="alert"></p>
+      <div class="flow-footer"><button type="button" class="flow-link" id="setup-back">取消</button><button type="button" class="flow-link" id="setup-advanced">高级设置</button></div>
+    </div>
   </div>
-  <div data-panel="clients" data-description="显示本机服务的在线客户端和最近 100 条连接记录，每 5 秒更新。" hidden>
-    <section><div class="section-heading"><h3 id="online-heading">在线客户端<span class="client-count" id="online-count"></span></h3><button id="refresh-clients">刷新列表</button></div>
-      <p id="online-empty">正在读取…</p><ul class="client-list" id="online-clients" aria-labelledby="online-heading"></ul>
-    </section>
-    <section><h3 id="history-heading">最近连接记录</h3><p id="history-empty">正在读取…</p><ol class="client-list" id="client-history" aria-labelledby="history-heading"></ol></section>
-  </div>
-  <div data-panel="pairing" data-description="手机连接本机时，两台设备需在同一局域网。" hidden>
-    <section><h3>用手机连接本机</h3>
-      <div class="setting-row"><strong>本机服务</strong><span class="status" id="check-server"></span></div>
-      <div class="setting-row"><strong>局域网访问</strong><span class="status" id="check-lan"></span></div>
-      <div class="setting-row"><strong>本机会话服务</strong><span class="status" id="check-host"></span></div>
-      <div class="setting-row" id="share-url-row" hidden><label for="share-url">手机可访问的地址</label><select id="share-url"></select></div>
-      <div class="pair-share"><img id="qr" width="160" height="160" alt="本机 Web 访问地址二维码" hidden>
-        <div><p id="share-help"></p><p id="share-address"></p><p id="share-account"></p><button id="pair-network">打开本机服务设置</button></div>
+  <div data-panel="network" hidden>
+    <p id="address-intro" hidden>创建后自动生成账号和密码，默认仅本机可用。</p>
+    <section aria-label="访问范围">
+      <div id="address-service" class="setting-row" data-keywords="本机服务" hidden>
+        <div><label for="server-switch">本机登录服务</label><p id="service-effect">关闭后，使用此地址的设备都会断开。</p></div>
+        <label class="toggle"><input type="checkbox" id="server-switch" role="switch" aria-describedby="service-effect"><span aria-hidden="true"></span></label>
+      </div>
+      <div class="setting-row">
+        <div><label for="enabled">允许局域网设备连接</label><p id="access-help">仅限可信 Wi-Fi 或 Tailscale。HTTP 登录信息未加密。</p>
+          <p id="access-effect" hidden>同一账号的设备可查看会话、发送消息和执行任务。</p>
+        </div>
+        <label class="toggle"><input id="enabled" type="checkbox" role="switch" aria-describedby="access-help access-effect"><span aria-hidden="true"></span></label>
       </div>
     </section>
-    <section><h3>扫描其他设备</h3><p>扫描对方设置页里的二维码，确认地址后连接。</p>
-      <div class="actions"><button id="camera">打开摄像头</button><button id="image-file">选择二维码图片</button>
+    <section class="setting-list"><details id="login-info"><summary id="login-summary" data-keywords="登录信息 登录账号 登录密码">自定义账号和密码</summary>
+      <div class="setting-row"><label id="url-label" for="url">登录地址</label><div class="controls">
+        <select id="url"><option value="">启动后显示</option></select>
+        <button data-copy="url" class="icon-button" title="复制登录地址" aria-label="复制登录地址"><svg aria-hidden="true"><use href="#i-copy"/></svg></button>
+        <button id="address-guidance" hidden>二维码</button>
+      </div></div>
+      <div class="setting-row"><label for="account">账号</label><div class="controls">
+        <input id="account" readonly>
+        <button data-copy="account" class="icon-button" title="复制登录账号" aria-label="复制登录账号"><svg aria-hidden="true"><use href="#i-copy"/></svg></button>
+        <button id="change-account" aria-label="修改登录账号" aria-controls="account-editor" aria-expanded="false">修改</button>
+      </div></div>
+      <div class="setting-row" id="account-editor" hidden>
+        <div><label for="new-account">新邮箱</label><p id="account-help">下次登录请使用新邮箱。</p></div>
+        <div class="editor-actions"><input id="new-account" type="email" maxlength="254" autocomplete="off" spellcheck="false" required aria-describedby="account-help"><button id="cancel-account">取消</button></div>
+      </div>
+      <div class="setting-row"><label for="password">密码</label><div class="controls">
+        <input id="password" type="password" readonly placeholder="密码已隐藏">
+        <button id="reveal" aria-controls="password" aria-pressed="false">显示</button>
+        <button id="copy-password" class="icon-button" title="复制登录密码" aria-label="复制登录密码"><svg aria-hidden="true"><use href="#i-copy"/></svg></button>
+        <button id="change-password" aria-label="修改登录密码" aria-controls="password-editor" aria-expanded="false">修改</button>
+      </div></div>
+      <div class="setting-row" id="password-editor" hidden>
+        <div><label for="new-password">新密码</label><p id="password-help">至少 12 个字符。其他设备需用新密码登录。</p></div>
+        <div class="editor-actions"><input id="new-password" type="password" maxlength="1024" autocomplete="new-password" aria-describedby="password-help"><button id="cancel-password">取消</button></div>
+      </div>
+    </details>
+    <details id="network-options"><summary>网络设置</summary>
+      <div class="setting-row"><div><label for="address">监听地址</label><p>使用 Tailscale 时，选这台电脑的 Tailscale 地址。</p></div><select id="address"></select></div>
+      <div class="setting-row"><label for="port">固定端口</label><input id="port" type="number" min="1024" max="65535" required></div>
+    </details>
+    <details class="terminal-settings"><summary>Codex 终端连接</summary>
+      <div class="setting-row"><div><label for="shared-codex">与本机终端共享会话</label><p id="shared-help" hidden></p></div><label class="toggle"><input id="shared-codex" type="checkbox" role="switch"><span aria-hidden="true"></span></label></div>
+      <div class="setting-row" id="terminal-row" hidden><strong>本机终端</strong><button id="copy-terminal">复制连接命令</button></div>
+    </details>
+    <button type="button" id="open-clients" class="navigation-row" data-destination="clients">连接记录</button>
+    </section>
+    <div class="actions save-row" id="save-row" hidden>
+      <p id="restart-effect" hidden>重启会断开连接，请先保存草稿。</p>
+      <button id="reset-changes" hidden>还原</button>
+      <button id="save" class="primary" disabled>创建登录地址</button>
+    </div>
+  </div>
+  <div data-panel="clients" data-parent="network" data-title="连接记录" data-keywords="客户端连接 在线客户端" hidden>
+    <section><div class="section-heading"><h3 id="online-heading">在线设备<span class="client-count" id="online-count"></span></h3><button id="refresh-clients">刷新</button></div>
+      <p id="online-empty">正在读取…</p><ul class="client-list" id="online-clients" aria-labelledby="online-heading"></ul>
+    </section>
+    <section><h3 id="history-heading">最近连接</h3><p id="history-empty">正在读取…</p><ol class="client-list" id="client-history" aria-labelledby="history-heading"></ol></section>
+  </div>
+  <div data-panel="pairing" hidden>
+    <section><h3>用手机登录</h3>
+      <div class="setting-row" id="share-url-row" hidden><label for="share-url">登录地址</label><select id="share-url"></select></div>
+      <div class="pair-share"><img id="qr" width="160" height="160" alt="手机登录二维码" hidden>
+        <div><p id="share-help" role="status"></p><p id="share-address"></p><p id="share-account"></p><button id="pair-network">设置登录地址</button></div>
+      </div>
+    </section>
+    <section><h3>扫描其他设备的二维码</h3>
+      <div class="actions"><button id="camera">打开摄像头</button><button id="image-file">选择图片</button>
       <input id="qr-file" type="file" accept="image/*" hidden><button id="stop-camera" hidden>停止扫描</button></div>
       <video id="preview" muted playsinline hidden></video><p id="scan-status" role="status"></p>
-      <div id="scan-result" hidden><output id="scan-address"></output> <button class="primary" id="connect-scan">连接此服务器</button></div>
+      <div id="scan-result" hidden><output id="scan-address"></output> <button class="primary" id="connect-scan">确认连接</button></div>
+    </section>
+    <section class="setting-list"><details><summary>连接状态</summary>
+      <div class="setting-row"><strong>本机登录服务</strong><span class="status" id="check-server"></span></div>
+      <div class="setting-row"><strong>局域网访问</strong><span class="status" id="check-lan"></span></div>
+      <div class="setting-row"><strong>本机会话服务</strong><span class="status" id="check-host"></span></div>
+    </details></section>
+  </div>
+  <div data-panel="tools" hidden>
+    <section class="setting-list">
+      <button type="button" class="navigation-row" id="open-overview" data-destination="overview">运行概览</button>
+      <div class="setting-row" data-keywords="重启会话服务">
+        <div><strong>本机会话服务</strong><p id="host-update" hidden>更新已就绪，请等任务结束后再重启。</p></div>
+        <button id="retry-host">重试启动</button>
+      </div>
+      <div class="setting-row"><strong>自建登录服务</strong><button id="restart">重启服务</button></div>
+      <details id="maintenance-files"><summary>日志与数据</summary>
+        <div class="setting-row"><strong>本机会话服务</strong><div class="actions"><button id="host-log">查看日志</button><button id="host-process-log">进程日志</button></div></div>
+        <div class="setting-row"><strong>文件夹</strong><div class="actions"><button id="logs">打开日志目录</button><button id="data">打开数据目录</button></div></div>
+      </details>
+    </section>
+    <section class="setting-list">
+      <details id="window-settings"><summary>窗口与启动</summary>
+        <button class="navigation-row" id="show-main">打开主窗口</button>
+        <button class="navigation-row" id="return-home">返回主页</button>
+        <button class="navigation-row" id="setup-guide">打开启动引导</button>
+      </details>
+      <div class="setting-row"><div><strong>退出 XW Code</strong><p>已连接的设备会断开。</p></div><button id="quit" class="danger">退出</button></div>
     </section>
   </div>
-  <div data-panel="tools" data-description="" hidden>
-    <section><h3>窗口与启动</h3>
-      <div class="setting-row"><strong>主窗口</strong><button id="show-main">打开主窗口</button></div>
-      <div class="setting-row"><strong>XW Code 主页</strong><button id="return-home">返回主页</button></div>
-      <div class="setting-row"><strong>启动引导</strong><button id="setup-guide">打开引导</button></div>
-    </section>
-    <section><h3>服务维护</h3>
-      <div class="setting-row"><strong>服务日志</strong><button id="logs">打开日志目录</button></div>
-      <div class="setting-row"><strong>服务数据</strong><button id="data">打开数据目录</button></div>
-      <div class="setting-row"><div><strong>本机会话服务</strong><p id="host-update" hidden>新版本已就绪，请在本机任务结束后重启会话服务。</p></div><div class="actions"><button id="host-log">查看日志</button><button id="host-process-log">进程日志</button><button id="retry-host">重试启动</button></div></div>
-      <div class="setting-row"><strong>本机服务</strong><button id="restart">重启服务</button></div>
-      <div class="setting-row"><div><strong>退出桌面服务</strong><p>退出后，已连接的设备将断开。</p></div><button id="quit">退出</button></div>
-    </section>
-  </div>
-  <div data-panel="about" data-description="" hidden>
+  <div data-panel="about" hidden>
     <section>
       <div class="about-product"><img src="../assets/icon.png" width="48" height="48" alt="">
         <div><h3>XW Code</h3><p>桌面版 <span id="about-version"></span></p></div>
@@ -201,32 +339,46 @@
         </div>
       </div>
       <div class="setting-row" id="auto-download-row" hidden>
-        <div><label for="auto-download">自动下载更新</label><p id="auto-download-help">发现新版本时自动在后台下载。安装前仍需确认。</p></div>
+        <div><label for="auto-download">自动下载更新</label><p id="auto-download-help">后台下载，安装前仍需确认。</p></div>
         <label class="toggle"><input id="auto-download" type="checkbox" role="switch" aria-describedby="auto-download-help"><span aria-hidden="true"></span></label>
       </div>
     </section>
-    <section><h3>开源许可</h3>
-      <details class="about-license"><summary>查看 MIT 许可证</summary><pre id="about-license-text"></pre></details>
+    <section class="setting-list">
+      <details class="about-license"><summary>MIT 开源许可</summary><pre id="about-license-text"></pre></details>
     </section>
   </div>
 </div></main>
 <dialog class="settings-dialog" id="add-host-dialog" aria-labelledby="add-host-title">
-  <h3 id="add-host-title">添加主机</h3>
-  <div class="setting-row"><label for="host-shell">目标电脑</label><select id="host-shell">
-    <option value="powershell">Windows 桌面版</option><option value="bash">macOS 桌面版</option>
-    <option value="source-powershell">源码版 · PowerShell</option><option value="source-bash">源码版 · Bash / Zsh</option>
-  </select></div>
-  <p id="host-setup-instructions"></p>
-  <p>输入当前服务器账号的密码并保持终端开启。主机上线后会自动出现在列表中。</p>
-  <p id="host-loopback" hidden>当前地址仅限本机。请在目标电脑上输入可访问的服务器地址。</p>
-  <details class="host-command-preview"><summary>查看连接命令</summary><pre id="host-command"></pre><p>要重新添加已移除的主机，请先停止那台电脑上的旧 Host，并使用支持重新授权的新版 Host。</p></details>
-  <div class="actions"><button type="button" id="close-add-host">关闭</button><button type="button" id="copy-host-command" class="primary">复制连接命令</button></div>
+  <h3 id="add-host-title">添加另一台电脑</h3>
+  <ol class="add-computer-steps">
+    <li>在另一台电脑打开 XW Code，点「添加这台电脑」。</li>
+    <li>用同一地址和账号登录。
+      <div id="other-address-row" class="setting-row">
+        <select id="other-address" aria-label="登录地址"></select>
+        <button type="button" id="copy-other-address">复制地址</button>
+      </div>
+      <p id="host-loopback" hidden></p>
+      <button type="button" id="other-network" hidden>设置局域网访问</button>
+      <div id="other-account"></div>
+    </li>
+    <li>点「允许远程访问这台电脑」并确认。保持 XW Code 运行。</li>
+  </ol>
+  <details class="host-command-preview" id="host-advanced"><summary>使用命令行添加</summary>
+    <div class="setting-row"><label for="host-shell">目标电脑</label><select id="host-shell">
+      <option value="powershell">Windows 桌面版</option><option value="bash">macOS 桌面版</option>
+      <option value="source-powershell">源码版 · PowerShell</option><option value="source-bash">源码版 · Bash / Zsh</option>
+    </select></div>
+    <p id="host-setup-instructions"></p>
+    <p>输入密码后保持终端开启。重新添加前，先停止旧 Host，并使用支持重新授权的版本。</p>
+    <pre id="host-command"></pre><button type="button" id="copy-host-command">复制连接命令</button>
+  </details>
+  <div class="actions"><button type="button" id="close-add-host" class="primary">返回并刷新列表</button></div>
 </dialog>
 <dialog class="settings-dialog" id="remove-host-dialog" aria-labelledby="remove-host-title" aria-describedby="remove-host-description">
   <form id="remove-host-form">
-    <h3 id="remove-host-title">移除离线主机？</h3>
+    <h3 id="remove-host-title">移除离线电脑？</h3>
     <p id="remove-host-description"></p>
-    <div id="remove-host-auth" hidden><label for="remove-host-password">当前服务器账号密码</label>
+    <div id="remove-host-auth" hidden><label for="remove-host-password">登录密码</label>
       <input type="password" id="remove-host-password" autocomplete="current-password"></div>
     <p id="remove-host-error" role="alert"></p>
     <div class="actions"><button type="button" id="cancel-remove-host" autofocus>取消</button><button type="submit" id="confirm-remove-host" class="danger">确认移除</button></div>
@@ -234,8 +386,8 @@
 </dialog>
 <dialog class="settings-dialog" id="switch-draft-confirmation" aria-labelledby="switch-draft-title" aria-describedby="switch-draft-detail">
   <form method="dialog">
-    <h3 id="switch-draft-title">切换服务器？</h3>
-    <p id="switch-draft-detail">当前工作区有未发送的草稿。切换后，草稿中的文字和附件会丢失。</p>
+    <h3 id="switch-draft-title">更换登录地址？</h3>
+    <p id="switch-draft-detail">切换后，未发送的文字和附件会丢失。</p>
     <div class="actions"><button value="keep">保留草稿</button><button value="discard" autofocus>放弃草稿</button></div>
   </form>
 </dialog>
@@ -244,10 +396,49 @@
 
 const bridge=window.desktopShell
 const el=id=>document.getElementById(id)
+// Compare with the fields as loaded, including the selected network default. Never
+// keep a second copy of a password, or reset an edit on a background refresh.
+function networkSelection() {
+  return [el('enabled').checked, el('address').value, el('port').value, el('shared-codex').checked]
+}
+let savedSelection
+function hasNetworkChanges() {
+  return savedSelection && (networkSelection().some((value, index) => value !== savedSelection[index]) ||
+    (!el('account-editor').hidden && el('new-account').value !== el('account').value) || el('new-password').value !== '')
+}
+function updateSaveRow() {
+  if (!savedSelection) return
+  const changed = hasNetworkChanges()
+  el('save-row').hidden = el('address-intro').hidden && !changed
+  el('reset-changes').hidden = !changed
+  const running = el('server-switch').checked
+  el('restart-effect').hidden = !running
+  el('server-switch').disabled = switchingService || (!running && changed)
+  el('service-effect').textContent = running ? '关闭后，使用此地址的设备都会断开。'
+    : changed ? '请保存更改后启动，或还原设置。' : '开启后可用原账号和密码登录。'
+}
+let switchingService = false
+const networkPanel = document.querySelector('[data-panel=network]')
+networkPanel.addEventListener('input', event => {
+  if (event.target.id !== 'server-switch') updateSaveRow()
+})
+el('reset-changes').onclick = () => {
+  const [enabled, address, port, shared] = savedSelection
+  el('enabled').checked = enabled
+  el('access-effect').hidden = !enabled
+  el('address').value = address
+  el('port').value = port
+  el('shared-codex').checked = shared
+  showAccountEditor(false)
+  showPasswordEditor(false)
+  hidePassword()
+  el('page-title').focus()
+}
 function showAccountEditor(open) {
   el('account-editor').hidden = !open
   el('change-account').setAttribute('aria-expanded', String(open))
   el('new-account').value = open ? el('account').value : ''
+  updateSaveRow()
   if (open) {
     el('new-account').focus()
     el('new-account').select()
@@ -265,6 +456,7 @@ function showPasswordEditor(open) {
   else {
     el('new-password').value = ''
     el('new-password').setCustomValidity('')
+    updateSaveRow()
   }
 }
 el('change-password').onclick = () => showPasswordEditor(true)
@@ -277,29 +469,38 @@ el('new-password').onkeydown = event => {
 }
 el('setup-guide').onclick=()=>run(()=>bridge.openSetupGuide())
 el('new-password').placeholder='留空自动生成或沿用已有密码'
+el('enabled').onchange = () => {
+  el('network-options').open = el('enabled').checked
+  el('access-effect').hidden = !el('enabled').checked
+}
 function networkValues() {
   const editingAccount = !el('account-editor').hidden
+  if (editingAccount && !el('new-account').validity.valid) el('login-info').open = true
   if (editingAccount && !el('new-account').reportValidity()) return
   const password = el('new-password')
   password.setCustomValidity(password.value && password.value.length < 12 ? '请至少输入 12 个字符' : '')
+  if (!password.validity.valid) el('login-info').open = true
+  if (!el('port').validity.valid) el('network-options').open = true
   if (!password.reportValidity() || !el('port').reportValidity()) return
   const shared = el('shared-codex')
   return { ...(editingAccount && {account: el('new-account').value}), password: password.value, enabled: el('enabled').checked, sharedCodex: shared.disabled ? undefined : shared.checked, address: el('address').value, port: Number(el('port').value) }
 }
 el('server-switch').onchange=()=>run(async()=>{
   const control=el('server-switch')
-  control.disabled=true
-  try {
-    if (control.checked) {
-      const values = networkValues()
-      if (!values) return
-      await bridge.configureServer(values)
-    }
-    else await bridge.toggleServer(false)
-    showAccountEditor(false)
-    showPasswordEditor(false)
+  const starting = control.checked
+  control.checked = !starting
+  // The switch controls the saved service. Apply drafts only via the explicit Save action.
+  switchingService = true
+  networkPanel.inert = true
+  hidePassword()
+  updateSaveRow()
+  try { await bridge.toggleServer(starting) }
+  finally {
+    switchingService = false
+    networkPanel.inert = false
+    updateSaveRow()
+    await refresh()
   }
-  finally { control.disabled=false; await refresh() }
 })
 let noticeTimer
 function notice(text = '', kind = 'info') {
@@ -316,18 +517,23 @@ let pollInFlight = false
 const categoryButtons = [...document.querySelectorAll('[data-page]')]
 const panels = [...document.querySelectorAll('[data-panel]')]
 const searchField = el('settings-search')
-// Index only the static setting names and descriptions, before live values are filled in.
+const backButton = el('section-back')
+const sectionLinks = [...document.querySelectorAll('[data-panel] [data-destination]')]
+// Index labels before the bridge supplies account, address and device values.
 const searchIndex = new Map(panels.map(panel => {
   const page = panel.dataset.panel
   const button = categoryButtons.find(item => item.dataset.page === page)
   const title = panel.dataset.title || button?.textContent.trim() || ''
-  const terms = [title, button?.dataset.keywords, panel.dataset.keywords, panel.dataset.description, panel.textContent]
-  const fields = [...panel.querySelectorAll('.setting-row, h3, summary, .section-heading button, .actions > button')]
-    .filter(node => !node.closest('[hidden]:not([data-panel])'))
-    .map(node => ({
-      node, label: (node.querySelector('strong, label[for]') || node).textContent.trim(),
-      text: node.textContent.toLowerCase(),
-    }))
+  const terms = [title, button?.dataset.keywords, panel.dataset.keywords, page === 'setup' ? '' : panel.textContent]
+  const fields = [...panel.querySelectorAll('.setting-row, h3, summary, .navigation-row, .section-heading button, .actions > button')]
+    .filter(node => node.dataset.keywords || !node.closest('[hidden]:not([data-panel])'))
+    .concat([...document.querySelectorAll(`[data-search-page="${page}"] > button`)])
+    .map(node => {
+      const label = node.ariaLabel || (node.querySelector('strong, label[for]') || node).textContent.trim()
+      const text = [label, node.textContent, node.dataset.keywords].join(' ').toLowerCase()
+      terms.push(text)
+      return { node, label, text }
+    })
   return [page, { title, fields, text: terms.filter(Boolean).join(' ').toLowerCase() }]
 }))
 const searchTargets = new Map()
@@ -365,15 +571,35 @@ document.querySelector('.settings-sidebar').addEventListener('keydown', event =>
     items[(items.indexOf(event.target) + step + items.length) % items.length].focus()
   }
 })
+// Keep the entry point in the route. Forward may recreate the entire settings view.
+const computerPages = new Map([
+  ['hosts-setup', { panel: 'setup', trigger: 'host-create-address' }],
+  ['invite-setup', { panel: 'setup', parent: 'invite' }],
+  ['hosts-join', { panel: 'hosts', trigger: 'share-computer', title: '添加这台电脑' }],
+  ['add-computer', { panel: 'endpoints', trigger: 'host-server-login', title: '添加这台电脑' }],
+  ['use-computer', { panel: 'endpoints', trigger: 'manage-endpoints', title: '使用其他电脑' }],
+])
 let pageSelected = false
-function selectPage(requested) {
-  const section = requested
-  if (isHostDetailsRoute(section)) requested = 'hosts'
+let currentSection
+function selectPage(section) {
+  const previous = currentSection
+  currentSection = section
+  const child = computerPages.get(section)
+  const guided = section === 'setup' || section === 'join'
+  root.toggleAttribute('data-computer-flow', guided)
+  const requested = isHostDetailsRoute(section) || section === 'join' || section === 'invite' ? 'hosts' : child?.panel || section
   const selectedPanel = panels.find(panel => panel.dataset.panel === requested) ?? panels[0]
   const page = selectedPanel.dataset.panel
   const category = selectedPanel.dataset.parent || page
-  el('settings-page-header').hidden = isHostDetailsRoute(section)
-  el('endpoints-back').hidden = page !== 'endpoints'
+  el('settings-page-header').hidden = guided || isHostDetailsRoute(section)
+  el('computer-actions').hidden = page !== 'hosts' || joiningComputer()
+  el('address-next').hidden = page !== 'network' || !el('server-switch').checked
+  backButton.hidden = guided || (page === category && !child)
+  if (!backButton.hidden) {
+    const label = child?.parent === 'invite' ? '返回添加另一台电脑' : '返回' + searchIndex.get(category).title
+    backButton.title = label
+    backButton.setAttribute('aria-label', label)
+  }
   notice()
   if (page === 'about' && !el('about-version').textContent) void run(async () => {
     const info = await bridge.getAboutInfo()
@@ -387,41 +613,94 @@ function selectPage(requested) {
   searchField.value = ''
   filterCategories()
   if (page !== 'pairing') stopScanner()
-  panels.forEach(panel => {
-    panel.hidden = panel.dataset.panel !== page
-    if (!panel.hidden) el('page-description').textContent = panel.dataset.description
-  })
+  panels.forEach(panel => { panel.hidden = panel !== selectedPanel })
   document.querySelector('main').scrollTop = 0
   categoryButtons.forEach(button => {
     if (button.dataset.page === category) {
       button.setAttribute('aria-current','page')
-      el('page-title').textContent = selectedPanel.dataset.title || button.textContent
+      if (section !== previous || page !== 'setup') el('page-title').textContent = child?.title || selectedPanel.dataset.title || button.textContent
     } else button.removeAttribute('aria-current')
   })
   if (page === 'clients') void refreshClients()
-  if (page === 'endpoints') void run(refreshEndpoints)
-  if (page === 'hosts') selectHostManagement(section)
-  else resetHostManagement()
+  if (connectingPage && connectingPage.section !== section) {
+    setConnecting(null)
+    if (el('switch-draft-confirmation').open) el('switch-draft-confirmation').close('keep')
+  }
+  if (page === 'endpoints') {
+    el('endpoint-hint').hidden = !child
+    el('endpoint-hint').textContent = section === 'add-computer' ? '登录后，确认允许远程访问才会共享这台电脑。'
+      : section === 'use-computer' ? '登录后可以使用其他电脑，不会共享这台电脑。' : ''
+    if (previous !== section) {
+      el('endpoint-url').value = ''
+      setConnecting(null)
+      if (child) {
+        const target = matchMedia('(pointer: coarse)').matches ? el('page-title') : el('endpoint-url')
+        target.focus({ preventScroll: true })
+      }
+      void run(refreshEndpoints)
+    }
+  }
+  computerSetup.select(page, previous)
+  const directory = page === 'hosts' ? selectHostManagement(section, previous) : resetHostManagement()
+  if (section === 'hosts') {
+    const trigger = computerPages.get(previous)?.trigger || (previous === 'endpoints' && 'manage-endpoints')
+    if (trigger) void restoreComputerFocus(trigger, directory)
+  }
+  return directory
+}
+async function restoreComputerFocus(trigger, directory) {
+  const heading = el('page-title')
+  heading.focus({ preventScroll: true })
+  await directory
+  if (currentSection !== 'hosts' || document.activeElement !== heading) return
+  const link = trigger === 'host-create-address' && el('connect-phone').checkVisibility() ? el('connect-phone') : el(trigger)
+  if (link.checkVisibility() && !link.disabled) link.focus()
+}
+function setComputerBusy(busy) {
+  backButton.disabled = busy
+  document.querySelector('.settings-sidebar').inert = busy
 }
 function navigatePage(page) {
-  selectPage(page)
+  const directory = selectPage(page)
   settingsView?.selectSection(page)
+  if (page === 'pairing') void run(refresh)
+  return directory
 }
-categoryButtons.forEach(button => button.onclick = () => {
+categoryButtons.forEach(button => button.onclick = async () => {
   const target = searchTargets.get(button)
   const searching = Boolean(searchField.value.trim())
-  navigatePage(button.dataset.destination || button.dataset.page)
+  const destination = button.dataset.destination || button.dataset.page
+  const directory = navigatePage(destination === 'setup' ? 'hosts-setup' : destination)
   if (!searching) return
   const details = target?.closest('details')
   if (details) details.open = true
-  const row = target?.checkVisibility() ? target : el('page-title')
-  const control = row.querySelector('input:enabled, select:enabled') || row
+  const heading = el('page-title')
+  if (directory && target && (!target.checkVisibility() || target.disabled)) {
+    // The signed-in directory determines which computer actions are available.
+    heading.focus()
+    await directory
+    if (currentSection !== 'hosts' || document.activeElement !== heading) return
+  }
+  const row = target?.checkVisibility() && !target.disabled ? target : heading
+  const control = row.querySelector('input:enabled, select:enabled, button:enabled') || row
   if (!control.matches('input, select, summary, button:enabled')) control.tabIndex = -1
   control.focus({ preventScroll: true })
   row.scrollIntoView({ block: 'center' })
 })
-el('manage-endpoints').onclick = () => { navigatePage('endpoints'); el('endpoints-back').focus() }
-el('endpoints-back').onclick = () => { navigatePage('hosts'); el('manage-endpoints').focus() }
+for (const link of sectionLinks) {
+  link.onclick = () => {
+    const destination = link.dataset.destination
+    navigatePage(destination)
+    if (!computerPages.has(destination)) backButton.focus()
+  }
+}
+backButton.onclick = () => {
+  const panel = panels.find(item => !item.hidden)
+  const parent = computerPages.get(currentSection)?.parent || panel.dataset.parent || 'hosts'
+  const link = sectionLinks.find(item => item.dataset.destination === panel.dataset.panel)
+  navigatePage(parent)
+  if (parent !== 'hosts') link?.focus()
+}
 el('rail-service-info').addEventListener('beforetoggle', event => {
   if (event.newState === 'open') void poll()
 })
@@ -475,40 +754,58 @@ async function refreshClients() {
     el('online-clients').replaceChildren(...online.map(device => clientRow(device, true)))
     el('client-history').replaceChildren(...history.map(device => clientRow(device, false)))
     el('online-count').textContent = String(online.length)
-    el('online-empty').textContent = online.length ? '' : '当前没有在线客户端。'
-    el('history-empty').textContent = history.length ? '' : '暂无连接记录。'
+    el('online-empty').textContent = online.length ? '' : '暂无在线设备'
+    el('history-empty').textContent = history.length ? '' : '暂无连接记录'
   } catch (error) {
     el('online-clients').replaceChildren()
     el('client-history').replaceChildren()
     el('online-count').textContent = ''
     const needsRestart = !bridge.getClientConnections || /No handler registered/i.test(error.message)
-    el('online-empty').textContent = needsRestart ? '重启桌面应用后即可查看客户端连接。' : '暂时无法读取客户端连接，请刷新重试。'
+    el('online-empty').textContent = needsRestart ? '请重启 XW Code 后查看。' : '读取失败，请刷新重试。'
     el('history-empty').textContent = ''
   } finally {
     button.disabled = false
     clientsLoading = false
   }
 }
+let refreshRequest = 0
 async function refresh() {
+  const request = ++refreshRequest
   const [info, health] = await Promise.all([bridge.getServerInfo(), bridge.serviceHealth()])
+  if (request !== refreshRequest) return
   const ready = info.phase === 'ready'
+  const firstSetup = !ready && !info.passwordSet
+  if (!initialized || el('address-intro').hidden === firstSetup) {
+    el('address-intro').hidden = !firstSetup
+    el('address-service').hidden = firstSetup
+    el('login-info').open = !firstSetup
+    el('login-summary').textContent = firstSetup ? '自定义账号和密码' : '登录信息'
+  }
   el('server-switch').checked = ready
+  el('address-next').hidden = !ready || currentSection !== 'network'
+  el('address-guidance').hidden = !ready || !info.network.enabled
+  el('host-create-label').textContent = ready ? '打开本机工作区' : firstSetup ? '设置第一台电脑' : '重新开启登录地址'
+  el('host-create-hint').textContent = ready ? '使用这台电脑上的登录地址' : firstSetup ? '创建登录地址和账号' : '沿用原账号和密码'
+  el('host-create-address').onclick = () => ready ? run(bridge.openConsole) : navigatePage('hosts-setup')
   el('new-password').placeholder = info.passwordSet ? '留空沿用已有密码' : '留空自动生成随机密码'
   el('copy-password').disabled = !info.passwordSet
   el('reveal').disabled = !info.passwordSet
   el('change-password').textContent = info.passwordSet ? '修改' : '设置'
   el('password').placeholder = info.passwordSet ? '密码已隐藏' : '启动服务后生成密码'
-  for (const id of ['console','restart','retry-host']) el(id).disabled = !ready
-  el('save').textContent = ready ? '保存并重启服务' : '保存并启动服务'
+  for (const id of ['console','restart']) el(id).disabled = !ready
+  el('retry-host').disabled = !(info.hostEnabled ?? ready)
+  el('save').textContent = firstSetup ? '创建登录地址' : ready ? '保存并重启服务' : '保存并启动服务'
   updateUrlOptions(el('url'), info.urls, ready ? '当前监听地址不可用' : '启动后显示')
   document.querySelector('[data-copy=url]').disabled = !el('url').value
-  el('url-label').textContent = info.instanceKind === 'preview' ? '预览服务地址' : '服务地址'
+  el('url-label').textContent = info.instanceKind === 'preview' ? '预览版登录地址' : '登录地址'
   el('terminal-row').hidden = !info.sharedTerminal
   el('copy-terminal').onclick = () => run(() => copy(info.sharedTerminal))
   if (info.externalCodex) {
-    el('shared-help').textContent = '正在使用启动环境指定的共享 Codex 服务。'
+    el('shared-help').hidden = false
+    el('shared-help').textContent = '由启动时的环境变量指定。'
     el('shared-codex').disabled = true
   }
+  if (!info.passwordSet || el('account').value !== info.account) hidePassword()
   el('account').value = info.account
   el('account').title = el('account').value
   el('host-health').textContent = info.hostOnline ? '已连接' : '未连接'
@@ -522,7 +819,7 @@ async function refresh() {
   const serverLabels = { online: '已启动', stopped: '未启动', starting: '正在启动', error: '异常' }
   const serviceButton = el('rail-network')
   serviceButton.dataset.state = localState
-  serviceButton.title = '本机服务' + serverLabels[localState]
+  serviceButton.title = '自建服务' + serverLabels[localState]
   serviceButton.setAttribute('aria-label', serviceButton.title + '，查看状态')
   if (!settingsView?.embedded) {
     el('rail-service-status').dataset.state = localState
@@ -534,15 +831,16 @@ async function refresh() {
     el('rail-service-address').textContent = addresses.join('\n')
   }
   if (localState === 'starting') el('server-health').textContent = '正在启动'
-  indicator('connection-health', health.connection, '尚未选择服务器')
+  indicator('connection-health', health.connection, '尚未登录')
   el('connection-target').textContent = health.target || ''
   el('connection-target').hidden = !health.target
   const addressList = JSON.stringify(info.addresses)
   if (listedAddresses !== addressList) {
     const selected = listedAddresses === undefined ? info.network.address : el('address').value
     const options = [new Option('所有本机 IPv4 地址', '0.0.0.0'), ...info.addresses.map(address => new Option(address, address))]
-    if (selected && !options.some(option => option.value === selected)) {
-      const missing = new Option(selected + '（当前不可用）', selected)
+    for (const address of [selected, initialized && savedSelection[1]]) {
+      if (!address || options.some(option => option.value === address)) continue
+      const missing = new Option(address + '（当前不可用）', address)
       missing.disabled = true
       options.push(missing)
     }
@@ -552,11 +850,15 @@ async function refresh() {
   }
   if (!initialized) {
     if (!pageSelected) selectPage(health.section)
+    el('save').disabled = false
     el('port').value = info.network.port
     el('enabled').checked = info.network.enabled
+    el('access-effect').hidden = !info.network.enabled
     el('shared-codex').checked = Boolean(info.network.sharedCodex || info.externalCodex)
+    savedSelection = networkSelection()
     initialized = true
   }
+  updateSaveRow()
   if (!document.querySelector('[data-panel=pairing]').hidden) await renderShare(info)
   if (info.error) notice(info.error, 'service-error')
   else if (el('message').dataset.kind === 'service-error') notice()
@@ -571,19 +873,28 @@ function updateUrlOptions(select, urls, placeholder) {
 }
 async function copy(value) {
   await bridge.copyText(value)
-  notice('已复制到剪贴板')
+  notice('已复制')
 }
 document.querySelectorAll('[data-copy]').forEach(button=>button.onclick=()=>run(()=>copy(el(button.dataset.copy).value)))
+let passwordRequest = 0
+let passwordTimer
 function hidePassword() {
+  passwordRequest++
+  clearTimeout(passwordTimer)
   el('password').value=''
   el('password').type='password'
   el('reveal').textContent='显示'
   el('reveal').setAttribute('aria-pressed','false')
 }
+window.addEventListener('blur', hidePassword)
+document.addEventListener('visibilitychange', () => { if (document.hidden) hidePassword() })
+el('login-info').addEventListener('toggle', () => { if (!el('login-info').open) hidePassword() })
 el('reveal').onclick=()=>run(async()=>{
   if(el('password').type==='text') { hidePassword(); return }
-  const password=await bridge.getServerPassword()
-  if(document.querySelector('[data-panel=network]').hidden) return
+  const request = ++passwordRequest
+  const password = await bridge.getServerPassword()
+  if (request !== passwordRequest || document.hidden || currentSection !== 'network' || !el('login-info').open) return
+  passwordTimer = setTimeout(hidePassword, 30000)
   el('password').value=password
   el('password').type='text'
   el('reveal').textContent='隐藏'
@@ -591,17 +902,27 @@ el('reveal').onclick=()=>run(async()=>{
 })
 el('copy-password').onclick=()=>run(async()=>copy(await bridge.getServerPassword()))
 el('save').onclick = () => run(async () => {
+  updateSaveRow()
+  if (el('save-row').hidden || switchingService) return
   const values = networkValues()
   if (!values) return
+  const creating = !el('address-intro').hidden
+  hidePassword()
+  networkPanel.inert = true
   el('save').disabled = true
+  if (creating) el('save').textContent = '正在创建…'
   try {
+    const selected = networkSelection()
     await bridge.configureServer(values)
+    savedSelection = selected
     showAccountEditor(false)
     showPasswordEditor(false)
-    hidePassword()
     await refresh()
-    notice(values.account ? '登录信息已保存。下次登录请使用新邮箱。' : values.password ? '密码已保存。请在其他设备上使用新密码登录。' : '设置已保存，本机服务已启动。')
+    if (creating) document.querySelector('main').scrollTop = 0
+    notice(creating ? '登录地址已创建' : values.account ? '登录信息已保存' : values.password ? '密码已更新' : '设置已保存')
   } finally {
+    networkPanel.inert = false
+    if (!el('address-intro').hidden) el('save').textContent = '创建登录地址'
     el('save').disabled = false
   }
 })
@@ -616,23 +937,31 @@ async function openPath(open) {
   const error = await open()
   if (error) throw new Error(error)
 }
+let connectingPage
+function setConnecting(page) {
+  connectingPage = page
+  const busy = !!page
+  el('endpoint-url').disabled = busy
+  el('endpoint-list').inert = busy
+  el('endpoint-submit').disabled = busy
+  el('endpoint-submit').textContent = busy ? '正在连接…' : currentSection === 'endpoints' ? '连接并保存' : '下一步'
+}
 async function connectEndpoint(address) {
-  if (el('endpoint-form').dataset.busy) return
-  const buttons = [...document.querySelectorAll('[data-panel=endpoints] button')]
-  el('endpoint-form').dataset.busy = 'true'
-  buttons.forEach(button => { button.disabled = true })
+  if (connectingPage) return
+  const page = { section: currentSection }
+  setConnecting(page)
   try {
     const result = await bridge.connectAddress(address)
-    if (result?.needsDraftConfirmation) {
-      const dialog = el('switch-draft-confirmation')
-      dialog.returnValue = ''
-      const decision = new Promise(resolve => dialog.addEventListener('close', () => resolve(dialog.returnValue), { once: true }))
-      dialog.showModal()
-      if (await decision === 'discard') await bridge.connectAddress(address, true)
-    }
+    if (connectingPage !== page || !result?.needsDraftConfirmation) return
+    const dialog = el('switch-draft-confirmation')
+    dialog.returnValue = ''
+    const decision = new Promise(resolve => dialog.addEventListener('close', () => resolve(dialog.returnValue), { once: true }))
+    dialog.showModal()
+    if (await decision === 'discard' && connectingPage === page) await bridge.connectAddress(address, true)
+  } catch (error) {
+    if (connectingPage === page) notice(error.message.replace(/^Error invoking remote method '[^']+': (Error: )?/, ''), 'error')
   } finally {
-    delete el('endpoint-form').dataset.busy
-    buttons.forEach(button => { button.disabled = false })
+    if (connectingPage === page) setConnecting(null)
   }
 }
 function endpointAction(label, handler) {
@@ -642,9 +971,20 @@ function endpointAction(label, handler) {
   button.onclick = () => run(handler)
   return button
 }
+let endpointRequest = 0
 async function refreshEndpoints() {
-  const { current, local, saved } = await bridge.getServerEndpoints()
-  const origins = [...new Set([current, local, ...saved].filter(Boolean))]
+  const request = ++endpointRequest
+  const section = currentSection
+  const adding = section === 'add-computer'
+  el('endpoint-list').replaceChildren()
+  el('saved-endpoints').hidden = el('no-endpoints').hidden = true
+  const isCurrent = () => request === endpointRequest && currentSection === section
+  const endpoints = await bridge.getServerEndpoints().catch(error => {
+    if (isCurrent()) throw error
+  })
+  if (!isCurrent()) return
+  const { current, local, saved } = endpoints
+  const origins = [...new Set([current, local, ...saved].filter(origin => origin && (!adding || origin !== local)))]
   const rows = origins.map(origin => {
     const row = document.createElement('div')
     row.className = 'setting-row endpoint-row'
@@ -652,7 +992,7 @@ async function refreshEndpoints() {
     const address = document.createElement('strong')
     address.textContent = origin
     name.append(address)
-    const labels = [current === origin && '当前服务器', local === origin && '本机服务'].filter(Boolean)
+    const labels = [section === 'endpoints' && current === origin && '使用中', local === origin && '自建服务'].filter(Boolean)
     if (labels.length) {
       const info = document.createElement('p')
       info.textContent = labels.join(' · ')
@@ -660,15 +1000,18 @@ async function refreshEndpoints() {
     }
     const actions = document.createElement('div')
     actions.className = 'actions'
-    if (origin !== current) actions.append(endpointAction('连接', () => connectEndpoint(origin)))
+    if (origin !== current || adding || section === 'use-computer') {
+      actions.append(endpointAction('连接', () => connectEndpoint(origin)))
+    }
     if (saved.includes(origin)) actions.append(endpointAction('从列表移除', async () => {
       await bridge.forgetServerEndpoint(origin)
-      await refreshEndpoints()
+      if (isCurrent()) await refreshEndpoints()
     }))
     row.append(name, actions)
     return row
   })
   el('endpoint-list').replaceChildren(...rows)
+  el('saved-endpoints').hidden = !rows.length
   el('no-endpoints').hidden = rows.length > 0
 }
 el('endpoint-form').onsubmit = event => {
@@ -677,7 +1020,7 @@ el('endpoint-form').onsubmit = event => {
 }
 action('refresh', refresh)
 action('open-update', () => bridge.openUpdateRelease())
-el('open-clients').onclick = () => navigatePage('clients')
+el('address-guidance').onclick = () => navigatePage('pairing')
 el('refresh-clients').onclick = refreshClients
 action('retry-host', async () => { await bridge.retryHost(); await refresh() })
 action('host-log', () => openPath(bridge.openHostLog))
@@ -687,16 +1030,23 @@ action('data', () => openPath(bridge.openDataFolder))
 action('restart', async () => { await bridge.restartServices(); await refresh() })
 el('remote').onclick = () => navigatePage('endpoints')
 action('console', bridge.openConsole)
+action('address-open', bridge.openConsole)
 action('home', bridge.returnHome)
 action('show-main', bridge.showMainWindow)
 action('return-home', bridge.returnHome)
-el('pair-network').onclick = () => navigatePage('network')
+el('pair-network').onclick = () => {
+  navigatePage('network')
+  if (el('share-url').value) {
+    el('login-info').open = true
+    el('login-summary').focus()
+  } else el('enabled').focus()
+}
 bridge.onSettingsSection(page => { selectPage(page); void run(refresh) })
-action('quit', () => { if (confirm('退出后，已连接的设备将断开。确定退出桌面服务？')) return bridge.quitApp() })
+action('quit', () => { if (confirm('退出 XW Code？已连接的设备将断开。')) return bridge.quitApp() })
 async function poll() {
-  if (pollInFlight || document.hidden || el('server-switch').disabled || el('save').disabled) return
+  if (pollInFlight || document.hidden || switchingService || (initialized && el('save').disabled)) return
   pollInFlight = true
-  try { await Promise.all([refresh(), refreshClients(), refreshManagedHosts()]) }
+  try { await Promise.all([refresh(), refreshClients(), refreshManagedHosts(), computerSetup.read()]) }
   catch (error) { notice(error.message, 'error') }
   finally { pollInFlight = false }
 }
@@ -704,18 +1054,23 @@ async function poll() {
 <script src="../node_modules/jsqr/dist/jsQR.js"></script>
 <script src="pairing.js"></script>
 <script src="host-management.js"></script>
+<script src="computer-setup.js"></script>
 <script src="settings-dsh.js"></script>
 <script src="settings-updates.js"></script>
 <script>
-document.querySelector('[data-page=pairing]').addEventListener('click', () => run(refresh))
 if (initialSection) selectPage(initialSection)
 if (pendingSection) pendingSection.then(section => {
   if (!pageSelected && section) selectPage(section)
 })
 document.addEventListener('keydown', event => {
   if (event.isComposing || event.keyCode === 229 || event.defaultPrevented) return
+  // Holding Escape must not dismiss the parent page after going back.
+  if (event.key === 'Escape' && event.repeat) {
+    event.preventDefault()
+    return
+  }
   if (document.querySelector('dialog[open], :popover-open')) return
-  if ((event.ctrlKey || event.metaKey) && !event.altKey && !event.shiftKey && event.key.toLowerCase() === 'f') {
+  if (!root.hasAttribute('data-computer-flow') && (event.ctrlKey || event.metaKey) && !event.altKey && !event.shiftKey && event.key.toLowerCase() === 'f') {
     event.preventDefault()
     searchField.focus()
     searchField.select()
@@ -735,12 +1090,15 @@ document.addEventListener('keydown', event => {
     cancelEdit.click()
     return
   }
-  if (!hostsPanel.hidden && hostDetailsRoute) {
+  if (currentSection === 'setup' || currentSection === 'join') {
+    event.preventDefault()
+    el(currentSection + '-back').click()
+  } else if (!hostsPanel.hidden && hostDetailsRoute) {
     event.preventDefault()
     navigatePage('hosts')
-  } else if (!el('endpoints-back').hidden) {
+  } else if (!backButton.hidden) {
     event.preventDefault()
-    el('endpoints-back').click()
+    backButton.click()
   } else if (settingsView?.embedded) void run(bridge.returnHome)
 })
 poll()

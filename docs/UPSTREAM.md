@@ -11,6 +11,12 @@ XW Code 的灵感来自 liguobao 维护的 DSH Remote 插件（`ds-harness-remot
 
 桌面和容器使用 [Web 锁文件](../xw-code-web/app/package-lock.json) 中的 `ws` 8.23.0 覆盖 Relay 镜像自带的旧版本，保留其 MIT 许可。[上游公告](https://github.com/advisories/GHSA-37g9-w4hg-h9qr)
 
+桌面和容器打包时都运行 [Relay 准备脚本](../xw-code-web/app/deploy/prepare-relay.mjs)，为固定版本的网关加入多主机支持。设备目录通过 `multiHost` 声明支持。同一页面的各条连接共享已认证的客户端设备身份，网关按发起请求的 WebSocket 转发数据，在线状态和登录记录仍按设备统计。更新镜像时需核对脚本中的源码匹配位置，复测多主机切换、跨窗口接管和撤销设备。
+
+目录还通过每台在线主机的 `webRtcEnabled` 标记可协商的传输能力。实际路径由客户端连接统计确定。网关对已撤销的 Host 使用关闭码 `4004`，对可尝试刷新凭据的 Host 使用 `4002`，避免把撤权当成临时断网。升级网关时要同时验证在线撤权、离线撤权后重新连接，以及其他主机不受影响。
+
+[Host 运行时适配](../xw-code-host/src/host-runtime.mjs)沿用上游协商与 Noise 协议。桌面端的 [RTC 桥接](../xw-code-desktop/src/host-rtc.cjs)在隔离的 Electron Chromium 环境中使用 `RTCPeerConnection`。独立 Node Host 沿用上游运行时探测，不额外分发固定版本的 `werift`。桌面打包检查桥接模块与预加载文件是否齐全。升级上游还需复查身份和凭据存储的文件接口，以及 Claude ACP 会话加载、释放和审批的行为。
+
 ## 如何核对
 
 - Host 输入包的 SHA256 为 `6055a0e45096062524b44a2c36f9bd8238f15eea724d234ceb4a666bbb21cb39`。[同步脚本](../xw-code-host/scripts/sync-plugin-runtime.mjs)

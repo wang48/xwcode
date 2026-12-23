@@ -24,6 +24,18 @@ export interface HostDirectoryEntry {
 export interface RemoteHostInfo extends HostDirectoryEntry {
   identityKey: string
   membershipId: string
+  /** Live Host capability, when reported by the Relay directory. */
+  webRtcEnabled?: boolean
+}
+
+/** Data-plane telemetry only. Do not expose addresses, ICE credentials or control URLs. */
+export interface HostConnectionDetails {
+  hostDeviceId: string
+  /** WebRTC without a path means no selected pair was reported by the browser. */
+  mode: 'LAN' | 'P2P' | 'TURN' | 'Relay' | 'WebRTC'
+  bytesSent: number
+  bytesReceived: number
+  rttMs?: number
 }
 
 export type HostCapabilitySupport = 'supported' | 'unsupported' | 'unknown'
@@ -420,6 +432,8 @@ export type ChatEvent =
 export interface ConnectOptions {
   /** Server origin; defaults to the page origin (same-origin deployments). */
   serverUrl?: string
+  /** Skip RTC signaling and ICE discovery on this client and its Host channels. */
+  forceRelay?: boolean
 }
 
 export interface LoginInput extends ConnectOptions {
@@ -459,10 +473,15 @@ export interface RemoteClient {
 
   listHosts(): Promise<RemoteHostInfo[]>
   listHostSummaries?(): Promise<HostDirectoryEntry[]>
+  /** Negotiated by listHosts. Can change across a Relay restart. */
+  readonly supportsMultiHost?: boolean
+  /** A separate event and RPC channel sharing this login, when supported by the Relay. */
+  createHostClient?(): RemoteClient | undefined
 
   connect(host: RemoteHostInfo): Promise<void>
   disconnect(): Promise<void>
   hostRuntimeCapabilities?(): HostRuntimeCapabilities | undefined
+  connectionDetails?(): Promise<HostConnectionDetails | undefined>
 
   listCodexCatalog?(): Promise<SessionCatalog>
   listBackendCatalog(backend: AgentBackend): Promise<SessionCatalog>
@@ -540,6 +559,8 @@ export interface RemoteClient {
   prompt(sessionId: string, text: string, images?: PromptImage[], options?: PromptOptions): Promise<void>
   cancel(sessionId: string, expectedTurnId?: string): Promise<void>
   respondClaudePermission?(sessionId: string, handle: string, allow: boolean): Promise<void>
+  /** Detaches the selected idle Claude stream. Reopen before continuing in the Web client. */
+  releaseClaudeForDesktop?(sessionId: string): Promise<string | undefined>
 
   /** Execute a Host slash command (e.g. `/plan`, `/compact`) in the session. */
   executeCommand(sessionId: string, line: string): Promise<CommandResult>

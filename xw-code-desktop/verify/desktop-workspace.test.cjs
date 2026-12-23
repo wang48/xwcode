@@ -59,7 +59,7 @@ function fixture(t, origin = remote, modules = {}, platform = 'linux', switches 
       if (name === './src/unread-badge.cjs') return { attachUnreadBadge: noop }
       return fromMain(name)
     },
-    URL, win, manager, origin, local, AbortController, AbortSignal, setTimeout, clearTimeout, console,
+    URL, URLSearchParams, win, manager, origin, local, AbortController, AbortSignal, setTimeout, clearTimeout, console,
   })
   const run = source => vm.runInContext(source, context)
   run(fs.readFileSync(entry, 'utf8'))
@@ -76,7 +76,10 @@ function fixture(t, origin = remote, modules = {}, platform = 'linux', switches 
     saveResume({destination: origin === local ? 'local' : origin, running:true})
     prepareWorkspace(win.webContents.getURL())
   `)
+  f.select = section => ipcMain.emit('desktop:settings-section-changed', { sender: manager, senderFrame: manager.mainFrame }, section)
   f.invoke = (name, ...args) => handlers.get('desktop:' + name)({ sender: manager, senderFrame: manager.mainFrame }, ...args)
+  f.invokeWorkspace = (name, ...args) => handlers.get('desktop:' + name)({ sender: win.webContents, senderFrame: win.webContents.mainFrame }, ...args)
+  electron.dialog.showMessageBox = async (_, options) => { f.prompts.push(options); return { response: f.answer } }
   f.read = file => JSON.parse(fs.readFileSync(path.join(profile, file + '.json'), 'utf8'))
   f.pending = () => {
     f.draft = {text: '待发送', images: ['fixture.png']}
@@ -88,6 +91,343 @@ function fixture(t, origin = remote, modules = {}, platform = 'linux', switches 
   f.quit = () => app.emit('before-quit', {preventDefault: noop})
   return f
 }
+
+test('only an explicit add from the desktop home carries a one-time navigation hint', async t => {
+  for (const [route, hint] of [['#connect', ''], ['#add-computer', '#add-computer']]) {
+    const f = fixture(t)
+    f.context.fetch = async () => ({ ok: true })
+    f.context.route = route
+    f.run(`settingsView = null
+      win.webContents.mainFrame.url = homeUrl + route
+      win.webContents.getURL = () => win.webContents.mainFrame.url
+      prepareWorkspace(homeUrl)`)
+    await f.invokeWorkspace('connect-login-server', remote)
+    const workspace = remote + '/__dsh_console__/index.html'
+    assert.equal(f.loads.at(-1), workspace + hint)
+    assert.equal(f.run('clientUrl'), workspace)
+    assert.equal(f.read('resume').destination, remote)
+    assert.equal(f.run('publication'), null)
+    assert.equal(f.prompts.length, 0)
+  }
+})
+
+test('settings can reopen the current login, with distinct one-time add and use destinations', async t => {
+  for (const [section, origin, hint] of [
+    ['add-computer', remote, '#settings-add-computer'], ['use-computer', remote, '#settings-use-computer'],
+    ['add-computer', local, '#settings-add-computer'], ['use-computer', local, '#settings-use-computer'],
+    ['endpoints', local, ''], ['pairing', local, ''],
+  ]) {
+    const f = fixture(t, origin)
+    f.select(section)
+    f.context.fetch = async (url, options) => {
+      assert.equal(url.href, remote + '/healthz')
+      assert.equal(options.redirect, 'error')
+      assert.equal(options.signal.aborted, false)
+      return { ok: true }
+    }
+    await assert.rejects(f.invokeWorkspace('connect-remote', remote, true), /客户端首页/)
+    await f.invoke('connect-remote', remote)
+    const base = remote + '/__dsh_console__/index.html'
+    assert.deepEqual(f.loads, [base + hint])
+    assert.equal(f.run('clientUrl'), base)
+    assert.deepEqual(f.read('resume').endpoints, [remote])
+    assert.equal(f.read('resume').destination, remote)
+    assert.equal(f.run('publication'), null)
+    assert.deepEqual(f.prompts, [])
+  }
+})
+
+test('add excludes local service addresses, and private HTTP requires trusted network consent', async t => {
+  const f = fixture(t)
+  f.run(`state.webPort = 8080
+    state.bindAddress = '0.0.0.0'
+    localAddresses = () => ['192.168.1.4']`)
+  f.select('add-computer')
+  const attempted = []
+  f.context.fetch = async url => { attempted.push(url.origin); return { ok: true } }
+  for (const origin of [local, 'http://localhost:8080', 'http://192.168.1.4:8080']) {
+    await assert.rejects(f.invoke('connect-remote', origin), /本机的登录地址/)
+  }
+  for (const origin of ['http://203.0.113.5', 'https://user@remote.example', 'https://remote.example/#add-computer']) {
+    await assert.rejects(f.invoke('connect-remote', origin), /HTTPS/)
+  }
+  assert.deepEqual(f.prompts, [])
+  const lan = 'http://100.75.10.2:8080'
+  for (const section of ['add-computer', 'use-computer']) {
+    f.select(section)
+    assert.equal(await f.invoke('connect-remote', lan), false)
+    const prompt = f.prompts.at(-1)
+    assert.ok(prompt.detail.includes(lan) && prompt.detail.includes('Tailscale'))
+    assert.equal(prompt.buttons[prompt.defaultId], '取消')
+    assert.equal(prompt.cancelId, prompt.defaultId)
+  }
+  assert.deepEqual(attempted, [])
+  assert.deepEqual(f.loads, [])
+  assert.deepEqual(f.read('resume').endpoints, [])
+  f.answer = 1
+  await f.invoke('connect-remote', lan)
+  assert.deepEqual(attempted, [lan])
+  assert.deepEqual(f.loads, [lan + '/__dsh_console__/index.html#settings-use-computer'])
+  assert.equal(f.run('publication'), null)
+})
+
+test('leaving a slow settings connection cancels it even after returning to the same page', async t => {
+  for (const leave of ['back', 'close', 'toolbar']) {
+    const f = fixture(t, local)
+    f.select('add-computer')
+    const pending = []
+    f.context.fetch = (_, { signal }) => new Promise(resolve => pending.push({ signal, resolve }))
+    const first = f.invoke('connect-remote', remote)
+    if (leave === 'close') await f.invoke('return-home')
+    else if (leave === 'toolbar') f.run("workspaceLayout = { left: 56, top: 87 }; openServerManager('tools')")
+    else f.select('hosts')
+    assert.ok(pending[0].signal.aborted)
+    if (leave === 'close') f.run('settingsView = { webContents: manager }')
+    f.select('add-computer')
+    const next = f.invoke('connect-remote', 'https://next.example')
+    pending[0].resolve({ ok: true })
+    assert.equal(await first, false)
+    assert.deepEqual(f.read('resume').endpoints, [])
+    assert.deepEqual(f.loads, [])
+    await assert.rejects(f.invoke('connect-remote', remote), /正在连接/)
+    pending[1].resolve({ ok: true })
+    await next
+    assert.deepEqual(f.loads, ['https://next.example/__dsh_console__/index.html#settings-add-computer'])
+    assert.deepEqual(f.read('resume').endpoints, ['https://next.example'])
+  }
+})
+
+test('settings keep drafts until confirmation and never infer sharing from the login hint', async t => {
+  const f = fixture(t, local)
+  f.select('add-computer')
+  f.pending()
+  const draft = f.draft
+  f.context.fetch = async () => ({ ok: true })
+  assert.ok((await f.invoke('connect-remote', remote)).needsDraftConfirmation)
+  assert.equal(f.draft, draft)
+  assert.deepEqual(f.read('resume').endpoints, [])
+  assert.deepEqual(f.loads, [])
+  await f.invoke('connect-remote', remote, true)
+  assert.deepEqual(f.loads, [remote + '/__dsh_console__/index.html#settings-add-computer'])
+  assert.equal(f.draft, null)
+  assert.deepEqual(f.prompts, [])
+  assert.equal(f.run('publication'), null)
+})
+
+test('the home login prompt and shareable LAN addresses stay in trusted settings', async t => {
+  const f = fixture(t, local)
+  f.run(`state.webPort = 8080
+    state.bindAddress = '0.0.0.0'
+    localAddresses = () => ['192.168.1.4', '100.75.10.2', '203.0.113.4']`)
+  const info = await f.invoke('host-sharing')
+  assert.deepEqual([...info.localAddresses], ['http://192.168.1.4:8080', 'http://100.75.10.2:8080'])
+  assert.equal(info.canJoin, false)
+  assert.equal(info.localOnly, false)
+  f.run("localAddresses = () => ['203.0.113.4']")
+  const publicOnly = await f.invoke('host-sharing')
+  assert.deepEqual([...publicOnly.localAddresses], [])
+  assert.equal(publicOnly.localOnly, false, 'no shareable address does not mean loopback only')
+  f.run("state.bindAddress = '127.0.0.1'")
+  assert.equal((await f.invoke('host-sharing')).localOnly, true)
+  assert.throws(() => f.invokeWorkspace('setup-guide', true))
+  assert.throws(() => f.invokeWorkspace('host-sharing'))
+  f.run("managerConnection = ''; managerOpenedFromLocal = false")
+  await f.invoke('setup-guide', true)
+  assert.equal(f.loads.at(-1), f.run('homeUrl') + '#add-computer')
+})
+
+test('setup preserves navigation and only offers private network addresses in trusted settings', async t => {
+  const f = fixture(t, local, { qrcode: { toDataURL: value => value } })
+  for (const section of ['setup', 'join', 'invite', 'hosts-setup', 'invite-setup', 'hosts-join', 'add-computer', 'use-computer']) {
+    assert.equal(f.run(`normalizedSection('${section}')`), section)
+  }
+  assert.equal(f.run("normalizedSection('setup/other')"), 'overview')
+  f.run(`state.webPort = 8080
+    state.bindAddress = '0.0.0.0'
+    localAddresses = () => ['192.168.1.4', '100.75.10.2', '203.0.113.4']`)
+  const info = f.invoke('server-info')
+  assert.deepEqual([...info.setupAddresses], ['192.168.1.4', '100.75.10.2'])
+  assert.equal(info.localHost, true)
+  assert.equal(JSON.stringify(info).includes(f.old.password), false)
+  assert.equal(await f.invoke('pairing-qr', 'http://203.0.113.4:8080'), null)
+  assert.equal(await f.invoke('pairing-qr', local), null)
+  const qr = await f.invoke('pairing-qr', 'http://100.75.10.2:8080')
+  assert.equal(qr.image, qr.address + '/#account=' + encodeURIComponent(f.old.account))
+  assert.throws(() => f.invokeWorkspace('server-info'))
+  assert.throws(() => f.invokeWorkspace('server-password'))
+  await assert.rejects(f.invokeWorkspace('pairing-qr'))
+  assert.throws(() => f.invokeWorkspace('home-status'))
+  f.run(`win.webContents.mainFrame.url = homeUrl
+    resumeState.endpoints = ['https://saved.invalid']`)
+  const home = f.invokeWorkspace('home-status')
+  assert.equal(home.configured, true)
+  assert.equal(home.hasAddresses, true)
+  assert.doesNotMatch(JSON.stringify(home), /saved.invalid|password|example.invalid/)
+})
+
+test('only the local console can identify its own default computer', t => {
+  const f = fixture(t, local)
+  f.run(`serverProc.exitCode = null`)
+  assert.equal(f.invokeWorkspace('host-status').localHost, true)
+  f.run(`publication = { enabled: false, endpoint: 'https://other.example' }`)
+  assert.equal(f.invokeWorkspace('host-status').localHost, false)
+  f.run(`publication = null; sharingError = 'unavailable'`)
+  assert.equal(f.invokeWorkspace('host-status').localHost, false)
+  const other = fixture(t, remote)
+  other.run(`serverProc.exitCode = null`)
+  assert.equal(other.invokeWorkspace('host-status').localHost, undefined)
+})
+
+test('a directory response cannot outlive its trusted settings window', async t => {
+  const f = fixture(t)
+  f.run(`workspaceHostDirectory = async () => ({ endpoint: origin, account: 'stale', hosts: [] })`)
+  const pending = f.invoke('managed-hosts')
+  f.run(`settingsView = null
+    manager.isDestroyed = () => true
+    Object.defineProperty(manager, 'mainFrame', { get() { throw Error('destroyed frame') } })`)
+  const result = await pending
+  assert.equal(result.account, undefined)
+  assert.equal(result.hosts.length, 0)
+  assert.equal(result.endpoint, '')
+  await assert.rejects(f.invokeWorkspace('managed-hosts'), /仅本机设置/)
+})
+
+test('canceling stop never changes accounts or disables the current share', async t => {
+  const f = fixture(t)
+  f.run(`publication = { enabled: true, endpoint: origin, account: 'account', id: 'id' }
+    hostProc = { exitCode: null }`)
+  assert.equal(await f.invoke('change-host-sharing', 'stop', { id: 'id' }), false)
+  const [prompt] = f.prompts
+  assert.equal(prompt.defaultId, prompt.cancelId)
+  assert.match(prompt.detail, /保留配对和会话/)
+  assert.doesNotMatch(prompt.detail, /切换.*账号|改为向/)
+  assert.equal(f.run('publication.enabled'), true)
+})
+
+test('a published Host survives local service shutdown and only the manager can change sharing', async t => {
+  const f = fixture(t)
+  f.run(`serverProc = webProc = null
+    publication = { enabled: true, endpoint: origin, account: 'account', deviceId: 'published', id: 'id', key: 'private' }
+    hostProc = { exitCode: null }
+    writeStatus({ hostStatus: 'ready', hostDeviceId: 'published', hostMode: 'real', hostOnline: true })`)
+  await f.run('stopServices()')
+  assert.equal(f.run('hostOwner() === publication && hostProc.exitCode === null && state.hostOnline'), true)
+  const view = await f.invoke('host-sharing')
+  assert.equal(view.target.endpoint, remote)
+  assert.ok(!JSON.stringify(view).includes('private'))
+  assert.throws(() => f.run('requireManager({ sender: win.webContents, senderFrame: win.webContents.mainFrame })'))
+  await assert.rejects(f.invoke('change-host-sharing', 'join', { id: 'old', account: 'account', endpoint: remote }), /已变化/)
+  f.run('settingsView = null')
+  assert.equal(f.run('localClaudeWorkspace({sender:win.webContents,senderFrame:win.webContents.mainFrame}, "other")'), false)
+  assert.equal(f.run('localClaudeWorkspace({sender:win.webContents,senderFrame:win.webContents.mainFrame}, "published")'), true)
+  f.run('publication.endpoint = "https://other.test"')
+  assert.equal(f.run('localClaudeWorkspace({sender:win.webContents,senderFrame:win.webContents.mainFrame}, "published")'), false)
+  f.run('publication.enabled = false')
+  assert.equal(f.run('hostOwner()'), null)
+})
+
+test('enrollment never publishes after cancellation, navigation, stale login or a failed save', async t => {
+  for (const outcome of ['cancel', 'navigation', 'login', 'save', 'success']) {
+    const calls = []
+    const target = { account: 'user@example.invalid', endpoint: remote }
+    const f = fixture(t, remote, {
+      'node:fs': { ...fs, existsSync: file => file.endsWith('standalone.mjs') || fs.existsSync(file) },
+      './src/host-sharing.cjs': {
+        async readWorkspaceGrant(_, contents, endpoint, account, generation, verifyOnly) {
+          assert.equal(endpoint, remote)
+          assert.equal(account, target.account)
+          if (!generation) { calls.push('prepare'); return { generation: 'grant' } }
+          assert.equal(generation, 'grant')
+          assert.equal(f.prompts.length, 1)
+          if (!verifyOnly) { calls.push('token'); return { deviceId: 'client', accessToken: 'test' } }
+          calls.push('verify')
+          return { deviceId: outcome === 'login' ? 'different' : 'client' }
+        },
+        async authorizeHost(_, record, operation, token) {
+          calls.push(operation)
+          if (operation === 'authorize') {
+            assert.equal(token, 'test')
+            if (outcome === 'navigation') f.run('managerConnection = local')
+          } else assert.equal(record.deviceId, 'host')
+          return 'host'
+        },
+      },
+      './src/host-lifecycle.cjs': { createHostStarter: () => () => calls.push('start') },
+    })
+    f.context.target = target
+    f.context.calls = calls
+    f.context.outcome = outcome
+    f.run(`settingsAttached = true
+      workspaceHostDirectory = async () => ({ ...target, hosts: [] })
+      resolveClaudeAdapter = () => undefined
+      ensureSharedCodex = async () => {}
+      sharing = {
+        create: () => ({ ...target, enabled: false }),
+        save() { calls.push('save'); if (outcome === 'save') throw new Error('disk') },
+        discardEnrollment() { calls.push('discard') },
+      }`)
+    f.answer = outcome === 'cancel' ? 0 : 1
+    const result = f.invoke('change-host-sharing', 'join', target)
+    if (outcome === 'cancel') {
+      assert.equal(await result, false)
+      assert.deepEqual(calls, ['prepare'])
+    } else if (outcome === 'success') {
+      assert.equal(await result, true)
+      assert.deepEqual(calls, ['prepare', 'token', 'authorize', 'verify', 'save', 'start'])
+      assert.equal(f.run('publication.deviceId'), 'host')
+      continue
+    } else {
+      await assert.rejects(result, /变化|改变|disk/)
+      assert.deepEqual(calls.slice(-2), ['revoke', 'discard'])
+      assert.ok(!calls.includes('start'))
+    }
+    assert.equal(f.run('publication'), null)
+  }
+})
+
+test('local Claude handoff requires the current Host receipt and explicit confirmation exactly once', async t => {
+  const launched = []
+  const f = fixture(t, local, { './src/claude-runtime.cjs': {
+    async resumeClaudeDesktop(id, cwd, current) { assert.ok(current()); launched.push([id, cwd]) },
+  } })
+  const id = '1956133e-6d32-4a54-961e-56c74db9eb05'
+  f.run(`settingsView = null; serverProc.exitCode = null; win.isFocused = () => true
+    hostProc = { exitCode: null }
+    writeStatus({ hostStatus: 'ready', hostDeviceId: 'here', hostMode: 'real', hostOnline: true })`)
+  const issue = () => f.run(`hostProc.claudeHandoff = { id: '${id}', receipt: 'local-only', expires: Date.now() + 60000 }`)
+  const open = (host = 'here', receipt = 'local-only', dir = '/fixture') => f.invokeWorkspace('resume-claude', host, id, dir, receipt)
+  issue()
+  await assert.rejects(open('another'))
+  await assert.rejects(open('here', 'bad'))
+  await assert.rejects(open('here', 'local-only', '/path\nspoof'))
+  f.run('hostProc.claudeHandoff.expires = 0')
+  await assert.rejects(open())
+  assert.equal(f.prompts.length, 0)
+  issue()
+  assert.equal(await open(), false)
+  f.answer = 1
+  await assert.rejects(open())
+  issue()
+  const pending = open()
+  f.run('hostProc.claudeHandoff = null')
+  await assert.rejects(pending)
+  assert.deepEqual(launched, [])
+  issue()
+  assert.equal(await open(), true)
+  await assert.rejects(open())
+  assert.deepEqual(launched, [[id, '/fixture']])
+})
+
+test('disabling sharing stops access even if persisting the opt-out fails', async t => {
+  const f = fixture(t)
+  f.run(`publication = { enabled: true, emit() {} }
+    sharing = { pause() { throw new Error('disk') } }
+    writeStatus({hostOnline: true})`)
+  await f.run('retirePublication()')
+  assert.equal(f.run('hostOwner()'), null)
+  assert.equal(f.run('state.hostOnline'), false)
+  assert.match(f.run('sharingError'), /无法保存/)
+})
 
 test('macOS renderers favor smaller heaps unless explicit V8 flags are present', t => {
   const switches = new Map()
@@ -171,6 +511,17 @@ test('the native server switch defaults to discard, with Escape keeping the draf
   assert.equal(await choose('defaultId'), true)
   assert.deepEqual(f.loads, [local])
   assert.equal(f.draft, null)
+})
+
+test('closing settings refreshes the workspace only when it will remain open', t => {
+  for (const stopping of [false, true]) {
+    const f = fixture(t, local)
+    const messages = []
+    f.context.win.webContents.send = (...args) => messages.push(args)
+    f.run(`settingsAttached = true; shuttingDown = ${stopping}; disposeSettingsView()`)
+    assert.deepEqual(messages, stopping ? [] : [['desktop:settings-visibility', null]])
+    assert.equal(f.run('settingsView'), null)
+  }
 })
 
 test('quit protects a draft, while an installation keeps its own restart confirmation', t => {

@@ -272,7 +272,10 @@ async function settingsView(debugPort, section) {
       item.url.startsWith('file:') && new URL(item.url).pathname.endsWith('/server-manager.html'))
     if (target) {
       const view = await Cdp.connect(target.webSocketDebuggerUrl)
-      await view.waitFor(`Boolean(document.querySelector('[data-page=${section}][aria-current]'))`, 10000, 'settings section ' + section)
+      await view.waitFor(`(() => {
+        const panel = document.querySelector('[data-panel=${section}]:not([hidden])')
+        return !!panel && document.querySelector('[data-page][aria-current]')?.dataset.page === (panel.dataset.parent || panel.dataset.panel)
+      })()`, 10000, 'settings section ' + section)
       return view
     }
     await sleep(100)
@@ -339,7 +342,7 @@ async function verifyManagedHosts(manager, workspace, endpoint, credentials, rem
       await click(active + ' [data-host-details]')
       await visible('#managed-host-properties')
       record('connected host details identify the selected host and offer a return to its list',
-        await manager.evaluate(query('#managed-host-properties') + ".textContent.includes('已连接') && " +
+        await manager.evaluate(query('#managed-host-properties') + ".textContent.includes('正在使用') && " +
           query('#managed-host-properties') + '.textContent.includes(' + JSON.stringify(current) + ')'))
       await click('#host-back')
       await visible(active)
@@ -352,8 +355,21 @@ async function verifyManagedHosts(manager, workspace, endpoint, credentials, rem
     return await rejects({ endpoint: 'https://other.invalid' }) && await rejects({ account: 'other@example.invalid' })
   })()`)
   record(scope + ': settings reject a removal scoped to a different endpoint or account', rejectedScopes)
+  await click('[data-page=tools]')
+  await manager.evaluate(`(() => {
+    const input = document.getElementById('settings-search')
+    input.value = '添加另一台电脑'
+    input.dispatchEvent(new Event('input', { bubbles: true }))
+  })()`)
+  await click('[data-page=hosts]')
+  await manager.waitFor("document.activeElement.id === 'add-host' && !document.getElementById('add-host-dialog').open", 10000, 'add computer search result')
+  record(scope + ': search focuses the header action without opening the invitation', true)
   await click('#add-host')
   await visible('#add-host-dialog[open]')
+  record(scope + ': graphical setup comes first and commands stay collapsed', await manager.evaluate(
+    "document.getElementById('add-host-dialog').innerText.includes('允许远程访问这台电脑') && !document.getElementById('host-shell').checkVisibility()"))
+  await click('#host-advanced summary')
+  await visible('#host-shell')
   const add = await manager.evaluate(`(() => {
     const command = document.getElementById('host-command')
     const shell = document.getElementById('host-shell')
@@ -367,7 +383,7 @@ async function verifyManagedHosts(manager, workspace, endpoint, credentials, rem
   record(scope + ': add host offers shell-specific commands and identifies loopback-only addresses',
     add.powershell && add.bash && add.powershell !== add.bash &&
     !add.bash.includes(credentials.password) && !add.powershell.includes(credentials.password) &&
-    (new URL(endpoint).hostname !== '127.0.0.1' || add.loopback))
+    (new URL(endpoint).hostname !== '127.0.0.1' || add.loopback || await manager.evaluate("!document.getElementById('other-address').value.includes('127.0.0.1')")))
   await click('#close-add-host')
   await click(target + ' [data-host-details]')
   await visible('#managed-host-detail')
@@ -451,7 +467,7 @@ async function verifyRestoredStartup() {
     if (!await page.evaluate("!!document.querySelector('.shell.sidebar-collapsed')")) await clickRail(page, '会话')
     await page.waitFor("document.querySelector('.sidebar').getBoundingClientRect().width < 1", 5000, 'sidebar fully collapsed')
     await clickRail(page, '设置')
-    const manager = await settingsView(port, 'overview')
+    const manager = await settingsView(port, 'hosts')
     try {
       await page.waitFor("document.querySelector('.sidebar-settings-heading')?.checkVisibility()", 5000, 'settings heading in workspace')
       const sidebarWidth = await page.evaluate("document.querySelector('.shell-main').getBoundingClientRect().left - document.querySelector('.desktop-rail').getBoundingClientRect().right")
@@ -509,11 +525,13 @@ async function verifyTitleNavigation(page, debugPort, pid) {
       'desktop-menu-edit','desktop-menu-view','desktop-menu-help'].every(id => strip.querySelector('[data-testid="'+id+'"]')?.checkVisibility())
   })()`))
   const sidebarToggle = "document.querySelector('.desktop-menu-bar [data-testid=sidebar-toggle]')"
-  await clickControl(page, sidebarToggle)
-  await page.waitFor(sidebarToggle + ".getAttribute('aria-expanded') === 'false' && !!document.querySelector('.shell.sidebar-collapsed')", 5000, 'hide session sidebar')
+  const collapsed = sidebarToggle + ".getAttribute('aria-expanded') === 'false' && !!document.querySelector('.shell.sidebar-collapsed')"
+  await page.waitFor(collapsed, 5000, 'first launch hides the empty session list')
   await clickControl(page, sidebarToggle)
   await page.waitFor(sidebarToggle + ".getAttribute('aria-expanded') === 'true' && !document.querySelector('.shell.sidebar-collapsed')", 5000, 'show session sidebar')
-  record('title strip folds and reopens the session list', true)
+  await clickControl(page, sidebarToggle)
+  await page.waitFor(collapsed, 5000, 'hide session sidebar')
+  record('title strip opens and folds the session list', true)
   // A native popup is outside the renderer. Select its item through Windows
   // accessibility, scoped to windows belonging to this test's Electron process.
   const selectFileSettings = () => ps(`$ErrorActionPreference='Stop'
@@ -543,13 +561,13 @@ async function verifyTitleNavigation(page, debugPort, pid) {
     if (selection.status === 0) break
   }
   if (selection.status !== 0) throw new Error(selection.stderr || 'Native menu selection failed')
-  const manager = await settingsView(debugPort, 'overview')
-  record('native File menu opens the local settings overview', true)
+  const manager = await settingsView(debugPort, 'hosts')
+  record('native File menu opens the computer settings', true)
   try {
     await manager.evaluate("document.querySelector('[data-page=network]').click()")
     await page.waitFor(`!${button('back')}.disabled && Boolean(document.querySelector('.desktop-rail [data-testid=server-menu][aria-current=page]'))`, 5000, 'network visit recorded')
     await clickControl(page, button('back'))
-    await manager.waitFor("!!document.querySelector('[data-page=overview][aria-current]')", 5000, 'Back returns to overview')
+    await manager.waitFor("!!document.querySelector('[data-page=hosts][aria-current]')", 5000, 'Back returns to computers')
     await clickControl(page, button('forward'))
     await manager.waitFor("!!document.querySelector('[data-page=network][aria-current]')", 5000, 'Forward returns to network')
   } finally { manager.close() }
@@ -586,7 +604,7 @@ async function verifyWorkspaceSwitches(page, debugPort, pid) {
       [document.querySelector('.topbar'), document.querySelector('.desktop-rail')].every((el, index) =>
         el === [saved.toolbar, saved.rail][index] && JSON.stringify(el.getBoundingClientRect()) === saved.bounds[index])
   })()`
-  for (const [label, section] of [['设置', 'overview'], ['服务', 'network'], ['会话', null], ['服务', 'network'], ['设置', 'overview'], ['会话', null]]) {
+  for (const [label, section] of [['设置', 'hosts'], ['服务', 'network'], ['会话', null], ['服务', 'network'], ['设置', 'hosts'], ['会话', null]]) {
     await clickRail(page, label)
     const pageActive = label === '服务' ? "Boolean(document.querySelector('.desktop-rail [data-testid=server-menu][aria-current=page]'))"
       : label === '设置' ? "Boolean(document.querySelector('.desktop-rail [data-testid=account-menu][aria-current=page]'))"
@@ -596,7 +614,7 @@ async function verifyWorkspaceSwitches(page, debugPort, pid) {
       const view = await settingsView(debugPort, section)
       try {
         await view.waitFor("!document.querySelector('.workspace-rail').checkVisibility()", 5000, 'settings shares workspace rail')
-        if (label === '设置' && section === 'overview') {
+        if (label === '设置' && section === 'hosts') {
           const expected = await page.evaluate(`({
             width: innerWidth - document.querySelector('.desktop-rail').getBoundingClientRect().right,
             height: innerHeight - document.querySelector('.topbar').getBoundingClientRect().bottom
@@ -737,15 +755,15 @@ async function main() {
     })()`))
     const remotePort = await getFreePort()
     await setup.evaluate("document.querySelector('[data-testid=host-menu]').click()")
-    await setup.waitFor("Boolean(document.getElementById('login-server')?.value)", 15000, 'prefilled desktop server address')
+    await setup.waitFor("document.getElementById('login-server')?.value === ''", 15000, 'no inactive address proposed')
     const brand = "document.querySelector('dialog[open].server-connect-dropdown .login-title-row img')"
     await setup.waitFor(brand + '?.complete', 5000, 'connection dialog logo loaded')
     record('the signed-out connection dialog uses the bundled logo on file:', await setup.evaluate(
       brand + ".naturalWidth > 0 && " + brand + ".currentSrc === new URL('./favicon.svg', location.href).href"
     ))
     if (!process.env.DSH_DESKTOP_VERIFY_LAN) {
-      const proposed = new URL(await setup.evaluate("document.getElementById('login-server').value"))
-      record('first-run address uses the fixed daily Web port', proposed.origin === 'http://127.0.0.1:8080')
+      const proposed = new URL(await setup.evaluate('window.desktopClient.status().then(s => s.defaultAddress)'))
+      record('fixed daily Web port is reserved for self-hosting', proposed.origin === 'http://127.0.0.1:8080')
     }
     const measureDropdown = `(() => {
       const panel = document.querySelector('dialog[open].server-connect-dropdown')
@@ -794,7 +812,7 @@ async function main() {
     await setup.waitFor("!document.querySelector('dialog') && !!document.querySelector('[data-testid=app-shell]')", 5000, 'cancel returns to workspace')
     record('server dialog preserves workspace on failure and cancellation', true)
     await setup.evaluate("document.querySelector('[data-testid=host-menu]').click()")
-    await setup.waitFor("Boolean(document.querySelector('dialog[open] #login-server')?.value)", 5000, 'connection dialog reopened')
+    await setup.waitFor("Boolean(document.querySelector('dialog[open] #login-server'))", 5000, 'connection dialog reopened')
     const remotePassword = crypto.randomUUID()
     const remote = spawn(process.execPath, [path.join(ROOT, 'resources/server/dist/main.js')], {
       env: { ...process.env, DSH_SERVER_PORT: String(remotePort), DSH_SERVER_HOST: '127.0.0.1',
@@ -816,7 +834,7 @@ async function main() {
       ))
       const login = await setup.evaluate(`fetch('/api/v1/auth/login',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({email:'verify@example.com',password:${JSON.stringify(remotePassword)}})}).then(r=>r.status)`)
       record('remote Relay login with embedded services stopped', login === 200 && (await readJson(statusFile)).phase === 'stopped')
-      await setup.waitFor("document.querySelector('[data-testid=server-menu] [data-testid=connection-state]')?.textContent === '本机服务未启动'", 7000, 'remote Relay online, local server stopped')
+      await setup.waitFor("document.querySelector('[data-testid=server-menu] [data-testid=connection-state]')?.textContent === '自建服务未启动'", 7000, 'remote Relay online, local server stopped')
       record('remote connectivity cannot turn on the local Server indicator', true)
       record('remote workspace sees only the stopped local service status',
         await setup.evaluate("window.desktopSettings.localServiceInfo().then(info => info.status === 'stopped' && Object.keys(info).length === 1)"))
@@ -829,7 +847,7 @@ async function main() {
         }
         document.querySelector('[data-testid=login-submit]').click()
       })()`)
-      const manageHostsLink = `[...document.querySelectorAll('[data-testid=host-picker] button')].find(b => b.textContent.trim() === '管理主机')`
+      const manageHostsLink = `document.querySelector('[data-testid=host-picker] [data-testid=manage-computers]')`
       await clickControl(setup, manageHostsLink)
       const remoteManager = await settingsView(debugPort, 'hosts')
       let managed
@@ -850,7 +868,7 @@ async function main() {
       ))
     } finally { remote.kill() }
     await clickRail(setup, '设置')
-    let manager = await settingsView(debugPort, 'overview')
+    let manager = await settingsView(debugPort, 'hosts')
     let testEndpoint
     await manager.waitFor("document.getElementById('web-health')?.dataset.state === 'idle'", 15000, 'stopped Web probe')
     const searchSettings = query => manager.evaluate(`(() => {
@@ -858,16 +876,17 @@ async function main() {
       input.value = ${JSON.stringify(query)}
       input.dispatchEvent(new Event('input', { bubbles: true }))
     })()`)
-    const pressSettingKey = async (key, windowsVirtualKeyCode) => {
-      for (const type of ['rawKeyDown', 'keyUp']) {
-        await manager.send('Input.dispatchKeyEvent', { type, key, code: key, windowsVirtualKeyCode })
-      }
+    const pressSettingKey = async (key, windowsVirtualKeyCode, { hold = false } = {}) => {
+      const event = { key, code: key, windowsVirtualKeyCode }
+      await manager.send('Input.dispatchKeyEvent', { ...event, type: 'rawKeyDown' })
+      if (hold) await manager.send('Input.dispatchKeyEvent', { ...event, type: 'rawKeyDown', autoRepeat: true })
+      await manager.send('Input.dispatchKeyEvent', { ...event, type: 'keyUp' })
     }
     await clickSetting(manager, '#settings-search')
     await manager.send('Input.imeSetComposition', { text: '设备配对', selectionStart: 4, selectionEnd: 4 })
     await pressSettingKey('Enter', 13)
     record('confirming an IME candidate keeps the settings search and original page',
-      await manager.evaluate("document.getElementById('settings-search').value === '设备配对' && !!document.querySelector('[data-page=overview][aria-current]')"))
+      await manager.evaluate("document.getElementById('settings-search').value === '设备配对' && !!document.querySelector('[data-page=hosts][aria-current]')"))
     await manager.send('Input.insertText', { text: '设备配对' })
     record('settings search filters categories', await manager.evaluate(
       "document.querySelector('[data-page=pairing]').checkVisibility() && !document.querySelector('[data-page=tools]').checkVisibility()"
@@ -898,8 +917,11 @@ async function main() {
     })()`))
     await clickSetting(manager, '.terminal-settings summary')
     for (const [legacy, category, control] of [
-      ['Web 与 Server', 'network', '#server-switch'],
+      ['Web 与 Server', 'network', '#save'],
       ['服务器端点', 'hosts', '#endpoint-url'],
+      ['客户端连接', 'network', '#refresh-clients'],
+      ['连接记录', 'network', '#refresh-clients'],
+      ['运行概览', 'tools', '#web-health'],
     ]) {
       await searchSettings(legacy)
       await clickSetting(manager, '[data-page=' + category + ']')
@@ -908,12 +930,39 @@ async function main() {
     }
     await searchSettings('')
     const categories = await manager.evaluate(`Array.from(document.querySelectorAll('#categories > div'), group =>
-      [group.querySelector('h2').textContent.trim(), ...Array.from(group.querySelectorAll('[data-page]'), b => b.textContent.trim())])`)
+      [group.getAttribute('aria-label'), ...Array.from(group.querySelectorAll('[data-page]'), b => b.textContent.trim())])`)
     record('Settings separates workspace connections from services on this computer',
-      JSON.stringify(categories.slice(0, 2)) === JSON.stringify([
-        ['工作区', '运行概览', '服务器与主机'], ['这台电脑', '本机服务', '客户端连接', '设备配对'],
+      JSON.stringify(categories) === JSON.stringify([
+        ['设备', '我的电脑', '扫码连接'], ['本机设置', '自建登录地址', '应用与维护', '关于'],
       ]))
     await clickSetting(manager, '[data-page=hosts]')
+    for (const [id, title, field] of [
+      ['host-create-address', '设置第一台电脑', 'setup-local'],
+      ['host-server-login', '添加这台电脑', 'endpoint-url'],
+      ['manage-endpoints', '使用其他电脑', 'endpoint-url'],
+    ]) {
+      const atEntry = `document.getElementById('${id}').checkVisibility()`
+      const atChild = `document.getElementById('page-title').textContent === '${title}' &&
+        document.querySelector('.settings-sidebar [data-page=hosts][aria-current]')?.checkVisibility() &&
+        document.getElementById('section-back').checkVisibility() && document.getElementById('${field}').checkVisibility()`
+      await manager.waitFor(atEntry, 5000, title + ' entry')
+      await clickSetting(manager, '#' + id)
+      await manager.waitFor(atChild, 5000, title + ' stays in Settings')
+      if (field === 'endpoint-url') {
+        record(title + ' is ready for an address or a saved connection', await manager.evaluate(`
+          document.getElementById('endpoint-submit').textContent === '下一步' &&
+          (matchMedia('(pointer: coarse)').matches || document.activeElement.id === 'endpoint-url') &&
+          document.getElementById('endpoint-url').value === ''`))
+      }
+      await clickSetting(manager, '#section-back')
+      const restored = `${atEntry} && document.activeElement.id === '${id}'`
+      await manager.waitFor(restored, 5000, title + ' back restores the entry')
+      await clickControl(setup, "document.querySelector('[data-testid=desktop-forward]')")
+      await manager.waitFor(atChild, 5000, title + ' restored by Forward')
+      await pressSettingKey('Escape', 27, { hold: true })
+      await manager.waitFor(restored, 5000, title + ' held Escape returns only to My Computers')
+      record(title + ' uses the same Settings header, back, forward and held Escape', true)
+    }
     await clickSetting(manager, '#manage-endpoints')
     const serverListOpen = "document.querySelector('#endpoint-url')?.checkVisibility() && !!document.querySelector('[data-page=hosts][aria-current]')"
     await manager.waitFor(serverListOpen, 5000, 'server switcher under the workspace hosts category')
@@ -926,12 +975,24 @@ async function main() {
     await manager.waitFor(`window.desktopShell.getServerEndpoints().then(list => !list.saved.includes(${JSON.stringify(remoteOrigin)}))`,
       5000, 'removing the isolated server bookmark')
     record('server switcher validates addresses and removes a saved test server', true)
-    await clickSetting(manager, '#endpoints-back')
+    await clickSetting(manager, '#section-back')
     await manager.waitFor("document.querySelector('#managed-host-overview')?.checkVisibility() && !document.querySelector('#endpoint-url')?.checkVisibility()",
       5000, 'return from the server switcher to the current host list')
     await clickControl(setup, "document.querySelector('[data-testid=desktop-forward]')")
     await manager.waitFor(serverListOpen, 5000, 'Forward restores server switcher after inline Back')
     record('titlebar Forward reopens the server switcher after returning to its host list', true)
+    for (const [parent, child] of [['network', 'clients'], ['tools', 'overview']]) {
+      await clickSetting(manager, '[data-page=' + parent + ']')
+      await clickSetting(manager, '#open-' + child)
+      const open = "document.querySelector('[data-panel=" + child + "]')?.checkVisibility() && !!document.querySelector('[data-page=" + parent + "][aria-current]')"
+      await manager.waitFor(open, 5000, child + ' under ' + parent)
+      if (child === 'clients') await pressSettingKey('Escape', 27)
+      else await clickSetting(manager, '#section-back')
+      await manager.waitFor("document.activeElement.id === 'open-" + child + "'", 5000, 'back restores focus to ' + child)
+      await clickControl(setup, "document.querySelector('[data-testid=desktop-forward]')")
+      await manager.waitFor(open, 5000, 'Forward restores ' + child)
+      record('settings Back and Forward preserve ' + child + ' and its parent', true)
+    }
     await clickSetting(manager, '[data-page=network]')
     await setup.evaluate("window.desktopSettings.open('endpoints')")
     await manager.waitFor(serverListOpen, 5000, 'legacy endpoint route opens the switcher')
@@ -974,6 +1035,13 @@ async function main() {
       "document.querySelector('[data-panel=about]').checkVisibility() && document.querySelector('.about-product img').naturalWidth > 0 && document.getElementById('about-license-text').checkVisibility() && document.getElementById('about-license-text').textContent.includes('Permission is hereby granted')"
     ))
     await manager.evaluate("document.querySelector('[data-page=tools]').click()")
+    record('maintenance keeps logs and window controls collapsed by default', await manager.evaluate(
+      "document.getElementById('retry-host').checkVisibility() && !document.querySelector('#maintenance-files[open], #window-settings[open]')"
+    ))
+    await clickSetting(manager, '#maintenance-files summary')
+    await searchSettings('启动引导')
+    await clickSetting(manager, '[data-page=tools]')
+    record('search opens window settings and focuses the startup guide', await manager.evaluate("document.activeElement.id === 'setup-guide'"))
     record('maintenance navigation exposes guide, logs and session service tools', await manager.evaluate(
       "['setup-guide', 'logs', 'host-log', 'retry-host'].every(id => document.getElementById(id).checkVisibility())"
     ))
@@ -983,13 +1051,13 @@ async function main() {
     await setup.evaluate("document.getElementById('skip-guide').click()")
     await setup.waitFor("Boolean(document.querySelector('[data-testid=account-menu]'))", 15000, 'workspace after guide')
     await clickRail(setup, '设置')
-    manager = await settingsView(debugPort, 'overview')
+    manager = await settingsView(debugPort, 'hosts')
     await clickRail(setup, '会话')
     await setup.waitFor("document.querySelector('.desktop-rail [aria-current=page]')?.textContent.trim() === '会话'", 10000, 'home after returning')
     manager.close()
     record('can return home before starting services', (await readJson(statusFile)).phase === 'stopped')
     await clickRail(setup, '设置')
-    manager = await settingsView(debugPort, 'overview')
+    manager = await settingsView(debugPort, 'hosts')
     await manager.waitFor("Boolean(window.desktopShell && document.getElementById('save'))", 15000, 'settings loaded')
     const initial = await manager.evaluate('window.desktopShell.getServerInfo()')
     record('native Codex and shared DSH links are absent in settings',
@@ -1008,7 +1076,9 @@ async function main() {
         record('failed setup retains previous account', unchanged.account === initial.account)
       } finally { await new Promise(resolve => busy.close(resolve)) }
       await manager.evaluate("document.querySelector('[data-page=network]').click()")
-      await manager.waitFor("document.getElementById('server-switch')?.checkVisibility()", 5000, 'visible server switch')
+      await manager.waitFor("document.querySelector('#save:enabled')?.checkVisibility()", 5000, 'create address action')
+      record('first setup offers a single action and leaves LAN access off', await manager.evaluate(
+        "document.getElementById('save').textContent === '创建登录地址' && !document.getElementById('enabled').checked && !document.getElementById('port').checkVisibility() && !document.getElementById('server-switch').checkVisibility()"))
       if (sharedControl) await manager.evaluate("document.getElementById('shared-codex').click()")
       const enabledConsole = `document.getElementById('server-switch')?.checked &&
         !document.getElementById('server-switch').disabled && !document.getElementById('console').disabled &&
@@ -1031,9 +1101,26 @@ async function main() {
         }
       }
       const [, generated, health] = await startAndReadSettings(
-        `document.getElementById('port').value = ${port}; document.getElementById('server-switch').click()`)
+        `document.getElementById('network-options').open = true; document.getElementById('port').value = ${port}; document.getElementById('save').click()`)
       record('settings probes Web and Server independently', health.web === true && health.server === true)
-      record('switch creates a random password', generated.length >= 32)
+      record('creating an address reveals the login information with a random password', generated.length >= 32 &&
+        await manager.evaluate("document.getElementById('account').checkVisibility() && document.getElementById('address-next').checkVisibility()"))
+      record('unchanged settings hide restart and reverting a field hides it again', await manager.evaluate(`(() => {
+        const port = document.getElementById('port')
+        const save = document.getElementById('save')
+        const initial = port.value
+        const edit = value => { port.value = value; port.dispatchEvent(new Event('input', {bubbles:true})) }
+        if (save.checkVisibility()) return false
+        edit('')
+        const shown = save.checkVisibility() && document.getElementById('restart-effect').checkVisibility()
+        edit(initial)
+        return shown && !save.checkVisibility()
+      })()`))
+      await clickSetting(manager, '#reveal')
+      await manager.waitFor("document.getElementById('password').type === 'text'", 5000, 'reveal isolated login password')
+      await clickSetting(manager, '#login-summary')
+      await manager.waitFor("document.getElementById('password').value === '' && document.getElementById('password').type === 'password'", 5000, 'closing login details hides the password')
+      await clickSetting(manager, '#login-summary')
       await manager.evaluate('window.desktopShell.toggleServer(false)')
       const stoppedService = await readJson(statusFile)
       record('stopping the local service clears health and never reports an expected Web exit as a failure',
@@ -1195,7 +1282,7 @@ async function main() {
         throw new Error(error.message + ' ' + JSON.stringify(result.connectionFailure))
       }
       record('local Host connects automatically', !await cdp.evaluate("!!document.querySelector('[data-testid=host-picker]')"))
-      await cdp.waitFor("document.querySelector('[data-testid=server-menu] [data-testid=connection-state]')?.textContent === '本机服务已启动'", 7000, 'local Relay health indicator')
+      await cdp.waitFor("document.querySelector('[data-testid=server-menu] [data-testid=connection-state]')?.textContent === '自建服务已启动'", 7000, 'local Relay health indicator')
       await clickControl(cdp, "document.querySelector('[data-testid=server-menu]')")
       await cdp.waitFor(`(() => {
         const panel = document.querySelector('[data-testid=server-popover]')
@@ -1251,7 +1338,7 @@ async function main() {
         JSON.stringify(picker.items),
       )
     } else {
-      record('host picker empty state shown (stub mode has no real Host)', /还没有可用主机|选择主机/u.test(result.bodyText))
+      record('host picker empty state shown (stub mode has no real Host)', /还没有添加电脑|我的电脑/u.test(result.bodyText))
     }
     if (process.env.DSH_VERIFY_EXISTING_CATALOG === '1') {
       const counts = await cdp.evaluate(`(async () => {
@@ -1382,7 +1469,7 @@ async function main() {
       '(async () => !window.desktopShell.getClientConnections || await window.desktopShell.getClientConnections().then(()=>false,()=>true))()'
     ))
     await cdp.evaluate('setTimeout(() => window.desktopShell.openSettingsMenu(), 50); true')
-    const managerCdp = await settingsView(debugPort, 'overview')
+    const managerCdp = await settingsView(debugPort, 'hosts')
     record('account settings open in the workspace with a separate local management document',
       setupTarget.id === pageTarget.id && await cdp.evaluate("!!document.querySelector('.shell') && location.protocol === 'http:'") &&
       await managerCdp.evaluate("location.protocol === 'file:' && !document.querySelector('.workspace-rail').checkVisibility()"))

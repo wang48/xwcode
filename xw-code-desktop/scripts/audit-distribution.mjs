@@ -89,6 +89,9 @@ async function inspectUnpacked(appDir) {
   if (fs.existsSync(loose)) scanDirectories(loose)
   const { listPackage } = await import('@electron/asar')
   const files = listPackage(path.join(resources, 'app.asar')).map(file => file.replaceAll('\\', '/'))
+  for (const file of ['host-rtc.cjs', 'host-rtc-preload.cjs', 'host-sharing.cjs', 'claude-native-session.cjs']) {
+    if (!files.includes('/src/' + file)) throw new Error(`Missing packaged Host module: ${file}`)
+  }
   const isWindows = fs.existsSync(path.join(appDir, 'XW Code.exe'))
   if (isWindows) {
     const binary = files.find(file => /^\/node_modules\/@koromix\/koffi-win32-[^/]+\/[^/]+\/koffi\.node$/.test(file))

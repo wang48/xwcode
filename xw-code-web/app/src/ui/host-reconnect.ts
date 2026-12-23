@@ -23,16 +23,16 @@ interface HostRecoveryEvents {
 export function connectionIssue(error: unknown, stage: 'directory' | 'host'): string {
   const message = error instanceof Error ? error.message : typeof error === 'string' ? error : ''
   if (/[\u3400-\u9fff]/.test(message)) return message
-  if (loginIssue.test(message)) return '登录已过期，请重新登录后连接主机。'
-  if (originIssue.test(message)) return '服务器拒绝了这个地址。请使用电脑端「设备配对」显示的地址登录。'
-  if (identityIssue.test(message)) return '无法验证主机身份。请在主机上检查设备注册状态后重试。'
-  if (versionIssue.test(message)) return '主机版本不兼容。请更新电脑上的主机服务后重试。'
-  if (/rate[_ ]?limit|\b429\b/i.test(message)) return '服务器请求过于频繁，请稍后重试。'
-  if (/cannot reach the server|failed to fetch|networkerror|load failed/i.test(message)) return '无法访问服务器。请检查网络和服务器地址后重试。'
+  if (loginIssue.test(message)) return '登录已过期，请重新登录后连接电脑。'
+  if (originIssue.test(message)) return '登录地址不匹配。请核对第一台电脑上「我的电脑 → 添加另一台电脑」里的地址。'
+  if (identityIssue.test(message)) return '无法验证电脑身份。请在那台电脑的「我的电脑」中检查配对状态。'
+  if (versionIssue.test(message)) return '版本不兼容。请更新那台电脑上的 XW Code 后重试。'
+  if (/rate[_ ]?limit|\b429\b/i.test(message)) return '请求过于频繁，请稍后重试。'
+  if (/cannot reach the server|failed to fetch|networkerror|load failed/i.test(message)) return '无法访问登录地址。请检查网络并核对地址。'
   if (/timed? ?out|timeout|did not answer in time/i.test(message)) {
-    return stage === 'directory' ? '服务器响应超时，请稍后重试。' : '主机响应超时，请检查这台电脑的网络和主机服务后重试。'
+    return stage === 'directory' ? '读取电脑列表超时，请稍后重试。' : '这台电脑响应超时。请检查网络，并保持 XW Code 运行。'
   }
-  return stage === 'directory' ? '无法读取服务器的主机列表，请检查网络后重试。' : '无法与主机建立连接，请检查这台电脑的主机服务后重试。'
+  return stage === 'directory' ? '无法读取电脑列表，请检查网络后重试。' : '无法连接这台电脑。请检查网络，并保持 XW Code 运行。'
 }
 
 /** One connection intent per signed-in client. A new host or an explicit
@@ -50,6 +50,10 @@ export class HostReconnect {
     private readonly events: HostRecoveryEvents,
     private readonly delays: readonly number[] = HOST_RETRY_DELAYS,
   ) {}
+
+  get inFlight() {
+    return this.pending !== undefined
+  }
 
   clear() {
     clearTimeout(this.timer)
@@ -106,8 +110,8 @@ export class HostReconnect {
           this.events.hosts(list)
           host = list.find(candidate => candidate.deviceId === target.deviceId)
         }
-        if (!host) throw new Error(`服务器的主机列表中找不到「${target.name}」。请检查该主机是否仍使用当前账号。`)
-        if (!host.online) throw new Error(`主机「${host.name}」当前离线。请在这台电脑上检查主机服务。`)
+        if (!host) throw new Error(`账号里暂时找不到「${target.name}」。请确认这台电脑仍在共享，或断开连接。`)
+        if (!host.online) throw new Error(`「${host.name}」当前离线。请唤醒这台电脑并打开 XW Code。`)
         stage = 'host'
         await this.client.connect(host)
         if (this.generation !== generation || this.waitForUser) return

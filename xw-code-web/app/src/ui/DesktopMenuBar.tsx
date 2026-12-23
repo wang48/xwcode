@@ -33,11 +33,17 @@ export function DesktopMenuBar({ section, sessionId, sessions, sidebarExpanded, 
     setHistory(previous => {
       if (index !== null && samePage(previous.pages[index], page)) return { ...previous, index }
       if (samePage(previous.pages[previous.index], page)) return previous
-      // Returning within either connection subpage reuses its existing parent entry.
+      // Inline Back and Escape reuse the parent visit, keeping Forward available.
       const current = previous.pages[previous.index].section
-      if (page.section === 'hosts' && (current === 'endpoints' || current?.startsWith('hosts/')) &&
-        previous.pages[previous.index - 1]?.section === 'hosts') return { ...previous, index: previous.index - 1 }
-      const pages = [...previous.pages.slice(0, previous.index + 1), page]
+      const parent = current === 'clients' ? 'network' : current === 'overview' ? 'tools' : current === 'invite-setup' ? 'invite' :
+        current && (['endpoints', 'hosts-setup', 'hosts-join', 'add-computer', 'use-computer', 'invite'].includes(current) || current.startsWith('hosts/')) ? 'hosts' : undefined
+      if (parent && page.section === parent && previous.pages[previous.index - 1]?.section === parent) {
+        return { ...previous, index: previous.index - 1 }
+      }
+      const pages = previous.pages.slice(0, previous.index + 1)
+      // Signing in loads a new origin, so its toolbar has no earlier settings visit.
+      if (current === null && page.section && ['hosts-join', 'add-computer', 'use-computer'].includes(page.section)) pages.push({ section: 'hosts' })
+      pages.push(page)
       return { pages, index: pages.length - 1 }
     })
   }, [page])

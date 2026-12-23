@@ -18,6 +18,7 @@ import {
   generateDeviceIdentity,
   loadCredentials,
   loadIdentity,
+  randomUuid,
   refreshTokenExpired,
   saveCredentials,
   saveIdentity,
@@ -75,6 +76,7 @@ class BrowserRemoteClient implements RemoteClient {
   private identity?: DeviceIdentity
   private credentials?: StoredCredentials
   private connection?: RemoteConnection
+  private connectionGeneration = 0
   /**
    * Serializes connection switches. Two `connect()` calls (or a `connect()` and
    * a `disconnect()`) on the same client must not interleave: the second host
@@ -87,8 +89,31 @@ class BrowserRemoteClient implements RemoteClient {
   private readonly stateHandlers = new Set<(state: ConnectionState, error?: Error) => void>()
   private disposed = false
 
-  constructor(options: ConnectOptions = {}) {
+  // One login owns token rotation and a page-local socket group. Each Host
+  // channel still has its own connection, switch queue, listeners and RPCs.
+  private readonly owner: BrowserRemoteClient
+  private readonly children = new Set<BrowserRemoteClient>()
+  private clientGroup?: string
+
+  constructor(options: ConnectOptions = {}, owner?: BrowserRemoteClient) {
     this.options = { ...options }
+    this.owner = owner ?? this
+  }
+
+  get supportsMultiHost() {
+    return !!this.owner.clientGroup
+  }
+
+  createHostClient(): RemoteClient | undefined {
+    if (!this.supportsMultiHost || this.owner.disposed || !this.owner.credentials) return
+    const child = new BrowserRemoteClient(this.options, this.owner)
+    this.owner.children.add(child)
+    return child
+  }
+
+  private resetGroup() {
+    for (const child of this.children) child.dispose()
+    this.clientGroup = undefined
   }
 
   getState(): ConnectionState {
@@ -96,11 +121,11 @@ class BrowserRemoteClient implements RemoteClient {
   }
 
   getAccount(): AccountInfo | undefined {
-    return this.account
+    return this.owner.account
   }
 
   getDeviceId() {
-    return this.credentials?.deviceId
+    return this.owner.credentials?.deviceId
   }
 
   pushSettings() {
@@ -118,6 +143,7 @@ class BrowserRemoteClient implements RemoteClient {
    * still show the cached account and retry later.
    */
   async restore(): Promise<AccountInfo | undefined> {
+    if (this !== this.owner) return this.owner.getAccount()
     if (this.disposed) return undefined
     const identity = loadIdentity()
     const stored = loadCredentials()
@@ -160,6 +186,7 @@ class BrowserRemoteClient implements RemoteClient {
   }
 
   async login(input: LoginInput): Promise<AccountInfo> {
+    if (this !== this.owner) return this.owner.login(input)
     const serverUrl = normalizeServerUrl(input.serverUrl ?? this.options.serverUrl ?? defaultServerUrl())
     const api = new ServerApi(serverUrl)
     let login: AccountLogin
@@ -174,13 +201,16 @@ class BrowserRemoteClient implements RemoteClient {
       }
       throw toReadableError(error)
     }
-    return this.registerLogin(serverUrl, login, true)
+    const account = await this.registerLogin(serverUrl, login, true)
+    if (input.forceRelay !== undefined) this.options.forceRelay = input.forceRelay
+    return account
   }
 
   async loginLocal(): Promise<AccountInfo | undefined> {
+    if (this !== this.owner) return this.owner.loginLocal()
     const authorize = (window as Window & { desktopLocalLogin?: () => Promise<AccountLogin> }).desktopLocalLogin
     if (!authorize) return undefined
-    return this.registerLogin(location.origin, await authorize())
+    return this.registerLogin(normalizeServerUrl(location.origin), await authorize())
   }
 
   private async registerLogin(serverUrl: string, login: AccountLogin, passwordVerified = false): Promise<AccountInfo> {
@@ -203,6 +233,11 @@ class BrowserRemoteClient implements RemoteClient {
       pair = await register(identity).catch(cause => { throw toReadableError(cause) })
     }
     const credentials: StoredCredentials = { serverUrl, deviceId: identity.deviceId, account: login.account, ...pair }
+    this.cancelConnecting()
+    this.resetGroup()
+    const previous = this.connection
+    this.connection = undefined
+    void previous?.close().catch(() => undefined)
     saveIdentity(identity)
     saveCredentials(credentials)
     this.identity = identity
@@ -213,6 +248,9 @@ class BrowserRemoteClient implements RemoteClient {
   }
 
   async logout(): Promise<void> {
+    if (this !== this.owner) return this.owner.logout()
+    this.cancelConnecting()
+    this.resetGroup()
     const connection = this.connection
     this.connection = undefined
     await connection?.close().catch(() => undefined)
@@ -233,7 +271,16 @@ class BrowserRemoteClient implements RemoteClient {
   }
 
   async listHosts(): Promise<RemoteHostInfo[]> {
-    return this.authorized(api => api.hosts())
+    const owner = this.owner
+    const account = owner.account
+    return this.authorized(async api => {
+      const hosts = await api.hosts()
+      if (owner.account?.account === account?.account && owner.account?.serverUrl === account?.serverUrl) {
+        if (api.multiHost) owner.clientGroup ??= randomUuid()
+        else owner.resetGroup()
+      }
+      return hosts
+    })
   }
 
   listHostSummaries() {
@@ -244,15 +291,28 @@ class BrowserRemoteClient implements RemoteClient {
     return this.connection?.hostRuntimeCapabilities()
   }
 
+  async connectionDetails() {
+    const connection = this.connection
+    const details = await connection?.connectionDetails()
+    if (connection === this.connection) return details
+  }
+
+  private cancelConnecting() {
+    this.connection?.cancelConnecting()
+    return ++this.connectionGeneration
+  }
+
   async connect(host: RemoteHostInfo): Promise<void> {
-    // Queue the switch behind any in-flight connect/disconnect (multi-host
-    // quick switching: host A must be fully closed before host B starts).
-    const run = this.switchTail.then(() => this.connectNow(host))
+    // Serialize cleanup only within this channel. A superseded handshake must
+    // not hold the switch queue through ICE/Noise timeouts.
+    const generation = this.cancelConnecting()
+    const run = this.switchTail.then(() => this.connectNow(host, generation))
     this.switchTail = run.catch(() => undefined)
     return run
   }
 
-  private async connectNow(host: RemoteHostInfo): Promise<void> {
+  private async connectNow(host: RemoteHostInfo, generation: number): Promise<void> {
+    if (generation !== this.connectionGeneration) throw new Error('已取消连接。')
     if (host.identityKey.length === 0) throw new Error('This Host has no published identity key and cannot be connected safely.')
     if (this.disposed) throw new Error('The remote client was disposed.')
     if (this.connection !== undefined) {
@@ -261,19 +321,23 @@ class BrowserRemoteClient implements RemoteClient {
       // `RemoteConnection.close()` marks the close as intentional, so the old
       // connection does not publish a spurious "disconnected" state here.
       await previous.close().catch(() => undefined)
+      if (generation !== this.connectionGeneration) throw new Error('已取消连接。')
     }
-    const credentials = await this.ensureCredentials()
-    const identity = this.identity ?? loadIdentity()
+    const credentials = await this.owner.ensureCredentials()
+    if (generation !== this.connectionGeneration) throw new Error('已取消连接。')
+    const identity = this.owner.identity ?? loadIdentity()
     if (identity === undefined) throw new Error('The device identity is missing. Sign in again.')
-    this.identity = identity
+    this.owner.identity = identity
     const connection = new RemoteConnection({
+      clientGroup: this.owner.clientGroup,
+      forceRelay: this.options.forceRelay,
       serverUrl: credentials.serverUrl,
       account: credentials.account,
       identity,
       host,
       accessToken: credentials.accessToken,
       refreshAccessToken: async () => {
-        const next = await this.refreshCredentials()
+        const next = await this.owner.refreshCredentials()
         if (next === undefined) throw new Error('Your session expired. Sign in again.')
         return next.accessToken
       },
@@ -303,6 +367,7 @@ class BrowserRemoteClient implements RemoteClient {
   }
 
   async disconnect(): Promise<void> {
+    this.cancelConnecting()
     const run = this.switchTail.then(async () => {
       const connection = this.connection
       this.connection = undefined
@@ -371,6 +436,10 @@ class BrowserRemoteClient implements RemoteClient {
 
   async respondClaudePermission(sessionId: string, handle: string, allow: boolean): Promise<void> {
     return this.guard(() => this.requireConnection().respondClaudePermission(sessionId, handle, allow))
+  }
+
+  async releaseClaudeForDesktop(sessionId: string): Promise<string | undefined> {
+    return this.guard(() => this.requireConnection().releaseClaudeForDesktop(sessionId))
   }
 
   async clipboardImage(sessionId: string, name: string): Promise<string> {
@@ -521,6 +590,9 @@ class BrowserRemoteClient implements RemoteClient {
   dispose(): void {
     if (this.disposed) return
     this.disposed = true
+    this.cancelConnecting()
+    this.owner.children.delete(this)
+    this.resetGroup()
     const connection = this.connection
     this.connection = undefined
     void connection?.close().catch(() => undefined)
@@ -561,6 +633,7 @@ class BrowserRemoteClient implements RemoteClient {
    * retried automatically).
    */
   private async authorized<T>(operation: (api: ServerApi) => Promise<T>): Promise<T> {
+    if (this !== this.owner) return this.owner.authorized(operation)
     let credentials: StoredCredentials
     try {
       credentials = await this.ensureCredentials()
@@ -632,6 +705,8 @@ class BrowserRemoteClient implements RemoteClient {
   }
 
   private expireSession(credentials: StoredCredentials): SignInRequiredError {
+    this.cancelConnecting()
+    this.resetGroup()
     const error = new SignInRequiredError(toAccountInfo(credentials))
     // A different tab might already have logged in with fresh credentials.
     if (loadCredentials()?.refreshToken === credentials.refreshToken) clearCredentials()

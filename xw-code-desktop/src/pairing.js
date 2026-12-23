@@ -13,18 +13,19 @@ async function renderShare(info) {
   el('check-server').dataset.state = info.phase === 'ready' ? 'online' : 'idle'
   el('check-lan').textContent = info.network.enabled ? '已允许' : '未允许'
   el('check-lan').dataset.state = info.network.enabled ? 'online' : 'idle'
-  el('check-host').textContent = info.hostOnline ? '已连接' : '未连接，可在「应用与维护」中重试'
+  el('check-host').textContent = info.hostOnline ? '已连接' : '未连接'
   el('check-host').dataset.state = info.hostOnline ? 'online' : 'idle'
-  const urls = info.phase === 'ready' && info.network.enabled ? info.urls.filter(url => info.addresses.includes(new URL(url).hostname)) : []
+  const urls = info.phase === 'ready' && info.network.enabled ? info.urls.filter(url => info.setupAddresses?.includes(new URL(url).hostname)) : []
   updateUrlOptions(el('share-url'), urls, '')
   el('share-url-row').hidden = urls.length < 2
   const address = el('share-url').value
-  el('share-help').textContent = address ? '用手机系统相机扫码，首次登录只需输入密码。'
-    : info.phase !== 'ready' ? '开启本机服务并允许局域网连接后，这里会显示二维码。'
-    : info.network.enabled ? '当前没有可分享的网卡地址。请检查网络连接和监听地址。'
-    : '当前仅限本机访问。请在「本机服务」中允许局域网设备连接，然后保存。'
-  el('share-address').textContent = address && info.instanceKind === 'preview' ? '预览服务地址 · ' + address : address
-  el('share-account').textContent = address ? '登录账号 · ' + info.account : ''
+  el('share-help').textContent = address ? '手机连入同一可信网络，扫码核对地址后输入密码。二维码不含密码。'
+    : info.phase !== 'ready' ? '已有登录地址可直接在手机上使用。要生成二维码，请先开启本机登录服务。'
+    : info.network.enabled ? '没有可用的内网地址，请检查网络和监听地址。'
+    : '当前仅本机可用。开启局域网连接后可用手机扫码。'
+  el('pair-network').textContent = address ? '查看登录信息' : '设置登录地址'
+  el('share-address').textContent = address && info.instanceKind === 'preview' ? '预览版  ' + address : address
+  el('share-account').textContent = address ? info.account : ''
   const key = JSON.stringify([address, info.account])
   if (key === shareKey && !el('qr').hidden) return
   shareKey = key
@@ -64,11 +65,11 @@ function acceptScan(value) {
   const account = fragment.get('account')
   const accountHint = [...fragment.keys()].length === 1 && account?.length <= 254 && /^[^\s@]+@[^\s@]+$/.test(account)
   if (!url || !['https:', 'http:'].includes(url.protocol) || url.username || url.password || url.pathname !== '/' || url.search || (url.hash && !accountHint)) {
-    throw new Error('二维码中没有可用的 Web 服务地址。')
+    throw new Error('二维码中没有有效的登录地址。')
   }
   el('scan-address').textContent = url.origin
   el('scan-result').hidden = false
-  el('scan-status').textContent = '已识别服务器地址'
+  el('scan-status').textContent = '请核对登录地址'
 }
 
 function beginScan() {

@@ -60,6 +60,9 @@ const result = await build({
   plugins: [sharedZodPlugin, codexUsageLimitPlugin, acpStdioPlugin, {
     name: 'config-shim',
     setup(api) {
+      api.onResolve({ filter: /^node:fs\/promises$/ }, args =>
+        ['identity-store.js', 'server-credentials.js'].some(name => args.importer === join(pluginRuntime, name))
+          ? { path: join(root, 'src', 'desktop-private.mjs') } : null)
       // Account for the actual encrypted Host fragment in the shared Relay
       // send budget, including concurrent clients on the same control socket.
       api.onLoad({ filter: /[\\/]server-connection\.js$/ }, ({path}) => {

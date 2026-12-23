@@ -17,13 +17,13 @@ export function ConnectionCheck({ server }: { server: string }) {
       try {
         const address = new URL(server || location.origin)
         if (address.origin !== location.origin) {
-          if (active) setStatus({ relay: '请在目标服务器的页面上检查', lan: '请在电脑的设备配对页查看' })
+          if (active) setStatus({ relay: '请在目标服务器的页面上检查', lan: '在电脑的「扫码连接」中查看' })
           return
         }
         const lan = await readServerHealth(address.origin, controller.signal)
         if (active) setStatus({ relay: '可访问', lan: lan === 'enabled' ? '已允许' : lan === 'disabled' ? '仅限本机' : '请在服务器上确认' })
       } catch {
-        if (active) setStatus({ relay: '无法确认，请检查服务和网络', lan: '请在电脑的设备配对页查看' })
+        if (active) setStatus({ relay: '无法确认，请检查服务和网络', lan: '在电脑的「扫码连接」中查看' })
       }
     }
     void check()

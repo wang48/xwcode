@@ -35,6 +35,7 @@ import { echoesPrompt, observeOutgoing, outgoingTurn, reconcileOutgoingSnapshot,
 import { DesktopMenuBar } from './DesktopMenuBar'
 import { DesktopUpdateButton } from './DesktopUpdateButton'
 import { useSharedDshWindow } from './SharedDshWindow'
+import { NativeContinuation } from './NativeContinuation'
 import { HostMenuButton } from './HostMenuButton'
 import { HostQuotaButton } from './HostQuotaButton'
 import { CreateSessionDialog } from './CreateSessionDialog'
@@ -55,7 +56,8 @@ import { ServerConnectionStatus } from './ServerConnectionStatus'
 import type { ServerHealth } from './useServerHealth'
 import { Topbar } from './Topbar'
 import { useMediaQuery } from './useMediaQuery.js'
-import { IconMessageSquare } from './icons'
+import { IconMessageSquare, IconMonitor } from './icons'
+import { ComputerStart } from './ComputerStart'
 import type { ThemeController } from './theme.js'
 
 import { draftHostScope, type PromptDrafts } from './prompt-draft'
@@ -82,15 +84,19 @@ export interface ShellProps {
   visibleSources: import('../lib/types.js').AgentBackend[]
   catalogs: Record<string, CatalogSnapshot>
   hostFilter: HostFilter
+  multipleComputers: boolean
   switchingHostId: string | undefined
   switchError: string | undefined
   pendingSessionId: string | undefined
+  onRememberSession: (scope: string, id?: string) => void
+  hostShortcuts: RemoteHostInfo[]
+  onQuickSwitch: (host?: RemoteHostInfo) => void
   onOpenSessionOnHost: (host: RemoteHostInfo, sessionId: string) => void
   onHandoffHarness: (host: RemoteHostInfo, session: SessionInfo) => void
   onCatalogLoaded: (snapshot: CatalogSnapshot) => void
   onConsumePendingSession: () => void
   onDismissSwitchError: () => void
-  onOpenHostPicker: (mode?: 'session-scope') => void
+  onOpenHostPicker: (mode?: 'session-scope' | 'sidebar') => void
   onDisconnect: () => void
   onLogout: () => void
 }
@@ -159,9 +165,13 @@ export function Shell({
   catalogs,
   visibleSources,
   hostFilter,
+  multipleComputers,
   switchingHostId,
   switchError,
   pendingSessionId,
+  onRememberSession,
+  hostShortcuts,
+  onQuickSwitch,
   onOpenSessionOnHost,
   onHandoffHarness,
   onCatalogLoaded,
@@ -174,8 +184,12 @@ export function Shell({
   const isMobile = useMediaQuery('(max-width: 719px)')
 
   const [preview] = useState(() => host && historyCache ? readCatalogPreview(historyCache, host) : undefined)
-  const [allWorkspaces, setWorkspaces] = useState<WorkspaceInfo[]>(preview?.workspaces ?? [])
-  const [allSessions, setSessions] = useState<SessionInfo[]>(preview?.sessions ?? [])
+  const [initial] = useState(() => {
+    const known = host && catalogs[host.deviceId]
+    return known && draftHostScope(known.host) === draftHostScope(host) ? known : preview
+  })
+  const [allWorkspaces, setWorkspaces] = useState<WorkspaceInfo[]>(initial?.workspaces ?? [])
+  const [allSessions, setSessions] = useState<SessionInfo[]>(initial?.sessions ?? [])
   const [loadedSources, setLoadedSources] = useState<AgentBackend[]>([])
   const workspaces = useMemo(() => allWorkspaces.filter(item => visibleSources.includes(item.backend ?? 'harness')), [allWorkspaces, visibleSources])
   const sessions = useMemo(() => allSessions.filter(item => visibleSources.includes(item.backend ?? 'harness')), [allSessions, visibleSources])
@@ -217,6 +231,9 @@ export function Shell({
     activity.bindHost(deviceId, hostScope)
     drafts.bindHost(deviceId, hostScope)
   }, [activity, drafts, deviceId, hostScope])
+  useLayoutEffect(() => {
+    if (hostScope && !pendingSessionId) onRememberSession(hostScope, selectedId)
+  }, [hostScope, pendingSessionId, selectedId, onRememberSession])
   const liveSessions = useMemo(() => sessions.filter(row => loadedSources.includes(backendOf(row))), [sessions, loadedSources])
   useHistoryPrefetch(client, historyCache, hostScope, liveSessions, selectedId,
     connection === 'connected' && !switchingHostId && loadedSources.length > 0)
@@ -251,7 +268,7 @@ export function Shell({
   const listPosition = useRef({ scope: '', top: 0 })
   const [drawerOpen, setDrawerOpen] = useState(false)
   const [collapsedGroups, setCollapsedGroups] = useState<Record<string, boolean>>({})
-  const [sidebarCollapsed, setSidebarCollapsed] = useState(false)
+  const [sidebarCollapsed, setSidebarCollapsed] = useState(() => !host && !!window.desktopSettings)
   const [mobileScreen, setMobileScreen] = useState<MobileScreen>('sessions')
   useEffect(() => {
     const device = client.getDeviceId?.()
@@ -711,7 +728,7 @@ export function Shell({
     const source = sessionBackendFromId(pendingSessionId)
     if (!visibleSources.includes(source)) {
       onConsumePendingSession()
-      setShellError(`此主机已隐藏 ${backendLabel(source)} 会话。可在主机设置中开启此来源。`)
+      setShellError(`这台电脑已隐藏 ${backendLabel(source)} 会话。可在电脑设置中开启此来源。`)
       return
     }
     if (connection !== 'connected' || catalogLoading) return
@@ -727,7 +744,7 @@ export function Shell({
         return
       }
       onConsumePendingSession()
-      setShellError('未在主机上找到这条会话，可能已归档或删除。')
+      setShellError('未在电脑上找到这条会话，可能已归档或删除。')
     }).catch(() => {
       if (cancelled || client.getState() !== 'connected') return
       onConsumePendingSession()
@@ -1092,11 +1109,7 @@ export function Shell({
     const result = buildSessionGroups(catalogs, hostFilter, query, host?.deviceId)
     return result.sort((a, b) => Number(pinnedProjects.has(b.key)) - Number(pinnedProjects.has(a.key)))
   }, [catalogs, host?.deviceId, hostFilter, query, pinnedProjects])
-  const cachedHosts = useMemo(
-    () => Object.values(catalogs).filter(snapshot => snapshot.sessions.length > 0).length,
-    [catalogs],
-  )
-  const showHostLabel = hostFilter === 'all' && cachedHosts > 1
+  const showHostLabel = hostFilter === 'all' && multipleComputers
   const searchTerm = query.trim()
   const singleMatch = searchTerm && groups.length === 1 && groups[0]?.sessions.length === 1 ? groups[0] : undefined
   const searchEmptyText = searchTerm ? `没有与「${searchTerm}」匹配的会话` : undefined
@@ -1224,13 +1237,13 @@ export function Shell({
   function projectCreateDisabledReason(project: SessionGroup) {
     if (project.workspaceId === '__orphan') return '此组没有对应的项目目录。'
     if (switchingHostId || connection !== 'connected' || client.getState() !== 'connected' || project.hostId !== deviceId) {
-      return '请先连接此项目所在的主机。'
+      return '请先连接此项目所在的电脑。'
     }
-    if (!backendStatuses.length) return '正在检查主机支持的服务。'
+    if (!backendStatuses.length) return '正在检查这台电脑可用的服务。'
     const { backend } = project
     if (backend !== 'codex' && backend !== 'harness' && backend !== 'claude') return '此来源暂不支持新建对话。'
-    if (!backendStatuses.some(status => status.backend === backend && status.available)) return '此主机尚未启用该服务。'
-    if (backend === 'claude' && !claudeWritable) return '此主机的 Claude 目前为只读。'
+    if (!backendStatuses.some(status => status.backend === backend && status.available)) return '这台电脑尚未启用该服务。'
+    if (backend === 'claude' && !claudeWritable) return '这台电脑的 Claude 目前为只读。'
     if (backend !== 'harness' && !/^(?:[A-Za-z]:[\\/]|\/|\\\\)/.test(project.workspacePath)) return '此项目缺少可用的工作目录。'
     if (creatingSession) return '正在新建对话。'
     return undefined
@@ -1265,8 +1278,49 @@ export function Shell({
 
   // The Host validates each submission for this thread. Reading a long
   // transcript can still be in flight after its live subscription is ready.
-  const inputReady = (!historyLoading && !cachedPreview) ||
-    (selectedId !== undefined && subscribedInputSession === selectedId && !!client.submitCodexInput)
+  const [releasingClaude, setReleasingClaude] = useState<string>()
+  const releaseInFlight = useRef(false)
+  const inputReady = !releasingClaude && ((!historyLoading && !cachedPreview && !(selectedBackend === 'claude' && historyError)) ||
+    (selectedId !== undefined && subscribedInputSession === selectedId && !!client.submitCodexInput))
+  const releaseClaude = async (nativeId: string, cwd: string, launch: boolean) => {
+    if (!host || !selectedId || selectedId !== `claude:${nativeId}` || !client.releaseClaudeForDesktop ||
+        !inputReady || running || switchingHostId || releaseInFlight.current) return false
+    const token = requestRef.current
+    const current = () => requestRef.current === token && selectedRef.current === selectedId && client.getState() === 'connected'
+    releaseInFlight.current = true
+    setReleasingClaude(selectedId)
+    setShellError(undefined)
+    try {
+      const receipt = await client.releaseClaudeForDesktop(selectedId)
+      if (!current()) return false
+      if (!launch) return true
+      if (!receipt || !window.desktopHandoff) throw new Error('未收到本机交还确认，请更新桌面应用或在原项目中手动恢复。')
+      return await window.desktopHandoff.resumeClaude(host.deviceId, nativeId, cwd, receipt)
+    } catch (error) {
+      if (current()) setShellError(errorMessage(error, '无法交还 Claude 输入，草稿已保留。'))
+      return false
+    } finally {
+      // Reopen read-only even if the Host refused the second acknowledgement.
+      if (current()) await selectSession(selectedId, 'retry')
+      releaseInFlight.current = false
+      setReleasingClaude(undefined)
+    }
+  }
+  useEffect(() => {
+    if (!selectedId?.startsWith('claude:') || !messageCounts.turnCount || running || historyLoading || releasingClaude ||
+        switchingHostId || connection !== 'connected' || settingsSection !== null) return
+    const token = requestRef.current
+    const refresh = () => {
+      if (!document.hidden && !releaseInFlight.current && token === requestRef.current && selectedRef.current === selectedId &&
+          !outgoingBySession.current.get(selectedId)?.stopping && client.getState() === 'connected') void selectSession(selectedId, 'retry')
+    }
+    window.addEventListener('focus', refresh)
+    document.addEventListener('visibilitychange', refresh)
+    return () => {
+      window.removeEventListener('focus', refresh)
+      document.removeEventListener('visibilitychange', refresh)
+    }
+  }, [client, selectedId, messageCounts.turnCount, running, historyLoading, releasingClaude, switchingHostId, connection, settingsSection, selectSession])
   const handleSend = useCallback<ComposerProps['onSend']>(
     async (text, images, followUpBehavior, options) => {
       const sessionId = selectedRef.current
@@ -1329,6 +1383,10 @@ export function Shell({
           }
           if (backend === 'harness' && error instanceof Error && error.name === 'AbortError') return false
           const conflict = sessionWriteConflict(error)
+          if (backend === 'claude' && conflict) {
+            setSendError('原 Claude 窗口仍在使用这条会话。请先结束任务并关闭原会话，再回来核对历史并发送。草稿已保留。')
+            return false
+          }
           setWriteConflict(conflict)
           if (conflict && !automatic && sessionBackendFromId(sessionId) === 'codex') {
             setSendError('消息尚未发送。可在「＋」里的「输入权与分支」继续操作。')
@@ -1443,10 +1501,11 @@ export function Shell({
     else setSidebarCollapsed(current => !current)
   }
 
+  const guidedSetup = settingsSection === 'setup' || settingsSection === 'join'
   const shellClass = [
     'shell',
     window.desktopChrome ? 'with-desktop-menu' : '',
-    !isMobile && sidebarCollapsed && settingsSection === null ? 'sidebar-collapsed' : '',
+    !isMobile && (guidedSetup || (sidebarCollapsed && settingsSection === null)) ? 'sidebar-collapsed' : '',
     isMobile && drawerOpen ? 'drawer-open' : '',
   ]
     .filter(Boolean)
@@ -1479,7 +1538,7 @@ export function Shell({
       : connection !== 'connected'
         ? connection === 'connecting'
           ? '正在重连，可继续编辑草稿。'
-          : reconnectError || '主机已断开。可继续编辑草稿，重连后点发送。'
+          : reconnectError || '电脑已断开。可继续编辑草稿，重连后点发送。'
         : undefined,
     readOnly: selectedReadOnly,
     readOnlyReason,
@@ -1512,7 +1571,7 @@ export function Shell({
         const id = selectedId
         const selection = requestRef.current
         if (!id || selectedRef.current !== id || !client.controlCodexSession || client.getState() !== 'connected') {
-          throw new Error('主机连接已断开，请重连后再试。')
+          throw new Error('电脑连接已断开，请重连后再试。')
         }
         const result = await client.controlCodexSession(id, action, turnId, signal)
         signal?.throwIfAborted()
@@ -1594,7 +1653,7 @@ export function Shell({
   const quotaHost = connection === 'connected' && !switchingHostId ? host : undefined
   const sessionListOpen = !settingsVisible && (isMobile ? drawerOpen : !sidebarCollapsed)
   const hideToolbar = chromeHidden && connection === 'connected' && !settingsVisible && !pickerOpen
-  async function openHostPicker(mode?: 'session-scope') {
+  async function openHostPicker(mode?: 'session-scope' | 'sidebar') {
     setChromeHidden(false)
     setDrawerOpen(false)
     if (settingsVisible && settings) {
@@ -1609,7 +1668,7 @@ export function Shell({
   const setFolds = searchTerm ? setSearchFolds : setCollapsedGroups
   async function organizeSession(session: SessionInfo, action: 'pin' | 'archive' | 'restore') {
     if (organizingRef.current || !host || switchingHostId || client.getState() !== 'connected') {
-      throw new Error('请在主机连接后重试。')
+      throw new Error('请连接电脑后重试。')
     }
     const generation = hostGeneration.current
     organizingRef.current = true
@@ -1652,6 +1711,20 @@ export function Shell({
   const sidebar = (
     <Sidebar
       syncStatus={catalogStatusLabel}
+      shortcuts={!isMobile && account && <>
+        <button type="button" className="computer-switch" data-testid="computer-switch" aria-haspopup="dialog"
+          aria-expanded={pickerOpen} title={host?.name} onClick={() => void openHostPicker('sidebar')}>
+          <IconMonitor size={16}/><span>{host?.name || '我的电脑'}</span><small>{host ? '切换电脑' : '选择电脑'}</small>
+        </button>
+        {hostShortcuts.some(item => item.deviceId !== deviceId) && <div className="host-shortcuts" role="group" aria-label="快速切换电脑">
+        <button type="button" aria-pressed={hostFilter === 'all'} disabled={!!switchingHostId}
+          onClick={() => onQuickSwitch()}>全部</button>
+        {hostShortcuts.map(item => <button type="button" key={item.deviceId} data-host-id={item.deviceId}
+          title={item.name} aria-label={'切换到 ' + item.name} aria-pressed={hostFilter === item.deviceId}
+          aria-current={item.deviceId === deviceId ? 'true' : undefined} disabled={!!switchingHostId}
+          onClick={() => onQuickSwitch(item)}><span>{item.name}</span></button>)}
+        </div>}
+      </>}
       wide={isMobile ? undefined : {
         selectedHostId: host?.deviceId, connected: connection === 'connected' && !switchingHostId,
         pending: organizing, searching: !!searchTerm,
@@ -1660,11 +1733,11 @@ export function Shell({
         archive: session => { void organizeSession(session, 'archive').catch(reason => setShellError(errorMessage(reason))) },
       }}
       onShowArchive={() => setArchiveOpen(true)}
-      showSettingsHeading={settingsVisible && !isMobile}
+      showSettingsHeading={settingsVisible && !guidedSetup && !isMobile}
       showConnectionFooter={isMobile}
       searchField={!isMobile && !settingsVisible
         ? <SessionSearch query={query} onQueryChange={changeQuery} onOpenMatch={singleMatch ? openMatch : undefined} /> : undefined}
-      inert={isMobile ? settingsVisible || !drawerOpen : !settingsVisible && sidebarCollapsed}
+      inert={guidedSetup || (isMobile ? settingsVisible || !drawerOpen : !settingsVisible && sidebarCollapsed)}
       folds={listFolds}
       projectActions={projectActions}
       harnessNotice={harnessNotice}
@@ -1739,8 +1812,8 @@ export function Shell({
             <ThemeToggle placement="rail" theme={theme} />
             <HostQuotaButton key={JSON.stringify([account?.serverUrl, account?.account, quotaHost?.deviceId])}
               client={client} hostName={quotaHost?.name} beforeOpen={settingsVisible ? closeSettings : undefined} />
-            <HostMenuButton placement="rail" label="主机" connection={host || onReconnectHost ? connection : 'idle'}
-              description={host ? '切换主机，当前主机：' + host.name : account ? '选择主机' : '连接服务器'}
+            <HostMenuButton placement="rail" label="我的电脑" connection={host || onReconnectHost ? connection : 'idle'}
+              description={host ? '切换电脑，正在使用 ' + host.name : account ? '我的电脑' : '登录 XW Code'}
               open={pickerOpen && !settingsVisible} busy={switchingHostId !== undefined} onClick={() => void openHostPicker()} />
           </>}
           <ServerConnectionStatus health={serverHealth} serviceSelected={settingsSection === 'network'}
@@ -1774,6 +1847,13 @@ export function Shell({
             serverHealth={serverHealth}
             session={selectedSession}
             sharedDshWindow={sharedDshWindow}
+            continuation={host && selectedId && selectedSession && !switchingHostId &&
+              (selectedBackend === 'claude' || selectedBackend === 'codex' || selectedBackend === 'harness') &&
+              <NativeContinuation key={JSON.stringify([hostScope, selectedId])} sessionId={selectedId} host={host}
+                cwd={selectedSession.cwd ?? selectedWorkspace?.path} pending={!!releasingClaude}
+                busy={running || liveState === 'waitingApproval' || liveState === 'waitingInput'}
+                onRelease={claudeWritable && client.releaseClaudeForDesktop && connection === 'connected' &&
+                  !historyLoading && !historyError && !cachedPreview && messageCounts.turnCount ? releaseClaude : undefined} />}
             syncStatus={connection !== 'connected' ? (cachedPreview || messages.length ? '离线缓存' : '等待连接')
               : historyError ? '同步失败' : historySync === 'retrying' ? '等待重试'
               : historyLoading || cachedPreview || (historySync === 'updating' && syncIndicator !== 'current') ? '同步中' : '已同步'}
@@ -1793,7 +1873,7 @@ export function Shell({
               setSearchOpen(true)
               changeQuery(value)
             }}
-            scopeLabel={hostFilter === 'all' ? '全部主机' : host?.name}
+            scopeLabel={showHostLabel ? '全部电脑' : host?.name}
             onOpenHostPicker={openHostPicker}
             onDisconnect={onDisconnect}
             onLogout={onLogout}
@@ -1833,7 +1913,9 @@ export function Shell({
           </div>
         ) : null}
 
-        {isMobile && screen === 'sessions' ? (
+        {!host && !switchingHostId && !onReconnectHost ? (
+          <ComputerStart signedIn={!!account} settingsSection={settingsSection} guide={location.hash === '#setup'} onOpen={() => void openHostPicker()} />
+        ) : isMobile && screen === 'sessions' ? (
           <SessionsScreen
             listPosition={listPosition}
             scope={directoryScope}

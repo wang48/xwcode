@@ -26,7 +26,8 @@ import { SafeLogger, type LogLevel } from '../vendor/ds-harness-remote/dist/logg
 import { codexBinaryCandidates } from '../vendor/ds-harness-remote/dist/codex/domain.js'
 import { codexAppServerCandidates } from './util/proc.ts'
 import { createHostAgentInventory } from './agents/inventory.js'
-import { DEFAULT_REMOTE_SERVER_URL } from './config-shim.js'
+import { DEFAULT_REMOTE_SERVER_URL, normalizeServerUrl } from './config-shim.js'
+import { desktopBootstrap, unlockDesktopStore } from './desktop-private.mjs'
 import { hostPath } from './default-paths.js'
 import type { AgentStatus } from './agents/types.js'
 
@@ -94,14 +95,14 @@ function parseArgs(argv: string[], env: NodeJS.ProcessEnv): StandaloneOptions {
   const adapter = resolve(str('claude-command', env.DSH_HOST_CLAUDE_COMMAND ?? defaultClaudeAdapter()))
   const rawArgs = str('claude-args', env.DSH_HOST_CLAUDE_ARGS ?? '')
   return {
-    serverUrl: str('server-url', env.DSH_SERVER_URL ?? DEFAULT_REMOTE_SERVER_URL).replace(/\/+$/, ''),
+    serverUrl: normalizeServerUrl(str('server-url', env.DSH_SERVER_URL ?? DEFAULT_REMOTE_SERVER_URL).replace(/\/+$/, '')),
     email: str('email', env.DSH_SERVER_ACCOUNT ?? ''),
     password: str('password', env.DSH_SERVER_PASSWORD ?? ''),
     reauthorize: bool('reauthorize', false),
     deviceName: str('name', env.DSH_HOST_NAME ?? hostname()),
     dataDir,
     healthPort: num('health-port', Number(env.DSH_HOST_HEALTH_PORT ?? '0')),
-    forceRelay: bool('force-relay', env.DSH_HOST_FORCE_RELAY !== '0'),
+    forceRelay: bool('force-relay', env.DSH_HOST_FORCE_RELAY === '1'),
     logLevel: (str('log-level', env.DSH_HOST_LOG_LEVEL ?? 'info') as LogLevel),
     codexEnabled: bool('codex', env.DSH_HOST_CODEX !== '0'),
     codexBinary: str('codex-binary', env.DSH_HOST_CODEX_BINARY ?? 'codex'),
@@ -246,14 +247,56 @@ export async function startHost(localGateway?: import('../vendor/ds-harness-remo
 
   try {
     const identities = new IdentityStore({ directory: join(options.dataDir, 'identity'), role: 'host' })
+    const desktop = process.env.XW_DESKTOP_HOST === '1' ? await desktopBootstrap() : undefined
+    if (desktop) {
+      unlockDesktopStore(identities.directory, desktop.key)
+      if (desktop.endpoint !== options.serverUrl) throw new Error('Host target changed')
+      // Only the long-lived Host needs a referenced IPC channel. Enrollment
+      // and failed startup must exit as soon as their final message drains.
+      if (desktop.operation === 'run') {
+        process.once('disconnect', () => process.exit(1))
+        process.channel?.unref()
+      }
+    }
     const identity = await identities.loadOrCreate(options.deviceName)
     health.hostDeviceId = identity.deviceId
 
     const store = new ServerCredentialStore(identities.directory)
-    const api = new HostServerApi(options.serverUrl, store, fetch, 'host')
+    const api = new HostServerApi(options.serverUrl, store, (url, init) => fetch(url, { ...init, redirect: 'error' }), 'host')
     api.bindIdentity(identity)
     const stored = await store.load(options.serverUrl, identity.deviceId)
-    if (stored === undefined || options.reauthorize) {
+    if (desktop) {
+      if ((desktop.deviceId && desktop.deviceId !== identity.deviceId) || (stored && stored.account !== desktop.account)) {
+        throw new Error('Host identity or account changed')
+      }
+      if (desktop.operation === 'authorize' || desktop.operation === 'revoke') {
+        // Enrollment runs in a short-lived child without any Agent or listener.
+        try {
+          if (desktop.operation === 'authorize') {
+            if (!desktop.accessToken) throw new Error('Client sign-in required')
+            await api.authorizeOwnedRole(identity, desktop.accessToken, desktop.account)
+          } else {
+            if (!stored || stored.authorizationMethod !== 'owned_device' || stored.refreshTokenExpiresAt <= Date.now() + 30_000) {
+              throw new Error('Cannot confirm remote revocation')
+            }
+            await api.revokeCurrentDevice()
+          }
+          process.send!({ type: 'xw-host-result', deviceId: identity.deviceId })
+        } catch (error) {
+          process.send!({ type: 'xw-host-result', error: (error as { code?: string }).code ?? 'FAILED' })
+        } finally {
+          api.close()
+          await cleanup()
+        }
+        return
+      }
+      if (desktop.operation !== 'run' || !stored || desktop.deviceId !== identity.deviceId ||
+          stored.authorizationMethod !== 'owned_device' || stored.refreshTokenExpiresAt <= Date.now()) {
+        process.send?.({ type: 'xw-host-unauthorized' })
+        throw new Error('Desktop Host requires explicit authorization')
+      }
+      health.account = stored.account
+    } else if (stored === undefined || options.reauthorize) {
       if (options.email === '' || options.password === '') {
         throw new Error('Host authorization requires --email/--password or DSH_SERVER_ACCOUNT/DSH_SERVER_PASSWORD.')
       }
@@ -306,6 +349,13 @@ export async function startHost(localGateway?: import('../vendor/ds-harness-remo
     refresh = setInterval(() => {
       const status = runtime?.hostStatus()
       health.online = status?.online ?? false
+      if (desktop && status && (status.accountRequired || status.error === 'DEVICE_NOT_FOUND' || status.error === 'MEMBERSHIP_REQUIRED')) {
+        health.status = 'error'
+        health.error = 'Host authorization required'
+        process.send?.({ type: 'xw-host-unauthorized', revoked: status.error === 'DEVICE_REVOKED' })
+        void shutdown('SIGTERM')
+        return
+      }
       health.reconnecting = status?.reconnecting ?? false
       health.account = status?.account ?? health.account
     }, 1000)

@@ -1,0 +1,90 @@
+.computer-start {
+  display: flex;
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  padding: 20px max(18px, env(safe-area-inset-right)) max(24px, env(safe-area-inset-bottom)) max(18px, env(safe-area-inset-left));
+  background: var(--workspace-canvas);
+  color: var(--text);
+}
+.computer-start section {
+  width: min(100%, 368px);
+  margin: auto;
+  padding-bottom: clamp(0px, 10vh - 55px, 52px);
+  text-align: center;
+}
+.connected-devices {
+  display: block;
+  margin: 0 auto 20px;
+  width: min(70%, clamp(148px, 26vh, 196px));
+  height: auto;
+  color: var(--text-secondary);
+}
+.computer-start h1 {
+  margin: 0;
+  font-size: var(--type-page);
+  font-weight: 600;
+  line-height: 1.4;
+  letter-spacing: -.015em;
+}
+.computer-start p {
+  margin: 8px auto 22px;
+  font-size: var(--type-body);
+  line-height: 1.55;
+  text-wrap: balance;
+  color: var(--text-secondary);
+}
+.computer-start [role=alert] { color: var(--danger); }
+.computer-start button {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  width: 100%;
+  min-height: 44px;
+  padding: 10px 12px;
+  font-size: var(--type-body);
+  font-weight: 500;
+  border-radius: var(--radius-md);
+  line-height: 1.4;
+}
+.computer-start .btn-primary { height: auto; font-weight: 550; }
+.computer-start .start-link { color: var(--text-secondary); margin-top: 5px; }
+.start-group h2 {
+  display: flex;
+  align-items: center;
+  gap: 14px;
+  margin: 26px 0 9px;
+  font-size: 13px;
+  font-weight: 500;
+  color: var(--text-secondary);
+}
+.start-group h2::before, .start-group h2::after { content: ''; flex: 1; height: 1px; background: var(--workspace-edge); }
+.computer-start .start-option { gap: 12px; text-align: start; color: var(--text); padding-block: 12px; }
+.computer-start .start-option span { flex: 1; }
+.computer-start .start-option svg { color: var(--text-tertiary); flex: none; }
+.computer-start small { display: block; margin-top: 3px; color: var(--text-secondary); font-size: 13px; font-weight: 400; line-height: 1.45; }
+.computer-start :is(.start-option,.start-link):hover, .computer-switch:hover { background: var(--bg-hover); color: var(--text); }
+.computer-start :is(.start-option,.start-link):active, .computer-switch:active { background: var(--workspace-selection); }
+.computer-switch {
+  display: flex;
+  flex: none;
+  align-items: center;
+  gap: 9px;
+  margin: 0 10px 6px;
+  padding: 9px 10px;
+  font-size: var(--type-control);
+  border-radius: var(--radius-sm);
+  color: var(--text);
+}
+.computer-switch span { flex: 1; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; text-align: start; }
+.computer-switch small { color: var(--text-secondary); font-size: var(--type-caption); }
+.computer-start button:focus-visible, .computer-switch:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+@media (max-height: 680px) {
+  .connected-devices { width: 165px; margin-bottom: 10px; }
+  .computer-start p { margin: 7px 0 18px; }
+  .start-group h2 { margin: 17px 0 5px; }
+  .computer-start .start-option { padding-block: 9px; }
+}
+@media (max-width: 390px) {
+  .computer-start .start-option { gap: 10px; padding-inline: 6px; }
+}

@@ -1,7 +1,7 @@
 /** DSH records model context as user-role input. Newer Hosts retain its producer. */
 export function isDshSystemReminderSource(value: unknown): boolean {
   if (!value || typeof value !== 'object' || !('kind' in value)) return false
-  if (value.kind === 'skill-catalog' || value.kind === 'time-context' || value.kind === 'runtime-context') return true
+  if (value.kind === 'skill-catalog' || value.kind === 'time-context' || value.kind === 'runtime-context' || value.kind === 'ptc-mode') return true
   return value.kind === 'plugin' && 'plugin' in value &&
     (value.plugin === 'time-context' || value.plugin === '@deepseek-ai/dsh-system-prompt')
 }

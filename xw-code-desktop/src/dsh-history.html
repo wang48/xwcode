@@ -1,6 +1,17 @@
 <!doctype html>
 <html lang="zh-CN"><head><meta charset="utf-8"><title>本机 DSH 会话</title>
-<style>body{font:15px/1.6 system-ui;margin:24px;color:#203044}main{display:grid;grid-template-columns:minmax(220px,30%) 1fr;gap:24px}aside,article{height:72vh;overflow:auto}button{font:inherit;cursor:pointer}aside button{display:block;width:100%;padding:8px;text-align:left;overflow-wrap:anywhere}pre{white-space:pre-wrap;overflow-wrap:anywhere;font:inherit}</style></head>
+<style>
+  :root { color-scheme: light dark; }
+  body { font: 14px/1.6 system-ui; margin: 24px; color: light-dark(#1c1c1e, #f2f2f7); background: light-dark(#fff, #181818); }
+  h1 { font-size: 20px; font-weight: 600; }
+  main { display: grid; grid-template-columns: minmax(220px, 30%) 1fr; gap: 24px; }
+  aside, article { height: 72vh; overflow: auto; }
+  button { border: 0; border-radius: 10px; background: light-dark(#f3f3f2, #363636); color: inherit; padding: 6px 12px; font: inherit; cursor: pointer; }
+  aside button { display: block; width: 100%; padding: 8px; text-align: left; overflow-wrap: anywhere; background: transparent; }
+  button:hover { background: light-dark(#e7e7e5, #2d2e2f); }
+  button:focus-visible { outline: 2px solid; outline-offset: -2px; }
+  pre { white-space: pre-wrap; overflow-wrap: anywhere; font: inherit; }
+</style></head>
 <body><button id="back">返回主页面</button> <button id="refresh">刷新列表</button><h1>本机 DSH 会话</h1>
 <main><aside></aside><article aria-live="polite">选择会话以查看聊天记录。</article></main>
 <script>

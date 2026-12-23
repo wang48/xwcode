@@ -12,13 +12,24 @@ interface DesktopUpdateState {
 }
 
 interface Window {
+  desktopClient?: {
+    status(): Promise<{ phase: string; defaultAddress: string; configured: boolean; hasAddresses: boolean }>
+    openConsole(): Promise<void>
+    connect(address: string): Promise<void>
+  }
   desktopLoginServers?: {
     list?(): Promise<string[]>
     pick?(x: number, y: number): Promise<'current' | 'cancel' | 'switched'>
     connect(address: string): Promise<boolean>
   }
   desktopShell?: {
-    getHostStatus(): Promise<{ hostDeviceId?: string; updatePending?: boolean; sharedDsh?: boolean }>
+    getHostStatus(): Promise<{
+      hostDeviceId?: string
+      hostStatus?: string
+      localHost?: boolean
+      updatePending?: boolean
+      sharedDsh?: boolean
+    }>
     openCodexThread?(hostId: string, threadId: string): Promise<void>
     openSharedDsh?(hostId: string): Promise<void>
   }
@@ -29,7 +40,12 @@ interface Window {
     onUpdate?(callback: (state: DesktopUpdateState) => void): () => void
     requestUpdate?(phase: 'available' | 'ready', version: string): Promise<void>
   }
+  desktopHandoff?: {
+    claudeStatus(hostId: string): Promise<{ available: boolean; reason?: string }>
+    resumeClaude(hostId: string, nativeId: string, cwd: string, receipt: string): Promise<boolean>
+  }
   desktopSettings?: {
+    confirmLogout?(): Promise<boolean>
     onReadHostDirectory?(callback: () => Promise<{
       endpoint: string; account: string; activeHostId?: string
       hosts: import('./lib/types.js').HostDirectoryEntry[]

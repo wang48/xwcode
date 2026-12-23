@@ -120,14 +120,15 @@ export function AccountMenu({ client, placement, account, theme, host, isMock, s
         }}
       >
         <IconMonitor size={15} />
-        管理主机
+        {account ? '我的电脑' : '登录 XW Code'}
       </button>
       {host && <button type="button" className="menu-item" role="menuitem" data-testid="disconnect-host"
         onClick={() => { setOpen(false); onDisconnect() }}>
-        <IconWifiOff size={15} />断开主机
+        <IconWifiOff size={15} />断开连接
       </button>}
       <div className="menu-sep" />
-      <div className="menu-label">服务器</div>
+      {account && <>
+      <div className="menu-label">登录地址</div>
       <div className="menu-account-sub" style={{ padding: '0 10px 8px' }}>
         {account?.serverUrl ?? '—'}
       </div>
@@ -141,6 +142,7 @@ export function AccountMenu({ client, placement, account, theme, host, isMock, s
         onClick={() => { setOpen(false); onLogout() }}>
         <IconLogOut size={15} />退出登录
       </button>
+      </>}
     </div>
   )
   return <>

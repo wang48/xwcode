@@ -27,7 +27,7 @@ export function HostMenuButton({ placement, label, statusLabel, description, con
         <span className="state-dot" aria-hidden="true" /><span className="sr-only">{status}</span>
       </span>}
     </span>
-    {placement === 'rail' && <span className="sr-only">主机</span>}
+    {placement === 'rail' && <span className="sr-only">电脑</span>}
     {placement === 'toolbar' && <><span className="host-btn-name">{previewInstance && '预览 · '}{label}</span><IconChevronDown className="chev" size={13} /></>}
   </button>
 }

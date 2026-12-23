@@ -1,3 +1,4 @@
+import './login-flow.css'
 import { ConnectionCheck } from './ConnectionCheck'
 import { ServerEndpoints } from './ServerEndpoints'
 import { LoginSuggestionField } from './LoginSuggestionField'
@@ -10,7 +11,7 @@ import { useMediaQuery } from './useMediaQuery'
 import { isDialogBackdrop } from './dialog-backdrop'
 import { useEffect, useLayoutEffect, useMemo, useRef, useState, type FormEvent } from 'react'
 import type { AccountInfo, LoginInput } from '../lib/types.js'
-import { requiresServerPage } from '../lib/server-api'
+import { privateAddress, requiresServerPage } from '../lib/server-api'
 import { themeChoices, themeLabels, type ThemeController, type ThemePreference } from './theme'
 import {
   BrandMark,
@@ -19,15 +20,15 @@ import {
   IconEyeOff,
   IconLock,
   IconMail,
-  IconMoon,
   IconServer,
-  IconSun,
   IconX,
 } from './icons'
 
 interface LoginViewProps {
   previousAccount?: AccountInfo
   suspended?: boolean
+  adding?: boolean
+  onChangeAddress?: () => void
   loading: boolean
   error?: string
   isMock: boolean
@@ -36,7 +37,7 @@ interface LoginViewProps {
 }
 
 export type LoginScreenProps = LoginViewProps & (
-  | { mobileConnect: { address: string; open: (url: string) => void; retry: () => void }; onLogin?: never }
+  | { mobileConnect: { address: string; open: (url: string) => void; retry?: () => void }; onLogin?: never }
   | { mobileConnect?: undefined; onLogin: (input: LoginInput) => void }
 )
 
@@ -54,6 +55,8 @@ export function LoginScreen({
   mobileConnect,
   previousAccount,
   suspended = false,
+  adding = false,
+  onChangeAddress,
   loading,
   error,
   isMock,
@@ -61,14 +64,15 @@ export function LoginScreen({
   onLogin,
   onDismiss,
 }: LoginScreenProps) {
-  const client = (window as Window & { desktopClient?: { connect(address: string): Promise<void>; settings(): Promise<void>; status(): Promise<{ defaultAddress: string }> } }).desktopClient
+  const client = window.desktopClient
   const desktopServers = window.desktopLoginServers
-  const guideOpen = location.hash === '#setup'
+  const anchored = !!client && !mobileConnect && location.hash === '#connect'
   const addressOnly = Boolean(client || mobileConnect)
-  const modal = !mobileConnect && !(client && guideOpen)
+  const modal = !mobileConnect
+  const [editingAddress, setEditingAddress] = useState(false)
   const mobile = useMediaQuery('(max-width: 719px)')
   const dialog = useRef<HTMLDialogElement>(null)
-  useHostPopoverPosition(dialog, Boolean(client && modal && !mobile))
+  useHostPopoverPosition(dialog, anchored && modal && !mobile)
   const serverInput = useRef<HTMLInputElement>(null)
   const emailInput = useRef<HTMLInputElement>(null)
   const passwordInput = useRef<HTMLInputElement>(null)
@@ -85,21 +89,21 @@ export function LoginScreen({
   useLayoutEffect(() => {
     const element = dialog.current
     if (suspended || !modal || !element) return
-    if (client && !mobile) element.show()
+    if (anchored && !mobile) element.show()
     else element.showModal()
     if (mobile) element.querySelector<HTMLElement>('#login-title')?.focus({ preventScroll: true })
     else if (client) serverInput.current?.focus({ preventScroll: true })
     else if (emailInput.current?.value) passwordInput.current?.focus()
     else emailInput.current?.focus()
     return () => element.close()
-  }, [modal, client, suspended, mobile])
+  }, [modal, client, anchored, suspended, mobile])
   const [server, setServer] = useState(() => mobileConnect?.address ?? (client ? '' : previousAccount?.serverUrl ?? initialServer()))
   useEffect(() => {
-    if (!client) return
+    if (!client || !anchored) return
     let active = true
-    void client.status().then(info => { if (active) setServer(current => current || info.defaultAddress) }).catch(() => {})
+    void client.status().then(info => { if (active && info.phase === 'ready') setServer(current => current || info.defaultAddress) }).catch(() => {})
     return () => { active = false }
-  }, [client])
+  }, [client, anchored])
   const [email, setEmail] = useState(() => {
     const hint = new URLSearchParams(location.hash.slice(1)).get('account') ?? ''
     const origin = serverOrigin(server)
@@ -110,6 +114,10 @@ export function LoginScreen({
   const [password, setPassword] = useState('')
   const [showPassword, setShowPassword] = useState(false)
   const [localError, setLocalError] = useState<string | undefined>(undefined)
+  // A native retry can include a private pairing link behind the displayed origin.
+  // Once edited, even retyping the same origin must use the new input only.
+  const [addressEdited, setAddressEdited] = useState(false)
+  const retry = !addressEdited && error ? mobileConnect?.retry : undefined
   const servers = useMemo(() => {
     if (desktopServers?.pick) return []
     const known = new Set([location.origin, previousAccount?.serverUrl, ...(desktopOrigins ?? saved)].map(serverOrigin))
@@ -119,6 +127,7 @@ export function LoginScreen({
   const accounts = useMemo(() => readLoginAccounts(server).map(value => ({ value })), [server, saved])
 
   function changeServer(next: string) {
+    if (mobileConnect) setAddressEdited(true)
     const origin = serverOrigin(next)
     if (next !== server && (!origin || origin !== serverOrigin(server))) {
       setEmail(readLoginAccounts(next)[0] ?? '')
@@ -151,13 +160,14 @@ export function LoginScreen({
         selectServer(location.origin)
         emailInput.current?.focus({ preventScroll: true })
       }
-    }).catch(() => setLocalError('无法打开服务器列表，请重新点击或手动输入地址。'))
+    }).catch(() => setLocalError('无法打开已保存的地址。请重试或手动输入。'))
   }
 
   useEffect(() => {
-    if (!client || !modal || mobile || connecting) return
+    if (!anchored || !modal || mobile || connecting) return
     const outside = (event: PointerEvent) => {
-      if (event.target instanceof Node && !dialog.current?.contains(event.target) && !hostMenuButton()?.contains(event.target)) onDismiss?.()
+      if (event.target instanceof Node && !dialog.current?.contains(event.target) && !hostMenuButton()?.contains(event.target) &&
+          !(event.target instanceof Element && event.target.closest('[data-testid=start-open-computers]'))) onDismiss?.()
     }
     const escape = (event: KeyboardEvent) => {
       if (event.key === 'Escape') { onDismiss?.(); hostMenuButton()?.focus({ preventScroll: true }) }
@@ -168,24 +178,40 @@ export function LoginScreen({
       document.removeEventListener('pointerdown', outside)
       document.removeEventListener('keydown', escape)
     }
-  }, [client, modal, mobile, connecting, onDismiss])
+  }, [anchored, modal, mobile, connecting, onDismiss])
 
   let serverUrl: URL | undefined
   try { serverUrl = new URL(server.trim() || (addressOnly ? '' : location.origin)) } catch { /* Validate incomplete input on submit. */ }
+  const [trustedOrigin, setTrustedOrigin] = useState<string>()
+  const privateHttp = !isMock && serverUrl?.protocol === 'http:' && privateAddress(serverUrl.hostname)
+  const trustedHttp = !!serverUrl && trustedOrigin === serverUrl.origin
   const destination = !addressOnly && !isMock && serverUrl && !serverUrl.username && !serverUrl.password &&
     (desktopServers || nativeMobileShell() ? serverUrl.origin !== location.origin : requiresServerPage(serverUrl))
     ? serverUrl.origin : undefined
-  const message = localError ?? (destination ? undefined : error)
+  const addressKnown = !!desktopServers?.pick && !addressOnly && !editingAddress && server === location.origin
+  const message = localError ?? (destination || addressEdited ? undefined : error)
 
   const handleSubmit = (event: FormEvent<HTMLFormElement>): void => {
     event.preventDefault()
     if (loading || connecting) return
+    if (retry) return retry()
     const address = server.trim() || (client ? '' : window.location.origin)
     if (!serverUrl || !['https:', 'http:'].includes(serverUrl.protocol) || serverUrl.username || serverUrl.password
+        || (mobileConnect && (serverUrl.port === '0' || !/^https?:\/\//i.test(address) || address.includes('\\')))
         || ((client || desktopServers) && (serverUrl.pathname !== '/' || serverUrl.search || serverUrl.hash))) {
       serverInput.current?.focus()
-      setLocalError('请输入完整的服务器地址，例如 http://192.168.1.10:8080')
+      setLocalError('请输入完整的登录地址，例如 http://192.168.1.10:8080')
       return
+    }
+    if (!isMock && serverUrl.protocol === 'http:' && !['localhost', '127.0.0.1', '[::1]'].includes(serverUrl.hostname)) {
+      if (!privateAddress(serverUrl.hostname) && !(destination && !desktopServers && serverUrl.hostname.endsWith('.localhost'))) {
+        setLocalError('公网服务请使用 HTTPS。HTTP 仅支持本机或可信内网 IP。')
+        return
+      }
+      if (privateAddress(serverUrl.hostname) && !trustedHttp) {
+        setLocalError('请先确认此地址属于可信内网或已连接的 Tailscale 网络。')
+        return
+      }
     }
     if (destination && !desktopServers) {
       window.location.assign(nativeMobileShell() ? 'xwcode://servers?address=' + encodeURIComponent(destination) : destination)
@@ -200,7 +226,7 @@ export function LoginScreen({
       setConnecting(true)
       const connect = desktopServers ? desktopServers.connect(address) : client!.connect(address)
       void connect.then(connected => { if (connected === false) setConnecting(false) }).catch(() => {
-        setLocalError('无法连接。请核对电脑上显示的服务地址和端口，并确认服务已启动。')
+        setLocalError('无法连接。请核对登录地址，并确认提供这个地址的电脑已开机，网络可用。')
         setConnecting(false)
       })
       return
@@ -241,23 +267,37 @@ export function LoginScreen({
         <header className="login-header">
           <div className="login-title-row">
             <BrandMark size={30} />
-            <h1 id="login-title" tabIndex={mobile ? -1 : undefined}>{addressOnly ? '连接已有服务器' : previewInstance ? '登录预览实例' : '登录服务器'}</h1>
+            <h1 id="login-title" tabIndex={mobile ? -1 : undefined}>{adding ? '添加这台电脑' : addressOnly ? '使用其他电脑' : previewInstance ? '登录 XW Code 预览版' : '登录 XW Code'}</h1>
             {onDismiss && <button type="button" className="icon-btn" aria-label="关闭登录" disabled={connecting || loading}
               onClick={onDismiss}><IconX size={18}/></button>}
           </div>
-          <p id="login-description">{addressOnly ? '粘贴桌面端「设备配对」里的网址，或输入自己的服务地址。' : destination
-            ? '请在目标服务器的网页上登录。' : '使用服务器账号登录。账号和密码可在桌面版的「设置 → 本机服务」中查看。'}</p>
+          <p id="login-description">{addressOnly
+            ? '在已登录的电脑上打开「我的电脑」，点「添加另一台电脑」复制登录地址。'
+            : destination ? '请到新地址的登录页输入账号和密码。'
+            : adding ? '用第一台电脑上的账号登录。下一步，在这里确认是否允许远程访问。'
+            : '登录后，选择一台电脑继续会话。'}</p>
         </header>
 
         {!isMock && !addressOnly && <PwaInstallAction placement="login" />}
-        <LoginSuggestionField id="login-server" label="服务器地址" icon={<IconServer size={15} />}
+        {addressKnown ? <div className="login-address-summary">
+          <span><small>登录地址</small>{server}</span>
+          <input id="login-server" type="hidden" value={server} />
+          <button type="button" className="link-btn" disabled={loading} onClick={() => {
+            if (onChangeAddress) return onChangeAddress()
+            setEditingAddress(true)
+            requestAnimationFrame(() => serverInput.current?.select())
+          }}>更换</button>
+        </div> : <LoginSuggestionField id="login-server" label="登录地址" icon={<IconServer size={15} />}
           inputRef={serverInput} type="url" placeholder="http://192.168.1.10:8080"
           disabled={connecting || loading} value={server} suggestions={servers}
-          onChange={changeServer} onSelect={selectServer} openNativePicker={desktopServers?.pick ? pickDesktopServer : undefined} />
+          onChange={changeServer} onSelect={selectServer} openNativePicker={desktopServers?.pick ? pickDesktopServer : undefined} />}
 
-        {!addressOnly && !isMock && !destination && <ConnectionCheck server={server} />}
+        {privateHttp && <label className="login-http-trust"><input type="checkbox" checked={trustedHttp}
+          onChange={event => setTrustedOrigin(event.target.checked ? serverUrl?.origin : undefined)} />
+          我确认此 HTTP 地址在可信内网或 Tailscale 网络中</label>}
+        {!addressOnly && !isMock && !destination && (!addressKnown || message) && <ConnectionCheck server={server} />}
         {!addressOnly && !destination && <>
-        <LoginSuggestionField id="login-email" label="邮箱" icon={<IconMail size={15} />}
+        <LoginSuggestionField id="login-email" label="账号（邮箱）" icon={<IconMail size={15} />}
           inputRef={emailInput} type="email" placeholder="you@example.com"
           disabled={loading} value={email} suggestions={accounts} onChange={changeEmail} onSelect={changeEmail} />
 
@@ -305,10 +345,14 @@ export function LoginScreen({
               {connecting ? '正在连接…' : '登录中…'}
             </>
           ) : (
-            addressOnly ? '连接服务器' : destination ? '打开服务器登录页' : '登录'
+            retry ? '重试连接' : addressOnly ? '下一步' : destination ? '打开登录页' : '登录'
           )}
         </button>
 
+        {client && <button type="button" className="link-btn login-new-address" disabled={connecting}
+          onClick={() => void window.desktopSettings?.open('setup').then(onDismiss).catch(() => setLocalError('无法打开设置，请重试。'))}>
+          没有登录地址？设置第一台电脑
+        </button>}
         {mobileConnect && themeChoice}
         {isMock ? (
           <div className="demo-hint">
@@ -321,54 +365,20 @@ export function LoginScreen({
   if (mobileConnect) return (
     <main className="mobile-connect" data-testid="login-screen">
       {form}
-      {error && <button type="button" className="link-btn" onClick={mobileConnect.retry}>重试</button>}
     </main>
   )
-  if (modal) return (
-    <dialog data-testid="login-screen" ref={dialog} className={client && !mobile ? 'server-login server-connect-dropdown' : 'server-login server-connect-dialog'} aria-labelledby="login-title" aria-describedby="login-description" onCancel={event => {
+  return (
+    <dialog data-testid="login-screen" ref={dialog} className={anchored && !mobile ? 'server-login server-connect-dropdown' : 'server-login server-connect-dialog'} aria-labelledby="login-title" aria-describedby="login-description" onCancel={event => {
       event.preventDefault()
       if (!connecting && !loading) onDismiss?.()
     }} onClick={event => {
       if (mobile && !connecting && !loading && isDialogBackdrop(event)) onDismiss?.()
     }}>
       {form}
-      <footer className="login-footer">
+      {!addressKnown && <footer className="login-footer">
         <ServerEndpoints />
         {themeChoice}
-      </footer>
+      </footer>}
     </dialog>
-  )
-
-  return (
-    <div className="auth-page" data-testid="login-screen">
-      <div className="auth-topbar">
-        <div className="brand">
-          <span className="brand-text">
-            <span className="brand-name">XW Code</span>
-          </span>
-        </div>
-        <button
-          type="button"
-          className="icon-btn"
-          title={theme.theme === 'dark' ? '切换到浅色' : '切换到深色'}
-          aria-label={theme.theme === 'dark' ? '切换到浅色主题' : '切换到深色主题'}
-          onClick={() => theme.setPreference(theme.theme === 'dark' ? 'light' : 'dark')}
-        >
-          {theme.theme === 'dark' ? <IconSun size={17} /> : <IconMoon size={17} />}
-        </button>
-      </div>
-
-      {client && guideOpen ? (
-        <section className="auth-card" aria-labelledby="guide-title">
-          <div className="auth-brand">
-            <h1 id="guide-title">连接到工作区</h1>
-            <p>要从手机访问这台电脑，请先配置本机服务。已有服务器也可以直接连接。</p>
-          </div>
-          <button type="button" className="btn-primary" onClick={() => void client.settings()}>配置本机服务</button>
-          <button type="button" className="settings-entry" onClick={() => { location.hash = 'connect' }}>连接已有服务器</button>
-          <button id="skip-guide" type="button" className="link-btn" onClick={() => { location.hash = '' }}>跳过，进入主页</button>
-        </section>
-      ) : form}
-    </div>
   )
 }

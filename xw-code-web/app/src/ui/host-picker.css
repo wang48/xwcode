@@ -1,0 +1,190 @@
+.host-picker-dropdown {
+  --picker-target: 36px;
+  --picker-title: 17px;
+  --picker-body: 14px;
+  overscroll-behavior: contain;
+  font-family: var(--font-sans);
+  font-size: var(--picker-body);
+}
+
+/* Leave the title strip, sidebar and rail live while choosing the first computer. */
+.shell:not([data-settings-visible]):has(~ .host-picker-dropdown[data-placement=center]) .computer-start > section {
+  visibility: hidden;
+}
+.host-picker-dropdown[data-placement=center] {
+  --picker-title: 20px;
+  --picker-body: 15px;
+  width: 468px;
+  border-radius: 20px;
+  box-shadow: var(--shadow-md);
+}
+.host-picker-dropdown[data-placement=center]:not([data-page=details]) { padding: 0 16px 14px; }
+.host-picker-dropdown[data-placement=popover] { width: 380px; }
+.host-picker-dropdown[data-placement=popover]:not([data-page=details]) { padding-top: 0; }
+.host-picker-dropdown[data-page=list] { scroll-padding-top: 64px; }
+.host-picker-dropdown > .picker-header {
+  position: sticky;
+  z-index: 1;
+  top: 0;
+  display: flex;
+  align-items: center;
+  gap: 2px;
+  padding: 8px 0 6px 8px;
+  background: var(--bg-elevated);
+}
+.host-picker-dropdown .picker-header strong,
+.host-picker-dropdown .computer-guide header strong {
+  margin: 0;
+  font-size: var(--picker-title);
+  font-weight: 630;
+  line-height: 1.3;
+}
+.host-picker-dropdown .picker-header .dev-badge { margin: 0 0 0 6px; }
+.host-picker-dropdown .picker-header button:first-of-type { margin-inline-start: auto; }
+.host-picker-dropdown .picker-header button, .host-picker-dropdown .guide-back {
+  min-width: var(--picker-target);
+  min-height: var(--picker-target);
+}
+.host-picker-dropdown .picker-manage, .host-picker-dropdown .guide-back {
+  color: var(--text);
+  font-weight: 500;
+}
+.host-picker-dropdown .picker-relay-state { margin: 4px 8px 8px; }
+.host-picker-dropdown .banner-error {
+  margin: 4px 0 8px;
+  align-items: center;
+  color: var(--connection-failed);
+  background: var(--bg-hover);
+  overflow-wrap: anywhere;
+}
+.host-picker-dropdown .banner-error svg { margin: 0; }
+
+/* The checkmark selects a session scope. Only the status dot means connected. */
+.host-picker-dropdown .host-list .host-card { min-height: 58px; }
+.host-picker-dropdown .host-list .host-name { font-size: var(--picker-body); font-weight: 570; }
+.host-picker-dropdown .host-list .host-sub {
+  line-height: 1.4;
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+.host-picker-dropdown .host-card[aria-pressed=true] .host-icon { color: var(--text); }
+.host-picker-dropdown .host-card:enabled .host-status:not([data-state]) { color: var(--text); font-size: var(--picker-body); font-weight: 550; }
+.host-picker-dropdown .host-list :is(.host-scope-all[aria-pressed=true], .host-settings-row[data-selected]) {
+  background: var(--accent-soft);
+}
+.host-picker-dropdown .host-list .host-detail-link { width: var(--picker-target); min-height: var(--picker-target); }
+.host-picker-dropdown .host-detail-link:hover { background: var(--bg-hover); }
+.host-picker-dropdown .picker-empty { padding: 20px 8px 12px; text-align: center; }
+.picker-empty h3 { font-size: 17px; font-weight: 600; }
+.picker-empty p, .picker-message {
+  margin-top: 5px;
+  color: var(--text-secondary);
+  text-wrap: pretty;
+}
+.picker-message { margin: 0; padding: 12px 10px; font-size: 13px; }
+
+.picker-actions { border-top: 1px solid var(--border); padding-top: 5px; margin-top: 5px; }
+.picker-actions[data-empty] { border: 0; margin: 0; padding-bottom: 10px; }
+.picker-actions button {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  width: 100%;
+  min-height: 44px;
+  padding: 9px 10px 9px 8px;
+  text-align: start;
+  font-weight: 550;
+}
+.picker-actions button > svg { flex: none; width: 28px; color: var(--text-tertiary); }
+.picker-actions button > svg ~ svg { margin-inline-start: auto; }
+.picker-actions small { display: block; margin-top: 2px; color: var(--text-secondary); font-size: 13px; font-weight: 400; }
+.picker-actions button:only-child { color: var(--text); }
+.picker-actions [role=alert] { color: var(--connection-failed); margin: 4px 8px; }
+.host-picker-dropdown .endpoint-current .link-btn,
+.host-picker-dropdown .guide-address .link-btn { color: var(--text); background: transparent; font-size: 13px; }
+.host-picker-dropdown .endpoint-current .link-btn { min-height: var(--picker-target); }
+.host-picker-dropdown .endpoint-current .link-btn:hover { color: var(--text); }
+
+/* An anchored popover can be shorter than its header and action together.
+   Give it one scroll area. A phone sheet has room to pin both controls. */
+.host-picker-dropdown[data-page=guide] { overflow-y: auto; }
+.computer-guide { line-height: 1.55; overflow-wrap: anywhere; }
+.computer-guide :is(p, .guide-account, [role=status]) { display: block; color: var(--text-secondary); font-size: 13px; }
+.computer-guide .btn-ghost { width: 100%; }
+.guide-address { display: flex; gap: 6px; align-items: center; }
+.guide-address button { margin-left: auto; flex: none; }
+@media (min-height: 340px) {
+  dialog.host-picker-dropdown[open][data-page=guide], dialog.host-picker-dropdown .computer-guide {
+    display: flex;
+    flex-direction: column;
+    min-height: 0;
+    overflow-y: auto;
+  }
+  dialog.host-picker-dropdown .computer-guide ol { min-height: 7em; overflow-y: auto; }
+}
+.host-picker-dropdown .computer-guide header {
+  display: grid;
+  flex: none;
+  grid-template-columns: 1fr auto 1fr;
+  padding: 8px 0;
+}
+.computer-guide .guide-back { display: inline-flex; align-items: center; justify-self: start; padding-right: 6px; }
+.computer-guide .icon-btn { justify-self: end; }
+.host-picker-dropdown .computer-guide ol { margin: 0; padding: 0 6px 6px 28px; }
+.host-picker-dropdown .computer-guide li { margin: 6px 0 16px; padding-inline-start: 2px; font-weight: 570; }
+.host-picker-dropdown .computer-guide p.guide-found { margin: 0 0 10px; color: var(--text); text-align: center; }
+.host-picker-dropdown .computer-guide li::marker { color: var(--text); font-weight: 600; }
+.host-picker-dropdown .computer-guide p, .guide-login { font-weight: 400; }
+.host-picker-dropdown .computer-guide p { margin: 3px 0 0; font-size: 14px; }
+.guide-login { margin-top: 8px; padding: 8px 12px; border-radius: 10px; background: var(--bg-hover); }
+.guide-login .guide-address { min-width: 0; }
+.guide-login .guide-address span, .guide-account bdi {
+  color: var(--text);
+  overflow-wrap: anywhere;
+  -webkit-user-select: text;
+  user-select: text;
+}
+.guide-login .guide-address button { min-height: var(--picker-target); }
+.guide-login .guide-account { margin: 4px 0; }
+.host-picker-dropdown .computer-guide .btn-ghost,
+.picker-actions[data-empty] button:only-child {
+  flex: none;
+  justify-content: center;
+  gap: 6px;
+  min-height: 44px;
+  font-size: 15px;
+  font-weight: 600;
+  background: var(--accent);
+  color: var(--accent-contrast);
+}
+.picker-actions[data-empty] button:only-child svg { width: 18px; color: inherit; }
+.host-picker-dropdown .computer-guide .btn-ghost:is(:hover, :active):enabled,
+.picker-actions[data-empty] button:only-child:is(:hover, :active) { background: var(--accent-hover); }
+.host-picker-dropdown .picker-manage:hover, .host-picker-dropdown .guide-back:hover,
+.picker-actions button:is(:hover, :active) { background: var(--bg-hover); }
+.host-picker-dropdown button:focus-visible,
+.computer-guide ol:focus-visible { outline: 2px solid var(--text); outline-offset: -2px; }
+.host-picker-dropdown .btn-primary:focus-visible,
+.host-picker-dropdown .computer-guide .btn-ghost:focus-visible,
+.picker-actions[data-empty] button:only-child:focus-visible { outline-color: var(--accent-contrast); outline-offset: -4px; }
+
+@media (max-width: 719px), (pointer: coarse) {
+  .host-picker-dropdown { --picker-target: 44px; --picker-body: 15px; }
+}
+@media (max-width: 719px) {
+  dialog.host-picker-dropdown { --picker-title: 19px; }
+  dialog.host-picker-dropdown:not([data-page=details]) {
+    height: auto;
+    max-height: min(85dvh, calc(var(--mobile-viewport-height, 100dvh) - max(12px, env(safe-area-inset-top))));
+  }
+  dialog.host-picker-dropdown > .picker-header { padding-inline-start: 2px; }
+  dialog.host-picker-dropdown .host-list .host-status { font-size: 13px; }
+  dialog.host-picker-dropdown .picker-actions button { padding-inline: 4px; gap: 8px; }
+  dialog.host-picker-dropdown .picker-actions button > svg ~ svg { width: 44px; }
+  dialog.host-picker-dropdown .endpoint-current .link-btn, dialog.host-picker-dropdown .guide-address .link-btn { font-size: 14px; }
+  .shell[data-settings-visible] ~ dialog.host-picker-dropdown[open],
+  .shell[data-settings-visible] ~ dialog.host-picker-dropdown::backdrop { visibility: hidden; }
+}
+@media (forced-colors: active) {
+  .host-picker-dropdown .host-card[aria-pressed=true] { outline: 1px solid Highlight; outline-offset: -1px; }
+}
