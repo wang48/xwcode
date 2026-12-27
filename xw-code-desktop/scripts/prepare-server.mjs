@@ -348,7 +348,7 @@ function prepareHost() {
   let hostFiles = []
   if (realHostAvailable) {
     const distDir = path.dirname(REAL_HOST)
-    for (const module of ['host-rtc.cjs', 'host-rtc-preload.cjs', 'host-sharing.cjs', 'claude-native-session.cjs']) {
+    for (const module of ['host-rtc.cjs', 'host-rtc-preload.cjs', 'host-sharing.cjs', 'claude-native-session.cjs', 'claude-desktop-consent.cjs']) {
       fs.accessSync(path.join(ROOT, 'src', module), fs.constants.R_OK)
     }
     // Only ship the Host entry and its two runtime modules, even if the build
@@ -385,14 +385,15 @@ function prepareHost() {
     fs.writeFileSync(
       path.join(HOST_DIR, 'README-claude-adapter.txt'),
       [
-        'Claude support is disabled by default in this open-source build.',
+        'Claude Desktop Code projects: opt in on the original computer under Settings > My Computers.',
+        'Verified sessions are read-only without a supported CLI. A compatible CLI can continue text without tools.',
         '',
         'Reason: the Claude ACP adapter depends on @anthropic-ai/claude-agent-sdk,',
         'which is proprietary software ("© Anthropic PBC. All rights reserved.") and',
         'therefore is not redistributed with this installer. Claude Code itself is',
         'also proprietary and must be obtained by the user.',
         '',
-        'To enable Claude sessions (user-initiated install):',
+        'For new sessions and tools, install the adapter yourself:',
         `  ${CLAUDE_ADAPTER_INSTALL}`,
         '',
         'Then restart the app. The desktop shell auto-detects the adapter from:',
@@ -419,7 +420,7 @@ function prepareHost() {
     preparedAt: new Date().toISOString(),
     note:
       mode === 'real'
-        ? `Real standalone host prepared (adapter ${adapter.available ? 'available' : 'MISSING → Claude disabled'})`
+        ? 'Real standalone host prepared. Claude Desktop access is opt-in. New Claude sessions and tools require a local ACP adapter.'
         : 'Stub host: real standalone host missing (see README-missing.txt); host stays clearly labelled as stub',
   }
   fs.writeFileSync(path.join(HOST_DIR, 'host.json'), JSON.stringify(manifest, null, 2))

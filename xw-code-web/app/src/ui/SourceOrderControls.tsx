@@ -2,13 +2,13 @@ import { useState, type MouseEvent } from 'react'
 import type { AgentBackend } from '../lib/types.js'
 import { BACKEND_META } from './backend.js'
 import { IconArrowDown, IconCheck, IconGrip, IconSourceOrder } from './icons'
-import type { SessionGroup } from './session-groups.js'
+import type { SessionGroup, SourceNotices } from './session-groups.js'
 import { useSourceOrder } from './source-order'
 
-export function useSessionSourceOrder(groups: SessionGroup[], harnessNotice?: string) {
+export function useSessionSourceOrder(groups: SessionGroup[], notices: SourceNotices) {
   const { sourceOrder, moveSource } = useSourceOrder()
   const [editing, setEditing] = useState(false)
-  const sources = sourceOrder.filter(source => groups.some(group => group.backend === source) || (source === 'harness' && harnessNotice))
+  const sources = sourceOrder.filter(source => groups.some(group => group.backend === source) || notices[source])
   return { sources, editing, setEditing, moveSource }
 }
 

@@ -31,7 +31,7 @@ export class ClaudeSession {
   private retiring?: Promise<void>
 
   constructor(readonly id: string, private nativeId: string, private acp: AgentAcpClient,
-    private emit: (event: ChatEvent) => void) {}
+    private emit: (event: ChatEvent) => void, private readonly textOnly = false) {}
 
   async connect(): Promise<void> {
     await this.retiring
@@ -66,15 +66,26 @@ export class ClaudeSession {
     this.stream = stream
   }
 
-  async prompt(text: string): Promise<void> {
+  async prompt(text: string, selection?: AbortSignal): Promise<void> {
     if (this.running) throw new Error('Claude 正在处理上一条消息。')
     await this.connect()
     const signal = this.controller.signal
-    signal.throwIfAborted()
+    // A catalog refresh can invalidate the selection during either round trip.
+    // Only the stream signal controls execution once we dispatch the prompt.
+    const checkSelection = () => {
+      signal.throwIfAborted()
+      if (selection?.aborted) {
+        void this.stopListening()
+        selection.throwIfAborted()
+      }
+    }
+    checkSelection()
     // This mobile surface only supports explicit, one-time reviews. A preset left by
     // another client must never cause the gateway to silently approve this turn.
-    await this.acp.selectPermission(this.nativeId, 'claude', 'workspace-write', signal)
-    signal.throwIfAborted()
+    if (!this.textOnly) {
+      await this.acp.selectPermission(this.nativeId, 'claude', 'workspace-write', signal)
+      checkSelection()
+    }
     this.running = true
     this.emit({ type: 'session/updated', sessionId: this.id, running: true })
     try {
@@ -120,6 +131,8 @@ export class ClaudeSession {
   private stopListening(): Promise<void> {
     if (this.retiring) return this.retiring
     const stream = this.stream
+    // Browsing a text-only Host (including its read-only CLI rows) never took input.
+    if (this.textOnly && !stream) return Promise.resolve()
     this.stream = undefined
     this.retiring = (async () => {
       await stream?.close()
@@ -141,7 +154,7 @@ export class ClaudeSession {
     if (frame.method === 'session/request_permission') {
       const handle = params.requestHandle
       if (typeof handle !== 'string' || !handle || this.pending.has(handle)) return
-      if (!this.foreground) {
+      if (this.textOnly || !this.foreground) {
         void this.acp.respond(handle, 'cancel').catch(() => {})
         return
       }

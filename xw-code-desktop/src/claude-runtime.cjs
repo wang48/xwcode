@@ -3,7 +3,7 @@ const os = require('node:os')
 const path = require('node:path')
 const { execFile, spawn } = require('node:child_process')
 const { promisify } = require('node:util')
-const { claudeTranscriptVersion, hasClaudeWriter } = require('./claude-native-session.cjs')
+const { claudeDesktopRoots, claudeDesktopIndexes, readClaudeIndex, claudeTranscriptVersion, hasClaudeWriter } = require('./claude-native-session.cjs')
 
 function isFile(candidate) {
   try {
@@ -29,6 +29,8 @@ function resolveClaudeExecutable({ env = process.env, platform = process.platfor
   }
   if (platform === 'win32' && env.APPDATA) candidates.push(path.join(env.APPDATA, 'npm', npmBinary))
   candidates.push(path.join(home, '.local', 'bin', exe), path.join(home, '.claude', 'local', exe))
+  // A Finder launch doesn't inherit the shell's Homebrew PATH.
+  if (platform === 'darwin') candidates.push('/opt/homebrew/bin/claude', '/usr/local/bin/claude')
   return candidates.find(isFile) ?? ''
 }
 
@@ -67,6 +69,33 @@ function createClaudeDesktopRuntime({ platform = process.platform, env = process
   const options = { platform, env, home, applicationDirs }
   const launching = new Set()
 
+  // A desktop index is useful even without an executable (e.g. MSIX). Being
+  // able to request a GUI launch, read history and send a turn are independent.
+  function claudeDesktopInstalled() {
+    return ['darwin', 'win32'].includes(platform) && (hasDesktopApp(options) ||
+      claudeDesktopRoots(options).some(root => {
+        try { return fs.lstatSync(root).isDirectory() } catch { return false }
+      }))
+  }
+
+  async function claudeDesktopIntegration({ adapter = false } = {}) {
+    const installed = claudeDesktopInstalled()
+    const read = { installed, mode: 'read', binary: '' }
+    if (!installed || env.DSH_HOST_CLAUDE === '0') return read
+    const binary = resolveClaudeExecutable(options)
+    if (!binary) return read
+    if (adapter) return { installed, mode: 'acp', binary }
+    try {
+      const { stdout } = await run(binary, ['--help'], { cwd: home, env, shell: false, windowsHide: true, timeout: 5000 })
+      const flags = new Set([...stdout.matchAll(/^\s*(?:-\w,\s*)?(--[\w-]+)(?:\s|$)/gm)].map(match => match[1]))
+      if (['--resume', '--print', '--output-format', '--safe-mode', '--tools', '--strict-mcp-config',
+        '--disable-slash-commands', '--permission-prompts'].every(flag => flags.has(flag))) {
+        return { installed, mode: 'text', binary }
+      }
+    } catch { /* Unsupported or unavailable CLI: keep the verified catalog readable. */ }
+    return read
+  }
+
   async function probe() {
     if (platform !== 'darwin' && platform !== 'win32') return { reason: '仅支持在 macOS 或 Windows 上打开 Claude 桌面端。' }
     if (!hasDesktopApp(options)) return { reason: '未检测到本机 Claude 桌面端，请安装后重试。' }
@@ -88,7 +117,22 @@ function createClaudeDesktopRuntime({ platform = process.platform, env = process
     return reason ? { available: false, reason } : { available: true }
   }
 
-  async function resumeClaudeDesktop(nativeId, cwd, stillCurrent = () => true) {
+  // Only the native process can opt in, after confirming a live Desktop grant.
+  // Any record for this ID, even an ambiguous or archived one, rules out import.
+  async function alreadyOnDesktop(nativeId) {
+    try {
+      for await (const { file } of claudeDesktopIndexes(options, { strict: true })) {
+        const snapshot = await readClaudeIndex(file, 1024 * 1024)
+        if (!snapshot) throw new Error('Unstable index')
+        if (snapshot.row?.cliSessionId === nativeId) return true
+      }
+      return false
+    } catch {
+      throw new Error('暂时无法核对 Claude 桌面端记录，请刷新列表后再试。')
+    }
+  }
+
+  async function resumeClaudeDesktop(nativeId, cwd, stillCurrent = () => true, { checkDesktopIndex = false } = {}) {
     if (launching.has(nativeId)) throw new Error('正在请求打开此 Claude 会话。')
     launching.add(nativeId)
     try {
@@ -96,6 +140,10 @@ function createClaudeDesktopRuntime({ platform = process.platform, env = process
       if (!version) throw new Error('无法核对本机 Claude Code 会话与原项目目录，请在桌面端手动确认。')
       const { binary, reason } = await probe()
       if (!binary) throw new Error(reason)
+      if (!stillCurrent()) throw new Error('会话状态已变化，请重新确认。')
+      if (checkDesktopIndex && await alreadyOnDesktop(nativeId)) {
+        throw new Error('这条会话已有桌面记录，请刷新列表并核对原来的 Code 标签页。')
+      }
       if (await hasClaudeWriter(nativeId, options).catch(() => true) ||
           await claudeTranscriptVersion(nativeId, cwd, options) !== version || !stillCurrent()) {
         throw new Error('无法确认原 Claude 窗口已释放会话，请先在原窗口结束本轮并关闭会话。')
@@ -121,7 +169,7 @@ function createClaudeDesktopRuntime({ platform = process.platform, env = process
       launching.delete(nativeId)
     }
   }
-  return { claudeDesktopStatus, resumeClaudeDesktop }
+  return { claudeDesktopInstalled, claudeDesktopIntegration, claudeDesktopStatus, resumeClaudeDesktop }
 }
 
 module.exports = { resolveClaudeExecutable, resolveNodeExecutable, createClaudeDesktopRuntime, ...createClaudeDesktopRuntime() }

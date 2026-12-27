@@ -97,6 +97,10 @@
   .topbar-chat .topbar-center { padding-inline: 3px; }
   .topbar-chat-title .chat-title { font-size: 1.0625rem; font-weight: 600; line-height: 1.25; }
   .topbar-chat-title .chat-sub { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; line-height: 1.3; }
+  .full-session-title:has(.session-continuation) {
+    max-height: min(75dvh, calc(100dvh - var(--topbar-h) - var(--desktop-menu-height, 0px) - 24px));
+  }
+  .session-continuation button { min-height: 44px; }
   .full-session-title .session-title-meta, .full-session-title .session-title-path {
     margin-block-start: 5px;
     color: var(--text-secondary);

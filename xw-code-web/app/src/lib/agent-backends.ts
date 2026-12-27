@@ -19,6 +19,7 @@ import {
 } from '@dsh-remote/client-core'
 import type { HarnessHistoryEntry } from '@dsh-remote/client-core'
 import { usageLimitMessage } from './codex-usage-limit.js'
+import { hostExtension } from './host-runtime-capabilities.js'
 import { codexAssistantContent } from './codex-question-reply.js'
 import { foldHistory } from './fold-history.js'
 import { messageContentText } from './message-fields.js'
@@ -96,22 +97,28 @@ export function workspaceTypeAvailable(
   return entries.length === 1 && entries[0]?.capability === capability && entries[0].available === true
 }
 
-/** Availability list for the unified entry (harness is always usable once connected). */
+/** A connected Host can have no enabled or ready backends. */
 export function agentBackendsFromFeatures(features: HostBackendFeatures): AgentBackendStatus[] {
+  const declared = features.capabilities.includes(hostExtension.declaration)
   const statuses: AgentBackendStatus[] = [{
     backend: 'harness',
     available: features.remoteGateway !== false,
+    ...(declared && features.remoteGateway !== undefined && { enabled: features.remoteGateway }),
     ...(features.remoteGateway === false ? { reason: 'The Host does not expose the Typert Remote gateway.' } : {}),
   }]
   for (const backend of AGENT_BACKENDS) {
     if (backend === 'harness') continue
     const capability = BACKEND_CAPABILITIES[backend]
     const available = workspaceTypeAvailable(features.capabilities, features.workspaceTypes, backend, capability)
+    // XW advertises the Codex extensions while enabled, even before App Server is ready.
+    const enabled = features.capabilities.includes(capability) || (backend === 'codex' &&
+      (features.capabilities.includes(hostExtension.codexQuota) || features.capabilities.includes(hostExtension.codexSubmit)))
     statuses.push({
       backend,
       available,
+      ...(declared && backend === 'codex' && { enabled }),
       ...(available ? {} : {
-        reason: features.capabilities.includes(capability)
+        reason: enabled
           ? 'Enabled on the Host but not ready yet.'
           : 'Not enabled on the Host.',
       }),
@@ -258,6 +265,7 @@ export function acpSessionInfo(
     title,
     ...(updatedAt === undefined ? {} : { updatedAt }),
     ...(typeof row.blank === 'boolean' ? { blank: row.blank } : {}),
+    ...(backend === 'claude' && row.claudeDesktop === true && { claudeDesktop: true }),
     backend,
   }
 }

@@ -213,6 +213,317 @@ test('disconnect preempts ICE on just that Host without waiting on a serialized 
   assert.equal(sent('transport.selected').length, 0)
 })
 
+test('a Host restart reports the disconnect to recovery without turning it into a failed chat message', () => {
+  const states = [], events = []
+  const connection = new RemoteConnection({ ...options,
+    onState: (state, error) => states.push([state, error?.message]), onEvent: event => events.push(event),
+  })
+  const core = {}
+  connection.state = 'connected'
+  connection.core = core
+  connection.handleCoreClose({}, new Error('stale connection'))
+  assert.equal(connection.getState(), 'connected')
+  connection.handleCoreClose(core, new Error('CONNECTION_FAILED'))
+  assert.deepEqual(states, [['disconnected', 'CONNECTION_FAILED']])
+  assert.deepEqual(events, [])
+
+  connection.core = {}
+  connection.state = 'connected'
+  connection.handleFrame({ rpcId: '', payload: { type: 'stream/closed', error: { message: 'reply failed' } } })
+  assert.deepEqual(events, [{ type: 'error', message: 'reply failed' }])
+  connection.closedByUser = true
+  connection.handleCoreClose(connection.core)
+  assert.equal(states.length, 1)
+  assert.equal(events.length, 1)
+})
+
+test('a paired XW Host can disable its last agent without enabling a fallback or accepting unknown protocols', async () => {
+  const { probeRemoteHostFeatures, supportsStandaloneHost } = await import('@dsh-remote/client-core')
+  const { hostExtension } = await import('../src/lib/host-runtime-capabilities.ts')
+  const connection = new RemoteConnection(options)
+  const describe = capabilities => probeRemoteHostFeatures({ async rpc(method) {
+    assert.equal(method, 'harness.transport.describe')
+    return { capabilities, workspaceTypes: [] }
+  } })
+  const flags = ['workspace.upload.v1', hostExtension.declaration, 'remote.history.compact.v1']
+  connection.features = await describe(flags)
+  connection.state = 'connected'
+  connection.core = { rpc() { assert.fail('an empty catalog must not call an agent') } }
+  assert.ok(supportsStandaloneHost(connection.features.capabilities))
+  assert.equal(connection.features.remoteGateway, false)
+  assert.equal(connection.features.apiProxy, false)
+  assert.equal(connection.hostRuntimeCapabilities().claudeDesktop, 'unsupported')
+  assert.equal(connection.hostRuntimeCapabilities().claudeInput, 'unsupported')
+  assert.ok((await connection.agentBackends()).every(row => !row.available))
+  assert.deepEqual(await connection.listCatalog(), { workspaces: [], sessions: [] })
+  for (const unknown of [[], ['workspace.upload.v1'], ['xw.host-capabilities.v2'], ['agent.acp.v1']]) {
+    await assert.rejects(describe(unknown), { code: 'FEATURE_NOT_SUPPORTED' })
+  }
+  assert.equal(supportsStandaloneHost((await describe(['harness.api.v1'])).capabilities), false)
+  await assert.rejects(describe([...flags, null]), { code: 'INVALID_MESSAGE' })
+  await assert.rejects(describe([...flags, 'harness.remote.v1', 'harness.remote.v3']), { code: 'INVALID_MESSAGE' })
+})
+
+test('only verified Claude Code tabs keep the native ID and desktop search label through previews', async t => {
+  const { acpSessionInfo, agentCwdWorkspaceId } = await import('../src/lib/agent-backends.ts')
+  const { buildSessionGroups, matchesClaudeDesktop, reconcileSessionActivity } = await import('../src/ui/session-groups.ts')
+  const { saveCatalogPreview, readCatalogPreview } = await import('../src/ui/catalog-preview.ts')
+  const path = '/project'
+  const workspaceId = agentCwdWorkspaceId('claude', path)
+  const conversationId = '11111111-2222-3333-4444-555555555555'
+  const row = (id, claudeDesktop, backend = 'claude') => acpSessionInfo(backend, { conversationId: id, title: 'Review', claudeDesktop }, path, workspaceId)
+  const mapped = row(conversationId, true)
+  assert.equal(mapped.sessionId, `claude:${conversationId}`)
+  assert.equal(mapped.claudeDesktop, true)
+  assert.equal(row('other', true, 'cursor').claudeDesktop, undefined)
+  assert.equal(row('other', 'true').claudeDesktop, undefined)
+  const sessions = [mapped, row('cli', undefined)]
+  const workspaces = [{ backend: 'claude', workspaceId, path, title: 'Project', sessionIds: sessions.map(row => row.sessionId) }]
+  const storage = new Map()
+  replace(t, 'localStorage', { setItem: (key, value) => storage.set(key, value), getItem: key => storage.get(key) })
+  const scope = { scopeKey: 'test', generation: '1', isCurrent: () => true }
+  saveCatalogPreview(scope, host, { sessions, workspaces })
+  const catalog = readCatalogPreview(scope, host)
+  assert.equal(matchesClaudeDesktop('其他项目'), false)
+  assert.equal(matchesClaudeDesktop(''), true)
+  assert.equal(matchesClaudeDesktop('claude'), true)
+  for (const query of ['桌面端', ' Claude Desktop ', 'desktop', 'Claude 桌面端']) {
+    assert.equal(matchesClaudeDesktop(query), true)
+    const groups = buildSessionGroups({ host: { ...catalog, host } }, 'all', query, host.deviceId)
+    assert.equal(groups[0].backend, 'claude')
+    assert.deepEqual(groups[0].sessions, [mapped])
+  }
+  const changed = reconcileSessionActivity(sessions, [row(conversationId, false), row('cli', true)])
+  assert.deepEqual(changed.map(row => row.claudeDesktop), [undefined, true])
+})
+
+test('Claude Desktop text mode needs an advertised writer and a current verified row, with no model, creation or tool RPC', async () => {
+  const { claudeMode, canContinueClaude } = await import('../src/lib/host-runtime-capabilities.ts')
+  const connection = new RemoteConnection(options)
+  connection.core = {}
+  connection.state = 'connected'
+  const capabilities = ['agent.acp.claude.v1', 'xw.claude.desktop.v1', 'xw.claude.desktop-text.v1']
+  connection.features = { capabilities }
+  const statuses = await connection.agentBackends()
+  const mode = () => claudeMode(statuses, connection.hostRuntimeCapabilities())
+  assert.equal(mode(), 'desktop-read-only')
+  assert.equal(claudeMode([], connection.hostRuntimeCapabilities()), 'unavailable')
+  capabilities.push('xw.claude.input.v1')
+  assert.equal(mode(), 'desktop-text')
+  let mapped = true, frame, streamError
+  const calls = []
+  connection.acpClient = () => ({
+    async listWorkspaces() { return [{ path: '/project' }] },
+    async listSessions() { return [{ conversationId: 'native', claudeDesktop: mapped }, { conversationId: 'cli' }] },
+    async openStream(id, receive) {
+      if (streamError) throw streamError
+      calls.push(['open', id])
+      frame = receive
+      return { async close() {} }
+    },
+    async prompt(id, text, signal, images, backend) { calls.push(['prompt', id, text, images, backend]) },
+    async respond(handle, choice) { calls.push([handle, choice]) },
+    async call(method) { assert.equal(method, 'xw/releaseClaudeInput') },
+  })
+  const id = 'claude:native'
+  await connection.openSession(id)
+  await assert.rejects(connection.prompt(id, 'cached'), /桌面端/)
+  const { sessions } = await connection.listBackendCatalog('claude')
+  assert.deepEqual(sessions.map(row => canContinueClaude(mode(), row)), [true, false])
+  await assert.rejects(connection.createSession({ workspaceId: sessions[0].workspaceId, cwd: '/project' }), /ACP/)
+  await assert.rejects(connection.prompt(id, 'image', [{}]), /文字/)
+  connection.historyCache.set(id, { messages: [{ text: 'old branch' }], limit: 200 })
+  streamError = Object.assign(new Error('Cannot verify session'), { code: 'ACP_WORKSPACE_UNAVAILABLE' })
+  await assert.rejects(connection.prompt(id, 'stream refused'), { code: streamError.code })
+  assert.equal(connection.historyCache.has(id), false, 'a refused stream has no events to invalidate the old history')
+  assert.deepEqual(calls, [])
+  streamError = undefined
+  await connection.prompt(id, 'message')
+  assert.equal((await connection.sessionModels(id)).routable, false)
+  await assert.rejects(connection.selectModel(id, { provider: 'claude', model: 'other' }), /ACP/)
+  frame({ frame: { method: 'session/request_permission', params: { sessionId: 'native', requestHandle: 'tool' } } })
+  frame({ frame: { method: 'session/update', params: { sessionId: 'native', update: { sessionUpdate: 'prompt_completed' } } } })
+  connection.historyCache.set(id, { messages: [{ text: 'old branch' }], limit: 200 })
+  mapped = false
+  await connection.listBackendCatalog('claude')
+  assert.equal(connection.historyCache.has(id), false, 'a catalog poll alone must evict a lost Desktop mapping')
+  connection.historyCache.set(id, { messages: [{ text: 'old branch' }], limit: 200 })
+  await assert.rejects(connection.prompt(id, 'stale'), { code: 'ACP_WORKSPACE_UNAVAILABLE', message: /桌面端/ })
+  assert.equal(connection.historyCache.has(id), false)
+  mapped = true
+  await connection.listBackendCatalog('claude')
+  await assert.rejects(connection.prompt(id, 'before history refresh'), { code: 'ACP_WORKSPACE_UNAVAILABLE' })
+  await connection.openSession('claude:cli')
+  await assert.rejects(connection.prompt('claude:cli', 'other'), /桌面端/)
+  assert.deepEqual(calls, [['open', 'native'], ['prompt', 'native', 'message', [], 'claude'], ['tool', 'cancel']])
+  capabilities.splice(1, 2)
+  assert.equal(mode(), 'acp')
+  assert.equal(canContinueClaude(mode(), sessions[1]), true)
+})
+
+test('a late Claude Desktop history cannot repopulate the cache after the tab disappears and returns', async () => {
+  const connection = new RemoteConnection(options)
+  connection.core = {}
+  connection.state = 'connected'
+  connection.features = { capabilities: ['agent.acp.claude.v1', 'xw.claude.desktop.v1'] }
+  const id = 'claude:native'
+  const pending = Promise.withResolvers()
+  const current = [{ conversationId: 'native', claudeDesktop: true }]
+  let rows = current
+  connection.acpClient = () => ({
+    async listWorkspaces() { return [{ path: '/project' }] },
+    async listSessions() { return rows },
+    async transferCall() { return pending.promise },
+  })
+  const refresh = () => connection.listBackendCatalog('claude')
+  await refresh()
+  await connection.openSession(id)
+  const history = connection.history(id)
+  rows = []
+  await refresh()
+  rows = current
+  await refresh()
+  pending.resolve({ events: [] })
+  await assert.rejects(history, { code: 'ACP_WORKSPACE_UNAVAILABLE' })
+  assert.equal(connection.historyCache.has(id), false)
+  await connection.closeSession()
+  await connection.openSession(id)
+  assert.deepEqual(await connection.history(id), [])
+  rows = Array.from({ length: 100 }, (_, n) => ({ conversationId: `new-${n}` }))
+  await refresh()
+  assert.equal(connection.historyCache.has(id), true, 'a truncated list cannot invalidate a verified history')
+  rows = []
+  await refresh()
+  assert.equal(connection.historyCache.has(id), false, 'the next complete list can still remove the tab')
+  await connection.closeSession()
+})
+
+test('Claude rechecks the selected Code tab after async stream and permission setup, before dispatch', async () => {
+  for (const text of [true, false]) {
+    const connection = new RemoteConnection(options)
+    connection.core = {}
+    connection.state = 'connected'
+    const capabilities = ['agent.acp.claude.v1', 'xw.claude.desktop.v1', 'xw.claude.input.v1']
+    if (text) capabilities.push('xw.claude.desktop-text.v1')
+    connection.features = { capabilities }
+    const pause = Promise.withResolvers(), ready = Promise.withResolvers()
+    const prepare = () => { ready.resolve(); return pause.promise }
+    let mapped = true, prompts = 0, closed = 0
+    connection.acpClient = () => ({
+      async listWorkspaces() { return [{ path: '/project' }] },
+      async listSessions() { return mapped ? [{ conversationId: 'native', claudeDesktop: true }] : [] },
+      async transferCall() { return { events: [] } },
+      async openStream() { if (text) await prepare(); return { async close() { closed++ } } },
+      selectPermission: prepare,
+      async prompt() { prompts++ },
+      async call(method) { assert.equal(method, 'xw/releaseClaudeInput') },
+    })
+    const id = 'claude:native'
+    await connection.listBackendCatalog('claude')
+    await connection.openSession(id)
+    await connection.history(id)
+    const pending = connection.prompt(id, 'draft')
+    await ready.promise
+    mapped = false
+    await connection.listBackendCatalog('claude')
+    mapped = true
+    await connection.listBackendCatalog('claude')
+    pause.resolve()
+    await assert.rejects(pending, { code: 'ACP_WORKSPACE_UNAVAILABLE' })
+    assert.equal(prompts, 0)
+    assert.equal(closed, 1)
+    await connection.closeSession()
+  }
+})
+
+test('Claude catalog invalidation keeps live ACP controls but blocks the next prompt, model change and handoff', async () => {
+  const connection = new RemoteConnection(options)
+  connection.core = {}
+  connection.state = 'connected'
+  connection.features = { capabilities: ['agent.acp.claude.v1', 'xw.claude.desktop.v1', 'xw.claude.input.v1'] }
+  const id = 'claude:native'
+  let cwd = '/project', frame
+  const calls = []
+  connection.acpClient = () => ({
+    async listWorkspaces() { return [{ path: cwd }] },
+    async listSessions() { return [{ conversationId: 'native', claudeDesktop: true }] },
+    async transferCall() { return { events: [] } },
+    async openStream(_, receive) { frame = receive; return { async close() {} } },
+    async selectPermission() {},
+    async prompt(_, text) { calls.push(text) },
+    async respond(handle, choice, _, signal) { signal.throwIfAborted(); calls.push([handle, choice]) },
+    async cancel(nativeId, signal) { signal.throwIfAborted(); calls.push(['stop', nativeId]) },
+    async selectModel() { calls.push('model') },
+    async call(method, params) {
+      if (params.forDesktop) calls.push(method)
+      return { released: true }
+    },
+  })
+  const refresh = () => connection.listBackendCatalog('claude')
+  await refresh()
+  await connection.openSession(id)
+  await connection.history(id)
+  await connection.prompt(id, 'first')
+  frame({ frame: { method: 'session/request_permission', params: {
+    sessionId: 'native', requestHandle: 'review', options: [{ kind: 'reject_once', optionId: 'deny' }],
+  } } })
+  cwd = '/different/worktree'
+  await refresh()
+  assert.deepEqual(calls, ['first'])
+  await connection.respondClaudePermission(id, 'review', false)
+  await connection.cancel(id)
+  cwd = '/project'
+  await refresh()
+  frame({ frame: { method: 'session/update', params: { sessionId: 'native', update: { sessionUpdate: 'prompt_completed' } } } })
+  const unavailable = { code: 'ACP_WORKSPACE_UNAVAILABLE' }
+  await assert.rejects(connection.prompt(id, 'stale'), unavailable)
+  await assert.rejects(connection.selectModel(id, { provider: 'claude', model: 'other' }), unavailable)
+  await assert.rejects(connection.releaseClaudeForDesktop(id), unavailable)
+  assert.deepEqual(calls, ['first', ['review', 'reject-once'], ['stop', 'native']])
+  await connection.closeSession()
+  await connection.openSession(id)
+  await connection.history(id)
+  await connection.releaseClaudeForDesktop(id)
+  assert.equal(calls.at(-1), 'xw/releaseClaudeInput')
+})
+
+test('Claude releases mapped sessions without importing them, including mappings gained during handoff', async () => {
+  const { releaseClaudeInput } = await import('../src/ui/claude-continuation.ts')
+  const cwd = '/project', hostId = 'host', nativeId = '11111111-2222-3333-4444-555555555555'
+  const session = { backend: 'claude', sessionId: `claude:${nativeId}`, cwd }
+  const calls = []
+  let current = true, mapped = true, receipt = 'confirmation'
+  const client = {
+    async releaseClaudeForDesktop(id) { calls.push(['release', id]); return receipt },
+    hostRuntimeCapabilities: () => ({ claudeDesktop: 'supported' }),
+    async listBackendCatalog() { return { sessions: [{ ...session, claudeDesktop: mapped }] } },
+  }
+  let available = true
+  const desktop = {
+    async claudeStatus() { return { available } },
+    async resumeClaude(...args) { calls.push(['launch', ...args]); return true },
+  }
+  const request = { client, session, hostId, cwd, launch: true, desktop, current: () => current }
+  assert.equal(await releaseClaudeInput({ ...request, session: { ...session, claudeDesktop: true } }), 'released')
+  assert.equal(await releaseClaudeInput(request), 'released')
+  mapped = false
+  assert.equal(await releaseClaudeInput({ ...request, launch: false }), 'released')
+  const stale = releaseClaudeInput(request)
+  current = false
+  assert.equal(await stale, false)
+  assert.deepEqual(calls, Array(4).fill(['release', session.sessionId]))
+  current = true
+  available = false
+  assert.equal(await releaseClaudeInput(request), 'released')
+  available = true
+  assert.equal(await releaseClaudeInput(request), 'launched')
+  delete client.hostRuntimeCapabilities
+  assert.equal(await releaseClaudeInput(request), 'launched')
+  receipt = undefined
+  await assert.rejects(releaseClaudeInput(request), /交还确认/)
+  assert.deepEqual(calls.filter(call => call[0] === 'launch'), Array(2).fill(['launch', hostId, nativeId, cwd, 'confirmation']))
+})
+
 test('Claude desktop handoff requires an idle current selection and explicit Host confirmation, then reloads native history', async () => {
   const connection = new RemoteConnection(options)
   connection.state = 'connected'

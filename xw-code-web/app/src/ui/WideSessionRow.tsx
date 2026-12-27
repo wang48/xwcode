@@ -6,6 +6,7 @@ import { IconArchive, IconFolder, IconMonitor, IconPin, IconRestore } from './ic
 import type { SessionGroup } from './session-groups.js'
 import { SessionIndicator, sessionStatusText, type SessionIndicatorState } from './SessionIndicator'
 import { SessionMatch } from './SessionMatch'
+import { ClaudeDesktopBadge } from './backend.js'
 
 interface WideSessionRowProps {
   query?: string
@@ -114,6 +115,7 @@ export function WideSessionRow({
         onSelect()
       }}>
       <span className="session-row-title"><SessionMatch text={title} query={query} /></span>
+      {session.claudeDesktop && <ClaudeDesktopBadge />}
       {state !== 'idle' && <SessionIndicator state={state} />}
     </button>
     {(onTogglePin || onToggleArchive) && <div className="wide-session-actions" onPointerEnter={dismiss}>

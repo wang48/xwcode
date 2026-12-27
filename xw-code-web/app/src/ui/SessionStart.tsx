@@ -26,7 +26,7 @@ export function SessionStart({ recentSessions, onOpenRecent, onNewSession, newSe
         </div>
         {onOpenRecent && recentSessions?.slice(0, 3).map(session => {
           const title = session.title.trim() || '未命名会话'
-          const source = backendLabel(backendOf(session))
+          const source = session.claudeDesktop ? 'Claude 桌面端' : backendLabel(backendOf(session))
           const folder = session.cwd?.split(/[\\/]/u).filter(Boolean).at(-1)
           return (
             <button key={session.sessionId} type="button" className="session-start-row"

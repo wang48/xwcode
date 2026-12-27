@@ -17,6 +17,8 @@ XW Code 的灵感来自 liguobao 维护的 DSH Remote 插件（`ds-harness-remot
 
 [Host 运行时适配](../xw-code-host/src/host-runtime.mjs)沿用上游协商与 Noise 协议。桌面端的 [RTC 桥接](../xw-code-desktop/src/host-rtc.cjs)在隔离的 Electron Chromium 环境中使用 `RTCPeerConnection`。独立 Node Host 沿用上游运行时探测，不额外分发固定版本的 `werift`。桌面打包检查桥接模块与预加载文件是否齐全。升级上游还需复查身份和凭据存储的文件接口，以及 Claude ACP 会话加载、释放和审批的行为。
 
+Web 的 `client-core/remote-gateway.ts` 增加了对 `xw.host-capabilities.v1` 的识别。完成身份校验后，即使最后一个会话服务已停用，电脑也能保持连接。各项服务仍需分别声明能力和就绪状态。上游版本不变，该文件本地适配后的 SHA256 为 `0e5f527dde4c9e8993b29750c5a7610d5411abe1e7b458575ef75bab48593e82`。
+
 ## 如何核对
 
 - Host 输入包的 SHA256 为 `6055a0e45096062524b44a2c36f9bd8238f15eea724d234ceb4a666bbb21cb39`。[同步脚本](../xw-code-host/scripts/sync-plugin-runtime.mjs)

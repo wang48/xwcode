@@ -394,11 +394,12 @@ test('local Claude handoff requires the current Host receipt and explicit confir
   f.run(`settingsView = null; serverProc.exitCode = null; win.isFocused = () => true
     hostProc = { exitCode: null }
     writeStatus({ hostStatus: 'ready', hostDeviceId: 'here', hostMode: 'real', hostOnline: true })`)
-  const issue = () => f.run(`hostProc.claudeHandoff = { id: '${id}', receipt: 'local-only', expires: Date.now() + 60000 }`)
+  const issue = () => f.run(`hostProc.claudeHandoff = { id: '${id}', cwd: '/fixture', receipt: 'local-only', expires: Date.now() + 60000 }`)
   const open = (host = 'here', receipt = 'local-only', dir = '/fixture') => f.invokeWorkspace('resume-claude', host, id, dir, receipt)
   issue()
   await assert.rejects(open('another'))
   await assert.rejects(open('here', 'bad'))
+  await assert.rejects(open('here', 'local-only', '/another-worktree'))
   await assert.rejects(open('here', 'local-only', '/path\nspoof'))
   f.run('hostProc.claudeHandoff.expires = 0')
   await assert.rejects(open())
@@ -756,11 +757,11 @@ test('desktop activity animations follow window focus and page visibility', () =
 
 // Exercise the actual service queue, spawn handlers and health checks with
 // in-memory child processes. No prepared resources or TCP listeners required.
-function serviceFixture(t, { host = false, prepared = true, platform = 'linux' } = {}) {
+function serviceFixture(t, { host = false, prepared = true, platform = 'linux', modules = {} } = {}) {
   const children = []
-  function spawn(_executable, args) {
+  function spawn(_executable, args, { env }) {
     const child = Object.assign(new EventEmitter(), {
-      args: [...args],
+      args: [...args], env,
       pid: 200 + children.length, exitCode: null, signalCode: null,
       exit(code, signal = null) {
         this.exitCode = code
@@ -779,6 +780,7 @@ function serviceFixture(t, { host = false, prepared = true, platform = 'linux' }
     } },
     './src/web-port.cjs': { ...require('../src/web-port.cjs'), checkWebPort: noop, probePort: () => 18080 },
     './src/shared-codex.cjs': { resolveSharedCodexBinary: () => 'mock', startSharedCodex: () => f.startCodex() },
+    ...modules,
   }, platform)
   Object.assign(f.context, {
     fetch: async () => ({ ok: true, json: async () => ({ status: 'ok' }) }),
@@ -789,6 +791,530 @@ function serviceFixture(t, { host = false, prepared = true, platform = 'linux' }
   if (!host) f.context.startHost = noop
   return Object.assign(f, { children })
 }
+
+async function desktopFixture(t, mode = 'text', { platform = 'darwin', disabled, legacy, published } = {}) {
+  const probes = []
+  const stops = []
+  const runtime = { installed: true, mode }
+  const f = serviceFixture(t, { host: true, platform, modules: {
+    'node:os': { hostname: () => 'Test computer', homedir: () => os.tmpdir(), networkInterfaces: () => ({}) },
+    './src/claude-runtime.cjs': {
+      claudeDesktopInstalled: () => runtime.installed,
+      claudeDesktopIntegration: legacy ? undefined : async ({ adapter }) => {
+        probes.push(adapter)
+        await runtime.beforeProbe?.()
+        return { ...runtime }
+      },
+      resolveNodeExecutable: () => path.join(f.profile, 'node'), resolveClaudeExecutable: () => runtime.binary,
+      resumeClaudeDesktop: (...args) => runtime.resume(...args),
+    },
+  } })
+  runtime.binary = path.join(f.profile, 'CLI directory', 'claude')
+  const owner = Object.assign(new EventEmitter(), { enabled: true, endpoint: remote, account: 'published@example.invalid',
+    deviceId: 'host-1', id: 'enrollment-1', dataDir: path.join(f.profile, 'published-hosts', 'host-1') })
+  Object.assign(f.context, {
+    relay: Object.assign(new EventEmitter(), { pid: 101, exitCode: null, signalCode: null }),
+    publishedOwner: published ? owner : null,
+    startHostMonitor: noop, resolveClaudeAdapter: () => runtime.mode === 'acp' ? 'adapter.cjs' : '',
+    killChild: async (child, name) => { stops.push(name); child.exit(0) },
+    fetch: async () => ({ json: async () => ({ status: 'ready', online: true, backends: [{ backend: 'fixture' }] }) }),
+  })
+  f.run(`settingsAttached = true
+    serverProc = relay
+    publication = publishedOwner
+    managerConnection = 'https://unrelated.invalid'
+    dshMaintenance.runtimeForStart = () => null
+    process.execPath = path.join(state.userData, 'electron')
+    Object.assign(process.env, { XW_CLAUDE_DESKTOP: 'acp', DSH_HOST_CLAUDE_COMMAND: 'stale', DSH_HOST_CLAUDE_NODE: 'stale',
+      DSH_CLAUDE_ACP_ENTRY: 'stale', DSH_HOST_CLAUDE_ARGS: 'stale', CLAUDE_CODE_EXECUTABLE: 'unvalidated' })`)
+  if (disabled) f.run(`process.env.DSH_HOST_CLAUDE = '0'`)
+  f.select('hosts')
+  const access = () => f.invoke('host-sharing').claudeDesktop
+  const set = (enabled, token = access()?.token) => f.invoke('set-claude-desktop', enabled, token)
+  const env = () => f.children.at(-1).env
+  const restart = () => f.run('startEmbeddedHost()')
+  assert.equal((await restart()).mode, 'real')
+  return Object.assign(f, { probes, runtime, stops, owner, access, set, env, restart })
+}
+
+test('Claude desktop sidebar hint is local, independent of DSH and never probes the CLI', async t => {
+  const f = await desktopFixture(t)
+  const hint = () => f.invokeWorkspace('host-status').claudeDesktopSetup
+  assert.equal(hint(), undefined, 'a different service cannot learn which apps are installed')
+  assert.equal(f.invokeWorkspace('host-status').localHostSection, undefined)
+  f.run(`settingsView = null
+    win.webContents.mainFrame.url = local + '/'
+    prepareWorkspace(local + '/')
+    writeStatus({ hostStatus: 'ready', hostDeviceId: 'here', hostMode: 'real', hostOnline: true, hostHealth: { harness: true } })`)
+  assert.equal(hint(), 'off')
+  const status = f.invokeWorkspace('host-status')
+  assert.equal(status.localHostSection, f.run('hostSection(local, credentials.account, "here")'))
+  assert.doesNotMatch(JSON.stringify(status), /"token"|"catalog"|example.invalid/)
+  f.runtime.installed = false
+  assert.equal(hint(), undefined)
+  f.runtime.installed = true
+  f.run(`currentDesktopConsent().save('text')`)
+  assert.equal(hint(), 'unavailable', 'stored consent alone does not mean a live backend')
+  f.run(`process.env.DSH_HOST_CLAUDE = '0'`)
+  assert.equal(hint(), undefined)
+  assert.equal(f.probes.length, 0)
+  assert.equal(f.prompts.length, 0)
+  assert.equal(f.children.length, 1)
+})
+
+test('Claude desktop sidebar matches the connected local backend and its current grant', async t => {
+  const f = await desktopFixture(t)
+  f.answer = 1
+  await f.set(true)
+  const hint = () => f.invokeWorkspace('host-status').claudeDesktopSetup
+  f.run(`settingsView = null
+    win.webContents.mainFrame.url = local + '/'
+    prepareWorkspace(local + '/')
+    writeStatus({ hostStatus: 'ready', hostDeviceId: 'here', hostMode: 'real', hostOnline: true,
+      hostHealth: { acp: { availableBackends: ['claude'], claudeDesktopMode: 'text' } } })`)
+  assert.equal(hint(), 'enabled')
+  f.run(`state.hostHealth.acp.claudeDesktopMode = 'read'`)
+  assert.equal(hint(), 'enabled')
+  f.run(`state.hostHealth.acp.availableBackends = []`)
+  assert.equal(hint(), 'unavailable')
+  f.run(`state.hostOnline = false`)
+  assert.equal(hint(), undefined)
+  f.run(`state.hostOnline = true; win.webContents.mainFrame.url = 'https://elsewhere.invalid/'`)
+  assert.equal(hint(), undefined)
+})
+
+test('Claude desktop controls in computer details are scoped to the local computer, login and page', async t => {
+  const { createHash } = require('node:crypto')
+  const route = (...identity) => 'hosts/' + createHash('sha256').update(JSON.stringify(identity)).digest('hex')
+  for (const published of [false, true]) {
+    const f = await desktopFixture(t, 'text', { published })
+    const endpoint = published ? remote : local
+    const account = published ? f.owner.account : f.old.account
+    const id = published ? f.owner.deviceId : 'here'
+    f.context.directory = { endpoint, account, hosts: [id, 'other'].map(deviceId => ({ deviceId, name: 'Same name' })) }
+    f.run(`managerConnection = directory.endpoint
+      managerOpenedFromLocal = ${!published}
+      workspaceHostDirectory = async () => directory
+      writeStatus({ hostDeviceId: directory.hosts[0].deviceId })`)
+    const overview = f.access().token
+    for (const section of [route(endpoint, account, 'other'), route(endpoint, 'other', id), route('https://other.invalid', account, id)]) {
+      f.select(section)
+      assert.equal(f.access(), null)
+      await assert.rejects(f.set(true, overview), /变化/)
+    }
+    const here = route(endpoint, account, id)
+    f.select(here)
+    const snapshot = await f.invoke('managed-hosts')
+    assert.equal(snapshot.thisHostId, id)
+    assert.equal(snapshot.hosts[0].section, here)
+    const detail = f.access().token
+    assert.notEqual(detail, overview)
+    await assert.rejects(f.set(true, overview), /变化/)
+    assert.equal(f.prompts.length, 0)
+    f.answer = 1
+    assert.equal(await f.set(true, detail), true)
+    assert.equal(f.env().XW_CLAUDE_DESKTOP, 'text')
+    f.run(`writeStatus({ hostDeviceId: ${JSON.stringify(id)} })`)
+    f.children.at(-1).emit('message', { type: 'xw-claude-catalog', count: 2 })
+    assert.equal(f.access().catalog.count, 2)
+    f.context.confirm = () => { f.select('hosts'); f.select(here); return { response: 1 } }
+    f.run('dialog.showMessageBox = confirm')
+    await assert.rejects(f.set(false), /变化/)
+    assert.equal(f.access().enabled, true)
+    f.context.confirm = () => { f.context.directory.hosts.shift(); return { response: 1 } }
+    f.run('dialog.showMessageBox = confirm')
+    await assert.rejects(f.set(false), /变化/)
+    assert.equal(f.children.length, 2)
+    f.run(`managerConnection = 'https://other.invalid'`)
+    assert.equal(f.access(), null)
+  }
+})
+
+test('Claude desktop scan results are limited to the live grant and trusted settings', async t => {
+  const f = await desktopFixture(t)
+  const report = (child, count, reason) => child.emit('message', { type: 'xw-claude-catalog', count, reason, title: 'private', cwd: '/secret' })
+  const first = f.children.at(-1)
+  report(first, 3)
+  assert.equal(f.access().catalog, undefined)
+  f.answer = 1
+  await f.set(true)
+  const child = f.children.at(-1)
+  report(first, 3)
+  report(child, -1, 'history')
+  report(child, 0, '/private/path')
+  report(child, 3, '/private/path')
+  report(child, 1.5)
+  assert.equal(f.access().catalog, undefined)
+  const token = f.access().token
+  f.run(`currentDesktopConsent().save('')`)
+  report(child, 1)
+  f.run(`currentDesktopConsent().save('text')`)
+  assert.equal(f.access().catalog, undefined)
+  for (const reason of ['history', 'pending']) {
+    report(child, 0, reason)
+    assert.deepEqual({ ...f.access().catalog }, { count: 0, reason })
+  }
+  report(child, 2)
+  assert.equal(JSON.stringify(f.access().catalog), '{"count":2}')
+  assert.equal(f.access().token, token, 'a scan does not change an outstanding confirmation')
+  f.run(`currentDesktopConsent().save('read')`)
+  assert.equal(f.access().catalog, undefined)
+  f.run(`currentDesktopConsent().save('text')`)
+  assert.doesNotMatch(JSON.stringify(f.invokeWorkspace('host-status')), /"catalog"|private|secret/)
+  await f.set(false)
+  report(child, 2)
+  assert.equal(f.access().catalog, undefined)
+})
+
+test('after local confirmation only the active ACP grant can request a final Desktop index check', async t => {
+  const f = await desktopFixture(t, 'acp')
+  f.answer = 1
+  await f.set(true)
+  const id = '1956133e-6d32-4a54-961e-56c74db9eb05'
+  const cwd = path.join(f.profile, 'test-worktree')
+  const child = f.children.at(-1)
+  const issue = () => child.emit('message', { type: 'xw-claude-idle', id, cwd, receipt: 'one-use' })
+  const request = project => f.invokeWorkspace('resume-claude', 'here', id, project, 'one-use')
+  f.run(`settingsView = null; win.isFocused = () => true
+    win.webContents.mainFrame.url = local + '/'
+    prepareWorkspace(local + '/')
+    writeStatus({ hostStatus: 'ready', hostDeviceId: 'here', hostMode: 'real', hostOnline: true })`)
+  const launches = []
+  f.runtime.resume = (nativeId, directory, current, options) => {
+    assert.ok(current())
+    launches.push([nativeId, directory, options.checkDesktopIndex])
+  }
+  issue()
+  await assert.rejects(request(f.profile), /无法确认/)
+  assert.equal(await request(cwd), true)
+  assert.deepEqual(launches, [[id, cwd, true]])
+  issue()
+  const pending = request(cwd)
+  f.run(`currentDesktopConsent().save('')`)
+  await assert.rejects(pending, /状态已变化/)
+  assert.equal(launches.length, 1)
+})
+
+test('Claude desktop starts off and only the current manager can confirm a scoped Host restart', async t => {
+  const f = await desktopFixture(t)
+  const before = f.env()
+  const { token } = f.access()
+  assert.equal(f.access().enabled, false)
+  assert.equal(before.XW_CLAUDE_DESKTOP, '')
+  assert.equal(before.DSH_HOST_CLAUDE, '0')
+  await assert.rejects(f.invokeWorkspace('set-claude-desktop', true, token), /仅本机设置/)
+  await assert.rejects(f.set(true, 'stale'), /变化/)
+  await assert.rejects(f.set('true'), /变化/)
+  await assert.rejects(f.set(false), /变化/)
+  f.select('hosts-join')
+  await assert.rejects(f.set(true), /变化/)
+  f.select('hosts')
+  assert.deepEqual(f.probes, [])
+  assert.equal(await f.set(true), false)
+  const [prompt] = f.prompts
+  assert.equal(prompt.buttons[prompt.defaultId], '取消')
+  assert.equal(prompt.cancelId, prompt.defaultId)
+  for (const text of [local, f.old.account, 'Claude-3p', 'Code 项目历史', '普通聊天', '文字续聊', '不能使用工具', '重启', '中断']) {
+    assert.ok(prompt.detail.includes(text), text)
+  }
+  assert.doesNotMatch(prompt.detail, /unrelated|unvalidated/)
+  assert.equal(f.children.length, 1)
+  assert.equal(f.access().enabled, false)
+  f.answer = 1
+  assert.equal(await f.set(true), true)
+  assert.deepEqual(f.stops, ['host'])
+  const env = f.env()
+  for (const key of ['DSH_SERVER_URL', 'DSH_SERVER_ACCOUNT', 'DSH_SERVER_PASSWORD', 'DSH_HOST_DATA_DIR', 'XW_DESKTOP_HOST']) {
+    assert.equal(env[key], before[key])
+  }
+  assert.equal(env.XW_CLAUDE_DESKTOP, 'text')
+  assert.equal(env.DSH_HOST_CLAUDE, '1')
+  assert.equal(env.CLAUDE_CODE_EXECUTABLE, f.runtime.binary)
+  assert.equal(Object.keys(env).some(key => /^DSH_(HOST_CLAUDE_|CLAUDE_ACP)/.test(key)), false)
+  assert.equal(f.access().mode, 'text')
+  assert.doesNotMatch(JSON.stringify(f.access()), /CLI directory|binary|account|scope|installed|dataDir/)
+  const file = path.join(env.DSH_HOST_DATA_DIR, 'claude-desktop-consent.json')
+  assert.doesNotMatch(fs.readFileSync(file, 'utf8'), /example.invalid|CLI directory|password/)
+  assert.equal(fs.existsSync(path.join(f.profile, 'host-sharing.bin')), false)
+  await assert.rejects(f.set(false, token), /变化/)
+  f.answer = 0
+  assert.equal(await f.set(false), false)
+  assert.equal(f.access().mode, 'text')
+  f.answer = 1
+  const count = f.probes.length
+  assert.equal(await f.set(false), true)
+  assert.equal(f.probes.length, count)
+  assert.equal(f.access().enabled, false)
+  assert.equal(f.env().XW_CLAUDE_DESKTOP, '')
+  assert.equal(f.env().DSH_HOST_CLAUDE, '0')
+  assert.equal(fs.existsSync(file), false)
+  assert.deepEqual(f.stops, ['host', 'host'])
+  assert.equal(f.read('network').port, 8080)
+  assert.equal(f.read('credentials').account, f.old.account)
+})
+
+test('Claude desktop read access never upgrades to a CLI or adapter without fresh consent', async t => {
+  const f = await desktopFixture(t, 'read')
+  f.answer = 1
+  await f.set(true)
+  assert.match(f.prompts[0].detail, /仅可查看/)
+  assert.equal(f.env().XW_CLAUDE_DESKTOP, 'read')
+  assert.equal(f.env().DSH_HOST_CLAUDE, '1')
+  assert.equal('CLAUDE_CODE_EXECUTABLE' in f.env(), false)
+  assert.equal('DSH_HOST_CLAUDE_COMMAND' in f.env(), false)
+  await f.restart()
+  assert.equal(f.access().mode, 'read')
+  for (const installed of ['text', 'acp']) {
+    f.runtime.mode = installed
+    await f.restart()
+    assert.equal(f.env().XW_CLAUDE_DESKTOP, 'read')
+    assert.equal(f.env().DSH_HOST_CLAUDE, '1')
+    assert.equal('DSH_HOST_CLAUDE_COMMAND' in f.env(), false)
+    assert.equal('CLAUDE_CODE_EXECUTABLE' in f.env(), false)
+    assert.equal(f.access().enabled, true)
+    assert.equal(f.access().mode, 'read')
+  }
+  await f.set(false)
+  await f.set(true)
+  assert.match(f.prompts.at(-1).detail, /使用工具执行任务/)
+  assert.equal(f.access().mode, 'acp')
+  assert.equal(f.env().XW_CLAUDE_DESKTOP, 'acp')
+  assert.equal(f.env().DSH_HOST_CLAUDE_COMMAND, 'adapter.cjs')
+  assert.equal(f.env().DSH_HOST_CLAUDE_NODE, path.join(f.profile, 'node'))
+  assert.equal(f.probes.at(-1), true)
+  f.run(`process.env.DSH_HOST_CLAUDE = '0'`)
+  const count = f.probes.length
+  await f.restart()
+  assert.equal(f.probes.length, count)
+  assert.equal(f.env().DSH_HOST_CLAUDE, '0')
+  assert.equal(f.env().XW_CLAUDE_DESKTOP, '')
+})
+
+test('a later ACP installation cannot replace an authorized text-only CLI', async t => {
+  const f = await desktopFixture(t)
+  f.answer = 1
+  await f.set(true)
+  f.context.resolveClaudeAdapter = () => 'adapter.cjs'
+  await f.restart()
+  assert.equal(f.probes.at(-1), false)
+  assert.equal(f.access().mode, 'text')
+  assert.equal(f.env().CLAUDE_CODE_EXECUTABLE, f.runtime.binary)
+  assert.equal('DSH_HOST_CLAUDE_COMMAND' in f.env(), false)
+})
+
+test('Claude desktop shows the actual Host fallback and drops unusable adapter overrides', async t => {
+  const f = await desktopFixture(t, 'acp')
+  f.answer = 1
+  f.context.fetch = async () => ({ json: async () => ({ status: 'ready', online: true,
+    backends: [{ backend: 'claude' }], acp: { availableBackends: ['claude'], claudeDesktopMode: 'read' } }) })
+  assert.equal(await f.set(true), true)
+  assert.equal(f.access().mode, 'read')
+  await f.set(false)
+  f.runtime.mode = 'read'
+  f.runtime.binary = ''
+  f.context.resolveClaudeAdapter = () => 'adapter.cjs'
+  await f.set(true)
+  assert.equal(f.env().XW_CLAUDE_DESKTOP, 'read')
+  assert.equal('DSH_HOST_CLAUDE_COMMAND' in f.env(), false)
+  assert.equal(f.access().mode, 'read')
+})
+
+test('Claude desktop grants cannot transfer across local logins, publication bindings or data directories', async t => {
+  const f = await desktopFixture(t, 'text', { published: true })
+  f.answer = 1
+  await f.set(true)
+  assert.ok(f.prompts[0].detail.includes(remote) && f.prompts[0].detail.includes(f.owner.account))
+  assert.ok(!f.prompts[0].detail.includes(f.old.account))
+  assert.equal(f.env().DSH_HOST_DATA_DIR, f.owner.dataDir)
+  assert.equal(f.env().DSH_SERVER_ACCOUNT, '')
+  const filename = 'claude-desktop-consent.json'
+  const copy = path.join(f.profile, 'copy')
+  fs.mkdirSync(copy)
+  fs.copyFileSync(path.join(f.owner.dataDir, filename), path.join(copy, filename))
+  for (const [key, other] of Object.entries({ endpoint: 'https://other.invalid', account: 'other', id: 'new', deviceId: 'fresh', dataDir: copy })) {
+    const previous = f.owner[key]
+    f.owner[key] = other
+    await f.restart()
+    assert.equal(f.env().XW_CLAUDE_DESKTOP, '', key)
+    f.owner[key] = previous
+  }
+  f.owner.enabled = false
+  assert.equal(f.access(), null)
+  f.run('publication = null')
+  await f.restart()
+  assert.equal(f.access().enabled, false)
+  await f.set(true)
+  f.run(`credentials.storeAccount = credentials.account; credentials.account = 'new@example.invalid'`)
+  await f.restart()
+  assert.equal(f.env().XW_CLAUDE_DESKTOP, '')
+  assert.equal(f.access().enabled, false)
+})
+
+test('Claude desktop rejects stale confirmations and unavailable or incompatible runtimes', async t => {
+  for (const mutate of ["credentials.account = 'other'", 'managerConnection = local', 'manager.mainFrame.detached = true', 'settingsView = null',
+    "setManagerSection('join'); setManagerSection('hosts')", 'hostProc = null']) {
+    const f = await desktopFixture(t)
+    f.context.confirm = () => { f.run(mutate); return { response: 1 } }
+    f.run('dialog.showMessageBox = confirm')
+    await assert.rejects(f.set(true), /变化|仅本机设置/)
+    assert.equal(f.children.length, 1)
+    assert.equal(fs.existsSync(path.join(f.profile, 'host', 'claude-desktop-consent.json')), false)
+  }
+  for (const options of [{ platform: 'linux' }, { disabled: true }, { legacy: true }]) {
+    const f = await desktopFixture(t, 'text', options)
+    assert.equal(f.access(), null)
+    await assert.rejects(f.set(true), /变化/)
+    assert.deepEqual(f.probes, [])
+    assert.equal(f.env().XW_CLAUDE_DESKTOP, '')
+  }
+  const f = await desktopFixture(t)
+  f.runtime.installed = false
+  await assert.rejects(f.set(true), /未检测/)
+  f.runtime.installed = true
+  f.runtime.binary = 'relative'
+  await assert.rejects(f.set(true), /未检测/)
+  assert.deepEqual(f.prompts, [])
+})
+
+test('Claude desktop fails closed if consent or the owning server changes during detection', async t => {
+  const f = await desktopFixture(t, 'acp')
+  f.answer = 1
+  await f.set(true)
+  const file = path.join(f.env().DSH_HOST_DATA_DIR, 'claude-desktop-consent.json')
+  const valid = fs.readFileSync(file)
+  f.runtime.beforeProbe = () => fs.writeFileSync(file, '{')
+  assert.equal((await f.restart()).mode, 'real')
+  assert.equal(f.env().XW_CLAUDE_DESKTOP, '')
+  assert.equal(f.env().DSH_HOST_CLAUDE_COMMAND, 'adapter.cjs')
+  assert.equal(f.access().enabled, false)
+  const count = f.children.length
+  fs.rmSync(file)
+  fs.mkdirSync(file)
+  f.runtime.beforeProbe = undefined
+  await assert.rejects(f.set(true), /无法保存/)
+  assert.equal(f.children.length, count)
+  fs.rmdirSync(file)
+  fs.writeFileSync(file, valid)
+  f.runtime.beforeProbe = () => f.run('serverProc.exitCode = 1')
+  assert.equal((await f.restart()).error, 'server stopped')
+  assert.equal(f.children.length, count)
+  assert.equal(f.access(), null)
+})
+
+test('Claude desktop reports live access after an unconfirmed Host exit', async t => {
+  const f = await desktopFixture(t)
+  f.answer = 1
+  await f.set(true)
+  const previous = f.children.at(-1)
+  f.context.killChild = async () => {}
+  await assert.rejects(f.set(false), /仍在共享/)
+  assert.equal(f.access().stopping, true)
+  assert.equal(f.access().enabled, true)
+  assert.equal(f.access().mode, 'text')
+  previous.exit(0)
+  assert.equal(f.access().enabled, false)
+  assert.equal(f.env().XW_CLAUDE_DESKTOP, '')
+})
+
+test('Claude desktop preload exposes the switch only in the main settings document', () => {
+  const preload = fs.readFileSync(require.resolve('../preload.js'), 'utf8')
+  for (const [url, main, allowed] of [['file:///fixture/server-manager.html', true, true],
+    ['file:///fixture/server-manager.html', false, false], ['file:///fixture/index.html', true, false],
+    [local, true, false], [remote + '/__dsh_console__/index.html', true, false]]) {
+    const exposed = {}
+    const ipcRenderer = Object.assign(new EventEmitter(), { sendSync: () => true, invoke: (...args) => args })
+    vm.runInNewContext(preload, {
+      require: () => ({ contextBridge: { exposeInMainWorld: (key, bridge) => { exposed[key] = bridge } }, ipcRenderer }),
+      process: { argv: [], isMainFrame: main, platform: 'darwin' }, window: { addEventListener: noop }, location: new URL(url),
+    })
+    const set = exposed.desktopShell?.setClaudeDesktop
+    assert.equal(Boolean(set), allowed)
+    if (set) assert.deepEqual(set(true, 'opaque'), ['desktop:set-claude-desktop', true, 'opaque'])
+  }
+})
+
+test('Claude desktop settings hide during guides and show the live capability until exit', async () => {
+  const elements = new Map()
+  const el = id => {
+    if (!elements.has(id)) elements.set(id, { addEventListener: noop, setAttribute: noop })
+    return elements.get(id)
+  }
+  const calls = []
+  let access = null
+  const context = vm.createContext({
+    el, document: { querySelector: el }, navigator: { platform: 'Mac' }, currentSection: 'hosts', run: action => action(),
+    bridge: { getHostSharing: async () => ({ claudeDesktop: access }), setClaudeDesktop: (...args) => calls.push(args) },
+  })
+  vm.runInContext(fs.readFileSync(require.resolve('../src/host-management.js'), 'utf8'), context)
+  const row = el('claude-desktop')
+  const button = el('toggle-claude-desktop')
+  const status = el('claude-desktop-status')
+  await context.refreshSharing()
+  assert.equal(row.hidden, true)
+  access = { enabled: false, mode: '', token: 'current' }
+  for (const section of ['join', 'hosts-join', 'invite', 'hosts/id']) {
+    context.currentSection = section
+    await context.refreshSharing()
+    assert.equal(row.hidden, true)
+  }
+  context.currentSection = 'hosts'
+  await context.refreshSharing()
+  assert.equal(row.hidden, false)
+  assert.equal(button.textContent, '启用')
+  await button.onclick()
+  assert.deepEqual(calls, [[true, 'current']])
+  assert.equal(button.textContent, '启用', 'a cancelled dialog never toggles optimistically')
+  const detail = el('claude-desktop-detail')
+  assert.match(detail.textContent, /启用后.*本地 Code/)
+  for (const [mode, label] of Object.entries({ read: '仅查看', text: '可文字续聊', acp: '可使用工具' })) {
+    access = { enabled: true, mode, token: 'next' }
+    await context.refreshSharing()
+    assert.equal(button.textContent, '停用')
+    assert.equal(status.textContent, label)
+  }
+  assert.match(detail.textContent, /等待核对/)
+  for (const [reason, expected] of Object.entries({ empty: /未找到本机记录/, unreadable: /文件访问权限/,
+    identity: /会话编号/, excluded: /已归档/, project: /原项目/, history: /本机历史/, mismatch: /不符/, conflict: /冲突/,
+    pending: /导入或回退.*Claude.*刷新/ })) {
+    access.catalog = { count: 0, reason }
+    await context.refreshSharing()
+    assert.match(detail.textContent, expected)
+  }
+  access.catalog = { count: 2 }
+  await context.refreshSharing()
+  assert.match(detail.textContent, /已找到 2 条本机 Code 会话/)
+  await button.onclick()
+  assert.deepEqual(calls.at(-1), [false, 'next'])
+  const here = 'hosts/' + 'a'.repeat(64)
+  context.currentSection = here
+  vm.runInContext(`hostDetailsRoute = currentSection
+    hostDirectory = { thisHostId: 'local', activeHostId: 'other', hosts: [{ section: currentSection, deviceId: 'local' }] }`, context)
+  await context.refreshSharing()
+  assert.equal(row.hidden, true, 'the overview result cannot be reused for a detail page')
+  access.section = here
+  await context.refreshSharing()
+  assert.equal(row.hidden, false)
+  assert.match(detail.textContent, /已找到 2 条/)
+  vm.runInContext(`hostDirectory.hosts[0].deviceId = 'other'`, context)
+  await context.refreshSharing()
+  assert.equal(row.hidden, true, 'the active remote computer is not this computer')
+  assert.equal(detail.textContent, '')
+  await button.onclick()
+  assert.equal(calls.length, 2)
+  vm.runInContext(`hostDetailsRoute = hostDirectory = null`, context)
+  context.currentSection = access.section = 'hosts'
+  access.stopping = access.busy = true
+  await context.refreshSharing()
+  assert.match(status.textContent, /可使用工具.*重启.*停用/)
+  assert.equal(detail.textContent, '')
+  assert.equal(button.disabled, true)
+  access = { enabled: false, mode: '', catalog: { count: 2 } }
+  await context.refreshSharing()
+  assert.doesNotMatch(detail.textContent, /2 条/)
+  access = null
+  await context.refreshSharing()
+  assert.equal(detail.textContent, '')
+})
 
 test('an unexpected shared exit while Codex starts rolls back before launching the candidate Host', async t => {
   const f = serviceFixture(t)

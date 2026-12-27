@@ -50,6 +50,8 @@ export interface HostRuntimeCapabilities {
   codexQuota: HostCapabilitySupport
   dshQuota: HostCapabilitySupport
   claudeInput?: HostCapabilitySupport
+  claudeDesktop?: HostCapabilitySupport
+  claudeDesktopText?: HostCapabilitySupport
 }
 
 /**
@@ -71,6 +73,8 @@ export type AgentBackend =
 export interface AgentBackendStatus {
   backend: AgentBackend
   available: boolean
+  /** Omitted when the Host cannot distinguish configuration from readiness. */
+  enabled?: boolean
   /** Human-readable reason when `available` is false. */
   reason?: string
 }
@@ -103,6 +107,8 @@ export interface SessionInfo {
   agentAvailable?: boolean
   blank?: boolean
   pinned?: boolean
+  /** Host verified a local Claude Desktop Code tab for this native session. */
+  claudeDesktop?: boolean
   /** Agent surface that owns this session (absent = native Harness). */
   backend?: AgentBackend
 }
@@ -257,7 +263,8 @@ export type AccountQuota =
       walletSource?: 'dsh-platform' | 'deepseek-api'
       windows: { label: string; limitId?: string; remainingPercent: number; windowMinutes?: number; resetsAt?: number }[]
       balances: { label: string; value: string; unit?: string }[] }
-  | { status: 'unavailable'; reason: 'unsupported' | 'not-reported' | 'authentication' | 'unsupported-host' | 'custom-provider' | 'key-rejected' }
+  | { status: 'unavailable'; reason: 'unsupported' | 'not-reported' | 'authentication' | 'unsupported-host'
+      | 'backend-disabled' | 'backend-unavailable' | 'custom-provider' | 'key-rejected' }
 
 /** One range read of a workspace file through the Host file viewer. */
 export interface HostFileRead {
@@ -407,6 +414,7 @@ export interface CodexQueueSnapshot {
 
 export type ChatEvent =
   | { type: 'catalog/changed'; backend: 'codex' | 'harness' }
+  | { type: 'codex/ready' }
   | { type: 'session/historySync'; sessionId: string; phase: 'current' | 'updating' | 'retrying' }
   | { type: 'quota-invalidated'; backend: AccountQuotaBackend }
   | { type: 'quota-updated'; backend: AccountQuotaBackend; value: AccountQuota }

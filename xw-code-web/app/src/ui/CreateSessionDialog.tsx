@@ -1,6 +1,7 @@
 import { useLayoutEffect, useRef, useState } from 'react'
 import type { AgentBackend, AgentBackendStatus, CreateSessionOptions, WorkspaceInfo } from '../lib/types'
-import { backendLabel } from './backend'
+import type { ClaudeMode } from '../lib/host-runtime-capabilities.js'
+import { backendLabel, claudeModeHint } from './backend'
 import { errorMessage } from './errors'
 import { IconX } from './icons'
 import { isDialogBackdrop } from './dialog-backdrop'
@@ -15,17 +16,17 @@ interface Props {
   workspaces: WorkspaceInfo[]
   currentWorkspace: WorkspaceInfo | undefined
   currentBackend: AgentBackend | undefined
-  claudeWritable: boolean
+  claudeMode: ClaudeMode
   onCreate: (options: CreateSessionOptions) => Promise<void>
   onClose: () => void
 }
 
 export function CreateSessionDialog(props: Props) {
-  const { hostName, statuses, visibleSources, currentBackend, currentWorkspace, claudeWritable } = props
+  const { hostName, statuses, visibleSources, currentBackend, currentWorkspace, claudeMode } = props
   const dialog = useRef<HTMLDialogElement>(null)
   const available = (source: Source) => statuses.some(item => item.backend === source && item.available)
   const choices = sources.filter(source => visibleSources.includes(source))
-  const writable = (source: Source) => available(source) && (source !== 'claude' || claudeWritable)
+  const writable = (source: Source) => available(source) && (source !== 'claude' || claudeMode === 'acp')
   const [requestedSource, setSource] = useState<Source>()
   const source = requestedSource ?? choices.find(item => item === currentBackend && writable(item)) ?? choices.find(writable) ?? choices[0] ?? 'harness'
   const workspaces = props.workspaces.filter(item => (item.backend ?? 'harness') === source && item.path)
@@ -61,11 +62,11 @@ export function CreateSessionDialog(props: Props) {
     content = <p role="status">正在检查主机支持的服务…</p>
   } else if (!writable(source)) {
     content = source === 'claude' ? <section>
-        <p role="status">此主机尚未启用 Claude 输入。请检查主机上的 Claude CLI 登录、ACP 适配器和 Host 版本。</p>
-        <details><summary>在桌面主机安装适配器</summary>
+        <p role="status">{claudeModeHint(claudeMode)}</p>
+        {claudeMode !== 'unavailable' && <details><summary>在主机上手动安装 ACP 适配器</summary>
           <pre>npm install -g @agentclientprotocol/claude-agent-acp</pre>
-          <p>安装后重启主机上的 XW Code，再从手机连接。</p>
-        </details>
+          <p>在原电脑上登录 Claude Code CLI，重启 XW Code。已启用「Claude 桌面端」时，请停用后重新启用，确认工具权限。</p>
+        </details>}
       </section> : <p role="status">当前主机未启用此服务。</p>
   } else {
     content = <form onSubmit={submit}>

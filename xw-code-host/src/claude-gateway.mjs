@@ -10,6 +10,7 @@ export class AcpRemoteGateway extends UpstreamGateway {
   activeCalls = new Map()
   promptIds = new WeakMap()
   #retiring = new Map()
+  #promptStarts = new WeakMap()
   #replaySweep
 
   constructor(config, logger, createAcp, ...rest) {
@@ -17,7 +18,7 @@ export class AcpRemoteGateway extends UpstreamGateway {
     if (createAcp) return
     const upstream = this.createAcp
     this.createAcp = (binary, targetLogger, backend) => backend.id === 'claude'
-      ? new ClaudeWriters(binary, targetLogger, undefined, { args: backend.args, cwd: backend.cwd })
+      ? new ClaudeWriters(binary, targetLogger, undefined, { args: backend.args, cwd: backend.cwd, desktopMode: backend.desktopMode })
       : upstream(binary, targetLogger, backend)
   }
 
@@ -66,6 +67,63 @@ export class AcpRemoteGateway extends UpstreamGateway {
     return super.publishToSession(id, frame)
   }
 
+  get desktopMode() {
+    return this.backendInstances.get('claude')?.client.desktopMode ??
+      this.config.backends.find(backend => backend.id === 'claude')?.desktopMode
+  }
+
+  get desktopOnly() { return this.desktopMode === 'text' || this.desktopMode === 'read' }
+
+  status() {
+    const status = super.status()
+    if (this.desktopMode && status.availableBackends.includes('claude')) status.claudeDesktopMode = this.desktopMode
+    return status
+  }
+
+  // Listing a verified Desktop project does not grant remote filesystem,
+  // terminal, upload, model selection or session creation authority.
+  resolveUploadWorkspace(connectionId, publicId) {
+    if (this.desktopOnly && publicId.startsWith('claude:')) throw new RpcError('METHOD_NOT_ALLOWED', 'Claude Desktop uploads are disabled.')
+    return super.resolveUploadWorkspace(connectionId, publicId)
+  }
+
+  async openToolStream(connectionId, sessionId, backend, ...args) {
+    if (this.desktopOnly && backend === 'claude') throw new RpcError('METHOD_NOT_ALLOWED', 'Claude Desktop tools are disabled.')
+    return super.openToolStream(connectionId, sessionId, backend, ...args)
+  }
+
+  async callInternal(connectionId, call, assertCurrent) {
+    const backend = call.params.backend ?? this.sessionBackends.get(call.params.sessionId) ?? this.defaultBackend()
+    if (backend !== 'claude') return super.callInternal(connectionId, call, assertCurrent)
+    if (this.desktopOnly && !['initialize', 'dsh/workspaceList', 'dsh/sessionList', 'dsh/sessionHistory'].includes(call.method) &&
+        !(this.desktopMode === 'text' && ['session/load', 'session/prompt', 'session/cancel'].includes(call.method))) {
+      throw new RpcError('METHOD_NOT_ALLOWED', 'This Claude Desktop operation is not enabled.')
+    }
+    const result = await super.callInternal(connectionId, call, assertCurrent)
+    if (call.method === 'session/prompt' && result.accepted) {
+      const started = this.#promptStarts.get(call.params)
+      if (started && !await started) return { accepted: false, stopReason: 'cancelled' }
+    }
+    if (call.method === 'dsh/sessionList') {
+      const desktop = this.requireAcp('claude').desktop
+      if (desktop) for (const row of result.items) {
+        if (desktop.matches(row.conversationId, row.cwd)) row.claudeDesktop = true
+      }
+    }
+    return result
+  }
+
+  assertStreamable(connectionId, sessionId) {
+    const desktop = this.desktopMode === 'text' && this.requireAcp('claude').desktop
+    if (this.desktopMode === 'read' || (this.desktopMode === 'text' &&
+        !desktop?.matches(sessionId, this.sessionCwds.get(sessionId)?.cwd))) {
+      const code = desktop && desktop.has(sessionId) ? 'ACP_WORKSPACE_UNAVAILABLE' : 'METHOD_NOT_ALLOWED'
+      throw new RpcError(code, 'Claude Desktop streaming requires a verified writable session.')
+    }
+    super.assertStreamable(connectionId, sessionId)
+    if (process.connected && process.env.XW_NATIVE_HANDOFF === '1') process.send({ type: 'xw-claude-busy', id: sessionId })
+  }
+
   async call(connectionId, input) {
     const id = input?.params?.sessionId
     if (input?.method === 'xw/releaseClaudeInput') {
@@ -81,11 +139,14 @@ export class AcpRemoteGateway extends UpstreamGateway {
       const stopped = await this.releaseIfIdle(id)
       const released = stopped === true && !this.closed && this.peers.get(connectionId) === peer &&
         this.sessionBackends.get(id) === 'claude' && !this.sessionOwners.has(id) && this.#idle(id)
-      if (released && input.params.forDesktop === true && process.connected && process.env.XW_NATIVE_HANDOFF === '1') {
-        // A local launch requires matching evidence from the owning Host process
-        // and from the encrypted client session. Neither side alone can launch.
+      const project = this.sessionCwds.get(id)
+      if (released && input.params.forDesktop === true && process.connected && process.env.XW_NATIVE_HANDOFF === '1' &&
+          !this.desktopOnly && project?.backend === 'claude' && project.cwd &&
+          !this.backendInstances.get('claude')?.client.desktop?.has(id)) {
+        // Bind the receipt to the Host's verified directory over local IPC.
+        // The renderer receives only the receipt and cannot substitute a worktree.
         const receipt = randomUUID()
-        process.send({ type: 'xw-claude-idle', id, receipt })
+        process.send({ type: 'xw-claude-idle', id, cwd: project.cwd, receipt })
         return { released, receipt }
       }
       return { released }
@@ -123,8 +184,41 @@ export class AcpRemoteGateway extends UpstreamGateway {
     }
   }
 
+  // Upstream acknowledges as soon as session/load finishes. A Code window
+  // can still change during the writer's last disk check. Extend preparation
+  // through that check only, keeping all model output on the normal stream.
+  #waitForWriter(id, params, task) {
+    const owner = this.sessionOwners.get(id)
+    const assertCurrent = this.captureCallScope(owner, task.backend)
+    const catchUp = this.turnCatchUp.get(id)
+    const preparation = { cancelled: false }
+    this.preparingPrompts.set(id, preparation)
+    const started = Promise.withResolvers()
+    this.#promptStarts.set(params, started.promise)
+    task.client.onPromptStart(params, {
+      start: () => {
+        assertCurrent()
+        if (preparation.cancelled || this.promptsInProgress.get(id) !== task || this.sessionOwners.get(id) !== owner) {
+          throw new RpcError('ACP_SESSION_BUSY', 'The Claude prompt is no longer current.')
+        }
+        this.preparingPrompts.delete(id)
+        started.resolve(true)
+      },
+      refuse: error => {
+        // Only the RPC reports a refusal. Retire this task before the upstream
+        // catch can publish prompt_failed, leaving a concurrent retry intact.
+        if (this.preparingPrompts.get(id) === preparation) this.preparingPrompts.delete(id)
+        if (this.promptsInProgress.get(id) === task) this.promptsInProgress.delete(id)
+        if (this.turnCatchUp.get(id) === catchUp) this.turnCatchUp.delete(id)
+        if (preparation.cancelled) started.resolve(false)
+        else started.reject(error)
+      },
+    })
+  }
+
   async runPromptInBackground(id, params, task) {
     try {
+      if (task.backend === 'claude' && task.client.desktop && task.client.onPromptStart) this.#waitForWriter(id, params, task)
       return await super.runPromptInBackground(id, params, task)
     } finally {
       this.releaseIfIdle(id)

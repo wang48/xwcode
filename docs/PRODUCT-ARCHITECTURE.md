@@ -24,12 +24,14 @@
 | DSH | Windows 或 macOS 桌面发现已安装的 DeepSeek Harness 后启动的 DSH 会话服务，也兼容既有的插件 Host | 工作区、会话历史、创建与发送、实时活动 |
 | Codex | 本机 `codex app-server`、已授权工作区和原生 thread ID | 创建与续聊、历史、运行状态、交还与接回输入 |
 | Claude Code | 官方 CLI 和本机 ACP 适配器，按原生 UUID 和项目目录核对本地会话 | 会话列表、历史、文本续聊、单次工具授权和交还空闲输入 |
-| Claude Desktop | 原电脑上的官方 Code 标签页，需本地 CLI 支持指定会话恢复 | 手机可交还输入，只有原电脑的桌面端可以在用户确认后请求启动 |
+| Claude Desktop | 经本机授权，Host 将 Code 索引的 `cliSessionId`、项目或工作树与本地 Claude Code 记录核对，按原生 UUID 在 Claude 列表中去重 | 查看原会话、按实际能力发送文字或使用 ACP、交还输入后回原 Code 标签页 |
 | 其他 ACP 后端 | Host 已启用的本机 ACP 适配器 | 根据能力展示会话列表和历史 |
 
 独立 Host 复用上游 HostPluginRuntime。桌面版可以把 DSH 与 Codex 暴露在同一台 Host 上。浏览器按主机及后端区分工作区、会话和草稿。已打开的历史可以先显示本地预览，连接恢复后从主机同步；实际发送由主机确认。
 
 Codex 会话在多个端上沿用原 thread ID。已连接的设备可以查看同一轮进度。使用同一 XW Code Host 或共享 Codex App Server 时，另一台已授权设备也能点击停止。Host 按当前轮次 ID 核对输入权，过期的操作不会中断下一轮。停止后可以在原会话继续发送，输入框会保留尚未发送的草稿。由独立 Codex 进程持有且仅提供排队接口的轮次，需要在该进程中停止。
+
+Claude 的本机打开请求使用一次性交还回执。Host 通过本机进程通道将回执绑定到原生 UUID 和项目目录。原电脑确认后，XW Code 再核对当前 Host、账号和实际目录。已启用桌面共享的 ACP 会话在启动前还会检查是否已有相同 UUID 的 Code 记录，避免再次导入。未授权桌面共享的独立 CLI 交还流程不读取桌面索引。
 
 ## 部署与源码
 

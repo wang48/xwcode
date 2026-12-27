@@ -41,8 +41,9 @@ export function DesktopMenuBar({ section, sessionId, sessions, sidebarExpanded, 
         return { ...previous, index: previous.index - 1 }
       }
       const pages = previous.pages.slice(0, previous.index + 1)
-      // Signing in loads a new origin, so its toolbar has no earlier settings visit.
-      if (current === null && page.section && ['hosts-join', 'add-computer', 'use-computer'].includes(page.section)) pages.push({ section: 'hosts' })
+      // A direct visit from the workspace needs the same parent as the inline Back button.
+      if (current === null && page.section && (page.section.startsWith('hosts/') ||
+          ['hosts-join', 'add-computer', 'use-computer'].includes(page.section))) pages.push({ section: 'hosts' })
       pages.push(page)
       return { pages, index: pages.length - 1 }
     })

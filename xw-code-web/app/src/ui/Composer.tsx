@@ -89,9 +89,10 @@ export interface ComposerProps {
   onSend: (text: string, images?: PromptImage[], followUpBehavior?: CodexFollowUpBehavior,
     options?: PromptOptions & { onWriterCancelled?: () => void }) => Promise<boolean | 'queued'>
   onCancel: () => Promise<void>
-  onSelectModel: (selection: ModelSelection) => Promise<void>
+  onSelectModel?: (selection: ModelSelection) => Promise<void>
   onSelectPermission: (preset: string) => Promise<void>
   onNewSession: () => Promise<void>
+  canCreateSession: boolean
   newSessionBusy: boolean
   /** Host slash command (e.g. /plan, /compact); resolves with a toast text. */
   onExecuteCommand: (command: string) => Promise<string>
@@ -279,6 +280,7 @@ export function Composer({
   onSelectModel,
   onSelectPermission,
   onNewSession,
+  canCreateSession,
   newSessionBusy,
   onExecuteCommand,
   onDownloadLogs,
@@ -686,6 +688,7 @@ export function Composer({
   }
 
   const handleSelectModel = (group: ModelGroup, option: ModelOption, requestedEffort?: string, requestedTier?: string | null): Promise<void> => {
+    if (!onSelectModel) return Promise.resolve()
     const selection: ModelSelection = { provider: group.id, model: option.id }
     const preferred = requestedEffort ?? models?.current.reasoningEffort
     const effort = option.reasoning?.efforts.find(value => value.id === preferred)?.id ?? option.reasoning?.defaultEffort
@@ -701,7 +704,8 @@ export function Composer({
 
   const isHarness = backend === 'harness'
   const canConfigure = hasSession && !readOnly
-  useEffect(() => { setMenu(null); setActionError(undefined) }, [sessionId])
+  const canSelectModel = canConfigure && !!onSelectModel
+  useEffect(() => { setMenu(null); setActionError(undefined) }, [sessionId, canSelectModel])
   const permissionOptions = isHarness
     ? (models?.permissionOptions ?? []).map(option => {
       const known = PERMISSION_OPTIONS.find(known => known.id === option.id)
@@ -1195,7 +1199,7 @@ export function Composer({
         </div>
 
         <div className="composer-right">
-          {canConfigure && (<button
+          {canSelectModel && (<button
             type="button"
             className="composer-model"
             data-testid="composer-model"
@@ -1491,7 +1495,7 @@ export function Composer({
                 />
               </div>}
 
-              <div className="pop-section">
+              {canCreateSession && <div className="pop-section">
                 <div className="pop-section-label">会话</div>
                 <CommandRow
                   icon={<IconPlus size={15} />}
@@ -1513,7 +1517,7 @@ export function Composer({
                     onClick={() => setMenu('input-control')}
                   />
                 )}
-              </div>
+              </div>}
 
               {(isHarness || backend === 'codex') && canConfigure && (<div className="pop-section">
                 <div className="pop-section-label">任务</div>
@@ -1575,7 +1579,7 @@ export function Composer({
                   chevron
                   onClick={() => setMenu('permissions')}
                 />)}
-                {canConfigure && (<CommandRow
+                {canSelectModel && (<CommandRow
                   icon={<IconCpu size={15} />}
                   title="模型"
                   code="model"

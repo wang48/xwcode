@@ -18,13 +18,15 @@ export type QuotaProvider = 'Codex' | 'DSH'
 
 type QuotaRead = ReturnType<typeof useAccountQuota>
 
-export function HostAccountQuota({ client, provider: name, onProviderChange, heading = '账户额度', codexQuota }: {
+export function HostAccountQuota({ client, provider, onProviderChange, hostName, codexQuota }: {
   client: RemoteClient
-  provider: QuotaProvider
+  provider: QuotaProvider | undefined
   onProviderChange: (provider: QuotaProvider) => void
-  heading?: string
+  hostName?: string
   codexQuota?: QuotaRead
 }) {
+  const capabilities = client.hostRuntimeCapabilities?.()
+  const name = provider ?? (capabilities?.codexQuota === 'unsupported' && capabilities.dshQuota === 'supported' ? 'DSH' : 'Codex')
   const sharedQuota = name === 'Codex' ? codexQuota : undefined
   const backend = name === 'Codex' ? 'codex' : 'harness'
   const ownQuota = useAccountQuota(client, sharedQuota ? undefined : backend)
@@ -34,13 +36,17 @@ export function HostAccountQuota({ client, provider: name, onProviderChange, hea
     'custom-provider': '此主机使用自定义 API 地址，请到对应服务商查看余额和套餐。',
     'key-rejected': 'DeepSeek 拒绝了此 API Key。请检查主机 DSH 中的密钥后重试。',
     unsupported: `当前 ${name} 服务未提供账户额度查询。`,
-    'unsupported-host': '当前主机版本未提供账户额度查询。',
+    'backend-disabled': `这台电脑未启用 ${name}。`,
+    'backend-unavailable': `${name} 暂不可用，请稍后刷新。`,
+    'unsupported-host': `这台电脑不支持查询 ${name} 额度。`,
     'not-reported': '服务商暂未返回账户额度。',
   }
   return (
     <section aria-label={`${name} 账户额度`} className="stats-account-quota host-quota-details" data-testid="account-quota">
       <div className="stats-detail-head host-quota-heading">
-        <h3 title={heading}>{heading}</h3>
+        <h3 title={hostName ? `${hostName} · 账户额度` : '账户额度'}>
+          {hostName && <><bdi>{hostName}</bdi> · </>}账户额度
+        </h3>
         <button type="button" className="icon-btn quota-refresh" aria-label="刷新账户额度" title="刷新账户额度"
           disabled={loading} onClick={() => void readQuota(true)}>
           <IconRefresh size={14} />

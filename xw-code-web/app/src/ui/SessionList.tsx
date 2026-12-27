@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState, type ReactNode } from 'react'
 import type { AgentBackend, SessionInfo } from '../lib/types.js'
-import { BACKEND_META } from './backend.js'
+import { BACKEND_META, ClaudeDesktopBadge } from './backend.js'
 import { formatRelativeTime } from './format'
 import { isBackgroundBrowserTab } from '../lib/page-visibility.js'
 import { IconChevronRight } from './icons'
@@ -9,7 +9,7 @@ import { SessionMatch } from './SessionMatch'
 import { ProjectRow } from './ProjectRow'
 import { sessionActivityKey } from './session-activity.js'
 import { SessionIndicator, type SessionIndicatorState } from './SessionIndicator'
-import { directoryPage, type SessionGroup } from './session-groups.js'
+import { directoryPage, type SessionGroup, type SourceNotices } from './session-groups.js'
 
 export interface SessionListFolds {
   query: string
@@ -74,7 +74,7 @@ export interface SessionListProps {
   wide?: WideListActions | undefined
   mobileHome?: { hostId: string | undefined; searching: boolean }
   sources: readonly AgentBackend[]
-  harnessNotice?: string | undefined
+  sourceNotices: SourceNotices
   folds: SessionListFolds
   groups: SessionGroup[]
   loading: boolean
@@ -93,7 +93,7 @@ export function SessionList({
   wide,
   mobileHome,
   sources,
-  harnessNotice,
+  sourceNotices,
   folds: { collapsed, toggle, expanded: expandedProjects, toggleExpanded, query, pages, loadMore, selectedHostId },
   groups,
   loading,
@@ -139,7 +139,7 @@ export function SessionList({
     )
   }
 
-  if (groups.length === 0 && !harnessNotice) {
+  if (sources.length === 0) {
     return (
       <div className="session-list" data-testid="session-list">
         <div role="status" className="session-empty-state">{emptyText}</div>
@@ -186,6 +186,7 @@ export function SessionList({
           <span className="session-row-title"><SessionMatch text={session.title} query={query} /></span>
           <small>{[group.workspaceTitle, showHost && group.hostName, BACKEND_META[group.backend].label].filter(Boolean).join(' · ')}</small>
         </span> : <span className="session-row-title"><SessionMatch text={session.title} query={query} /></span>}
+        {session.claudeDesktop && <ClaudeDesktopBadge />}
         {state === 'idle' ? <span className="session-row-time">{formatRelativeTime(session.updatedAt, now)}</span>
           : <SessionIndicator state={state} />}
       </button>
@@ -202,7 +203,7 @@ export function SessionList({
       </section>}
       {sources.map(backend => {
         const sections = groups.filter(group => group.backend === backend)
-        const notice = backend === 'harness' ? harnessNotice : undefined
+        const notice = sourceNotices[backend]
         if (!sections.length) return notice && (
           <section className="backend-section" key={backend} aria-label={BACKEND_META[backend].label}>
             <h3 className="source-status-row"><span>{BACKEND_META[backend].label}</span><small>{notice}</small></h3>

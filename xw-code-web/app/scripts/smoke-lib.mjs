@@ -592,6 +592,24 @@ check('DSH handoff preserves both drafts on conflict and aborts if the draft or 
   assert.throws(repaired, /变化/)
   assert.equal(target.snapshot().text, '')
 })
+check('Claude drafts follow a new session into Code only in the original project and worktree', () => {
+  const drafts = new PromptDrafts()
+  const session = { backend: 'claude', sessionId: 'claude:native', workspaceId: 'w', cwd: '/project' }
+  drafts.bindHost('device', 'host')
+  drafts.get('host').update({ text: 'from start screen' })
+  drafts.moveToSession('host', undefined, session)
+  const code = { ...session, claudeDesktop: true }
+  assert.equal(drafts.get('host').snapshot().text, '')
+  assert.equal(drafts.get('host', code).snapshot().text, 'from start screen')
+  for (const row of [{ ...code, cwd: '/other' }, { ...code, workspaceId: 'other' }]) {
+    assert.equal(drafts.get('host', row).snapshot().text, '')
+    drafts.get('host', row).update({ text: 'other draft' })
+  }
+  assert.equal(drafts.get('host', session).snapshot().text, 'from start screen')
+  drafts.forgetHost('device')
+  assert.equal(drafts.get('host', code).snapshot().text, '')
+})
+
 check('switching servers tracks unsent content across hosts, sessions and attachment reads', () => {
   const drafts = new PromptDrafts()
   const transitions = []
@@ -2573,6 +2591,9 @@ await checkAsync('Codex stream handles a terminal quota before start acknowledge
     sendFrame('turn/completed', complete)
     sendFrame('turn/completed', complete)
     assert.equal(quotaChanges(), before + 1, 'successful turns invalidate the account cache once')
+    await connection.prompt('codex:thread', 'another turn')
+    sendFrame('turn/completed', { threadId: thread.id, turn: { id: 'turn-3', status: 'failed', error: { message: 'reply failed' } } })
+    assert.deepEqual(events.filter(event => event.type === 'error'), [{ type: 'error', message: 'reply failed' }])
   } finally {
     await connection.closeSession()
   }
@@ -3385,17 +3406,142 @@ await checkAsync('Host extensions come from the connected Host description and n
   connection.features = await probeRemoteHostFeatures(connection.core, '0.1.0-rc.1')
   connection.state = 'connected'
   assert.deepEqual(connection.hostRuntimeCapabilities(), {
-    hostDeviceId: 'host-1', codexSubmit: 'unknown', codexNativeQueue: 'unknown', codexQueueManagement: 'unknown', codexServiceTier: 'unknown', codexQuota: 'unknown', dshQuota: 'unknown', claudeInput: 'unknown',
+    hostDeviceId: 'host-1', codexSubmit: 'unknown', codexNativeQueue: 'unknown', codexQueueManagement: 'unknown', codexServiceTier: 'unknown', codexQuota: 'unknown', dshQuota: 'unknown',
+    claudeInput: 'unknown', claudeDesktop: 'unknown', claudeDesktopText: 'unknown',
   })
-  flags = ['codex.appserver.v1', 'xw.host-capabilities.v1', 'xw.codex.submit-input.v1', 'xw.codex.account-quota.v1']
+  // DSH is connected but this Host lacks its quota extension.
+  flags = ['harness.remote.v3', 'codex.appserver.v1', 'xw.host-capabilities.v1', 'xw.codex.submit-input.v1', 'xw.codex.account-quota.v1']
   connection.features = await probeRemoteHostFeatures(connection.core, '0.1.0-rc.1')
   assert.deepEqual(connection.hostRuntimeCapabilities(), {
-    hostDeviceId: 'host-1', codexSubmit: 'supported', codexNativeQueue: 'unsupported', codexQueueManagement: 'unsupported', codexServiceTier: 'unsupported', codexQuota: 'supported', dshQuota: 'unsupported', claudeInput: 'unsupported',
+    hostDeviceId: 'host-1', codexSubmit: 'supported', codexNativeQueue: 'unsupported', codexQueueManagement: 'unsupported', codexServiceTier: 'unsupported', codexQuota: 'supported', dshQuota: 'unsupported',
+    claudeInput: 'unsupported', claudeDesktop: 'unsupported', claudeDesktopText: 'unsupported',
   })
   assert.deepEqual(await connection.accountQuota('harness-session'), { status: 'unavailable', reason: 'unsupported-host' })
   assert.deepEqual(queried, ['harness.transport.describe', 'harness.transport.describe'])
   connection.core = undefined
   assert.equal(connection.hostRuntimeCapabilities(), undefined)
+})
+
+await checkAsync('Quota distinguishes an inactive agent from a missing method without probing disabled agents', async () => {
+  const connection = makeConnection()
+  connection.state = 'connected'
+  const reads = []
+  connection.core = { async rpc(method) {
+    reads.push(method)
+    return { rateLimits: { primary: { usedPercent: 25 } } }
+  } }
+  const declared = 'xw.host-capabilities.v1'
+  const quota = 'xw.codex.account-quota.v1'
+  const app = 'codex.appserver.v1'
+  const read = () => connection.backendAccountQuota('codex', { force: true })
+  connection.features = { remoteGateway: true, capabilities: [declared, 'harness.remote.v3', 'xw.dsh.account-quota.v1'] }
+  assert.deepEqual(await read(), { status: 'unavailable', reason: 'backend-disabled' })
+  connection.features = { remoteGateway: false, capabilities: [declared, app] }
+  assert.deepEqual(await connection.backendAccountQuota('harness'), { status: 'unavailable', reason: 'backend-disabled' })
+  assert.deepEqual(await read(), { status: 'unavailable', reason: 'unsupported-host' })
+  connection.features = { capabilities: [declared, app, quota], workspaceTypes: [{ id: 'codex', capability: app, available: false }] }
+  assert.deepEqual(await connection.backendAccountQuota('codex'), { status: 'unavailable', reason: 'backend-unavailable' })
+  connection.features = { capabilities: [declared, quota] }
+  assert.deepEqual(await connection.backendAccountQuota('codex'), { status: 'unavailable', reason: 'backend-unavailable' })
+  assert.deepEqual(reads, [])
+  connection.features = { capabilities: [app] }
+  assert.equal((await read()).windows[0].remainingPercent, 75)
+  connection.features = { capabilities: [declared, app, quota] }
+  assert.equal((await read()).windows[0].remainingPercent, 75)
+  assert.deepEqual(reads, ['codex.app.call', 'codex.app.call'])
+})
+
+await checkAsync('Refreshing quota discovers a late Codex on the same connection without changing other agents', async () => {
+  const connection = makeConnection()
+  const base = ['xw.host-capabilities.v1', 'harness.remote.v3', 'xw.codex.account-quota.v1']
+  const app = 'codex.appserver.v1'
+  const ready = { capabilities: [...base, app, 'xw.claude.input.v1'], workspaceTypes: [{ id:'codex', name:'Codex', capability:app, available:true }] }
+  connection.features = { remoteGateway:true, capabilities:base, workspaceTypes:[] }
+  connection.state = 'connected'
+  const events = [], reads = []
+  connection.options.onEvent = event => events.push(event.type)
+  const refresh = () => connection.backendAccountQuota('codex', { force:true })
+  let description = { capabilities:base }
+  connection.core = { async rpc(method) {
+    reads.push(method)
+    if (method === 'harness.transport.describe') return description
+    assert.equal(method, 'codex.app.call')
+    return { rateLimits: { primary: { usedPercent:25 } } }
+  } }
+  assert.equal((await refresh()).reason, 'backend-unavailable')
+  assert.deepEqual(reads, ['harness.transport.describe'])
+  description = ready
+  const results = await Promise.all([refresh(), refresh()])
+  assert.deepEqual(results.map(r => r.windows[0].remainingPercent), [75, 75])
+  assert.deepEqual(reads, ['harness.transport.describe', 'harness.transport.describe', 'codex.app.call'])
+  assert.equal((await connection.agentBackends()).find(agent => agent.backend === 'codex').available, true)
+  assert.equal(connection.hostRuntimeCapabilities().claudeInput, 'unsupported')
+  assert.equal(events.filter(type => type === 'codex/ready').length, 1)
+
+  const old = makeConnection()
+  old.state = 'connected'
+  old.features = { capabilities:base }
+  const { promise, resolve } = Promise.withResolvers()
+  old.core = { rpc: () => promise, async close() {} }
+  const late = old.backendAccountQuota('codex', { force:true })
+  await old.close()
+  resolve(ready)
+  await assert.rejects(late)
+  assert.equal((await old.agentBackends()).find(agent => agent.backend === 'codex').available, false)
+})
+
+await checkAsync('Codex discovery waits for visibility and stops when ready, disabled or disconnected', async () => {
+  const previousDocument = globalThis.document, previousWindow = globalThis.window
+  const timeout = globalThis.setTimeout, clear = globalThis.clearTimeout
+  const connection = makeConnection()
+  const base = ['xw.host-capabilities.v1', 'xw.codex.account-quota.v1']
+  const timers = new Set()
+  let probes = 0
+  globalThis.window = {}
+  globalThis.document = { hidden: true }
+  globalThis.setTimeout = callback => { timers.add(callback); return callback }
+  globalThis.clearTimeout = callback => timers.delete(callback)
+  const tick = async () => {
+    assert.equal(timers.size, 1)
+    const [callback] = timers
+    timers.delete(callback)
+    await callback()
+  }
+  try {
+    connection.core = { async rpc(method) {
+      assert.equal(method, 'harness.transport.describe')
+      probes++
+      if (probes === 1) throw new Error('temporary failure')
+      return { capabilities: [...base, 'codex.appserver.v1'] }
+    }, async close() {} }
+    for (const capabilities of [['codex.appserver.v1'], ['xw.host-capabilities.v1'], ['xw.codex.account-quota.v1']]) {
+      connection.features = { capabilities }
+      connection.setState('connected')
+      assert.equal(timers.size, 0)
+    }
+    connection.features = { capabilities: base }
+    connection.setState('connected')
+    await tick()
+    assert.equal(probes, 0)
+    globalThis.document.hidden = false
+    await tick()
+    await tick()
+    assert.equal(probes, 2)
+    assert.equal((await connection.agentBackends()).find(agent => agent.backend === 'codex').available, true)
+    assert.equal(timers.size, 0)
+    connection.features = { capabilities: base }
+    connection.setState('connected')
+    assert.equal(timers.size, 1)
+    await connection.close()
+    assert.equal(timers.size, 0)
+  } finally {
+    globalThis.setTimeout = timeout
+    globalThis.clearTimeout = clear
+    if (previousWindow === undefined) delete globalThis.window
+    else globalThis.window = previousWindow
+    if (previousDocument === undefined) delete globalThis.document
+    else globalThis.document = previousDocument
+  }
 })
 
 await checkAsync('Codex account quota reads the current account once and respects distinct limit windows and reset times', async () => {
@@ -3506,7 +3652,8 @@ await checkAsync('DSH account quota preserves wallet currency and precision and 
 await checkAsync('Account quota distinguishes old hosts, unsupported providers, sign-in and transient failures', async () => {
   const connection = makeConnection()
   assert.deepEqual(await connection.accountQuota('claude:s1'), { status: 'unavailable', reason: 'unsupported' })
-  for (const [code, reason] of [['METHOD_NOT_ALLOWED', 'unsupported-host'], ['FEATURE_NOT_SUPPORTED', 'unsupported'], ['CODEX_AUTH_REQUIRED', 'authentication']]) {
+  for (const [code, reason] of [['METHOD_NOT_ALLOWED', 'unsupported-host'], ['FEATURE_NOT_SUPPORTED', 'unsupported'],
+    ['CODEX_AUTH_REQUIRED', 'authentication'], ['CODEX_UNAVAILABLE', 'backend-unavailable']]) {
     connection.core = { rpc: async () => { throw Object.assign(new Error('private provider detail'), { code }) } }
     assert.deepEqual(await connection.accountQuota('codex:s1'), { status: 'unavailable', reason })
   }

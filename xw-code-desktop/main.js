@@ -41,7 +41,9 @@ const path = require('node:path')
 const { probeDshRuntime } = require('./src/dsh-runtime.cjs')
 const { createDshMaintenance } = require('./src/dsh-maintenance.cjs')
 const { sharedDshWindow } = require('./src/shared-dsh.cjs')
-const { resolveClaudeExecutable, resolveNodeExecutable, claudeDesktopStatus, resumeClaudeDesktop } = require('./src/claude-runtime.cjs')
+const { resolveClaudeExecutable, resolveNodeExecutable, claudeDesktopStatus, resumeClaudeDesktop,
+  claudeDesktopInstalled, claudeDesktopIntegration } = require('./src/claude-runtime.cjs')
+const { desktopConsent, probeDesktop, desktopConfirmation } = require('./src/claude-desktop-consent.cjs')
 
 if (process.platform === 'darwin') {
   // Reclaim short-lived transcript and layout objects sooner when switching
@@ -288,10 +290,17 @@ function spawnEmbedded(name, entry, env, options = {}) {
     throw new Error(`${name} entry not found: ${entry} (run "npm run prepare")`)
   }
   const stream = openLog(name)
+  const inherited = { ...process.env }
+  if (name === 'host' && ['read', 'text'].includes(env.XW_CLAUDE_DESKTOP)) {
+    // Neither a stale override nor an inherited adapter can widen the grant.
+    for (const key of Object.keys(inherited)) {
+      if (/^(DSH_HOST_CLAUDE_(NODE|COMMAND|ARGS)|DSH_CLAUDE_ACP_ENTRY|CLAUDE_CODE_EXECUTABLE)$/i.test(key)) delete inherited[key]
+    }
+  }
   const child = spawn(options.executable ?? process.execPath, options.args ?? [entry], {
     cwd: options.cwd ?? RESOURCES_DIR,
     env: {
-      ...process.env,
+      ...inherited,
       ELECTRON_RUN_AS_NODE: '1',
       // Keep the embedded Node processes quiet and deterministic.
       NODE_ENV: 'production',
@@ -431,8 +440,8 @@ function killChild(child, name, { gracefulIpc = false } = {}) {
 //   DSH_HOST_CLAUDE_COMMAND=<locally installed claude-agent-acp entry>
 //   CLAUDE_CODE_EXECUTABLE=<locally installed Claude CLI, resolved at launch>
 // The adapter is never bundled: its @anthropic-ai/claude-agent-sdk dependency is
-// proprietary ("All rights reserved") and must be installed by the user. When no
-// adapter is found the Host starts with Claude disabled (Codex still works).
+// proprietary ("All rights reserved") and must be installed by the user. Without
+// an adapter, only an explicit text/read desktop grant can enable Claude.
 // `DSH_HOST_CLAUDE_ARGS` is intentionally NOT used: the host splits it on spaces, so
 // an install path containing spaces (e.g. "Program Files") would break the adapter.
 // The host supports `--claude-command`/DSH_HOST_CLAUDE_COMMAND as a single resolved
@@ -567,6 +576,7 @@ function startHostMonitor(healthPort) {
         status: data.status,
         online: data.online,
         error: data.error,
+        claudeDesktop: data.acp?.claudeDesktopMode,
         backends: backends.map(backend => `${backend.backend}:${backend.version ?? backend.status ?? ''}`),
       })
       const patch = hostHealthPatch(state, data)
@@ -595,6 +605,46 @@ function liveHostOwner(owner) {
   return !!owner && owner === hostOwner() && (owner === publication || (owner.exitCode === null && owner.signalCode === null))
 }
 
+function currentDesktopConsent() {
+  if (!['darwin', 'win32'].includes(process.platform) || typeof claudeDesktopIntegration !== 'function' ||
+      process.env.DSH_HOST_CLAUDE === '0' || process.env.DSH_DESKTOP_DISABLE_EMBEDDED_HOST === '1' ||
+      !liveHostOwner(hostOwner()) || (!publication && state.hostMode !== 'real')) return
+  const dataDir = publication ? publication.dataDir : path.join(state.userData, 'host')
+  const account = publication ? publication.account : credentials?.account
+  if (!dataDir || !account || /[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/u.test(account)) return
+  return desktopConsent(dataDir, credentials, publication)
+}
+
+// stopHost relinquishes hostProc before the old child has necessarily exited.
+// Keep its access visible until exit, even if termination times out.
+const desktopHosts = new Map()
+function liveDesktopMode(scope) {
+  for (const [child, grant] of desktopHosts) {
+    if (grant.scope !== scope) continue
+    // A failed adapter can leave an otherwise healthy Host serving only history.
+    if (child === hostProc && state.hostHealth?.acp?.claudeDesktopMode === 'read') return 'read'
+    return grant.mode
+  }
+  return ''
+}
+
+function currentDesktopGrant(consent) {
+  const grant = desktopHosts.get(hostProc)
+  if (consent?.mode && grant?.scope === consent.scope && grant.authorizedMode === consent.mode &&
+      grant.owner === hostOwner() && hostProc.exitCode === null) return grant
+}
+
+function claudeDesktopSetup(event) {
+  if (sharingError || switchingEndpoint || shuttingDown || !isLocalHostWorkspace(event, state.hostDeviceId)) return
+  const consent = currentDesktopConsent()
+  if (!consent) return
+  if (!consent.mode && !liveDesktopMode(consent.scope)) return claudeDesktopInstalled?.() ? 'off' : undefined
+  const grant = currentDesktopGrant(consent)
+  const acp = state.hostHealth?.acp
+  return grant && acp?.availableBackends?.includes('claude') &&
+    (acp.claudeDesktopMode === grant.mode || acp.claudeDesktopMode === 'read') ? 'enabled' : 'unavailable'
+}
+
 async function spawnHostProcess(serverPort, entry, mode, extra = {}) {
   const owner = hostOwner()
   const healthPort = await getFreePort()
@@ -619,18 +669,27 @@ async function spawnHostProcess(serverPort, entry, mode, extra = {}) {
     DSH_HOST_NAME: os.hostname(),
     DSH_HOST_DATA_DIR: path.join(state.userData, 'host'),
     DSH_HOST_FORCE_RELAY: process.env.DSH_HOST_FORCE_RELAY ?? '0',
-    XW_DESKTOP_HOST: '0', XW_NATIVE_HANDOFF: '1', XW_DESKTOP_RTC: '1',
+    XW_DESKTOP_HOST: '0', XW_NATIVE_HANDOFF: '1', XW_DESKTOP_RTC: '1', XW_CLAUDE_DESKTOP: '',
     ...(publication && publishedEnv(publication)),
     DSH_HOST_HEALTH_PORT: String(healthPort),
     DSH_HOST_LOG_LEVEL: process.env.DSH_HOST_LOG_LEVEL ?? 'info',
   }
+  const consent = mode === 'real' && currentDesktopConsent()
+  let desktop
   if (mode === 'real') {
     if (sharedCodex) {
       hostEnv.XW_CODE_CODEX_ENDPOINT = sharedCodex.endpoint
       hostEnv.XW_CODE_CODEX_TOKEN_FILE = sharedCodex.tokenFile
     }
-    const adapterEntry = resolveClaudeAdapter()
-    if (adapterEntry) {
+    const adapterEntry = process.env.DSH_HOST_CLAUDE === '0' ? '' : resolveClaudeAdapter()
+    if (consent?.mode) {
+      // Keep the granted writer when a new adapter appears. Never let its
+      // automatic discovery turn an existing read grant into tool access.
+      desktop = await probeDesktop(claudeDesktopIntegration, consent.mode === 'text' ? '' : adapterEntry)
+      if (!liveHostOwner(owner)) return { mode, error: 'server stopped' }
+      if (desktop && desktop.mode !== consent.mode) desktop = { mode: 'read' }
+    }
+    if (adapterEntry && (!consent?.mode || desktop?.mode === 'acp')) {
       const claudeNode = resolveNodeExecutable()
       hostEnv.DSH_HOST_CLAUDE_NODE = claudeNode
       hostEnv.DSH_HOST_CLAUDE_COMMAND = adapterEntry
@@ -649,7 +708,7 @@ async function spawnHostProcess(serverPort, entry, mode, extra = {}) {
       }
     } else {
       hostEnv.DSH_HOST_CLAUDE = '0'
-      appLog('Claude ACP adapter not installed (proprietary SDK is not bundled; run: npm install -g @agentclientprotocol/claude-agent-acp). Host starts with Claude disabled.')
+      if (!desktop && process.env.DSH_HOST_CLAUDE !== '0') appLog('No Claude ACP adapter or active desktop grant. Host starts with Claude disabled.')
     }
   }
 
@@ -687,13 +746,38 @@ async function spawnHostProcess(serverPort, entry, mode, extra = {}) {
       extra.dsh ? path.join(path.dirname(entry), 'dsh-host.mjs') : entry,
       path.join(path.dirname(entry), 'standalone.cjs'),
     ]) : undefined
+    // Recheck after asynchronous detection. Installing a CLI or an adapter
+    // cannot silently upgrade a previous grant, or disrupt normal CLI sessions.
+    if (desktop && (desktop.mode === consent.mode || desktop.mode === 'read')) {
+      const current = currentDesktopConsent()
+      if (current?.scope === consent.scope && current.mode === consent.mode) {
+        hostEnv.XW_CLAUDE_DESKTOP = desktop.mode
+        if (desktop.mode !== 'acp') hostEnv.DSH_HOST_CLAUDE = '1'
+        if (desktop.mode === 'text') hostEnv.CLAUDE_CODE_EXECUTABLE = desktop.binary
+      }
+    }
     child = spawnEmbedded('host', entry, hostEnv, launch)
     hostProc = child
+    if (hostEnv.XW_CLAUDE_DESKTOP) {
+      desktopHosts.set(child, { owner, scope: consent.scope, authorizedMode: consent.mode, mode: hostEnv.XW_CLAUDE_DESKTOP })
+      child.once('exit', () => desktopHosts.delete(child))
+      child.once('close', () => desktopHosts.delete(child))
+    }
     if (mode === 'real' && hostEnv.DSH_HOST_FORCE_RELAY !== '1') attachHostRtc(child, { WebContentsView, MessageChannelMain })
     child.on('message', message => {
       if (child !== hostProc) return
-      if (message?.type === 'xw-claude-idle' && typeof message.receipt === 'string') {
-        child.claudeHandoff = { id: message.id, receipt: message.receipt, expires: Date.now() + 60_000 }
+      if (message?.type === 'xw-claude-catalog') {
+        // Keep only an aggregate in memory, bound to the current child. Never
+        // put index details in desktop-status.json, logs or workspace IPC.
+        const grant = currentDesktopGrant(currentDesktopConsent())
+        const { count, reason } = message
+        if (!grant || !Number.isSafeInteger(count) || count < 0) return
+        if (count > 0 && reason === undefined) grant.catalog = { count }
+        else if (count === 0 && ['empty', 'unreadable', 'identity', 'excluded', 'project', 'history', 'mismatch', 'conflict', 'pending'].includes(reason)) {
+          grant.catalog = { count, reason }
+        }
+      } else if (message?.type === 'xw-claude-idle' && typeof message.receipt === 'string') {
+        child.claudeHandoff = { id: message.id, cwd: message.cwd, receipt: message.receipt, expires: Date.now() + 60_000 }
       } else if (message?.type === 'xw-claude-busy' && child.claudeHandoff?.id === message.id) {
         child.claudeHandoff = null
       }
@@ -1370,7 +1454,10 @@ function cancelSettingsConnection() {
 }
 function setManagerSection(section) {
   const next = normalizedSection(section)
-  if (next !== managerSection) cancelSettingsConnection()
+  if (next !== managerSection) {
+    cancelSettingsConnection()
+    desktopOffer = undefined
+  }
   managerSection = next
 }
 let workspaceHasDrafts = false
@@ -1547,6 +1634,7 @@ function readNetworkConfig() {
   return pendingNetwork ?? readSavedNetwork()
 }
 let managerSection = 'overview'
+let desktopOffer
 let managerConnection = ''
 let managerOpenedFromLocal = false
 let workspaceLayout = null
@@ -1594,6 +1682,7 @@ function sizeSettingsView() {
   }
 }
 function disposeSettingsView() {
+  desktopOffer = undefined
   cancelSettingsConnection()
   if (!settingsView) return
   const view = settingsView
@@ -1649,6 +1738,7 @@ function showSettingsView() {
   }
   const view = new WebContentsView({ webPreferences: {
     ...rendererPreferences,
+    ...(offscreenProbe && { backgroundThrottling: false, offscreen: { deviceScaleFactor: 2 } }),
     additionalArguments: [...rendererPreferences.additionalArguments, '--dsh-settings-section=' + managerSection,
       '--dsh-settings-layout'],
   } })
@@ -1773,6 +1863,18 @@ function workspaceHostDirectory() {
   })
 }
 
+// Reuse the same account-scoped route for history, workspace shortcuts and settings.
+function hostSection(endpoint, account, deviceId) {
+  return 'hosts/' + crypto.createHash('sha256').update(JSON.stringify([endpoint, account, deviceId])).digest('hex')
+}
+
+function localHostSection() {
+  const endpoint = publication?.endpoint ?? state.url
+  const account = publication?.account ?? credentials?.account
+  const deviceId = publication?.deviceId ?? state.hostDeviceId
+  if (endpoint && account && deviceId && deviceId === state.hostDeviceId) return hostSection(endpoint, account, deviceId)
+}
+
 async function managedHosts(event) {
   requireManager(event)
   const endpoint = managerConnection
@@ -1800,20 +1902,89 @@ async function managedHosts(event) {
   if (directory.endpoint !== endpoint || !Array.isArray(directory.hosts)) throw new Error('工作区服务器已变化，请重新打开主机列表。')
   const thisHostId = publication
     ? publication.endpoint === endpoint && publication.account === directory.account ? publication.deviceId : undefined
-    : local ? state.hostDeviceId : undefined
+    : local && credentials.account === directory.account ? state.hostDeviceId : undefined
   return { endpoint, account: directory.account, activeHostId: directory.activeHostId, thisHostId,
     hosts: directory.hosts.map(host => ({
       ...publicHost(host),
-      // A history entry must resolve only in the server account that supplied it.
-      section: 'hosts/' + crypto.createHash('sha256').update(JSON.stringify([endpoint, directory.account, host.deviceId])).digest('hex'),
+      section: hostSection(endpoint, directory.account, host.deviceId),
     })), requiresPassword: !local }
 }
 ipcMain.handle('desktop:managed-hosts', managedHosts)
+
+function desktopAccess(event, busy = services.busy) {
+  // The overview manages this computer even when viewing another service.
+  // Details must belong to this Host on the service and account being viewed.
+  if (managerSection !== 'hosts' && (managerSection !== localHostSection() ||
+      (publication ? managerConnection !== publication.endpoint : !managerOpenedFromLocal || managerConnection !== state.url))) return null
+  const consent = currentDesktopConsent()
+  if (!consent) return null
+  const mode = liveDesktopMode(consent.scope)
+  // Reuse the opaque token across settings polls, never across targets or launches.
+  const target = { frame: event.senderFrame, section: managerSection, connection: managerConnection,
+    owner: hostOwner(), host: hostProc, scope: consent.scope, grant: consent.mode, mode }
+  if (!desktopOffer || Object.keys(target).some(key => target[key] !== desktopOffer[key])) {
+    desktopOffer = { ...target, token: crypto.randomUUID() }
+  }
+  const stopping = Boolean(mode && !consent.mode)
+  const ready = (state.hostStatus === 'ready' && hostProc) || state.hostStatus === 'error'
+  const catalog = state.hostStatus === 'ready' && currentDesktopGrant(consent)?.catalog
+  return { section: managerSection, token: desktopOffer.token, enabled: Boolean(consent.mode || mode), mode, stopping,
+    ...(catalog && { catalog }), busy: stopping || busy || dshMaintenance.snapshot().changing || !ready }
+}
+
+ipcMain.handle('desktop:set-claude-desktop', async (event, enabled, token) => {
+  requireManager(event)
+  if (services.busy) throw new Error('服务正在切换，请稍后重试。')
+  const { sender, senderFrame } = event
+  const stale = new Error('本机会话服务或授权已变化，请刷新后重试。')
+  return changeServices(async signal => {
+    function check() {
+      signal.throwIfAborted()
+      if (sender.isDestroyed() || senderFrame.detached || senderFrame !== event.senderFrame || switchingEndpoint ||
+          (settingsView && (!settingsAttached || settingsView.webContents !== sender))) throw stale
+      requireManager(event)
+      const access = desktopAccess(event, false)
+      if (!access || access.token !== token || typeof enabled !== 'boolean' || enabled === access.enabled || access.busy) throw stale
+    }
+    async function verifyDetail() {
+      const directory = await managedHosts(event)
+      if (!directory.thisHostId || !directory.hosts.some(host =>
+        host.deviceId === directory.thisHostId && host.section === managerSection)) throw stale
+    }
+    check()
+    const desktop = enabled ? await probeDesktop(claudeDesktopIntegration, resolveClaudeAdapter()) : null
+    check()
+    if (managerSection !== 'hosts') {
+      await verifyDetail()
+      check()
+    }
+    if (enabled && !desktop) throw new Error('未检测到可用的 Claude 桌面端 Code 项目。')
+    const service = publication?.endpoint ?? `本机服务 ${state.url}`
+    const account = publication?.account ?? credentials.account
+    const { response } = await dialog.showMessageBox(mainWindow, desktopConfirmation(service, account, desktop?.mode, enabled))
+    if (response !== 1) return false
+    check()
+    if (managerSection !== 'hosts') {
+      await verifyDetail()
+      check()
+    }
+    const consent = currentDesktopConsent()
+    try { consent.save(desktop?.mode ?? '') }
+    catch { throw new Error('无法保存 Claude 桌面端权限，请检查本机存储。') }
+    const result = await waitForHost(startEmbeddedHost(), signal)
+    const live = liveDesktopMode(consent.scope)
+    if (!enabled && live) throw new Error('Claude 桌面端仍在共享，完全退出并重启 XW Code 后停用。')
+    if (result?.mode !== 'real' || result.error) throw new Error('权限已保存，本机会话服务未能重新连接。')
+    if (enabled && live !== desktop.mode && live !== 'read') throw new Error('Claude 桌面端暂不可用，请检查本机安装和授权。')
+    return true
+  })
+})
 
 ipcMain.handle('desktop:host-sharing', event => {
   requireManager(event)
   return {
     computer: os.hostname(), error: sharingError, local: managerOpenedFromLocal,
+    claudeDesktop: desktopAccess(event),
     localOnline: !publication && state.hostOnline,
     localOnly: state.phase === 'ready' && state.bindAddress === '127.0.0.1',
     localAddresses: managerOpenedFromLocal ? serviceUrls().filter(url => sharingOrigin(url) && new URL(url).hostname !== '127.0.0.1') : [],
@@ -2231,8 +2402,15 @@ ipcMain.handle('desktop:claude-status', (event, hostId) => localClaudeWorkspace(
 ipcMain.handle('desktop:resume-claude', async (event, hostId, id, cwd, receipt) => {
   const child = hostProc
   const handoff = child?.claudeHandoff
-  const valid = () => localClaudeWorkspace(event, hostId) && child === hostProc && handoff &&
-    handoff === child.claudeHandoff && handoff.id === id && handoff.receipt === receipt && handoff.expires > Date.now()
+  const grant = desktopHosts.get(child)
+  const valid = () => {
+    if (!localClaudeWorkspace(event, hostId) || child !== hostProc || !handoff || handoff !== child.claudeHandoff ||
+        handoff.id !== id || handoff.cwd !== cwd || handoff.receipt !== receipt || handoff.expires <= Date.now()) return false
+    if (!grant) return true // Independent CLI handoff cannot read the Desktop index.
+    const consent = currentDesktopConsent()
+    return grant === desktopHosts.get(child) && grant.mode === 'acp' && consent?.mode === 'acp' &&
+      grant.scope === consent.scope && state.hostHealth?.acp?.claudeDesktopMode !== 'read'
+  }
   if (!valid() || handoff.pending || !mainWindow.isFocused() || typeof cwd !== 'string' || cwd.length > 4096 ||
       /[\x00-\x1f\x7f\u202a-\u202e\u2066-\u2069]/.test(cwd) || !/^[a-f0-9-]{36}$/i.test(id)) {
     throw new Error('无法确认本机已交还这条会话，请刷新后重试。')
@@ -2251,7 +2429,7 @@ ipcMain.handle('desktop:resume-claude', async (event, hostId, id, cwd, receipt) 
       }
     }
     if (!valid()) throw new Error('会话状态已变化，请重新确认。')
-    await resumeClaudeDesktop(id, cwd, valid)
+    await resumeClaudeDesktop(id, cwd, valid, { checkDesktopIndex: !!grant })
     return true
   } finally {
     if (child.claudeHandoff === handoff) child.claudeHandoff = null
@@ -2367,6 +2545,8 @@ ipcMain.handle('desktop:host-status', event => ({
   // Only the local console can auto-select the Host belonging to its own service.
   ...(isReadyWorkspace(event) && event.senderFrame.url.split('#')[0] === state.url + '/' && {
     localHost: !publication && !sharingError,
+    localHostSection: !publication && !sharingError ? localHostSection() : undefined,
+    claudeDesktopSetup: claudeDesktopSetup(event),
   }),
   sharedDsh: sharedDsh?.available() ?? false,
   updatePending: hostUpdatePending(),

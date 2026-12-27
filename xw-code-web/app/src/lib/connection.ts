@@ -20,6 +20,7 @@ import {
   RemoteClientCore,
   RemoteTypertGateway,
   probeRemoteHostFeatures,
+  supportsStandaloneHost,
   projectCodexModel,
   projectCodexThread,
   type HarnessClientFrame,
@@ -33,7 +34,7 @@ import appPackage from '../../package.json' with { type: 'json' }
 import { codexAccountQuota, dshAccountQuota, isDshQuotaFailure } from './account-quota.js'
 import { AccountQuotaCache } from './account-quota-cache.js'
 import { dshAdapterFailure } from './turn-failure.js'
-import { readHostRuntimeCapabilities } from './host-runtime-capabilities.js'
+import { canContinueClaude, claudeMode, readHostRuntimeCapabilities, sameClaudeDesktopSession } from './host-runtime-capabilities.js'
 import { isBackgroundBrowserTab } from './page-visibility.js'
 import {
   type AcpAgentBackend,
@@ -182,12 +183,15 @@ export class RemoteConnection {
   private transport?: AdaptiveTransport
   private connecting?: AbortController
   private features?: RemoteHostFeatures
+  private codexReadyTimer?: ReturnType<typeof setTimeout>
+  private codexReadyProbe?: Promise<void>
   private readonly mapper = new MuxFrameMapper()
   private state: ConnectionState = 'idle'
   private closedByUser = false
   private codexStream?: CodexStream
   private question?: CodexQuestionRequest
   private claudeSession?: ClaudeSession
+  private selectedClaudeDesktop?: SessionInfo
   private readonly claudeSubmitting = new WeakSet<ClaudeSession>()
   private readonly claudePermissions = new Set<string>()
   private claudeBackground = new Map<string, ClaudeSession>()
@@ -331,14 +335,10 @@ export class RemoteConnection {
       attempt.signal.throwIfAborted()
       this.features = features
       if (!features.remoteGateway) {
-        const agentOnly = features.capabilities.some(capability => capability === 'codex.appserver.v1'
-          || (capability.startsWith('agent.acp.') && capability.endsWith('.v1') && capability !== 'agent.acp.v1'))
-        if (!agentOnly) {
+        if (!supportsStandaloneHost(features.capabilities)) {
           throw new Error('This Host does not support the Typert Remote protocol. Update the ds-harness-remote plugin on the Host.')
         }
-        // Agent-only Host (standalone daemon): no Harness alpha client. The
-        // Codex/ACP catalog + history paths below talk to the virtual domains
-        // directly; native Harness calls stay unavailable for this connection.
+        // Standalone Hosts can have an empty catalog. Never start Harness for them.
         this.alpha = undefined
         if (this.core !== core) throw new Error('The remote connection closed during initialization.')
         this.setState('connected')
@@ -380,6 +380,8 @@ export class RemoteConnection {
   async close(): Promise<void> {
     this.cancelConnecting()
     this.closedByUser = true
+    clearTimeout(this.codexReadyTimer)
+    this.codexReadyProbe = undefined
     this.accountQuotas.clear()
     this.abortHarnessWaits()
     await this.claudeSession?.close()
@@ -556,6 +558,7 @@ export class RemoteConnection {
       if (this.catalogRequests.get(backend) === request) {
         const previous = this.lastCatalogs.get(backend)
         this.lastCatalogs.set(backend, catalog)
+        if (backend === 'claude') this.checkClaudeCatalog(previous, catalog)
         if (backend === 'codex' && this.refreshCodexSelection && this.currentSessionId) {
           const id = this.currentSessionId
           const before = previous?.sessions.find(row => row.sessionId === id)
@@ -638,6 +641,51 @@ export class RemoteConnection {
     const features = this.features
     if (features === undefined) return [{ backend: 'harness', available: true }]
     return agentBackendsFromFeatures(features)
+  }
+
+  private waitingForCodex(): boolean {
+    return !!this.features && this.state === 'connected' && !this.closedByUser &&
+      agentBackendsFromFeatures(this.features).some(item => item.backend === 'codex' && item.enabled && !item.available)
+  }
+
+  // The shared App Server can finish starting after the Host handshake. Only
+  // recheck an explicitly enabled, unready Codex. Never replay a thread RPC.
+  private async checkCodexReady(): Promise<void> {
+    if (this.codexReadyProbe) return this.codexReadyProbe
+    const core = this.requireCore()
+    const features = this.features
+    if (!features || !this.waitingForCodex()) return
+    const probe = probeRemoteHostFeatures(core, this.options.host.clientVersion).then(next => {
+      if (core !== this.core || features !== this.features || this.closedByUser) return
+      const codex = agentBackendsFromFeatures(next).find(item => item.backend === 'codex')
+      if (!codex?.enabled || !codex.available) return
+      // Keep the negotiated Harness transport, Claude permissions and all other
+      // workspace entries. A readiness table must not disappear on refresh.
+      const entry = next.workspaceTypes?.find(item => item.id === 'codex')
+      if (features.workspaceTypes && !entry) return
+      this.features = {
+        ...features,
+        capabilities: [...new Set([...features.capabilities, 'codex.appserver.v1'])],
+        ...(features.workspaceTypes && entry && { workspaceTypes: [...features.workspaceTypes.filter(item => item.id !== 'codex'), entry] }),
+      }
+      clearTimeout(this.codexReadyTimer)
+      this.options.onEvent({ type: 'codex/ready' })
+      this.invalidateAccountQuota('codex')
+    })
+    this.codexReadyProbe = probe
+    try { await probe } finally {
+      if (this.codexReadyProbe === probe) this.codexReadyProbe = undefined
+    }
+  }
+
+  private scheduleCodexCheck(delay = 5000): void {
+    if (!this.waitingForCodex()) return
+    const core = this.core
+    this.codexReadyTimer = setTimeout(async () => {
+      if (core !== this.core || this.closedByUser) return
+      if (!isBackgroundBrowserTab()) await this.checkCodexReady().catch(() => {})
+      if (core === this.core) this.scheduleCodexCheck(Math.min(delay * 2, 60000))
+    }, delay)
   }
 
   /** Read only the native Codex catalog; refreshing it never opens a conversation. */
@@ -765,19 +813,40 @@ export class RemoteConnection {
     return new AgentAcpClient(this.requireCore(), capabilities)
   }
 
-  private canSendClaude(): boolean {
-    return this.hostRuntimeCapabilities()?.claudeInput === 'supported' && !!this.features &&
-      agentBackendsFromFeatures(this.features).some(status => status.backend === 'claude' && status.available)
+  private checkClaudeCatalog(previous: SessionCatalog | undefined, catalog: SessionCatalog) {
+    // The current read may still be in flight, with no entry in the cache yet.
+    const ids = new Set(this.historyCache.keys())
+    if (this.currentSessionId) ids.add(this.currentSessionId)
+    for (const id of ids) {
+      if (!id.startsWith('claude:')) continue
+      const selected = id === this.currentSessionId
+      const row = catalog.sessions.find(item => item.sessionId === id)
+      if (selected && !this.selectedClaudeDesktop && row?.claudeDesktop) this.selectedClaudeDesktop = row
+      const original = selected ? this.selectedClaudeDesktop : previous?.sessions.find(item => item.sessionId === id)
+      if (!original?.claudeDesktop || sameClaudeDesktopSession(original, row)) continue
+      if (!row && catalog.workspaces.some(ws => ws.workspaceId === original.workspaceId && ws.sessionListLimit)) continue
+      this.historyCache.delete(id)
+      // Invalidate only this read. ClaudeSession owns a separate controller for
+      // live prompts and approvals, which must survive a sidebar refresh.
+      if (selected) this.historyController?.abort(Object.assign(new Error('Claude Desktop session changed.'), {
+        code: 'ACP_WORKSPACE_UNAVAILABLE',
+      }))
+    }
   }
 
-  private requireClaudeSession(id: string): ClaudeSession {
-    if (!this.canSendClaude() || this.currentSessionId !== id || this.claudeSession?.id !== id) {
+  private claudeMode() {
+    return claudeMode(this.features ? agentBackendsFromFeatures(this.features) : [], this.hostRuntimeCapabilities())
+  }
+
+  private requireClaudeSession(id: string, mode = this.claudeMode()): ClaudeSession {
+    if ((mode !== 'acp' && mode !== 'desktop-text') || this.currentSessionId !== id || this.claudeSession?.id !== id) {
       throw new Error('当前主机无法接收这条 Claude 会话的输入，请检查 Claude ACP 和 Host 版本。')
     }
     return this.claudeSession
   }
 
   private async leaveClaudeSession(): Promise<void> {
+    this.selectedClaudeDesktop = undefined
     const session = this.claudeSession
     this.claudeSession = undefined
     this.claudePermissions.clear()
@@ -793,6 +862,7 @@ export class RemoteConnection {
 
   async releaseClaudeForDesktop(sessionId: string): Promise<string | undefined> {
     const session = this.requireClaudeSession(sessionId)
+    this.historyController?.signal.throwIfAborted()
     if (session.running || this.claudeSubmitting.has(session) || this.claudePermissions.size) {
       throw new Error('Claude 正在处理消息或等待审批，请结束后再交还输入。')
     }
@@ -1015,6 +1085,11 @@ export class RemoteConnection {
       messages = snapshot.messages
     } else {
       const result = await this.acpClient().transferCall('dsh/sessionHistory', { sessionId: nativeId, backend }, signal)
+        .catch(error => {
+          // RPC_ABORTED wraps the catalog refusal. Keep the reason for the UI.
+          if (isSessionUnavailable(signal?.reason)) throw signal?.reason
+          throw error
+        })
       signal?.throwIfAborted()
       if (!isRecord(result) || !Array.isArray(result.events)) throw new Error('ACP 会话历史格式无效，请重试。')
       messages = foldAgentHistory(acpHistoryEntries(result), sessionId)
@@ -1043,6 +1118,9 @@ export class RemoteConnection {
     this.codexPermission = undefined
     this.mapper.reset(sessionId)
     this.currentSessionId = sessionId
+    this.selectedClaudeDesktop = sessionId.startsWith('claude:')
+      ? this.lastCatalogs.get('claude')?.sessions.find(row => row.sessionId === sessionId && row.claudeDesktop)
+      : undefined
     trimHistory(this.historyCache, 8, sessionId)
     this.question = undefined
     this.codexSubscriptionNotice = undefined
@@ -1401,7 +1479,8 @@ export class RemoteConnection {
       this.historyController = new AbortController()
       this.historyCache.delete(sessionId)
       if (backend === 'claude') {
-        if (this.canSendClaude()) {
+        const mode = this.claudeMode()
+        if (mode === 'acp' || mode === 'desktop-text') {
           this.claudeSession = this.claudeBackground.get(sessionId) ?? new ClaudeSession(sessionId, splitAgentSessionId(sessionId).nativeId,
             this.acpClient(), event => {
               this.historyCache.delete(sessionId)
@@ -1418,7 +1497,7 @@ export class RemoteConnection {
                 this.claudeBackground.delete(sessionId)
                 void ended?.close()
               }
-            })
+            }, mode === 'desktop-text')
           this.claudeBackground.delete(sessionId)
           this.claudeSession.setForeground(true)
         }
@@ -1896,14 +1975,30 @@ export class RemoteConnection {
     const backend = sessionBackendFromId(sessionId)
     if (backend === 'claude') {
       if (images.length) throw new Error('Claude 的远程连接目前支持文字消息。')
-      const session = this.requireClaudeSession(sessionId)
+      const mode = this.claudeMode()
+      const session = this.requireClaudeSession(sessionId, mode)
+      // A restored selection can precede the first live catalog. Recheck each
+      // prompt so a removed mapping cannot keep the previous text permission.
+      if (mode === 'desktop-text') {
+        const row = this.lastCatalogs.get('claude')?.sessions.find(item => item.sessionId === sessionId)
+        if (!canContinueClaude(mode, row)) {
+          this.historyCache.delete(sessionId)
+          throw Object.assign(new Error('仅可继续已确认的 Claude 桌面端会话，请刷新会话列表。'), { code: 'ACP_WORKSPACE_UNAVAILABLE' })
+        }
+      }
+      // A returning tab still needs a fresh open and history read before reuse.
+      this.historyController?.signal.throwIfAborted()
       if (this.claudeSubmitting.has(session)) throw new Error('Claude 正在接收上一条消息。')
       this.claudeSubmitting.add(session)
       try {
-        await session.prompt(text)
+        await session.prompt(text, this.historyController?.signal)
         const { nativeId } = splitAgentSessionId(sessionId)
         this.newClaudeSessions.delete(nativeId)
         this.ownedClaudeSessions.add(nativeId)
+      } catch (error) {
+        // Opening the stream can fail before ClaudeSession emits any events.
+        if (this.claudeSession === session && isSessionUnavailable(error)) this.historyCache.delete(sessionId)
+        throw error
       } finally {
         this.claudeSubmitting.delete(session)
       }
@@ -2020,7 +2115,7 @@ export class RemoteConnection {
     const backend = resolveCreateBackend(options)
     const core = this.requireCore()
     if (backend === 'claude') {
-      if (!this.canSendClaude()) throw new Error('请在主机上启用 Claude ACP 并更新 XW Code Host。')
+      if (this.claudeMode() !== 'acp') throw new Error('新建 Claude 会话需要在主机上启用 ACP 适配器并更新 XW Code Host。')
       if (!cwd?.trim()) throw new Error('请选择 Claude 工作目录。')
       const acp = this.acpClient()
       const created = await acp.createSession(cwd, undefined, 'claude')
@@ -2101,9 +2196,11 @@ export class RemoteConnection {
   /** Model catalog of one session; throws a readable error when unsupported. */
   async sessionModels(sessionId: string, options?: SessionModelOptions): Promise<SessionModels> {
     const backend = sessionBackendFromId(sessionId)
-    if (backend === 'claude' && this.canSendClaude()) {
+    if (backend === 'claude') {
       const { nativeId } = splitAgentSessionId(sessionId)
-      if (!this.ownedClaudeSessions.has(nativeId)) return { current: { provider: 'claude', model: '' }, routable: false, groups: [] }
+      if (this.claudeMode() !== 'acp' || !this.ownedClaudeSessions.has(nativeId)) {
+        return { current: { provider: 'claude', model: '' }, routable: false, groups: [] }
+      }
       const acp = this.acpClient()
       try {
         const result = await acp.sessionModels(nativeId, 'claude')
@@ -2171,7 +2268,9 @@ export class RemoteConnection {
       throw new Error('Invalid model selection.')
     }
     if (sessionBackendFromId(sessionId) === 'claude') {
+      if (this.claudeMode() !== 'acp') throw new Error('切换 Claude 模型需要 ACP 适配器。')
       this.requireClaudeSession(sessionId)
+      this.historyController?.signal.throwIfAborted()
       const { nativeId } = splitAgentSessionId(sessionId)
       if (!this.ownedClaudeSessions.has(nativeId)) throw new Error('请先在本设备继续此 Claude 会话。')
       const acp = this.acpClient()
@@ -2322,14 +2421,23 @@ export class RemoteConnection {
 
   async backendAccountQuota(backend: AccountQuotaBackend, options?: AccountQuotaOptions): Promise<AccountQuota> {
     if (this.closedByUser) throw new Error('尚未连接主机，请先连接后再试。')
+    if (backend === 'codex' && options?.force && this.waitingForCodex()) {
+      const core = this.core
+      await this.checkCodexReady()
+      if (core !== this.core || this.closedByUser) throw new Error('主机连接已切换。')
+    }
     return this.accountQuotas.get(backend, options)
   }
 
   private async readAccountQuota(backend: AccountQuotaBackend): Promise<AccountQuota> {
     const capabilities = this.hostRuntimeCapabilities()
-    if ((backend === 'codex' && capabilities?.codexQuota === 'unsupported') ||
-        (backend === 'harness' && capabilities?.dshQuota === 'unsupported')) {
-      return { status: 'unavailable', reason: 'unsupported-host' }
+    const support = backend === 'codex' ? capabilities?.codexQuota : capabilities?.dshQuota
+    // A legacy Host may answer a quota read without declaring the extension.
+    if (this.features && support && support !== 'unknown') {
+      const agent = agentBackendsFromFeatures(this.features).find(item => item.backend === backend)
+      if (agent?.enabled === false) return { status: 'unavailable', reason: 'backend-disabled' }
+      if (support === 'unsupported') return { status: 'unavailable', reason: 'unsupported-host' }
+      if (agent?.enabled && !agent.available) return { status: 'unavailable', reason: 'backend-unavailable' }
     }
     try {
       if (backend === 'codex') {
@@ -2346,6 +2454,7 @@ export class RemoteConnection {
     } catch (error) {
       const code = isRecord(error) ? String(error.code) : ''
       if (code === 'CODEX_AUTH_REQUIRED') return { status: 'unavailable', reason: 'authentication' }
+      if (code === 'CODEX_UNAVAILABLE') return { status: 'unavailable', reason: 'backend-unavailable' }
       if (code === 'FEATURE_NOT_SUPPORTED' || code === 'NOT_SUPPORTED') return { status: 'unavailable', reason: 'unsupported' }
       if (['METHOD_NOT_ALLOWED', 'METHOD_NOT_FOUND', 'ENDPOINT_NOT_ALLOWED', 'TYPERT_ENDPOINT_NOT_ALLOWED'].includes(code)) {
         return { status: 'unavailable', reason: 'unsupported-host' }
@@ -2733,16 +2842,15 @@ export class RemoteConnection {
     this.hiddenSessionIds.clear()
     if (this.closedByUser) return
     const readable = authorizationFailure(error) ?? toReadableError(error ?? new Error('The remote connection closed.'))
+    // Recovery owns connection errors. A chat error would survive reconnection in the composer.
     this.setState('disconnected', readable)
-    try {
-      this.options.onEvent({ type: 'error', message: readable.message })
-    } catch {
-      // ignore listener failures
-    }
   }
 
   private setState(state: ConnectionState, error?: Error): void {
     this.state = state
+    clearTimeout(this.codexReadyTimer)
+    this.codexReadyProbe = undefined
+    if (state === 'connected') this.scheduleCodexCheck()
     try {
       this.options.onState(state, error)
     } catch {

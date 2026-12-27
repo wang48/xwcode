@@ -2351,7 +2351,12 @@ try {
   })
   await check('Desktop / footer metrics open even with counts only and sit on one bottom row', () => checkUsageFooter(page, false))
   await check('Desktop / the rail shows cached and live Codex allowance before opening a session or the quota panel', async () => {
-    const { ctx, page, root } = await prepare(browser, false, 'ready', false, () => {
+    const longName = '设计工作室-Engineering-Workstation-MacBook-Pro.local'
+    const { ctx, page, root } = await prepare(browser, false, 'ready', false, name => {
+      const key = JSON.stringify(['remote.hostPreferences.v1', location.origin, 'reader@example.test'])
+      const prefs = JSON.parse(localStorage.getItem(key))
+      prefs['host-studio'].alias = name
+      localStorage.setItem(key, JSON.stringify(prefs))
       const client = window.__dshClient
       const connect = client.connect.bind(client)
       let hostId
@@ -2387,7 +2392,7 @@ try {
         client.emit({ type: 'quota-updated', backend, value })
         return value
       }
-    })
+    }, longName)
     const button = '[data-testid="host-quota-button"]'
     const ring = button + ' [role="progressbar"]'
     const waitForRemaining = value => page.waitForSelector(ring + '[aria-valuenow="' + value + '"]', { visible: true })
@@ -2434,6 +2439,26 @@ try {
       await waitForQuota('Studio plan')
       assert.match(await page.$eval(panel, el => el.innerText), /剩余 70%/)
       await waitForAligned(360)
+      const checkBounds = async () => {
+        const bounds = await page.$eval(panel, el => {
+          const heading = el.querySelector('h3')
+          const refresh = el.querySelector('.quota-refresh')
+          const button = refresh.getBoundingClientRect()
+          const inner = el.querySelector('.host-quota-details').getBoundingClientRect()
+          const controls = [heading, refresh, el.querySelector('.host-source-picker'), el.querySelector('.stats-detail-rows')]
+          return {
+            title: heading.title,
+            overflow: el.scrollWidth - el.clientWidth,
+            inside: controls.every(node => {
+              const rect = node.getBoundingClientRect()
+              return rect.width > 0 && rect.left >= inner.left && rect.right <= inner.right + 1
+            }),
+            clickable: refresh.contains(document.elementFromPoint(button.x + button.width / 2, button.y + button.height / 2)),
+          }
+        })
+        assert.deepEqual(bounds, { title: longName + ' · 账户额度', overflow: 0, inside: true, clickable: true })
+      }
+      await checkBounds()
       await page.evaluate(() => { window.studioWeeklyRemaining = 0 })
       await page.click(panel + ' [aria-label="刷新账户额度"]')
       await waitForRemaining(0)
@@ -2446,6 +2471,7 @@ try {
       assert.deepEqual(await layout(), codexLayout, 'switching to the pending wallet must keep the surface, heading and tabs fixed')
       await page.evaluate(() => window.finishWalletQuota())
       await waitForQuota('8.75 CNY')
+      await checkBounds()
       assert.doesNotMatch(await page.$eval(panel, el => el.innerText), /此钱包未提供周期套餐余量/)
       assert.deepEqual(await layout(), codexLayout, 'long wallet details must keep the same surface and controls')
       assert.ok(await page.$eval(panel + ' [data-testid="choose-harness"]', el => el === document.activeElement))
@@ -2465,6 +2491,7 @@ try {
       assert.ok(await page.$eval(panel + ' [data-testid="choose-codex"]', el => el === document.activeElement))
       await page.setViewport({ width: 1024, height: 240 })
       await waitForAligned(240)
+      await checkBounds()
       const shortLayout = await layout()
       assert.ok(shortLayout.panel[3] < codexLayout.panel[3], 'short panel shrinks to stay anchored')
       await page.click(panel + ' [data-testid="choose-harness"]')
@@ -2535,6 +2562,96 @@ try {
       await page.click(button)
       assert.equal(await page.$(panel), null)
       assert.equal(await page.evaluate(() => window.railQuotaReads.length), beforeDisconnect)
+    } finally { await ctx.close() }
+  })
+  await check('Desktop / an inactive Codex leaves DSH and Desktop sessions visible and opens the supported wallet', async () => {
+    const { ctx, page, root } = await prepare(browser, false, 'ready', true, () => {
+      const client = window.__dshClient
+      const read = client.listBackendCatalog.bind(client)
+      client.listBackendCatalog = async backend => {
+        const catalog = await read(backend)
+        if (backend === 'claude') catalog.sessions.forEach(session => { session.claudeDesktop = true })
+        return catalog
+      }
+      const agents = client.agentBackends.bind(client)
+      client.agentBackends = async () => (await agents()).map(agent => agent.backend === 'codex' && window.codexState !== 'ready'
+        ? { ...agent, available: false, enabled: window.codexState === 'starting' } : agent)
+      window.codexState = 'ready'
+      client.hostRuntimeCapabilities = () => ({ hostDeviceId: 'host-studio', dshQuota: 'supported',
+        codexQuota: window.codexState === 'off' ? 'unsupported' : 'supported', claudeDesktop: 'supported' })
+      client.backendAccountQuota = async backend => backend === 'harness'
+        ? { status: 'available', windows: [], balances: [{ label: '余额', value: '8.75', unit: 'CNY' }] }
+        : { status: 'unavailable', reason: { off: 'backend-disabled', starting: 'backend-unavailable', ready: 'authentication' }[window.codexState] }
+    })
+    const dsh = row(root, 'DSH', 's-1')
+    const codex = row(root, 'Codex', 'codex:review-1')
+    const desktop = row(root, 'Claude', 'claude:sample') + ' [title="Claude Desktop · Code"]'
+    const notice = section(root, 'Codex') + ' .source-status-row'
+    const panel = '[data-testid=host-quota-popover]'
+    const reconnect = state => page.evaluate(value => {
+      window.codexState = value
+      return window.__dshClient.disconnect()
+    }, state)
+    try {
+      for (const selector of [dsh, codex, desktop]) await page.waitForSelector(selector, { visible: true })
+      await reconnect('off')
+      await page.waitForSelector(notice, { visible: true })
+      assert.match(await page.$eval(notice, el => el.innerText), /未启用/)
+      assert.equal(await page.$(codex), null)
+      for (const selector of [dsh, desktop]) await page.waitForSelector(selector, { visible: true })
+      await page.click('[data-testid=host-quota-button]')
+      await page.waitForSelector(panel + ' [data-testid=choose-harness][aria-pressed=true]')
+      await page.waitForFunction(sel => document.querySelector(sel)?.innerText.includes('8.75 CNY'), {}, panel)
+      await page.click(panel + ' [data-testid=choose-codex]')
+      assert.match(await page.$eval(panel, el => el.innerText), /这台电脑未启用 Codex/)
+      await page.keyboard.press('Escape')
+      await page.type(root + ' [data-testid=session-search]', '桌面端')
+      await page.waitForSelector(notice, { hidden: true })
+      assert.ok(await page.$(desktop))
+      await page.click(root + ' [aria-label="清空搜索"]')
+      await page.waitForSelector(notice, { visible: true })
+      await reconnect('starting')
+      await page.waitForFunction(sel => document.querySelector(sel)?.innerText.includes('暂不可用'), {}, notice)
+      for (const selector of [dsh, desktop]) await page.waitForSelector(selector, { visible: true })
+      await page.click('[data-testid=host-quota-button]')
+      await page.waitForFunction(sel => document.querySelector(sel)?.innerText.includes('Codex 暂不可用'), {}, panel)
+      const compactHeight = await page.$eval(panel, el => el.clientHeight)
+      assert.ok(compactHeight <= 168, `a status message should not reserve a full plan list (${compactHeight}px)`)
+      await page.click(panel + ' [data-testid=choose-harness]')
+      await page.waitForFunction(sel => document.querySelector(sel)?.innerText.includes('8.75 CNY'), {}, panel)
+      assert.equal(await page.$eval(panel, el => el.clientHeight), compactHeight)
+      const tabsTop = () => page.$eval(panel + ' .host-source-picker', el => el.getBoundingClientRect().top)
+      const top = await tabsTop()
+      await page.evaluate(() => window.__dshClient.emit({ type: 'quota-updated', backend: 'harness', value: {
+        status: 'available', walletSource: 'deepseek-api', windows: [], balances: [
+          { label: '可用总余额', value: '3.50', unit: 'CNY' }, { label: '充值余额', value: '3.25', unit: 'CNY' },
+          { label: '赠送余额', value: '0.25', unit: 'CNY' },
+        ],
+      } }))
+      await page.waitForFunction(sel => document.querySelector(sel)?.innerText.includes('0.25 CNY'), {}, panel)
+      assert.ok(await page.$eval(panel, el => {
+        const rows = el.querySelector('.stats-detail-rows')
+        return rows.children.length === 4 && rows.scrollHeight <= rows.clientHeight && el.scrollHeight <= el.clientHeight &&
+          el.getBoundingClientRect().bottom <= innerHeight
+      }), 'the wallet source and all three balances should be visible without scrolling')
+      assert.equal(await tabsTop(), top, 'showing the wallet should not move the tabs away from the pointer')
+      await page.click(panel + ' [data-testid=choose-codex]')
+      assert.equal(await tabsTop(), top)
+      assert.equal(await page.$eval(panel, el => el.clientHeight), compactHeight)
+      assert.doesNotMatch(await page.$eval(panel, el => el.innerText), /CNY/)
+      await page.evaluate(() => {
+        window.codexState = 'ready'
+        window.__dshClient.emit({ type: 'codex/ready' })
+      })
+      for (const selector of [dsh, codex, desktop]) await page.waitForSelector(selector, { visible: true })
+      assert.equal(await page.$(notice), null)
+      await page.click(panel + ' .quota-refresh')
+      await page.waitForFunction(sel => document.querySelector(sel)?.innerText.includes('Codex 的登录状态'), {}, panel)
+      await page.keyboard.press('Escape')
+      await reconnect('ready')
+      await page.waitForFunction(() => window.__dshClient.getState() === 'connected')
+      for (const selector of [dsh, codex, desktop]) await page.waitForSelector(selector, { visible: true })
+      assert.equal(await page.$(notice), null)
     } finally { await ctx.close() }
   })
   await check('Desktop / an idle quota ring polls while visible and catches up on return', async () => {
@@ -2747,6 +2864,143 @@ try {
       await page.evaluate(() => { window.officialText = 'Continued at original computer'; window.dispatchEvent(new Event('focus')) })
       await page.waitForFunction(() => document.body.innerText.includes('Continued at original computer'))
       assert.equal(await page.$eval('[data-testid=composer-input]', el => el.value), 'unsent text')
+    } finally { await ctx.close() }
+  })
+  for (const [mobile, mode] of [[true, 'text'], [false, 'text'], [true, 'read'], [false, 'acp']]) await check(
+    `${mobile ? 'Mobile' : 'Desktop'} / Claude catalog loses the selected Code tab (${mode})`, async () => {
+    const { ctx, page, root } = await prepare(browser, mobile, 'ready', true, mode => {
+      const client = window.__dshClient
+      const capabilities = client.hostRuntimeCapabilities?.bind(client)
+      client.hostRuntimeCapabilities = () => ({ ...capabilities?.(), claudeDesktop: 'supported',
+        claudeInput: mode === 'read' ? 'unsupported' : 'supported', claudeDesktopText: mode === 'text' ? 'supported' : 'unsupported' })
+      client.sessionModels = async () => ({ current: { provider: 'claude', model: '' }, routable: false, groups: [] })
+      const list = client.listBackendCatalog.bind(client)
+      window.catalogReads = 0
+      window.historyReads = 0
+      client.listBackendCatalog = async backend => {
+        const catalog = await list(backend)
+        if (backend !== 'claude') return catalog
+        window.catalogReads++
+        if (window.pollState === 'error') throw new Error('Directory temporarily unavailable')
+        const workspace = catalog.workspaces.find(row => row.workspaceId === 'other')
+        if (window.pollState === 'limited' || window.pollState === 'missing') {
+          workspace.sessionIds = []
+          if (window.pollState === 'limited') workspace.sessionListLimit = 100
+          catalog.sessions = []
+        } else {
+          for (const row of catalog.sessions) {
+            row.claudeDesktop = window.pollState !== 'unmapped'
+            row.cwd = window.pollState === 'moved' ? '/different/project' : workspace.path
+          }
+        }
+        return catalog
+      }
+      client.openSession = async () => {}
+      client.history = async id => {
+        if (id !== 'claude:sample') return [{ id: 'other', role: 'assistant', text: 'Other session' }]
+        window.historyReads++
+        if (window.pollState === 'missing') throw Object.assign(new Error('Missing tab'), { code: 'ACP_WORKSPACE_UNAVAILABLE' })
+        return [{ id: 'original', role: 'assistant', text: window.restored ? 'Verified answer' : 'Previous answer' }]
+      }
+      window.sent = []
+      client.prompt = async (id, text) => window.sent.push([id, text])
+      // Trigger the catalog poll without a focus event, which also reloads history.
+      const interval = window.setInterval.bind(window)
+      window.setInterval = (callback, ms, ...args) => {
+        if (ms === 30000) window.pollCatalog = callback
+        return interval(callback, ms, ...args)
+      }
+    }, mode)
+    try {
+      await page.click(row(root, 'Claude', 'claude:sample'))
+      const draft = '[data-testid=composer-input]', send = '[data-testid=composer-send]:enabled'
+      await page.waitForFunction(() => document.body.innerText.includes('Previous answer'))
+      const poll = async state => {
+        const before = await page.evaluate(state => {
+          const previous = window.catalogReads
+          window.pollState = state
+          window.pollCatalog()
+          return previous
+        }, state)
+        await page.waitForFunction(previous => window.catalogReads > previous, {}, before)
+        await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))))
+      }
+      const retry = '[data-testid=history-preview-status] button'
+      const oldAnswer = () => page.evaluate(() => document.body.innerText.includes('Previous answer'))
+      if (mode === 'read') {
+        assert.ok(!await page.$(draft))
+        await poll('missing')
+        await page.waitForSelector(retry, { visible: true })
+        assert.ok(!await oldAnswer() && !await page.$(draft))
+        await poll('current')
+        await page.click(retry)
+        await page.waitForFunction(() => document.body.innerText.includes('Previous answer'))
+        assert.ok(!await page.$(draft))
+        return
+      }
+      await page.type(draft, 'unsent draft')
+      await page.waitForSelector(send)
+      for (const state of ['error', 'limited']) {
+        await poll(state)
+        assert.ok(await oldAnswer(), 'a failed or truncated list does not disprove the current history')
+        assert.equal(await page.$eval(draft, input => input.value), 'unsent draft')
+        assert.ok(!await page.$(retry))
+      }
+      await poll('current')
+      await page.waitForSelector(send)
+      const running = value => page.evaluate(running => window.__dshClient.emit({
+        type: 'session/updated', sessionId: 'claude:sample', running,
+      }), value)
+      if (mode === 'acp') {
+        await running(true)
+        await page.waitForSelector('[data-testid=composer-stop]')
+      }
+      await poll('missing')
+      if (mode === 'acp') {
+        assert.ok(await page.$('[data-testid=composer-stop]'), 'an active turn keeps its controls')
+        assert.ok(!await page.$(retry))
+        await poll('current')
+        await running(false)
+      }
+      await page.waitForSelector(retry, { visible: true, timeout: 3000 })
+      assert.ok(!await page.$(send))
+      assert.equal(await page.$eval(draft, input => input.value), 'unsent draft')
+      assert.equal(await oldAnswer(), false)
+      await page.type(draft, ' updated')
+      await page.evaluate(() => {
+        window.restored = true
+        window.dispatchEvent(new PageTransitionEvent('pagehide', { persisted: true }))
+      })
+      assert.equal(await page.evaluate(() => Object.keys(localStorage).some(k =>
+        k.startsWith('remote.history.v1:') && k.includes('claude:sample'))), false)
+      await poll('current')
+      assert.ok(!await page.$(send), 'the mapping alone must not re-enable submission')
+      assert.equal(await page.evaluate(() => window.historyReads), 1)
+      await page.click(retry)
+      await page.waitForFunction(() => document.body.innerText.includes('Verified answer'))
+      await page.waitForSelector(send)
+      assert.equal(await page.$eval(draft, input => input.value), 'unsent draft updated')
+      await poll(mobile ? 'unmapped' : 'moved')
+      await page.waitForSelector(retry, { visible: true })
+      assert.ok(!await page.$(send))
+      assert.equal(await page.evaluate(() => document.body.innerText.includes('Verified answer')), false)
+      assert.equal(await page.$eval(draft, input => input.value), 'unsent draft updated')
+      if (!mobile) {
+        // Once another chat is selected the retained sidebar row is replaced.
+        // The same UUID in another worktree must not inherit the original draft.
+        const reopen = async state => {
+          await page.click(row(root, 'Codex', 'codex:review-1'))
+          await poll(state)
+          await page.click(row(root, 'Claude', 'claude:sample'))
+          await page.waitForFunction(() => document.body.innerText.includes('Verified answer'))
+          return page.$eval(draft, input => input.value)
+        }
+        assert.equal(await reopen('moved'), '', 'a different worktree must start with its own draft')
+        await page.type(draft, 'separate draft')
+        assert.equal(await reopen('current'), 'unsent draft updated')
+        assert.equal(await reopen('moved'), 'separate draft')
+      }
+      assert.deepEqual(await page.evaluate(() => window.sent), [])
     } finally { await ctx.close() }
   })
   await check('Mobile / a slow Claude response stays cancellable after the host accepts the message', async () => {

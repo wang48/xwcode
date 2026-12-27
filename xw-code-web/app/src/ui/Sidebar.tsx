@@ -4,7 +4,7 @@ import { CONNECTION_LABEL } from './host-connection'
 import { IconArchive, IconPlus, IconX } from './icons'
 import { SessionList, type LiveSessionStatus, type ProjectActions, type SessionListFolds, type WideListActions } from './SessionList'
 import { SourceOrderEditor, SourceOrderToggle, useSessionSourceOrder } from './SourceOrderControls'
-import type { SessionGroup } from './session-groups.js'
+import type { SessionGroup, SourceNotices } from './session-groups.js'
 
 export interface SidebarProps {
   syncStatus: string
@@ -14,7 +14,7 @@ export interface SidebarProps {
   showSettingsHeading: boolean
   shortcuts?: ReactNode
   searchField?: ReactNode
-  harnessNotice?: string | undefined
+  sourceNotices: SourceNotices
   searchEmptyText?: string | undefined
   folds: SessionListFolds
   projectActions: ProjectActions
@@ -43,7 +43,7 @@ export function Sidebar({
   showSettingsHeading,
   shortcuts,
   searchField,
-  harnessNotice,
+  sourceNotices,
   searchEmptyText,
   folds,
   projectActions,
@@ -64,7 +64,7 @@ export function Sidebar({
   onCloseDrawer,
 }: SidebarProps) {
   const totalSessions = groups.reduce((total, group) => total + group.sessions.length, 0)
-  const order = useSessionSourceOrder(groups, harnessNotice)
+  const order = useSessionSourceOrder(groups, sourceNotices)
   const scroll = useRef<HTMLDivElement>(null)
   const savedTop = useRef(0)
   const hidden = inert || showSettingsHeading
@@ -124,7 +124,7 @@ export function Sidebar({
           {hidden ? null : order.editing ? <SourceOrderEditor order={order} /> : <SessionList
             wide={wide}
             sources={order.sources}
-            harnessNotice={harnessNotice}
+            sourceNotices={sourceNotices}
             folds={folds}
             projectActions={projectActions}
             groups={groups}

@@ -14,7 +14,7 @@ export function HostQuotaButton({ client, hostName, beforeOpen }: {
   beforeOpen?: () => Promise<boolean>
 }) {
   const [open, setOpen] = useState(false)
-  const [provider, setProvider] = useState<QuotaProvider>('Codex')
+  const [provider, setProvider] = useState<QuotaProvider>()
   const trigger = useRef<HTMLButtonElement>(null)
   const panel = useRef<HTMLDivElement>(null)
   const panelId = useId()
@@ -50,8 +50,9 @@ export function HostQuotaButton({ client, hostName, beforeOpen }: {
     </button>
     {open && hostName !== undefined && createPortal(
       <div className="menu-panel rail-menu-panel host-quota-popover" id={panelId} ref={panel} tabIndex={-1}
-        role="dialog" aria-label={`当前电脑用量 · ${hostName}`} data-testid="host-quota-popover">
-        <HostAccountQuota client={client} provider={provider} onProviderChange={setProvider} heading={`${hostName} · 账户额度`} codexQuota={quota} />
+        role="dialog" aria-label={`当前电脑用量 · ${hostName}`} data-testid="host-quota-popover"
+        data-compact={quota.result?.status !== 'available' || undefined}>
+        <HostAccountQuota client={client} provider={provider} onProviderChange={setProvider} hostName={hostName} codexQuota={quota} />
       </div>, document.body)}
   </>
 }

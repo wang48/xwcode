@@ -2,7 +2,7 @@ import { useLayoutEffect, useRef, type RefObject } from 'react'
 import { IconPlus } from './icons'
 import { SessionList, type LiveSessionStatus, type ProjectActions, type SessionListFolds } from './SessionList'
 import { SourceOrderEditor, SourceOrderToggle, useSessionSourceOrder } from './SourceOrderControls'
-import type { SessionGroup } from './session-groups.js'
+import type { SessionGroup, SourceNotices } from './session-groups.js'
 import type { SessionInfo } from '../lib/types.js'
 import { useChromeAutoHide } from './useChromeAutoHide'
 
@@ -10,7 +10,7 @@ export interface SessionsScreenProps {
   scope: string
   listPosition: RefObject<{ scope: string; top: number; anchor?: { selector: string; offset: number } }>
   syncStatus: string
-  harnessNotice?: string | undefined
+  sourceNotices: SourceNotices
   folds: SessionListFolds
   projectActions: ProjectActions
   groups: SessionGroup[]
@@ -33,7 +33,7 @@ export function SessionsScreen({
   scope,
   listPosition,
   syncStatus,
-  harnessNotice,
+  sourceNotices,
   folds,
   projectActions,
   groups,
@@ -51,7 +51,7 @@ export function SessionsScreen({
   onNewSession,
 }: SessionsScreenProps) {
   const scrollRef = useRef<HTMLDivElement>(null)
-  const order = useSessionSourceOrder(groups, harnessNotice)
+  const order = useSessionSourceOrder(groups, sourceNotices)
   const { handleChromeScroll, resetChrome } = useChromeAutoHide(onChromeAutoHide)
 
   // Opening a chat unmounts this screen. Keep the row under the user's thumb
@@ -103,7 +103,7 @@ export function SessionsScreen({
         {order.editing ? <SourceOrderEditor order={order} /> : <SessionList
           sources={order.sources}
           mobileHome={{ hostId: selectedHostId, searching }}
-          harnessNotice={harnessNotice}
+          sourceNotices={sourceNotices}
           folds={folds}
           projectActions={projectActions}
           groups={groups}

@@ -818,13 +818,27 @@ select:focus-visible {
 .host-quota-ring text { fill: currentColor; font-size: 11px; font-weight: 600; font-variant-numeric: tabular-nums; }
 .host-quota-button:disabled { opacity: .55; }
 .host-quota-popover { width: 304px; height: 16.5rem; padding: 12px 16px 16px; container: rail-quota / size; }
+/* Keep short messages compact. Grow a wallet down from the same tabs when there is room. */
+.host-quota-popover[data-compact] {
+  --quota-base-height: 10rem;
+  height: var(--quota-base-height);
+}
+@media (pointer: coarse) {
+  .host-quota-popover[data-compact] { --quota-base-height: 11.25rem; }
+}
+.host-quota-popover[data-compact]:has(.stats-detail-rows > :nth-child(3)) {
+  height: calc(var(--quota-base-height) + 3.5rem);
+  transform: translateY(clamp(0px, 100% - var(--quota-base-height), var(--rail-space-below, 0px)));
+}
 .host-quota-popover .host-quota-details {
   display: grid;
   height: 100%;
+  grid-template-columns: minmax(0, 1fr);
   grid-template-rows: auto auto minmax(0, 1fr);
 }
 .host-quota-popover .host-quota-heading { margin-bottom: 6px; }
-.host-quota-popover h3 { min-width: 0; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+.host-quota-popover h3 { display: flex; gap: .3em; min-width: 0; white-space: nowrap; }
+.host-quota-popover h3 bdi { overflow: hidden; text-overflow: ellipsis; }
 .host-quota-popover .stats-detail-rows {
   overflow-y: auto;
   overscroll-behavior: contain;
@@ -833,7 +847,7 @@ select:focus-visible {
 }
 /* On very short windows scroll the whole panel so the tabs cannot squeeze
    the balance list down to an empty, unreachable scroll area. */
-@container rail-quota (max-height: 9rem) {
+@container rail-quota (max-height: 7.5rem) {
   .host-quota-popover .host-quota-details { display: block; height: auto; }
   .host-quota-popover .stats-detail-rows { overflow: visible; }
 }
@@ -1778,6 +1792,26 @@ dialog.server-login {
 .source-status-row { display: flex; align-items: baseline; flex-wrap: wrap; column-gap: 8px; padding: 6px 9px 6px 27px; font-size: 12px; font-weight: 650; color: var(--text-secondary); }
 .source-status-row small, .source-status-note { font-size: 11px; font-weight: 400; color: var(--text-secondary); overflow-wrap: anywhere; }
 .source-status-note { margin: 3px 9px 6px 27px; }
+.claude-desktop-setup {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 3px 7px;
+  width: 100%;
+  min-height: 34px;
+  padding: 6px 8px;
+  background: transparent;
+  border: 0;
+  border-radius: var(--radius-md);
+  font: inherit;
+  font-size: 12px;
+  color: var(--text);
+}
+.claude-desktop-setup span:first-child { font-weight: 600; }
+.claude-desktop-setup small { font-size: 11px; color: var(--text-secondary); }
+.claude-desktop-setup span:last-child { display: inline-flex; align-items: center; margin-inline-start: auto; gap: 2px; font-size: 11px; }
+.claude-desktop-setup:hover { background: var(--selection-fill); }
+.claude-desktop-setup:focus-visible { outline: 2px solid var(--text-secondary); outline-offset: -2px; }
 .backend-section-toggle { display: flex; width: 100%; align-items: center; gap: 6px; padding: 6px 9px; color: var(--text-secondary); background: transparent; border: 0; font: inherit; font-size: 12px; font-weight: 650; text-align: start; }
 .backend-section-toggle[aria-expanded="true"] svg { transform: rotate(90deg); }
 .backend-section-toggle .ws-count { margin-inline-start: auto; font-variant-numeric: tabular-nums; }

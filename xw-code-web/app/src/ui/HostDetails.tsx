@@ -2,6 +2,7 @@ import { useEffect, useState, type ReactNode } from 'react'
 import type { HostConnectionDetails, HostRuntimeCapabilities, RemoteClient, RemoteHostInfo } from '../lib/types.js'
 import { HostAccountQuota, type QuotaProvider } from './AccountQuotaSection'
 import { BACKEND_META, BACKEND_ORDER } from './backend'
+import { ClaudeDesktopSetup } from './ClaudeDesktopSetup'
 import type { HostPreferences } from './host-preferences'
 import type { CatalogSnapshot } from './session-groups'
 import { IconChevronLeft, IconSettings } from './icons'
@@ -119,7 +120,8 @@ interface HostDetailsProps {
 
 export function HostDetails({ host, platform, deviceLabel, preferences, catalog, client, capabilities, settingsOpen,
   connecting, switchingHost, canConnect, checking, onRefresh, error, onDisconnect, onConnect, onSettings, onBack, onSave, onDismiss }: HostDetailsProps) {
-  const [provider, setProvider] = useState<QuotaProvider>('Codex')
+  const [provider, setProvider] = useState<QuotaProvider>()
+  const [manageError, setManageError] = useState('')
   const name = preferences.alias || host.name
   return <section className="host-detail-view" data-testid="host-details" data-host-id={host.deviceId}>
     <header className="host-detail-header">
@@ -134,6 +136,8 @@ export function HostDetails({ host, platform, deviceLabel, preferences, catalog,
     </header>
     <div className="host-detail-body" key={settingsOpen ? 'settings' : 'overview'}>
       {error}
+      {client && !switchingHost && <ClaudeDesktopSetup hostId={host.deviceId} inDetails onError={setManageError} />}
+      {manageError && <div className="banner-error" role="alert">{manageError}</div>}
       {settingsOpen ? <>
         <HostPreferencesForm host={host} preferences={preferences} catalog={catalog} onSave={onSave} onBack={onBack} />
         <HostInfo key={host.deviceId} host={host} connected={!!client} capabilities={capabilities} onDismiss={onDismiss} />
@@ -165,7 +169,7 @@ function HostPreferencesForm({ host, preferences, catalog, onSave, onBack }:
   }}>
     <label>电脑显示名称<input maxLength={80} value={draft.alias} placeholder={host.name}
       onChange={event => setDraft({...draft, alias:event.target.value})}/></label>
-    <fieldset><legend>显示的会话</legend>
+    <fieldset><legend>在侧栏显示</legend>
       {BACKEND_ORDER.filter(source => ['harness','codex','claude'].includes(source) ||
         draft.sources.includes(source) || catalog?.sessions.some(item => item.backend === source)
       ).map(source => <label key={source}><input type="checkbox" data-source={source}

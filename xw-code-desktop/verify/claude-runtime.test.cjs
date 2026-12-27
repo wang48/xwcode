@@ -99,6 +99,14 @@ function desktopFixture(t, platform = 'darwin') {
     queueMicrotask(() => child.emit('exit', 0))
     return child
   })
+  // A system-wide Homebrew install must not turn a missing fixture CLI into a live one.
+  if (platform === 'darwin') {
+    const stat = fs.statSync
+    t.mock.method(fs, 'statSync', (name, ...args) => {
+      if (name === '/opt/homebrew/bin/claude' || name === '/usr/local/bin/claude') throw new Error('ENOENT')
+      return stat(name, ...args)
+    })
+  }
   const runtime = createClaudeDesktopRuntime({ home, env, platform, applicationDirs: [applications], run, launch })
   const message = { type: 'user', cwd, sessionId: nativeId, isSidechain: false, message: { role: 'user', content: 'fixture' } }
   return { ...runtime, home, env, app, cwd, binary, write, transcript, message, run, launch }
@@ -128,6 +136,35 @@ for (const platform of ['darwin', 'win32']) {
     assert.equal(file, f.binary)
     assert.deepEqual(args, ['--help'])
     assert.equal(options.shell, false)
+    assert.equal(f.launch.mock.callCount(), 0)
+  })
+}
+
+for (const platform of ['darwin', 'win32']) {
+  test(`Claude Desktop ${platform} index, CLI text support and adapter are independent`, async t => {
+    const { probeDesktop } = require('../src/claude-desktop-consent.cjs')
+    const f = desktopFixture(t, platform)
+    const probe = adapter => probeDesktop(f.claudeDesktopIntegration, adapter)
+    const flags = ['-r, --resume [value]', '-p, --print', '--output-format <value>', '--safe-mode', '--tools <list>',
+      '--strict-mcp-config', '--disable-slash-commands', '--permission-prompts <mode>']
+    assert.equal(f.claudeDesktopInstalled(), false)
+    assert.equal(await probe(), undefined)
+    const base = platform === 'darwin' ? path.join(f.home, 'Library', 'Application Support')
+      : path.join(f.env.LOCALAPPDATA, 'Packages', 'Claude_pzs8sxrjxfjjc', 'LocalCache', 'Roaming')
+    fs.mkdirSync(path.join(base, 'Claude-3p', 'claude-code-sessions'), { recursive: true })
+    for (const adapter of ['', 'adapter']) assert.deepEqual(await probe(adapter), { mode: 'read', binary: '' })
+    assert.equal(f.run.mock.callCount(), 0)
+    f.write(f.binary)
+    assert.equal(f.claudeDesktopInstalled(), true)
+    assert.equal(f.run.mock.callCount(), 0, 'showing a sidebar hint does not invoke the CLI')
+    for (const missing of flags) {
+      f.run.mock.mockImplementationOnce(async () => ({ stdout: flags.filter(flag => flag !== missing).join('\n') }))
+      assert.equal((await probe()).mode, 'read', missing)
+    }
+    f.run.mock.mockImplementationOnce(async () => ({ stdout: flags.join('\n') }))
+    assert.deepEqual(await probe(), { mode: 'text', binary: f.binary })
+    assert.deepEqual(await probe('adapter'), { mode: 'acp', binary: f.binary })
+    assert.equal((await f.claudeDesktopStatus()).available, false)
     assert.equal(f.launch.mock.callCount(), 0)
   })
 }
@@ -163,6 +200,33 @@ test('native resume uses only the matched UUID, exact workspace and the CLI that
   })
   await assert.rejects(f.resumeClaudeDesktop(nativeId, f.cwd), /未能打开桌面端/)
 })
+
+for (const platform of ['darwin', 'win32']) {
+  test(`native resume on ${platform} checks for a new Code tab after the CLI probe only with Desktop consent`, async t => {
+    const f = desktopFixture(t, platform)
+    f.write(f.app)
+    f.write(f.binary)
+    f.write(f.transcript, JSON.stringify(f.message))
+    const base = platform === 'darwin' ? path.join(f.home, 'Library', 'Application Support')
+      : path.join(f.env.LOCALAPPDATA, 'Packages', 'Claude_pzs8sxrjxfjjc', 'LocalCache', 'Roaming')
+    const sessionId = `local_${otherId}`
+    const file = path.join(base, 'Claude-3p', 'claude-code-sessions', nativeId, otherId, `${sessionId}.json`)
+    const writeIndex = cliSessionId => f.write(file, JSON.stringify({ sessionId, cliSessionId, cwd: f.cwd }))
+    const resume = () => f.resumeClaudeDesktop(nativeId, f.cwd, () => true, { checkDesktopIndex: true })
+    writeIndex(otherId)
+    await resume()
+    f.run.mock.mockImplementationOnce(async () => {
+      // The idle GUI can acquire this session without a writer or transcript change.
+      writeIndex(nativeId)
+      return { stdout: '--desktop\n--resume' }
+    })
+    await assert.rejects(resume(), /原来的 Code 标签页/)
+    assert.equal(f.launch.mock.callCount(), 1)
+    // Existing CLI-only handoff does not have permission to inspect the desktop catalog.
+    await f.resumeClaudeDesktop(nativeId, f.cwd)
+    assert.equal(f.launch.mock.callCount(), 2)
+  })
+}
 
 test('native resume rejects guessed IDs, ambiguous worktrees, sidechains and untrusted transcript paths', async t => {
   const f = desktopFixture(t)
@@ -208,5 +272,11 @@ test('only a live process registered for the same native session blocks handoff'
   await f.resumeClaudeDesktop(nativeId, f.cwd)
   marker(11, nativeId)
   await assert.rejects(f.resumeClaudeDesktop(nativeId, f.cwd), /释放会话/)
+  if (process.platform !== 'win32') {
+    const directory = path.join(f.env.CLAUDE_CONFIG_DIR, 'sessions')
+    fs.renameSync(directory, directory + '-original')
+    fs.symlinkSync(f.cwd, directory)
+    await assert.rejects(f.resumeClaudeDesktop(nativeId, f.cwd), /释放会话/)
+  }
   assert.equal(f.launch.mock.callCount(), 1)
 })

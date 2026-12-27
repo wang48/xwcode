@@ -22,8 +22,16 @@ async function apiWalletConnection(context) {
     import(pathToFileURL(dependency('@deepseek-ai/dsh-launch-environment')).href),
     import(pathToFileURL(dependency('@deepseek-ai/dsh-llm-deepseek')).href),
   ])
-  const route = adapter.resolveAdapterOptions(adapter.plainOptions(fiber.effectiveConfig), launch.launchEnvironmentOf(fiber.ctx))
-  return { baseURL: route.baseURL, readKey: () => protocol.resolveDeepSeekApiKey(fiber.ctx, route.apiKeyEnv) }
+  const environment = launch.launchEnvironmentOf(fiber.ctx)
+  // Older Harness releases expose the route and credential reference on the adapter.
+  if (typeof adapter.plainOptions === 'function' && typeof adapter.resolveAdapterOptions === 'function' &&
+      typeof protocol.resolveDeepSeekApiKey === 'function') {
+    const route = adapter.resolveAdapterOptions(adapter.plainOptions(fiber.effectiveConfig), environment)
+    return { baseURL: route.baseURL, readKey: () => protocol.resolveDeepSeekApiKey(fiber.ctx, route.apiKeyEnv) }
+  }
+  // Newer releases share the route resolver and authorize individual requests through deepseekAuth.
+  const { baseURL } = protocol.resolveAdapterOptions(protocol.plainOptions(fiber.effectiveConfig), environment)
+  return { baseURL, auth: fiber.ctx.get('deepseekAuth') }
 }
 
 export function apply(ctx) {

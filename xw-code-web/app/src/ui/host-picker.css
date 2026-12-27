@@ -74,6 +74,15 @@
 }
 .host-picker-dropdown .host-list .host-detail-link { width: var(--picker-target); min-height: var(--picker-target); }
 .host-picker-dropdown .host-detail-link:hover { background: var(--bg-hover); }
+.host-detail-body .claude-desktop-setup {
+  min-height: 44px;
+  width: calc(100% + 12px);
+  margin-inline: -6px;
+  padding-inline: 6px;
+  font-size: var(--picker-body);
+}
+.host-detail-body .claude-desktop-setup :is(small, span:last-child) { font-size: var(--type-caption); }
+.host-detail-body .claude-desktop-setup + .host-quota-details { border-top: 1px solid var(--border); }
 .host-picker-dropdown .picker-empty { padding: 20px 8px 12px; text-align: center; }
 .picker-empty h3 { font-size: 17px; font-weight: 600; }
 .picker-empty p, .picker-message {

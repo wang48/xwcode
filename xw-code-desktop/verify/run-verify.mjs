@@ -1227,8 +1227,8 @@ async function main() {
           hostManifest.adapter?.bundled === false,
           hostManifest.adapter?.reason ?? 'missing manifest adapter.bundled flag',
         )
-        if (backendIds.includes('claude')) {
-          record('Claude backend available via user adapter', true, backendIds.join(','))
+        if (hostHealth.body?.acp?.availableBackends?.includes('claude')) {
+          record('Claude session backend ready', hostHealth.body.acp.available === true, hostHealth.body.acp.state)
         }
       }
     }

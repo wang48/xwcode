@@ -55,6 +55,6 @@ docker compose up -d --build
 
 ## 项目说明
 
-Claude Code 需要主机已登录的官方 CLI 和独立安装的 ACP 适配器。Claude Desktop 适配限 Code 标签页中可核对的本地会话。手机可交还输入，在原电脑上确认恢复。各官方客户端的支持条件和未实测范围见[原生会话交接](docs/COMPATIBILITY.md#在原电脑继续)。
+在原电脑上点「切换电脑」，再点本机名称旁的 ⓘ，在「Claude 桌面端」一行点「管理」。也可以从「设置 → 我的电脑」进入。首次点「启用」时，核对账号和权限后确认。重启后会保留选择。搜索「桌面端」即可找到已核实的本地 Code 会话。兼容且已登录的官方 CLI 支持文字续聊，新建和工具审批需另装 ACP 适配器。从 RC.21 起提供此入口。官方 Code 原窗口与 XW Code 的双向续聊仍待实测。[支持条件和验证范围](docs/COMPATIBILITY.md#claude-的交还与恢复)
 
 XW Code 使用 DSH Remote 的 Host 运行时、协议和 Relay。项目自身代码采用 MIT 许可。[上游与归属](docs/UPSTREAM.md) · [许可证](LICENSE) · [参与开发](CONTRIBUTING.md)

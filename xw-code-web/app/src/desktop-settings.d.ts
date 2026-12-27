@@ -26,7 +26,10 @@ interface Window {
     getHostStatus(): Promise<{
       hostDeviceId?: string
       hostStatus?: string
+      hostOnline?: boolean
       localHost?: boolean
+      localHostSection?: string
+      claudeDesktopSetup?: 'off' | 'unavailable' | 'enabled'
       updatePending?: boolean
       sharedDsh?: boolean
     }>

@@ -63,6 +63,7 @@ export function useHostPopoverPosition(ref: RefObject<HTMLElement | null>, enabl
       const available = rail ? Math.min(bottom - top, Math.max(96, edge - top)) : bottom - below
       panel.style.maxWidth = Math.max(0, viewportWidth - gap * 2) + 'px'
       panel.style.maxHeight = Math.max(0, Math.min(480, available)) + 'px'
+      if (rail) panel.style.setProperty('--rail-space-below', Math.max(0, bottom - edge) + 'px')
       const desiredLeft = railBounds ? railBounds.right + gap : (bounds ? bounds.left + bounds.width / 2 : viewportLeft + viewportWidth / 2) - panel.offsetWidth / 2
       panel.style.left = Math.max(viewportLeft + gap, Math.min(desiredLeft, viewportLeft + viewportWidth - panel.offsetWidth - gap)) + 'px'
       panel.style.top = edge + 'px'

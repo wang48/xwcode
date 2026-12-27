@@ -19,6 +19,7 @@ function resetHostManagement() {
   invitePending = false
   hostsLoading = false
   hostDirectory = null
+  if (hostDetailsRoute) el('join-actions').before(el('claude-desktop'))
   hostDetailsRoute = null
   hostListScroll = 0
   if (addHostDialog.open) addHostDialog.close()
@@ -26,6 +27,7 @@ function resetHostManagement() {
   renderHostDirectory('正在读取电脑列表…')
   sharingSnapshot = undefined
   el('computer-sharing').hidden = true
+  el('claude-desktop').hidden = true
 }
 
 function hostStatus(host) {
@@ -80,6 +82,7 @@ function renderHostDirectory(message) {
   const selected = hosts.find(host => host.section === hostDetailsRoute)
   el('managed-host-overview').hidden = Boolean(hostDetailsRoute)
   el('managed-host-detail').hidden = !hostDetailsRoute
+  if (hostDetailsRoute) renderClaudeDesktop(sharingSnapshot?.claudeDesktop)
   if (hostDetailsRoute && !selected) {
     // The host can be removed or its account switched while the user is away.
     // Keep Back available even if this history entry no longer resolves.
@@ -168,7 +171,60 @@ function renderJoin(data, mayJoin, same) {
     await refreshManagedHosts()
   })
 }
+function claudeDesktopDetail(access) {
+  if (access.stopping) return ''
+  if (!access.enabled) return '启用后可查看这台电脑上 Claude 的本地 Code 会话。'
+  if (!access.mode) return ''
+  const result = access.catalog
+  if (!result) return '等待核对会话。请保持这台电脑在线。'
+  if (result.count > 0) return `已找到 ${result.count} 条本机 Code 会话。回到会话列表，搜索「桌面端」。`
+  return {
+    empty: '未找到本机记录。请在 Claude 的 Code 标签页打开本地项目。',
+    unreadable: '无法读取会话记录。请检查 XW Code 的文件访问权限。',
+    identity: '无法确认会话编号。请在 Claude 的 Code 标签页重新打开原会话。',
+    excluded: '未找到可用的本地 Code 会话。已归档、远程和普通聊天不会显示。',
+    pending: '会话正在导入或回退。请在 Claude 的 Code 标签页完成或取消操作，再刷新会话列表。',
+    project: '无法打开原项目。请确认项目文件夹或工作树仍在原位置。',
+    history: '无法读取本机历史。请在这台电脑的 Claude 中确认能打开原会话。',
+    mismatch: '会话记录与本机历史不符。请在 Claude 中核对原项目和会话。',
+    conflict: '同一会话的多条记录有冲突。请在 Claude 中核对原项目和归档状态。',
+  }[result.reason] ?? '未找到可核对的本地 Code 会话。'
+}
+function canManageClaudeDesktop(access) {
+  if (!access || !bridge.setClaudeDesktop || (access.section ?? 'hosts') !== currentSection) return false
+  if (currentSection === 'hosts') return true
+  return hostDetailsRoute === currentSection && hostDirectory?.thisHostId && hostDirectory.hosts.some(host =>
+    host.section === hostDetailsRoute && host.deviceId === hostDirectory.thisHostId)
+}
+function renderClaudeDesktop(access) {
+  const row = el('claude-desktop')
+  row.hidden = !canManageClaudeDesktop(access)
+  const detail = el('claude-desktop-detail')
+  const text = row.hidden ? '' : claudeDesktopDetail(access)
+  if (detail.textContent !== text) detail.textContent = text
+  if (row.hidden) return
+  const button = el('toggle-claude-desktop')
+  const mode = { read: '仅查看', text: '可文字续聊', acp: '可使用工具' }[access.mode]
+  el('claude-desktop-status').textContent = access.stopping ? `${mode} · 重启 XW Code 后停用`
+    : mode || (access.enabled ? '已授权，暂不可用，请停用后重新启用' : sharingBusy ? '正在确认…' : '未启用')
+  button.textContent = access.enabled ? '停用' : '启用'
+  button.setAttribute('aria-label', `${button.textContent} Claude 桌面端`)
+  button.disabled = sharingBusy || access.busy
+}
+el('toggle-claude-desktop').onclick = () => run(async () => {
+  const access = sharingSnapshot?.claudeDesktop
+  if (!canManageClaudeDesktop(access) || sharingBusy || access.busy) return
+  sharingBusy = true
+  renderClaudeDesktop(access)
+  try {
+    await bridge.setClaudeDesktop(!access.enabled, access.token)
+  } finally {
+    sharingBusy = false
+    await refreshSharing()
+  }
+})
 function renderSharing(data) {
+  renderClaudeDesktop(data.claudeDesktop)
   const current = data.target
   const same = current && current.endpoint === hostDirectory?.endpoint && current.account === hostDirectory?.account
   const mayJoin = !data.error && data.canJoin && hostDirectory?.account && (!current || same) && !current?.enabled
@@ -278,6 +334,11 @@ function isHostDetailsRoute(section) {
 function selectHostManagement(section, from) {
   const joining = joiningComputer()
   if (from !== section) {
+    // A directory read or a sharing offer may still belong to the old page.
+    hostRequest++
+    hostsLoading = false
+    sharingSnapshot = undefined
+    renderClaudeDesktop(null)
     if (section === 'invite' && from !== 'invite-setup') inviteFromHosts = from === 'hosts'
     invitePending = section === 'invite'
     if (addHostDialog.open) addHostDialog.close()
@@ -289,6 +350,8 @@ function selectHostManagement(section, from) {
   const previous = hostDetailsRoute
   hostDetailsRoute = isHostDetailsRoute(section) ? section : null
   if (previous !== hostDetailsRoute) {
+    // Move the existing control so search and keyboard navigation keep the same target.
+    el(hostDetailsRoute ? 'managed-host-properties' : 'join-actions').before(el('claude-desktop'))
     if (addHostDialog.open) addHostDialog.close()
     if (removeHostDialog.open) removeHostDialog.close()
   }

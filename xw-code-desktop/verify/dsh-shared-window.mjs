@@ -248,6 +248,9 @@ async function verify() {
   const shared = await startDsh('shared', serverUrl)
   const host = await connectShared()
   if (published) console.log('PASS Harness unlocked the enrolled desktop Host over IPC without an account password')
+  // Exercise the installed adapter's route resolver with the loopback model, before opening a session.
+  assert.deepEqual(await client.backendAccountQuota('harness'), { status: 'unavailable', reason: 'custom-provider' })
+  console.log('PASS the installed DSH adapter identifies the custom wallet endpoint')
   const created = await client.createSession({ backend: 'harness', cwd })
   assert.equal(created.workspaceId, workspaceId, 'XW should resolve cwd to the existing native workspace')
   const added = created.sessionId

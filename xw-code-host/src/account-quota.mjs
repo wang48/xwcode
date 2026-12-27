@@ -73,6 +73,22 @@ const apiWallets = z.object({balance_infos: z.array(z.object({
   currency: wallet.shape.currency, total_balance: amount, topped_up_balance: amount, granted_balance: amount,
 }))})
 
+const balanceURL = 'https://api.deepseek.com/user/balance'
+
+async function walletAuthorization(connection, signal) {
+  if (connection.readKey) {
+    const key = await connection.readKey()
+    return key ? 'Bearer ' + key : undefined
+  }
+  // Without a connected route Harness can fall back to a different, default key.
+  const {auth} = connection
+  if (auth?.routeKind('deepseek-official') !== 'api-key') return
+  const grant = await auth.authorize({
+    consumer: 'xw-code-host', accepts: ['api-key'], billing: 'api-key', destination: {url: balanceURL},
+  }, signal)
+  if (grant?.kind === 'api-key' && grant.endpoint === balanceURL) return grant.headers.authorization
+}
+
 // Platform sign-in and API-key billing are separate supported Harness login modes.
 // Check the actual model route before resolving its key. A custom proxy may use the same key name.
 export async function readDshApiWallet(connection, signal, request = fetch) {
@@ -80,10 +96,12 @@ export async function readDshApiWallet(connection, signal, request = fetch) {
   const route = new URL(connection.baseURL)
   if (route.origin !== 'https://api.deepseek.com' || route.username || route.password || route.search || route.hash ||
       !['/', '/v1', '/v1/', '/anthropic', '/anthropic/'].includes(route.pathname)) return {status: 'custom-provider'}
-  const key = await connection.readKey()
-  if (!key) return null
-  const response = await request('https://api.deepseek.com/user/balance', {
-    headers: {Authorization: 'Bearer ' + key, Accept: 'application/json'}, redirect: 'error', signal,
+  signal.throwIfAborted()
+  const authorization = await walletAuthorization(connection, signal)
+  signal.throwIfAborted()
+  if (!authorization) return null
+  const response = await request(balanceURL, {
+    headers: {Authorization: authorization, Accept: 'application/json'}, redirect: 'error', signal,
   })
   if (response.status === 401 || response.status === 403) return {status: 'key-rejected'}
   if (!response.ok) return {status: 'failed'}

@@ -48,6 +48,10 @@ export class HostPluginRuntime extends UpstreamRuntime {
         }
       }
     }
+    // The pinned runtime otherwise starts ACP in the background after enabling
+    // it. The first connected client can then cache an unavailable Claude for
+    // the whole connection. Settle local discovery before advertising it.
+    if (this.acp.enabledBackends().includes('claude')) await this.acp.start()
     await super.start()
     const notify = (event, backend) => {
       if (!this.closed && this.connections.connectionCount()) {
@@ -85,7 +89,14 @@ export class HostPluginRuntime extends UpstreamRuntime {
       capabilities.push(hostExtension.codexSubmit, hostExtension.codexNativeQueue, hostExtension.codexQueueManagement, hostExtension.codexQuota, hostExtension.codexServiceTier)
     }
     if (this.localGateway?.supportsCarrier === true) capabilities.push(hostExtension.dshQuota)
-    if (capabilities.includes('agent.acp.claude.v1')) capabilities.push(hostExtension.claudeInput)
+    if (capabilities.includes('agent.acp.claude.v1')) {
+      const mode = this.acp.desktopMode
+      if (mode) capabilities.push(hostExtension.claudeDesktop)
+      if (mode === 'text') capabilities.push(hostExtension.claudeDesktopText)
+      if (mode !== 'read') capabilities.push(hostExtension.claudeInput)
+      if (mode === 'read' || mode === 'text') return capabilities.filter(cap =>
+        cap !== 'agent.acp.workspace-files.v1' && cap !== 'agent.acp.terminal.v1')
+    }
     return capabilities
   }
 }

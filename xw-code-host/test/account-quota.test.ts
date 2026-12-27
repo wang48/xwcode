@@ -114,3 +114,43 @@ test('authenticated quota reads use native account APIs and project only wallet 
   assert.deepEqual(await readDshApiWallet(official, signal, () => new Response(null, {status: 401})), {status: 'key-rejected'})
   assert.deepEqual(await readDshApiWallet(official, signal, () => new Response(null, {status: 503})), {status: 'failed'})
 })
+
+test('DSH delegates wallet authorization only to the connected API-key route at the official destination', async () => {
+  const {readDshApiWallet} = await import(new URL('../src/account-quota.mjs', import.meta.url).href)
+  const url = 'https://api.deepseek.com/user/balance'
+  const signal = new AbortController().signal
+  const baseURL = 'https://api.deepseek.com/anthropic'
+  const authorization = {kind: 'api-key', endpoint: url, headers: {authorization: 'Bearer fixture', extra: 'private'}}
+  let result: typeof authorization | undefined = authorization
+  let authorizations = 0
+  const auth = {
+    routeKind: (name: string) => name === 'deepseek-official' ? 'api-key' : undefined,
+    async authorize(input: unknown, cancellation: AbortSignal) {
+      authorizations++
+      assert.deepEqual(input, {consumer: 'xw-code-host', accepts: ['api-key'], billing: 'api-key', destination: {url}})
+      assert.equal(cancellation, signal)
+      return result
+    },
+  }
+  for (const custom of ['http://127.0.0.1:9876', 'https://api.deepseek.com/other']) {
+    assert.deepEqual(await readDshApiWallet({baseURL: custom, auth}, signal, assert.fail), {status: 'custom-provider'})
+  }
+  const detached = {...auth, routeKind: () => undefined}
+  assert.equal(await readDshApiWallet({baseURL, auth: detached}, signal, assert.fail), null)
+  assert.equal(authorizations, 0)
+  const connection = {baseURL, auth}
+  const value = await readDshApiWallet(connection, signal, (target: string, init: RequestInit) => {
+    assert.equal(target, url)
+    assert.equal(init.signal, signal)
+    assert.equal(init.redirect, 'error')
+    assert.deepEqual(init.headers, {Authorization: 'Bearer fixture', Accept: 'application/json'})
+    return Response.json({balance_infos: [{currency: 'CNY', total_balance: '3.50', topped_up_balance: '3.25', granted_balance: '0.25'}]})
+  })
+  assert.equal(authorizations, 1)
+  assert.equal(value.totalWallets[0].balance, '3.50')
+  for (result of [undefined, {...authorization, kind: 'account'}, {...authorization, endpoint: 'https://example.invalid/'}]) {
+    assert.equal(await readDshApiWallet(connection, signal, assert.fail), null)
+  }
+  await assert.rejects(readDshApiWallet(connection, AbortSignal.abort(), assert.fail), {name: 'AbortError'})
+  assert.equal(authorizations, 4)
+})

@@ -46,6 +46,7 @@ interface StandaloneOptions {
   codexEnabled: boolean
   codexBinary: string
   claudeEnabled: boolean
+  desktopMode?: 'acp' | 'text' | 'read'
   claudeCommand: string
   claudeArgs: string[]
 }
@@ -94,6 +95,14 @@ function parseArgs(argv: string[], env: NodeJS.ProcessEnv): StandaloneOptions {
   const dataDir = resolve(str('data-dir', env.DSH_HOST_DATA_DIR ?? hostPath(homedir())))
   const adapter = resolve(str('claude-command', env.DSH_HOST_CLAUDE_COMMAND ?? defaultClaudeAdapter()))
   const rawArgs = str('claude-args', env.DSH_HOST_CLAUDE_ARGS ?? '')
+  const acp = existsSync(adapter) || rawArgs !== ''
+  // Desktop modes are opt-in from the local shell, never from an RPC. No
+  // inference from process.cwd() or a user's presence in the CLI inventory.
+  const mode = env.XW_CLAUDE_DESKTOP
+  const cli = env.CLAUDE_CODE_EXECUTABLE
+  const desktopMode = mode === 'text' && cli && resolve(cli) === cli && existsSync(cli) &&
+      (process.platform !== 'win32' || /\.exe$/i.test(cli)) ? 'text'
+    : mode === 'acp' && acp ? 'acp' : mode === 'read' || mode === 'text' || mode === 'acp' ? 'read' : undefined
   return {
     serverUrl: normalizeServerUrl(str('server-url', env.DSH_SERVER_URL ?? DEFAULT_REMOTE_SERVER_URL).replace(/\/+$/, '')),
     email: str('email', env.DSH_SERVER_ACCOUNT ?? ''),
@@ -106,8 +115,9 @@ function parseArgs(argv: string[], env: NodeJS.ProcessEnv): StandaloneOptions {
     logLevel: (str('log-level', env.DSH_HOST_LOG_LEVEL ?? 'info') as LogLevel),
     codexEnabled: bool('codex', env.DSH_HOST_CODEX !== '0'),
     codexBinary: str('codex-binary', env.DSH_HOST_CODEX_BINARY ?? 'codex'),
-    claudeEnabled: bool('claude', env.DSH_HOST_CLAUDE !== '0') && (existsSync(adapter) || rawArgs !== ''),
-    claudeCommand: resolve(str('claude-node', env.DSH_HOST_CLAUDE_NODE ?? process.execPath)),
+    claudeEnabled: bool('claude', env.DSH_HOST_CLAUDE !== '0') && (acp || !!desktopMode),
+    desktopMode,
+    claudeCommand: desktopMode === 'text' ? cli! : resolve(str('claude-node', env.DSH_HOST_CLAUDE_NODE ?? process.execPath)),
     claudeArgs: rawArgs === '' ? [adapter] : rawArgs.split(' ').filter(Boolean),
   }
 }
@@ -159,7 +169,9 @@ function startHealthServer(
     if (req.method !== 'GET') { json(res, 405, { error: 'method_not_allowed' }); return }
     if (url.pathname === '/health' || url.pathname === '/') {
       const value = state()
-      json(res, value.status === 'error' ? 503 : 200, value)
+      // The desktop polls /health. Inventory only says which executables exist,
+      // while ACP readiness and the effective Desktop mode can change at runtime.
+      json(res, value.status === 'error' ? 503 : 200, { ...value, acp: runtime()?.acpStatus() })
       return
     }
     if (url.pathname === '/agents') {
@@ -308,7 +320,8 @@ export async function startHost(localGateway?: import('../vendor/ds-harness-remo
     await api.loadStoredPolicy()
 
     const calls = options.claudeEnabled
-      ? [{ id: 'claude', enabled: true, command: options.claudeCommand, args: options.claudeArgs, cwd: process.cwd() }]
+      ? [{ id: 'claude', enabled: true, command: options.claudeCommand, args: options.claudeArgs,
+        cwd: process.cwd(), desktopMode: options.desktopMode }]
       : []
     const config = {
       enabled: true,

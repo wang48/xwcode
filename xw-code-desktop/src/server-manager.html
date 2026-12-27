@@ -147,6 +147,14 @@
           <button type="button" id="revoke-sharing" class="danger" hidden>解除配对</button>
         </div>
       </div>
+      <div id="claude-desktop" class="setting-row" data-keywords="Claude 桌面端 Code 项目会话" hidden>
+        <div class="sharing-label">
+          <svg aria-hidden="true"><use href="#i-chat"/></svg>
+          <div><strong>Claude 桌面端</strong><p id="claude-desktop-status" role="status"></p>
+            <p id="claude-desktop-detail" role="status"></p></div>
+        </div>
+        <button type="button" id="toggle-claude-desktop" aria-describedby="claude-desktop-status claude-desktop-detail" aria-haspopup="dialog">启用</button>
+      </div>
       <div id="join-actions" hidden>
         <button type="button" id="join-retry" hidden>重新检查</button>
         <button type="button" id="join-back" class="flow-link">取消</button>
@@ -661,8 +669,9 @@ function setComputerBusy(busy) {
   document.querySelector('.settings-sidebar').inert = busy
 }
 function navigatePage(page) {
-  const directory = selectPage(page)
+  // The following sharing request must use the destination's authorization scope.
   settingsView?.selectSection(page)
+  const directory = selectPage(page)
   if (page === 'pairing') void run(refresh)
   return directory
 }

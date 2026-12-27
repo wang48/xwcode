@@ -1,4 +1,5 @@
 import type { AgentBackend } from '../lib/types.js'
+import type { ClaudeMode } from '../lib/host-runtime-capabilities.js'
 
 export interface BackendMeta {
   label: string
@@ -21,7 +22,7 @@ export const BACKEND_META: Record<AgentBackend, BackendMeta> = {
   claude: {
     label: 'Claude',
     short: 'Claude',
-    description: 'Claude Code ACP',
+    description: 'Claude Code',
   },
   cursor: {
     label: 'Cursor',
@@ -71,6 +72,20 @@ export function backendLabel(backend: AgentBackend): string {
 
 export function isHarnessBackend(backend: AgentBackend): boolean {
   return backend === 'harness'
+}
+
+export function claudeModeHint(mode: ClaudeMode) {
+  switch (mode) {
+    case 'unavailable': return '请在主机的「设置 → 我的电脑 → Claude 桌面端」中点「启用」。'
+    case 'desktop-read-only': return '当前只能查看。要发送文字，请在原电脑上登录支持续聊的 Claude Code CLI，然后在 XW Code 设置中停用并重新启用 Claude 桌面端。'
+    case 'desktop-text': return '仅可向已有的桌面端会话发送文字。新建会话、切换模型和使用工具需要 ACP 适配器。'
+    case 'read-only': return '此主机尚未启用 Claude 输入。请检查主机上的 Claude CLI 登录、ACP 适配器和 Host 版本。'
+    case 'acp': return undefined
+  }
+}
+
+export function ClaudeDesktopBadge() {
+  return <span className="backend-badge backend-badge-muted" title="Claude Desktop · Code">桌面端</span>
 }
 
 export function BackendBadge({

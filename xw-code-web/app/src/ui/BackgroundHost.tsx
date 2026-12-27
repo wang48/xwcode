@@ -40,12 +40,22 @@ export function BackgroundHost({ host, client, activity, sources, onCatalog }: P
       if (!available) {
         try {
           const backends = await client.agentBackends()
+          if (stopped || client.getState() !== 'connected') return
           available = backends.filter(b => b.available && sources.includes(b.backend)).map(b => b.backend)
+          // A stopped Desktop-only backend will never produce a fresh list.
+          if (backends.some(b => b.backend === 'claude' && !b.available) && client.hostRuntimeCapabilities?.()?.claudeDesktop === 'unsupported') {
+            onCatalog(host, 'claude', { workspaces: [], sessions: [] })
+          }
         } catch { return }
       }
       if (!stopped) available.forEach(source => void read(source))
     }
     const unsubscribe = client.onEvent(event => {
+      if (event.type === 'codex/ready' && sources.includes('codex')) {
+        available = undefined
+        void sync()
+        return
+      }
       if (event.type !== 'catalog/changed' || !sources.includes(event.backend) || timer !== undefined) return
       timer = setTimeout(() => { timer = undefined; void sync() }, 800)
     })

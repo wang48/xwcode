@@ -55,6 +55,6 @@ Sign in at the configured address, then pair the computer running your agent wit
 
 ## Project notes
 
-Claude Code requires a signed-in CLI and a separately installed ACP adapter on the host. Claude Desktop integration is limited to verifiable local Code tab sessions. Release input on the phone and confirm the resume request on the original computer. [Agent requirements and testing limits](docs/COMPATIBILITY.md#在原电脑继续)
+On the original computer, open Switch computer, select ⓘ next to this computer, then choose Manage beside Claude Desktop. You can also go to Settings → My computers. Choose Enable and confirm the account and permissions. XW Code remembers your choice across restarts. Search for “Claude Desktop” to find verified local Code sessions. A compatible, signed-in Claude Code CLI can continue text conversations. New sessions and tool approvals require a separate ACP adapter. This setting is available from RC.21. Two-way continuation in the original Claude Desktop Code window still needs testing. [Agent requirements and testing limits](docs/COMPATIBILITY.md#claude-的交还与恢复)
 
 XW Code uses the DSH Remote Host runtime, protocol, and Relay. XW Code’s own code is MIT-licensed. [Upstream credits](docs/UPSTREAM.md) · [License](LICENSE) · [Contributing](CONTRIBUTING.md)

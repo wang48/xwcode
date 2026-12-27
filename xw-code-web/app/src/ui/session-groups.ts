@@ -22,6 +22,7 @@ export function replaceCatalogSource<T extends { backend?: AgentBackend }>(previ
 }
 
 export type HostFilter = 'all' | string
+export type SourceNotices = Partial<Record<AgentBackend, string>>
 
 export interface CatalogSnapshot {
   host: RemoteHostInfo
@@ -43,6 +44,11 @@ export interface SessionGroup {
   latest: number
 }
 
+export function matchesClaudeDesktop(query: string): boolean {
+  const name = query.trim().toLowerCase()
+  return '桌面端'.includes(name) || 'claude desktop'.includes(name) || 'claude 桌面端'.includes(name)
+}
+
 function matchesQuery(
   session: SessionInfo,
   workspace: WorkspaceInfo | undefined,
@@ -50,6 +56,7 @@ function matchesQuery(
   query: string,
 ): boolean {
   if (query === '') return true
+  if (session.claudeDesktop && matchesClaudeDesktop(query)) return true
   return [session.title, workspace?.title ?? '未分组', hostName, workspace?.path, session.cwd, session.sessionId]
     .some(value => value?.toLowerCase().includes(query))
 }

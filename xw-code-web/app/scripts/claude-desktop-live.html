@@ -1,0 +1,237 @@
+<!doctype html>
+<html lang="zh-CN">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'">
+<title>Claude Desktop 续聊核对 · XW Code</title>
+<style>
+  :root { color-scheme: light dark; --ink: #181818; --paper: #fff; --soft: #f5f5f5; --line: #ddd; --muted: #616161 }
+  @media (prefers-color-scheme: dark) { :root { --ink: #f4f4f4; --paper: #181818; --soft: #262626; --line: #424242; --muted: #b7b7b7 } }
+  * { box-sizing: border-box }
+  body { margin: 0 auto; padding: 0 24px 36px; max-width: 708px; color: var(--ink); background: var(--paper); font: 15px/1.65 -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif }
+  header, .row, .sample { display: flex; align-items: center; justify-content: space-between; gap: 12px }
+  header { border-bottom: 1px solid var(--line); height: 68px }
+  header b { font-size: 17px; letter-spacing: -.4px }
+  header span, footer, #progress { font-size: 13px; color: var(--muted) }
+  svg { vertical-align: -.18em; margin-right: 5px }
+  h1 { font-size: clamp(22px, 5vw, 30px); margin: 36px 0 8px; line-height: 1.35; letter-spacing: -.03em }
+  h2 { font-size: 20px; margin: 6px 0 8px; line-height: 1.5 }
+  p { margin: 0 0 16px }
+  .intro, #action { color: var(--muted) }
+  nav { display: grid; grid-template-columns: 1fr 1fr; column-gap: 24px; margin: 20px 0 12px }
+  nav div { display: grid; align-items: center; grid-template-columns: max-content repeat(2, minmax(0, 1fr)); gap: 8px; border-bottom: 1px solid var(--line) }
+  nav span { color: var(--muted); font-size: 13px }
+  button, input { font: inherit; color: inherit; min-height: 44px; border-radius: 9px; border: 0; background: none; padding: 0 16px }
+  button { cursor: pointer; font-weight: 500 }
+  button:focus-visible, input:focus-visible, h2:focus-visible { outline: 2px solid var(--ink); outline-offset: 3px }
+  button:disabled { opacity: .45; cursor: default }
+  nav button, #reset { color: var(--muted); padding: 0; font-size: 14px }
+  nav button { border-radius: 0; border-bottom: 2px solid transparent; margin-bottom: -1px; font-size: 15px; line-height: 1.35; white-space: pre-line }
+  nav button[aria-pressed=true] { border-color: var(--ink); font-weight: 600; color: var(--ink) }
+  #reset:hover { text-decoration: underline }
+  .sample { background: var(--soft); padding: 14px 12px 14px 16px; border-radius: 12px; margin: 18px 0 }
+  #prompt { overflow-wrap: anywhere; font-size: 16px; user-select: all }
+  #copy { background: var(--paper); border: 1px solid var(--line); flex-shrink: 0; padding: 0 12px; font-size: 14px; user-select: none }
+  #pick, #next { background: var(--ink); color: var(--paper) }
+  #code { border: 1px solid var(--line); min-width: 0; width: 175px; font: 16px monospace }
+  #answer { display: flex; gap: 10px; flex-wrap: wrap }
+  #status { margin: 12px 0 0; font-weight: 550; overflow-wrap: anywhere }
+  footer { margin-top: 28px; padding-top: 16px; border-top: 1px solid var(--line) }
+  [hidden] { display: none !important }
+  @media (max-width: 660px) { nav { grid-template-columns: 1fr } }
+  @media (max-width: 460px) { body { padding-inline: 16px } header { height: 54px } h1 { margin-top: 22px } nav button { font-size: 14px } .sample { align-items: flex-start } }
+</style>
+<header><b>XW Code</b><span><svg aria-hidden="true" width="15" height="15" viewBox="0 0 20 20" stroke="currentColor" stroke-width="1.6" fill="none"><rect x="3" y="8" width="14" height="10" rx="2"/><path d="M6 8V6a4 4 0 0 1 8 0v2M10 12v2"/></svg>离线核对</span></header>
+<main>
+  <h1>Claude Desktop 续聊核对</h1>
+  <p class="intro">请在独立系统用户或专用测试机上，用测试账号和本地空项目核对。发送消息可能计费。请保持本页打开，刷新会清空进度。</p>
+  <nav aria-label="测试方向">
+    <div role="group" aria-labelledby="dualLabel">
+      <span id="dualLabel">两个窗口</span>
+      <button id="dual" aria-pressed="true">Claude 先发</button>
+      <button id="xw" aria-pressed="false">XW 先发</button>
+    </div>
+    <div role="group" aria-labelledby="mobileLabel">
+      <span id="mobileLabel">实体手机</span>
+      <button id="desktop" aria-pressed="false">电脑先发</button>
+      <button id="phone" aria-pressed="false">手机先发</button>
+    </div>
+  </nav>
+  <p id="route"></p>
+  <div class="row"><span id="progress"></span><button id="reset">重测此方向</button></div>
+  <h2 id="title" tabindex="-1" aria-describedby="route progress"></h2>
+  <p id="instruction"></p>
+  <div class="sample" id="sample"><span id="prompt"></span><button id="copy">复制</button></div>
+  <p id="action"></p>
+  <input type="file" id="file" accept=".md,text/markdown" hidden>
+  <button id="pick"></button>
+  <div id="answer" hidden>
+    <input id="code" aria-label="在接收端看到的第二轮回复" aria-describedby="action status" placeholder="6 位代号" autocapitalize="characters" autocomplete="off" spellcheck="false">
+    <button id="next">核对回复</button>
+  </div>
+  <p id="status" role="status"></p>
+  <noscript>请下载此页并用浏览器打开，允许本页执行本地脚本。</noscript>
+</main>
+<footer>
+  <p>遇到占用或待审批，请等任务和审批结束。必要时正常关闭占用的官方 Code 会话，返回时重开同一条。不要强退、重发、另建或同时在两端输入。</p>
+  <p>只选本次测试的 .md 日志，每份最大 64 KiB。文件仅在浏览器内核对，不上传、不保存。日志一致不能证明每轮由哪个窗口或设备发出。请另行留存脱敏的真实窗口收发画面。</p>
+</footer>
+<script id="checks">
+// Deliberately recognize only these short, plain-text exchanges. XW Markdown
+// does not escape arbitrary message bodies and is not a signed device record.
+function prompts(a, b) {
+  return [
+    `请记住第一个代号 ${a}，只回复 OK。不要使用工具。`,
+    `请记住第二个代号 ${b}，只回复第一个代号。不要使用工具。`,
+    '请倒序回复两个代号，用英文冒号隔开，不加空格或其他文字。不要使用工具。',
+  ]
+}
+function checkLog(text, run, other) {
+  const { a, b, phone, initial } = run
+  const [title, gap, time, idLine, host, project, ...body] = text.replace(/^\uFEFF/, '').replace(/\r\n/g, '\n').split('\n')
+  const id = idLine?.match(/^- 会话 ID：claude:([a-f\d]{8}(?:-[a-f\d]{4}){3}-[a-f\d]{12})$/i)?.[1].toLowerCase()
+  if (!/^# .*\S/.test(title) || gap !== '' || !/^- 导出时间：.*\S/.test(time) || !id) throw Error('请选择 XW Code 导出的完整 Claude 日志，需含标题、导出时间和原生会话 ID。')
+  if (!/^- 主机：.+（.+）$/.test(host) || !/^- 工作区：.+（(?:\/|[A-Za-z]:\\).+）$/.test(project)) throw Error('缺少电脑或项目目录。请重新打开测试会话后再导出。')
+  const linked = body[0] === '- 桌面关联：Claude Desktop · Code'
+  if (linked) body.shift()
+  const beforeHandoff = (phone || run.xw) && !initial
+  if (beforeHandoff && linked) throw Error(`这份日志已关联桌面。请选择先在${phone ? '手机' : ' XW Code 桌面端'}新建会话后、交给官方 Code 前导出的第一轮日志。`)
+  if (!beforeHandoff && !linked) throw Error('未找到桌面关联。请使用最新开发版，确认该会话带「桌面端」标记后重新导出。')
+  if (initial && initial.id !== id) throw Error('两份日志不是同一个原生会话。请回到最初的会话，不要新建或分叉。')
+  if (other?.id === id) throw Error('另一方向已经用过这条会话。请新建不同的测试会话。')
+  for (const prior of [initial, other]) {
+    if (prior && (prior.host !== host || prior.project !== project)) throw Error('电脑或工作区不同。请检查是否选错电脑、目录或工作树。')
+  }
+  const replies = ['OK', a, `${b}:${a}`]
+  const expected = prompts(a, b).slice(0, initial ? 3 : 1).map((q, i) => `## 用户\n\n${q}\n\n## 助手\n\n${replies[i]}`).join('\n\n')
+  if (body.some(line => line === '### 思考' || line.startsWith('### 工具 · '))) throw Error('日志含思考或工具记录，无法自动核对。请保留原文件，直接在两端核对问答。')
+  if (body.shift() !== '' || body.join('\n').trimEnd() !== expected) throw Error('问答与本轮不符。请核对文件、消息顺序、重复、遗漏和回复格式。')
+  return { id, host, project }
+}
+</script>
+<script>
+  const $ = id => document.getElementById(id)
+  const token = () => crypto.getRandomValues(new Uint32Array(1))[0].toString(16).padStart(8, '0').slice(0, 6).toUpperCase()
+  // Only the two phone directions share a test machine and workspace.
+  const modes = {
+    dual: { route: '官方 Code → XW Code 桌面端 → 原 Code 窗口。无需手机。' },
+    xw: { route: 'XW Code 桌面端 → 官方 Code → XW Code 桌面端。需 ACP。', xw: true },
+    desktop: { route: '官方 Code → 手机浏览器中的 XW Code → 原 Code 窗口。', peer: 'phone' },
+    phone: { route: '手机浏览器中的 XW Code → 官方 Code → 手机。需 ACP。', phone: true, peer: 'desktop' },
+  }
+  function newRun(key) {
+    const a = token()
+    let b
+    do { b = token() } while (a === b)
+    return { ...modes[key], a, b, step: 0, answer: '' }
+  }
+  const runs = {}
+  let active = 'dual', revision = 0
+  const download = '点「＋ → 下载日志」，在本页选择下载的 .md 文件。'
+  const release = '等回复和审批结束，点会话标题，选「交还 Claude 输入」，等交还成功。'
+  function guide({ step, peer, phone, xw }) {
+    if (step === 3) {
+      const both = runs[peer]?.step === 3
+      return [both ? '手机两个方向的日志都一致' : '这个方向的两份日志一致',
+        '原生会话 ID、电脑名称与平台、工作区、桌面关联和三轮问答符合预期。日志不能证明消息由哪个窗口发出，请另留脱敏的真实收发画面。',
+        peer && !both ? '请切到另一个手机方向，在同一项目新建另一条会话。' : '请另行核对重启后的原会话，确认消息没有重复、遗漏或分叉。']
+    }
+    const client = peer ? '手机浏览器' : ' XW Code 桌面端'
+    if (phone || xw) return [
+      [`在${phone ? '手机上' : ' XW Code 桌面端'}新建 Claude 会话`,
+        `原电脑需启用 ACP，且「Claude 桌面端」显示「可使用工具」。请在${client}中选择原电脑和测试项目。`,
+        `收到 OK 后，先在${client}中${download}此时先不要在官方 Code 里打开这条会话。`],
+      ['在官方 Code 标签页发第二轮',
+        (phone ? '在手机点标题交还输入，再用原电脑的 XW Code 打开同一会话。' : '') + '在 XW Code 桌面端点标题，选「在 Claude 桌面端继续」，核对目录和会话 ID 后确认。先在官方 Code 里看到第一轮，再发送。',
+        `等任务和审批结束，正常关闭占用会话的 Code 窗口。回到${client}，在下方输入原会话里显示的第二轮回复代号。`],
+      [`回到${client}发第三轮`,
+        '确认原会话 ID 未变且已显示「桌面端」标记。只发送下方文字。',
+        `${release}在官方 Code 原会话确认第三轮问答可见。回到${client}，${download}`],
+    ][step]
+    return [
+      ['在 Claude Desktop 的 Code 标签页发第一轮',
+        '在 XW Code 点「切换电脑 → 本机旁的 ⓘ → Claude 桌面端 → 管理」。显示「可文字续聊」即可测试，无需 ACP。「可使用工具」也可以，「仅查看」不能发送。请在官方 Code 的本地空项目新建会话。',
+        `收到 OK 后，${peer ? '等任务和审批结束，正常关闭占用会话的 Code 窗口。' : ''}在${client}中打开原项目下带「桌面端」标记的同一会话。确认第一轮问答可见，${download}`],
+      [`在${client}发第二轮`,
+        '核对原电脑、项目目录和第一轮问答。等任务和审批结束，如仍被占用，正常关闭官方 Code 的原会话。只发送下方文字。',
+        release + (peer ? '' : '保持 XW Code 打开并选中原会话。') + '回到官方 Code 原会话，必要时重开同一条。看到第二轮问答后，在下方输入该窗口显示的回复代号。'],
+      ['仅在原 Code 窗口发第三轮',
+        `确认官方 Code 原会话中已有${peer ? '手机' : ' XW Code 桌面端'}发出的第二轮。只发送下方文字，不要补写代号或复制前文。`,
+        '等回复和审批结束，' + (peer ? '正常关闭占用会话的 Code 窗口。在手机 XW Code 重开原会话。' : '直接切回始终未退出、仍选中原会话的 XW Code 桌面端。') + '确认第三轮问答可见，' + download],
+    ][step]
+  }
+  function show(focus = true) {
+    revision++
+    const run = runs[active]
+    const { a, b, step } = run
+    const done = step === 3
+    for (const key of Object.keys(modes)) {
+      $(key).setAttribute('aria-pressed', String(key === active))
+      $(key).textContent = modes[key].label + (runs[key].step === 3 ? '\n日志一致' : '')
+    }
+    $('route').textContent = run.route + (run.peer ? '请用同一测试账号，两个手机方向在同一台电脑的同一项目各建一条会话。' : '')
+    $('progress').textContent = done ? '记录核对结束' : `第 ${step + 1} 轮，共 3 轮`
+    const [title, instruction, action] = guide(run)
+    $('title').textContent = title
+    $('instruction').textContent = instruction
+    $('sample').hidden = done
+    $('prompt').textContent = prompts(a, b)[step] || ''
+    $('action').textContent = action
+    $('pick').hidden = done || step === 1
+    $('pick').disabled = false
+    $('pick').textContent = step === 0 ? '选择第一轮日志' : '选择三轮完整日志'
+    $('answer').hidden = step !== 1
+    $('file').value = $('status').textContent = ''
+    $('code').value = run.answer
+    $('copy').textContent = '复制'
+    if (focus) $('title').focus()
+  }
+  for (const key of Object.keys(modes)) {
+    modes[key].label = $(key).textContent
+    runs[key] = newRun(key)
+    $(key).onclick = () => {
+      if (key === active) return
+      if (runs[active].step === 1) runs[active].answer = $('code').value
+      active = key
+      show()
+    }
+  }
+  $('reset').onclick = () => {
+    if (confirm('将生成新代号，需要新建一条测试会话。只清空本页这个方向的进度，继续吗？')) {
+      runs[active] = newRun(active); show()
+    }
+  }
+  $('copy').onclick = async () => {
+    const at = revision
+    try {
+      await navigator.clipboard.writeText($('prompt').textContent)
+      if (at === revision) $('copy').textContent = '已复制'
+    } catch { if (at === revision) $('status').textContent = '请选中上方文字手动复制。' }
+  }
+  $('pick').onclick = () => $('file').click()
+  $('file').onchange = async () => {
+    const file = $('file').files[0], run = runs[active], at = revision
+    $('file').value = ''
+    if (!file || ![0, 2].includes(run.step) || $('pick').disabled) return
+    if (!/\.md$/i.test(file.name) || file.size > 65536) { $('status').textContent = '只接受本次短对话的 .md 文件，最大 64 KiB。'; return }
+    $('pick').disabled = true
+    let text
+    try { text = await file.text() } catch { if (at === revision) $('status').textContent = '文件读取失败，请重新选择。' }
+    if (at !== revision) return
+    $('pick').disabled = false
+    if (text === undefined) return
+    try { run.initial = checkLog(text, run, runs[run.peer]?.initial) }
+    catch (err) { $('status').textContent = err.message; return }
+    run.step++; show()
+  }
+  $('next').onclick = () => {
+    const run = runs[active]
+    if (run.step !== 1) return
+    if ($('code').value.trim() !== run.a) { $('status').textContent = '第二轮回复不符。请核对接收端显示的代号，不要重发。'; return }
+    run.answer = ''
+    run.step++; show()
+  }
+  $('code').onkeydown = e => { if (e.key === 'Enter' && !e.isComposing) $('next').click() }
+  show(false)
+</script>
+</html>

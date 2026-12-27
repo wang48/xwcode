@@ -590,7 +590,7 @@ export function ChatView({
         {connection === 'connected' && backend === 'codex' && session && <CodexQuestions client={client} sessionId={session.sessionId} />}
         {readOnly ? (
           <p className="chat-readonly-note" data-testid="agent-readonly-notice">
-            只读会话。要继续对话，请在主机上打开 {agent}。
+            {composer.readOnlyReason ?? `只读会话。要继续对话，请在主机上打开 ${agent}。`}
           </p>
         ) : (
           <Composer key={composer.sessionId} {...composer} mobileUsageAnchor={compactUsage ? usageAnchor : undefined} error={sendError} onSend={onSend} onCancel={onCancel} />

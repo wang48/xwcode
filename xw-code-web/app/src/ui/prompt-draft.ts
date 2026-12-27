@@ -127,6 +127,16 @@ async function readImage(file: File): Promise<PromptImage> {
   return image
 }
 
+// A Claude UUID can reappear in another worktree after a catalog refresh.
+// Keep the original draft across a CLI → Code handoff within the same project.
+function draftKey(hostId?: string, session?: string | SessionInfo) {
+  if (typeof session === 'object') {
+    if (session.backend === 'claude') return JSON.stringify([hostId, session.sessionId, session.workspaceId, session.cwd])
+    session = session.sessionId
+  }
+  return JSON.stringify([hostId, session])
+}
+
 // One store per signed-in account. Files stay in memory only.
 export class PromptDrafts {
   private drafts = new Map<string, PromptDraft>()
@@ -166,8 +176,8 @@ export class PromptDrafts {
       this.pendingListener(pending)
     }
   }
-  get(hostId?: string, sessionId?: string) {
-    const key = JSON.stringify([hostId, sessionId])
+  get(hostId?: string, session?: string | SessionInfo) {
+    const key = draftKey(hostId, session)
     let draft = this.drafts.get(key)
     if (!draft) {
       draft = new PromptDraft()
@@ -224,10 +234,10 @@ export class PromptDrafts {
       this.moveToSession(scope, source, destination)
     }
   }
-  moveToSession(hostId: string | undefined, source: string | undefined, destination: string) {
+  moveToSession(hostId: string | undefined, source: string | undefined, destination: string | SessionInfo) {
     const draft = this.get(hostId, source)
-    this.drafts.set(JSON.stringify([hostId, destination]), draft)
-    this.drafts.delete(JSON.stringify([hostId, source]))
+    this.drafts.set(draftKey(hostId, destination), draft)
+    this.drafts.delete(draftKey(hostId, source))
     this.reportPending()
   }
 }

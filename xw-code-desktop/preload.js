@@ -346,6 +346,7 @@ if (location.protocol === 'file:' || (!location.pathname.startsWith('/__dsh_cons
     getManagedHosts: () => ipcRenderer.invoke('desktop:managed-hosts'),
     getHostSharing: () => ipcRenderer.invoke('desktop:host-sharing'),
     changeHostSharing: (action, target) => ipcRenderer.invoke('desktop:change-host-sharing', action, target),
+    setClaudeDesktop: (enabled, token) => ipcRenderer.invoke('desktop:set-claude-desktop', enabled, token),
     removeManagedHost: target => ipcRenderer.invoke('desktop:remove-managed-host', target),
     getServerEndpoints: () => ipcRenderer.invoke('desktop:list-endpoints'),
     forgetServerEndpoint: origin => ipcRenderer.invoke('desktop:forget-endpoint', origin),

@@ -18,7 +18,8 @@ import type {
   SessionModels,
   WorkspaceInfo,
 } from '../lib/types.js'
-import { backendLabel, backendOf, isHarnessBackend } from './backend.js'
+import { backendLabel, backendOf, claudeModeHint, isHarnessBackend } from './backend.js'
+import { canContinueClaude, claudeMode, sameClaudeDesktopSession } from '../lib/host-runtime-capabilities.js'
 import { sessionBackendFromId } from '../lib/agent-backends.js'
 import { mergeHarnessUsage } from '../lib/usage.js'
 import { withSessionModel } from '../lib/session-models.js'
@@ -35,7 +36,9 @@ import { echoesPrompt, observeOutgoing, outgoingTurn, reconcileOutgoingSnapshot,
 import { DesktopMenuBar } from './DesktopMenuBar'
 import { DesktopUpdateButton } from './DesktopUpdateButton'
 import { useSharedDshWindow } from './SharedDshWindow'
+import { ClaudeDesktopSetup } from './ClaudeDesktopSetup'
 import { NativeContinuation } from './NativeContinuation'
+import { releaseClaudeInput, type ClaudeReleaseResult } from './claude-continuation.js'
 import { HostMenuButton } from './HostMenuButton'
 import { HostQuotaButton } from './HostQuotaButton'
 import { CreateSessionDialog } from './CreateSessionDialog'
@@ -44,7 +47,7 @@ import { errorMessage } from './errors'
 import { buildSessionMarkdown, downloadMarkdown } from './export-logs.js'
 import { IconAlertCircle, IconX } from './icons'
 import { SessionsScreen } from './SessionsScreen'
-import { buildSessionGroups, reconcileSessionActivity, replaceCatalogSource, sessionWorkspace, type CatalogSnapshot, type HostFilter, type LiveCatalogChanges, type SessionGroup } from './session-groups.js'
+import { buildSessionGroups, matchesClaudeDesktop, reconcileSessionActivity, replaceCatalogSource, sessionWorkspace, type CatalogSnapshot, type HostFilter, type LiveCatalogChanges, type SessionGroup, type SourceNotices } from './session-groups.js'
 import { useProjectPins } from './project-pins'
 import { Sidebar } from './Sidebar'
 import { ArchivedSessionsDialog } from './ArchivedSessionsDialog'
@@ -191,11 +194,12 @@ export function Shell({
   const [allWorkspaces, setWorkspaces] = useState<WorkspaceInfo[]>(initial?.workspaces ?? [])
   const [allSessions, setSessions] = useState<SessionInfo[]>(initial?.sessions ?? [])
   const [loadedSources, setLoadedSources] = useState<AgentBackend[]>([])
+  const [claudeCatalog, setClaudeCatalog] = useState<SessionInfo[]>()
   const workspaces = useMemo(() => allWorkspaces.filter(item => visibleSources.includes(item.backend ?? 'harness')), [allWorkspaces, visibleSources])
   const sessions = useMemo(() => allSessions.filter(item => visibleSources.includes(item.backend ?? 'harness')), [allSessions, visibleSources])
   const [catalogSync, setCatalogSync] = useState('同步中')
   const catalogLoading = connection === 'connected' && loadedSources.length === 0 && catalogSync === '同步中'
-  const [harnessCatalogState, setHarnessCatalogState] = useState<'pending' | 'ready' | 'failed'>('pending')
+  const [failedSources, setFailedSources] = useState<AgentBackend[]>([])
   const [selectedId, setSelectedId] = useState<string | undefined>(undefined)
   const [messages, setMessages] = useState<ChatMessage[]>([])
   const latestMessages = useRef(messages)
@@ -318,7 +322,11 @@ export function Shell({
   }, [])
 
   const [backendStatuses, setBackendStatuses] = useState<AgentBackendStatus[]>([])
-  const [claudeDraftHost, setClaudeDraftHost] = useState<string>()
+  const runtime = client.hostRuntimeCapabilities?.()
+  const desktopDisabled = connection === 'connected' && runtime?.hostDeviceId === deviceId && runtime?.claudeDesktop === 'unsupported'
+  const noServices = connection === 'connected' && backendStatuses.length > 0 && !backendStatuses.some(status => status.available)
+  const lastWritableClaude = useRef<{ hostScope: string; sessionId: string }>(undefined)
+  const releaseInFlight = useRef(false)
   const [createDialogOpen, setCreateDialogOpen] = useState(false)
   const [archiveOpen, setArchiveOpen] = useState(false)
   const [handoffSession, setHandoffSession] = useState<SessionInfo>()
@@ -345,6 +353,8 @@ export function Shell({
   }, [host?.deviceId, connection])
 
   const selectedRef = useRef<string | undefined>(undefined)
+  const latestSessions = useRef(allSessions)
+  latestSessions.current = allSessions
   const readingSession = useRef<string | undefined>(undefined)
   const [followingLatest, setFollowingLatest] = useState(true)
   const outgoingBySession = useRef(new Map<string, OutgoingTurn>())
@@ -390,10 +400,10 @@ export function Shell({
   }, [host, catalogLoading, allWorkspaces, allSessions, onCatalogLoaded])
 
   useEffect(() => {
-    if (historyCache && host && connection === 'connected' && loadedSources.length) {
+    if (historyCache && host && connection === 'connected' && (loadedSources.length || (noServices && !allSessions.length))) {
       saveCatalogPreview(historyCache, host, { workspaces: allWorkspaces, sessions: allSessions })
     }
-  }, [historyCache, host, connection, loadedSources, allWorkspaces, allSessions])
+  }, [historyCache, host, connection, loadedSources, noServices, allWorkspaces, allSessions])
 
   useEffect(() => {
     if (!host || connection !== 'connected' || switchingHostId || !backendStatuses.length) return
@@ -408,6 +418,7 @@ export function Shell({
     const publish = () => {
       if (stopped) return
       const failed = sources.filter(source => status.get(source) === 'failed')
+      setFailedSources(previous => previous.length === failed.length && previous.every((s, i) => s === failed[i]) ? previous : failed)
       setCatalogSync(!sources.length ? '' : failed.length ? failed.map(backendLabel).join('、') + ' 等待重试' : status.size ? '同步中' : '已同步')
     }
     publish()
@@ -443,7 +454,9 @@ export function Shell({
           setLoadedSources(previous => previous.includes(source) ? previous : [...previous, source])
         }
         status.delete(source)
-        if (source === 'harness') setHarnessCatalogState('ready')
+        // The sidebar also retains cached, missing and unindexed selections.
+        // Only live rows can identify an existing desktop text destination.
+        if (source === 'claude') setClaudeCatalog(catalog.sessions)
         setWorkspaces(previous => replaceCatalogSource(previous, source, catalog.workspaces))
         // Stop retaining a local thread as soon as the Host indexes it. A later
         // omission then reflects an archive or removal on another device.
@@ -452,7 +465,13 @@ export function Shell({
         setSessions(previous => {
           const current = previous.find(item => item.sessionId === selectedRef.current && backendOf(item) === source)
           const incoming = reconcileSessionActivity(previous, catalog.sessions, liveUpdates)
-          if (current && !incoming.some(item => item.sessionId === current.sessionId)) incoming.push(current)
+          if (current) {
+            const index = incoming.findIndex(item => item.sessionId === current.sessionId)
+            if (index < 0) incoming.push(current)
+            // A draft belongs to the selected Code tab. Don't retarget it to a
+            // different project or a plain CLI row with the same native ID.
+            else if (current.claudeDesktop && !sameClaudeDesktopSession(current, incoming[index])) incoming[index] = current
+          }
           if (local.length) {
             const prior = new Map(previous.map(item => [item.sessionId, item]))
             for (const item of local) {
@@ -465,7 +484,6 @@ export function Shell({
         // Retry this source on its own schedule, keeping its last good rows.
         if (!currentRead() || !visible) return
         status.set(source, 'failed')
-        if (source === 'harness') setHarnessCatalogState('failed')
       } finally {
         window.clearTimeout(slow)
         if (currentRead()) {
@@ -505,17 +523,15 @@ export function Shell({
   useEffect(() => {
     let cancelled = false
     setBackendStatuses([])
+    setClaudeCatalog(undefined)
     setLoadedSources([])
     setCatalogSync('同步中')
-    setHarnessCatalogState('pending')
+    setFailedSources([])
     if (connection !== 'connected' || host === undefined) return undefined
     setShellError(undefined)
     const applyStatuses = (statuses: AgentBackendStatus[]) => {
       if (cancelled) return
       setBackendStatuses(statuses.length ? statuses : [{ backend: 'harness', available: false }])
-      const canWriteClaude = statuses.some(item => item.backend === 'claude' && item.available)
-        && client.hostRuntimeCapabilities?.()?.claudeInput === 'supported'
-      setClaudeDraftHost(canWriteClaude ? host.deviceId : undefined)
     }
     if (typeof client.agentBackends !== 'function') {
       applyStatuses([{ backend: 'harness', available: true }])
@@ -525,18 +541,45 @@ export function Shell({
       .agentBackends()
       .then(applyStatuses)
       .catch(() => applyStatuses([{ backend: 'harness', available: true }]))
+    const unsubscribe = client.onEvent(event => {
+      if (event.type === 'codex/ready') void client.agentBackends().then(applyStatuses).catch(() => {})
+    })
     return () => {
       cancelled = true
+      unsubscribe()
     }
   }, [client, connection, host?.deviceId])
+
+  // A queued pagehide or effect cleanup must not save a discarded branch again.
+  const pendingSnapshot = useRef<{ sessionId: string }>(undefined)
+  const forgetHistory = useCallback((sessionId: string) => {
+    if (pendingSnapshot.current?.sessionId === sessionId) pendingSnapshot.current = undefined
+    if (hostScope) historyCache?.forget(hostScope, sessionId)
+  }, [historyCache, hostScope])
+
+  const invalidateHistory = useCallback((sessionId: string) => {
+    setSubscribedInputSession(undefined)
+    loadedHistory.current = undefined
+    setCachedPreview(false)
+    setMessages([])
+    forgetHistory(sessionId)
+  }, [forgetHistory])
 
   const selectSession = useCallback(
     async (sessionId: string, reason: 'select' | 'retry' | 'reconnect' = 'select'): Promise<void> => {
       const same = selectedRef.current === sessionId
       if (same && reason === 'select') return
-      const full = !same && hostScope ? historyCache?.readFull(hostScope, sessionId) : undefined
-      const initial = same ? latestMessages.current : full ?? (hostScope ? historyCache?.read(hostScope, sessionId) : undefined) ?? []
-      const hasSnapshot = full !== undefined || initial.length > 0 || (same && loadedHistory.current === sessionId)
+      // The original Code tab can advance or edit the transcript while we are away.
+      const freshDesktop = sessionId.startsWith('claude:') && client.getState() === 'connected' &&
+        latestSessions.current.find(row => row.sessionId === sessionId)?.claudeDesktop === true
+      // A previous refusal can also remove the UUID from the Host's catalog.
+      // Re-establish the mapping before reading history on the next retry.
+      const relistClaude = reason === 'retry' && sessionId.startsWith('claude:') && loadedHistory.current !== sessionId
+      const retain = same && !freshDesktop
+      const cacheScope = !same && !freshDesktop ? hostScope : undefined
+      const full = cacheScope ? historyCache?.readFull(cacheScope, sessionId) : undefined
+      const initial = retain ? latestMessages.current : full ?? (cacheScope ? historyCache?.read(cacheScope, sessionId) : undefined) ?? []
+      const hasSnapshot = full !== undefined || initial.length > 0 || (retain && loadedHistory.current === sessionId)
       openingBaseline.current = undefined
       if (!same) setModels(undefined)
       receivedPermission.current = false
@@ -546,15 +589,16 @@ export function Shell({
       setSubscribedInputSession(undefined)
       setWriteControl(undefined)
       streamIdRef.current = null
+      if (freshDesktop && outgoingBySession.current.get(sessionId)?.finished) outgoingBySession.current.delete(sessionId)
       setOutgoing(outgoingBySession.current.get(sessionId))
       setObservedState(undefined)
       setSelectedId(sessionId)
       if (!same) {
         usageRequest.current = undefined
         setUsage(usageCacheRef.current.get(sessionId))
-        setMessages(initial)
       }
-      setCachedPreview(previous => hasSnapshot || (same && previous))
+      if (!retain) setMessages(initial)
+      setCachedPreview(previous => hasSnapshot || (retain && previous))
       loadedHistory.current = undefined
       // Older adapters without transcript cursors can only confirm the directory
       // known at the start of this read, never a row arriving while it is in flight.
@@ -582,6 +626,10 @@ export function Shell({
       try {
         if (reason !== 'reconnect') await client.closeSession()
         if (requestRef.current !== token || client.getState() !== 'connected') return
+        if (relistClaude) {
+          await refreshCatalog.current?.('claude')
+          if (requestRef.current !== token || client.getState() !== 'connected') return
+        }
         const historyOptions = { limit: 200 }
         await client.openSession(sessionId, historyOptions)
         if (requestRef.current !== token || client.getState() !== 'connected') return
@@ -602,11 +650,7 @@ export function Shell({
         if (requestRef.current === token) {
           const message = errorMessage(error)
           if (isSessionUnavailable(error)) {
-            setSubscribedInputSession(undefined)
-            loadedHistory.current = undefined
-            setCachedPreview(false)
-            setMessages([])
-            if (hostScope) historyCache?.forget(hostScope, sessionId)
+            invalidateHistory(sessionId)
           } else if (transcriptVersion.current !== openingVersion) {
             // The subscription already supplied a fresh transcript during this read.
             return
@@ -621,16 +665,18 @@ export function Shell({
         }
       }
     },
-    [client, hostScope, historyCache, observeMessages, activity, deviceId],
+    [client, hostScope, historyCache, invalidateHistory, observeMessages, activity, deviceId],
   )
 
   useEffect(() => {
     if (!selectedId || selectedId !== loadedHistory.current || !hostScope || !historyCache) return
     const observedAt = Date.now()
-    let saved = false
+    const snapshot = { sessionId: selectedId }
+    pendingSnapshot.current = snapshot
     const flush = () => {
-      if (!saved) historyCache.write(hostScope, selectedId, messages, observedAt)
-      saved = true
+      if (pendingSnapshot.current !== snapshot) return
+      pendingSnapshot.current = undefined
+      historyCache.write(hostScope, selectedId, messages, observedAt)
     }
     const onHidden = () => { if (document.hidden) flush() }
     const timer = setTimeout(flush, 400)
@@ -640,7 +686,7 @@ export function Shell({
       clearTimeout(timer)
       document.removeEventListener('visibilitychange', onHidden)
       window.removeEventListener('pagehide', flush)
-      if (selectedRef.current !== selectedId) flush()
+      if (selectedRef.current !== selectedId && latestSessions.current.some(row => row.sessionId === selectedId)) flush()
     }
   }, [messages, hostScope, historyCache, selectedId])
 
@@ -671,21 +717,6 @@ export function Shell({
     }
   }, [selectedId, historyLoading, cachedPreview, connection, client])
 
-  const previousConnection = useRef(connection)
-  useEffect(() => {
-    const wasConnected = previousConnection.current === 'connected'
-    previousConnection.current = connection
-    if (!wasConnected && connection === 'connected' && selectedRef.current) {
-      void selectSession(selectedRef.current, 'reconnect')
-    } else if (connection !== 'connected') {
-      ++requestRef.current
-      openingBaseline.current = undefined
-      receivedPermission.current = false
-      setPermission('')
-      setHistoryLoading(false)
-    }
-  }, [connection, selectSession])
-
   const clearSession = useCallback(() => {
     openingBaseline.current = undefined
     loadedHistory.current = undefined
@@ -710,6 +741,29 @@ export function Shell({
     if (client.getState() === 'connected') void client.closeSession().catch(() => undefined)
   }, [client])
 
+  const previousConnection = useRef(connection)
+  useEffect(() => {
+    const wasConnected = previousConnection.current === 'connected'
+    previousConnection.current = connection
+    // Explicit revocation supersedes the cached selection. A temporary disconnect
+    // or a Host that predates the capability declaration does not revoke access.
+    if (desktopDisabled) {
+      const removed = latestSessions.current.filter(row => row.claudeDesktop)
+      if (removed.some(row => row.sessionId === selectedRef.current)) clearSession()
+      for (const row of removed) forgetHistory(row.sessionId)
+      if (removed.length) setSessions(rows => rows.filter(row => !row.claudeDesktop))
+    }
+    if (!wasConnected && connection === 'connected' && selectedRef.current) {
+      void selectSession(selectedRef.current, 'reconnect')
+    } else if (connection !== 'connected') {
+      ++requestRef.current
+      openingBaseline.current = undefined
+      receivedPermission.current = false
+      setPermission('')
+      setHistoryLoading(false)
+    }
+  }, [connection, selectSession, clearSession, desktopDisabled, forgetHistory])
+
   useEffect(() => {
     const active = allSessions.find(item => item.sessionId === selectedId)
     if (active && !visibleSources.includes(active.backend ?? 'harness')) clearSession()
@@ -718,6 +772,10 @@ export function Shell({
   const pendingListed = !!pendingSessionId && sessions.some(session => session.sessionId === pendingSessionId)
   useEffect(() => {
     if (!pendingSessionId || switchingHostId) return
+    if (desktopDisabled && latestSessions.current.some(row => row.sessionId === pendingSessionId && row.claudeDesktop)) {
+      onConsumePendingSession()
+      return
+    }
     if (pendingListed) {
       onConsumePendingSession()
       setDrawerOpen(false)
@@ -751,7 +809,7 @@ export function Shell({
       setShellError(`暂时无法读取 ${backendLabel(source)} 会话列表，请稍后重试。`)
     })
     return () => { cancelled = true }
-  }, [catalogLoading, client, connection, onConsumePendingSession, pendingListed, pendingSessionId, selectSession, switchingHostId, visibleSources])
+  }, [catalogLoading, client, connection, desktopDisabled, onConsumePendingSession, pendingListed, pendingSessionId, selectSession, switchingHostId, visibleSources])
 
   const selectedSession = useMemo(
     () => sessions.find(session => session.sessionId === selectedId),
@@ -769,10 +827,21 @@ export function Shell({
   )
 
   const selectedBackend = backendOf(selectedSession)
-  const claudeWritable = client.hostRuntimeCapabilities?.()?.claudeInput === 'supported' && backendStatuses.some(item => item.backend === 'claude' && item.available)
-  const supportsComposer = isHarnessBackend(selectedBackend) || selectedBackend === 'codex' || (selectedBackend === 'claude' && claudeWritable)
+  const claude = claudeMode(backendStatuses, runtime)
+  const liveClaude = useMemo(() => selectedBackend === 'claude'
+    ? claudeCatalog?.find(row => row.sessionId === selectedId) : undefined, [selectedBackend, claudeCatalog, selectedId])
+  const unverifiedDesktop = !!selectedSession?.claudeDesktop && !sameClaudeDesktopSession(selectedSession, liveClaude)
+  const limitedDesktop = unverifiedDesktop && !liveClaude && !!selectedWorkspace?.sessionListLimit
+  const claudeWritable = selectedBackend === 'claude' && !unverifiedDesktop &&
+    canContinueClaude(claude, claude === 'desktop-text' ? liveClaude : selectedSession)
+  const checkingClaude = connection !== 'connected' || !backendStatuses.length || (claude === 'desktop-text' && !claudeCatalog)
+  useLayoutEffect(() => {
+    if (!checkingClaude) lastWritableClaude.current = claudeWritable && hostScope && selectedId ? { hostScope, sessionId: selectedId } : undefined
+  }, [checkingClaude, claudeWritable, hostScope, selectedId])
+  const supportsComposer = isHarnessBackend(selectedBackend) || selectedBackend === 'codex' || claudeWritable
+  const supportsModels = selectedBackend === 'claude' ? claude === 'acp' && claudeWritable && !historyError : supportsComposer
   useEffect(() => {
-    if (connection !== 'connected' || selectedSession === undefined || !supportsComposer) {
+    if (connection !== 'connected' || selectedSession === undefined || !supportsModels) {
       setModels(undefined)
       setModelsError(undefined)
       setModelsLoading(false)
@@ -810,7 +879,7 @@ export function Shell({
     return () => {
       cancelled = true
     }
-  }, [client, connection, hostScope, selectedSession?.sessionId, supportsComposer, modelReload])
+  }, [client, connection, hostScope, selectedSession?.sessionId, supportsModels, modelReload])
 
   // Polling is a fallback for hosts without live usage. Never let a stale
   // timer supersede an in-flight request for the newly selected session.
@@ -1112,15 +1181,23 @@ export function Shell({
   const showHostLabel = hostFilter === 'all' && multipleComputers
   const searchTerm = query.trim()
   const singleMatch = searchTerm && groups.length === 1 && groups[0]?.sessions.length === 1 ? groups[0] : undefined
-  const searchEmptyText = searchTerm ? `没有与「${searchTerm}」匹配的会话` : undefined
-  let harnessNotice: string | undefined
-  if (host && connection === 'connected' && !searchTerm && (hostFilter === 'all' || hostFilter === host.deviceId)
-      && !sessions.some(item => backendOf(item) === 'harness')) {
-    const available = backendStatuses.find(item => item.backend === 'harness')?.available
+  const emptyServiceHint = (!window.desktopShell || isMobile) && visibleSources.includes('claude')
+    ? '可在原电脑的「设置 → 我的电脑」中启用 Claude 桌面端。' : ''
+  const searchEmptyText = searchTerm ? `没有与「${searchTerm}」匹配的会话`
+    : host && noServices && (hostFilter === host.deviceId || (hostFilter === 'all' && !multipleComputers))
+      ? `已连接这台电脑，暂无可用的会话服务。${emptyServiceHint}` : undefined
+  const sourceNotices: SourceNotices = {}
+  if (host && connection === 'connected' && !noServices && !searchTerm && (hostFilter === 'all' || hostFilter === host.deviceId)) {
     const prefix = hostFilter === 'all' && Object.keys(catalogs).some(id => id !== host.deviceId) ? host.name + ' · ' : ''
-    if (available === false) harnessNotice = prefix + '主机未提供接入'
-    else if (available && harnessCatalogState === 'ready') harnessNotice = prefix + '暂无会话'
-    else if (available && harnessCatalogState === 'failed') harnessNotice = prefix + '暂时无法读取，正在重试'
+    for (const { backend, available, enabled } of backendStatuses) {
+      if ((backend !== 'harness' && backend !== 'codex') || !visibleSources.includes(backend) ||
+          sessions.some(item => backendOf(item) === backend)) continue
+      if (!available) {
+        if (backend === 'harness') sourceNotices.harness = prefix + '主机未提供接入'
+        else sourceNotices.codex = prefix + (enabled === false ? '未启用' : '暂不可用')
+      } else if (failedSources.includes(backend)) sourceNotices[backend] = prefix + '暂时无法读取，正在重试'
+      else if (loadedSources.includes(backend)) sourceNotices[backend] = prefix + '暂无会话'
+    }
   }
   const screen: MobileScreen =
     isMobile && mobileScreen === 'chat' && selectedSession !== undefined ? 'chat' : 'sessions'
@@ -1173,9 +1250,12 @@ export function Shell({
       }
       setMobileScreen('chat')
       setDrawerOpen(false)
-      void selectSession(session.sessionId)
+      // On mobile the session remains selected behind the list.
+      const returning = session.claudeDesktop && session.sessionId === selectedRef.current &&
+        !running && !historyLoading && !releaseInFlight.current
+      void selectSession(session.sessionId, returning ? 'retry' : 'select')
     },
-    [host?.deviceId, hosts, onConsumePendingSession, onOpenSessionOnHost, selectSession],
+    [host?.deviceId, hosts, onConsumePendingSession, onOpenSessionOnHost, selectSession, running, historyLoading],
   )
 
   const handleNewSession = useCallback(async (): Promise<void> => {
@@ -1190,6 +1270,7 @@ export function Shell({
     if (creatingOnGeneration.current === generation) return
     const startDraft = !project && !isMobile && !selectedId ? drafts.get(hostScope) : undefined
     if (startDraft?.snapshot().reading) throw new Error('图片正在读取，请稍后再创建会话。')
+    if (options.backend === 'claude' && claude !== 'acp') throw new Error(claudeModeHint(claude))
     if (options.backend === 'claude' && startDraft?.snapshot().images.length) {
       throw new Error('当前 Claude 会话仅支持文字，请移除草稿中的图片或选择 Codex、DSH。')
     }
@@ -1202,7 +1283,7 @@ export function Shell({
       // Only conversations created from the start screen inherit its draft.
       const draft = startDraft?.snapshot()
       if (draft && (draft.text.trim() || draft.images.length)) {
-        drafts.moveToSession(hostScope, undefined, created.sessionId)
+        drafts.moveToSession(hostScope, undefined, created)
       }
       // Some Hosts omit a new thread from the catalog until its first turn.
       setSessions(previous => {
@@ -1243,7 +1324,7 @@ export function Shell({
     const { backend } = project
     if (backend !== 'codex' && backend !== 'harness' && backend !== 'claude') return '此来源暂不支持新建对话。'
     if (!backendStatuses.some(status => status.backend === backend && status.available)) return '这台电脑尚未启用该服务。'
-    if (backend === 'claude' && !claudeWritable) return '这台电脑的 Claude 目前为只读。'
+    if (backend === 'claude' && claude !== 'acp') return claudeModeHint(claude)
     if (backend !== 'harness' && !/^(?:[A-Za-z]:[\\/]|\/|\\\\)/.test(project.workspacePath)) return '此项目缺少可用的工作目录。'
     if (creatingSession) return '正在新建对话。'
     return undefined
@@ -1279,11 +1360,32 @@ export function Shell({
   // The Host validates each submission for this thread. Reading a long
   // transcript can still be in flight after its live subscription is ready.
   const [releasingClaude, setReleasingClaude] = useState<string>()
-  const releaseInFlight = useRef(false)
-  const inputReady = !releasingClaude && ((!historyLoading && !cachedPreview && !(selectedBackend === 'claude' && historyError)) ||
-    (selectedId !== undefined && subscribedInputSession === selectedId && !!client.submitCodexInput))
-  const releaseClaude = async (nativeId: string, cwd: string, launch: boolean) => {
-    if (!host || !selectedId || selectedId !== `claude:${nativeId}` || !client.releaseClaudeForDesktop ||
+  // Keep an active turn and its approvals usable. A tab returning before the
+  // turn ends still cannot validate the old transcript for the next prompt.
+  const invalidatedTurn = useRef<number>(undefined)
+  useLayoutEffect(() => {
+    if (!selectedId || selectedRef.current !== selectedId || desktopDisabled || connection !== 'connected' ||
+        switchingHostId || releasingClaude || historyLoading) return
+    const missing = unverifiedDesktop && claudeCatalog && !limitedDesktop
+    if (invalidatedTurn.current !== requestRef.current && (!missing || (loadedHistory.current !== selectedId && !cachedPreview))) return
+    if (running) {
+      invalidatedTurn.current = requestRef.current
+      loadedHistory.current = undefined
+      forgetHistory(selectedId)
+      return
+    }
+    invalidatedTurn.current = undefined
+    invalidateHistory(selectedId)
+    if (outgoingBySession.current.get(selectedId)?.finished) publishOutgoing(selectedId, undefined)
+    setSendError(undefined)
+    setHistoryError('无法核对原生会话。请在原电脑的 Claude 中确认会话和项目，再重新同步。')
+  }, [unverifiedDesktop, claudeCatalog, limitedDesktop, desktopDisabled, connection, selectedId, switchingHostId,
+    running, releasingClaude, historyLoading, cachedPreview, forgetHistory, invalidateHistory, publishOutgoing])
+  const claudeReady = claudeWritable && loadedHistory.current === selectedId && !historyLoading && !historyError && !cachedPreview
+  const inputReady = !releasingClaude && (selectedBackend === 'claude' ? claudeReady :
+    (!historyLoading && !cachedPreview) || (selectedId !== undefined && subscribedInputSession === selectedId && !!client.submitCodexInput))
+  const releaseClaude = async (nativeId: string, cwd: string, launch: boolean): Promise<ClaudeReleaseResult> => {
+    if (!host || !selectedSession || !selectedId || selectedId !== `claude:${nativeId}` || !claudeWritable ||
         !inputReady || running || switchingHostId || releaseInFlight.current) return false
     const token = requestRef.current
     const current = () => requestRef.current === token && selectedRef.current === selectedId && client.getState() === 'connected'
@@ -1291,11 +1393,10 @@ export function Shell({
     setReleasingClaude(selectedId)
     setShellError(undefined)
     try {
-      const receipt = await client.releaseClaudeForDesktop(selectedId)
-      if (!current()) return false
-      if (!launch) return true
-      if (!receipt || !window.desktopHandoff) throw new Error('未收到本机交还确认，请更新桌面应用或在原项目中手动恢复。')
-      return await window.desktopHandoff.resumeClaude(host.deviceId, nativeId, cwd, receipt)
+      const result = await releaseClaudeInput({ client, session: selectedSession, hostId: host.deviceId, cwd, launch,
+        desktop: window.desktopHandoff, current })
+      if (result && selectedSession.claudeDesktop) forgetHistory(selectedId)
+      return result
     } catch (error) {
       if (current()) setShellError(errorMessage(error, '无法交还 Claude 输入，草稿已保留。'))
       return false
@@ -1307,20 +1408,24 @@ export function Shell({
     }
   }
   useEffect(() => {
-    if (!selectedId?.startsWith('claude:') || !messageCounts.turnCount || running || historyLoading || releasingClaude ||
-        switchingHostId || connection !== 'connected' || settingsSection !== null) return
+    if (!selectedId?.startsWith('claude:') || (!selectedSession?.claudeDesktop && !messageCounts.turnCount) ||
+        running || historyLoading || releasingClaude || switchingHostId || connection !== 'connected' || settingsSection !== null) return
     const token = requestRef.current
     const refresh = () => {
       if (!document.hidden && !releaseInFlight.current && token === requestRef.current && selectedRef.current === selectedId &&
           !outgoingBySession.current.get(selectedId)?.stopping && client.getState() === 'connected') void selectSession(selectedId, 'retry')
     }
     window.addEventListener('focus', refresh)
+    window.addEventListener('pageshow', refresh)
     document.addEventListener('visibilitychange', refresh)
     return () => {
       window.removeEventListener('focus', refresh)
+      window.removeEventListener('pageshow', refresh)
       document.removeEventListener('visibilitychange', refresh)
     }
-  }, [client, selectedId, messageCounts.turnCount, running, historyLoading, releasingClaude, switchingHostId, connection, settingsSection, selectSession])
+  }, [client, selectedId, selectedSession?.claudeDesktop, messageCounts.turnCount, running, historyLoading, releasingClaude,
+    switchingHostId, connection, settingsSection, selectSession])
+  const selectedDraft = drafts.get(hostScope, selectedSession ?? selectedId)
   const handleSend = useCallback<ComposerProps['onSend']>(
     async (text, images, followUpBehavior, options) => {
       const sessionId = selectedRef.current
@@ -1338,7 +1443,7 @@ export function Shell({
       setWriteConflict(undefined)
       setSendError(undefined)
       try {
-        const { draftId } = drafts.get(hostScope, sessionId).snapshot()
+        const { draftId } = selectedDraft.snapshot()
         let submittedTurnId: string | undefined
         const result = automatic
           ? await client.submitCodexInput!(sessionId, text, images, followUpBehavior, draftId, id => { submittedTurnId = id })
@@ -1382,9 +1487,16 @@ export function Shell({
             return false
           }
           if (backend === 'harness' && error instanceof Error && error.name === 'AbortError') return false
+          if (backend === 'claude' && isSessionUnavailable(error)) {
+            invalidateHistory(sessionId)
+            setHistoryError(error instanceof Error && 'code' in error && error.code === 'ACP_WORKSPACE_UNAVAILABLE'
+              ? '消息未发送，草稿已保留。请在原电脑的 Claude 中核对会话和项目。'
+              : errorMessage(error))
+            return false
+          }
           const conflict = sessionWriteConflict(error)
           if (backend === 'claude' && conflict) {
-            setSendError('原 Claude 窗口仍在使用这条会话。请先结束任务并关闭原会话，再回来核对历史并发送。草稿已保留。')
+            setSendError('消息未发送，草稿已保留。请先在 Claude 确认任务和审批已结束。若仍被占用，请关闭原会话后重试。')
             return false
           }
           setWriteConflict(conflict)
@@ -1395,7 +1507,7 @@ export function Shell({
         return false
       }
     },
-    [client, drafts, hostScope, selectedId, inputReady, messages, running, writeControl, publishOutgoing, confirmFirstTurn, interrupt],
+    [client, selectedDraft, selectedId, inputReady, messages, running, writeControl, publishOutgoing, confirmFirstTurn, interrupt, invalidateHistory],
   )
 
   const handleCancel = useCallback(async (): Promise<void> => {
@@ -1513,11 +1625,12 @@ export function Shell({
 
   // A dropped connection shouldn't replace an editable Claude draft with a
   // read-only notice while the same host is negotiating its capabilities again.
-  const keepClaudeDraft = selectedBackend === 'claude' && host !== undefined && host.deviceId === claudeDraftHost
+  const lastWritable = lastWritableClaude.current
+  const keepClaudeDraft = (checkingClaude && lastWritable && lastWritable.hostScope === hostScope && lastWritable.sessionId === selectedId) ||
+    ((claude === 'desktop-text' || claude === 'acp') && unverifiedDesktop)
   const selectedReadOnly = selectedSession !== undefined && !supportsComposer && !keepClaudeDraft
-  const readOnlyReason = selectedReadOnly
-    ? `${backendLabel(selectedBackend)} 会话仅支持查看历史`
-    : undefined
+  const readOnlyReason = selectedReadOnly && selectedBackend === 'claude' && connection === 'connected' &&
+    (claude === 'desktop-text' || claude === 'desktop-read-only') ? claudeModeHint(claude) : undefined
 
   const writeLocked = writeConflict === 'writer-held' || writeControl?.canTakeOver === true || writeControl?.canQueue === true
   const hasWriteControl = selectedBackend === 'codex' && !!client.controlCodexSession
@@ -1525,7 +1638,7 @@ export function Shell({
   const composerNotice = writeConflict === 'remote-turn' ? '草稿已保留，可在本轮结束后发送。'
     : writeLocked && !writeControl?.canTakeOver && !writeControl?.canQueue ? `消息尚未发送。退出占用此会话的 ${selectedBackend === 'codex' ? 'Codex' : 'DSH'} 客户端后，可在这里重试。` : undefined
   const composerProps: ComposerProps = {
-    draft: drafts.get(hostScope, selectedId),
+    draft: selectedDraft,
     backend: selectedBackend,
     automaticInput: selectedBackend === 'codex' && !!client.submitCodexInput,
     connected: connection === 'connected',
@@ -1547,7 +1660,7 @@ export function Shell({
     onQueueExternal: writeControl?.canQueue && client.queueExternalCodexTurn && selectedId
       ? async (text, images) => {
         if (selectedRef.current !== selectedId) throw new Error('请选择原会话。')
-        await client.queueExternalCodexTurn!(selectedId, text, images, drafts.get(hostScope, selectedId).snapshot().draftId)
+        await client.queueExternalCodexTurn!(selectedId, text, images, selectedDraft.snapshot().draftId)
         if (selectedRef.current === selectedId) setSendError(undefined)
       } : undefined,
     observingTurn: selectedBackend === 'codex' && running && (writeControl?.canTakeOver === true || (!sending && !writeControl?.canRelease)),
@@ -1563,7 +1676,10 @@ export function Shell({
         }
       } : undefined,
     error: sendError,
-    notice: composerNotice,
+    placeholder: selectedBackend === 'claude' && claude === 'desktop-text' ? '给 Claude 发消息…' : undefined,
+    notice: composerNotice ?? (limitedDesktop && !historyError && !running
+      ? `列表只显示最近 ${selectedWorkspace?.sessionListLimit} 条会话。请在原电脑的 Claude 中打开这条会话后重试。`
+      : selectedBackend === 'claude' && claude === 'desktop-text' ? '仅支持文字续聊，不能使用工具。' : undefined),
     blockedInput: writeLocked ? (hasWriteControl && writeControl?.status !== 'unsupported' ? 'acquire' : 'retry') : undefined,
     writeControl,
     onControlSession: hasWriteControl && settingsSection === null && !(isMobile && drawerOpen) && !selectedReadOnly
@@ -1635,9 +1751,10 @@ export function Shell({
     permission,
     onSend: handleSend,
     onCancel: handleCancel,
-    onSelectModel: handleSelectModel,
+    onSelectModel: supportsModels ? handleSelectModel : undefined,
     onSelectPermission: handleSelectPermission,
     onNewSession: handleNewSession,
+    canCreateSession: !selectedSession || selectedBackend !== 'claude' || claude === 'acp',
     newSessionBusy: creatingSession,
     onExecuteCommand: handleExecuteCommand,
     onDownloadLogs: handleDownloadLogs,
@@ -1708,6 +1825,9 @@ export function Shell({
   const localDshCandidate = selectedSession && selectedBackend === 'harness' && !settingsVisible && (!isMobile || screen === 'chat') &&
     connection === 'connected' && !switchingHostId && backendStatuses.some(status => status.backend === 'harness' && status.available)
   const sharedDshWindow = useSharedDshWindow(localDshCandidate ? host?.deviceId : undefined, setShellError)
+  const showDesktopSetup = !isMobile && sessionListOpen && connection === 'connected' && !switchingHostId &&
+    (hostFilter === 'all' || hostFilter === deviceId) && visibleSources.includes('claude') &&
+    matchesClaudeDesktop(searchTerm) && !claudeCatalog?.some(row => row.claudeDesktop)
   const sidebar = (
     <Sidebar
       syncStatus={catalogStatusLabel}
@@ -1735,12 +1855,15 @@ export function Shell({
       onShowArchive={() => setArchiveOpen(true)}
       showSettingsHeading={settingsVisible && !guidedSetup && !isMobile}
       showConnectionFooter={isMobile}
-      searchField={!isMobile && !settingsVisible
-        ? <SessionSearch query={query} onQueryChange={changeQuery} onOpenMatch={singleMatch ? openMatch : undefined} /> : undefined}
+      searchField={!isMobile && !settingsVisible && <>
+        <SessionSearch query={query} onQueryChange={changeQuery} onOpenMatch={singleMatch ? openMatch : undefined} />
+        {showDesktopSetup && deviceId && <ClaudeDesktopSetup key={hostScope} hostId={deviceId}
+          checked={claudeCatalog !== undefined} onError={setShellError} />}
+      </>}
       inert={guidedSetup || (isMobile ? settingsVisible || !drawerOpen : !settingsVisible && sidebarCollapsed)}
       folds={listFolds}
       projectActions={projectActions}
-      harnessNotice={harnessNotice}
+      sourceNotices={sourceNotices}
       searchEmptyText={searchEmptyText}
       host={host}
       connection={connection}
@@ -1779,7 +1902,7 @@ export function Shell({
         onClose={() => setArchiveOpen(false)} onRestore={session => organizeSession(session, 'restore')} />}
       {createDialogOpen && host && connection === 'connected' && <CreateSessionDialog key={host.deviceId}
         hostName={host.name} statuses={backendStatuses} visibleSources={visibleSources} workspaces={workspaces}
-        currentWorkspace={selectedWorkspace} currentBackend={selectedSession?.backend} claudeWritable={claudeWritable}
+        currentWorkspace={selectedWorkspace} currentBackend={selectedSession?.backend} claudeMode={claude}
         onCreate={createChosenSession} onClose={() => setCreateDialogOpen(false)} />}
       {window.desktopChrome && <DesktopMenuBar
         section={settingsSection}
@@ -1849,11 +1972,12 @@ export function Shell({
             sharedDshWindow={sharedDshWindow}
             continuation={host && selectedId && selectedSession && !switchingHostId &&
               (selectedBackend === 'claude' || selectedBackend === 'codex' || selectedBackend === 'harness') &&
-              <NativeContinuation key={JSON.stringify([hostScope, selectedId])} sessionId={selectedId} host={host}
+              <NativeContinuation key={JSON.stringify([hostScope, selectedId, selectedSession.claudeDesktop, claude])}
+                sessionId={selectedId} host={host} claudeDesktop={selectedSession.claudeDesktop}
                 cwd={selectedSession.cwd ?? selectedWorkspace?.path} pending={!!releasingClaude}
                 busy={running || liveState === 'waitingApproval' || liveState === 'waitingInput'}
-                onRelease={claudeWritable && client.releaseClaudeForDesktop && connection === 'connected' &&
-                  !historyLoading && !historyError && !cachedPreview && messageCounts.turnCount ? releaseClaude : undefined} />}
+                onRelease={claudeReady && client.releaseClaudeForDesktop && connection === 'connected' &&
+                  (selectedSession.claudeDesktop || messageCounts.turnCount) ? releaseClaude : undefined} />}
             syncStatus={connection !== 'connected' ? (cachedPreview || messages.length ? '离线缓存' : '等待连接')
               : historyError ? '同步失败' : historySync === 'retrying' ? '等待重试'
               : historyLoading || cachedPreview || (historySync === 'updating' && syncIndicator !== 'current') ? '同步中' : '已同步'}
@@ -1924,7 +2048,7 @@ export function Shell({
             searching={!!searchTerm}
             folds={listFolds}
             projectActions={projectActions}
-            harnessNotice={harnessNotice}
+            sourceNotices={sourceNotices}
             groups={groups}
             loading={busyCatalog}
             selectedSessionId={selectedId}

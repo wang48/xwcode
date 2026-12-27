@@ -100,6 +100,13 @@ export function remoteHostFeatures(clientVersion?: string): RemoteHostFeatures {
   }
 }
 
+// XW still answers the authenticated description after the last agent is disabled.
+// Its declaration identifies the Host, but grants no individual agent capabilities.
+export function supportsStandaloneHost(capabilities: readonly string[]): boolean {
+  return capabilities.some(capability => capability === 'xw.host-capabilities.v1' || capability === 'codex.appserver.v1'
+    || (capability.startsWith('agent.acp.') && capability.endsWith('.v1') && capability !== 'agent.acp.v1'))
+}
+
 export async function probeRemoteHostFeatures(
   client: RemoteClientCore,
   clientVersion?: string,
@@ -127,11 +134,7 @@ export async function probeRemoteHostFeatures(
   }
   const sessionFormat = remoteV3 ? 3 as const : undefined
   const remoteGateway = remoteV3 || remoteV1
-  // Standalone Hosts may expose only the Codex/Agent-ACP domains (no Harness
-  // gateway). Those are still usable Remote transports for our unified console.
-  const agentOnly = capabilities.has('codex.appserver.v1')
-    || [...capabilities].some(capability => capability.startsWith('agent.acp.') && capability.endsWith('.v1') && capability !== 'agent.acp.v1')
-  if (!apiProxy && !remoteGateway && !agentOnly) {
+  if (!apiProxy && !remoteGateway && !supportsStandaloneHost(description.capabilities)) {
     throw new RemoteGatewayError('FEATURE_NOT_SUPPORTED', 'The remote Host exposes no supported Harness transport.')
   }
   const workspaceTypes = isRecord(value) && 'workspaceTypes' in value ? parseRemoteWorkspaceTypes(value.workspaceTypes) : undefined

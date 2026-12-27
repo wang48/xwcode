@@ -20,6 +20,8 @@ export function buildSessionMarkdown({ session, host, workspace, messages }: Ses
     `- 会话 ID：${session.sessionId}`,
     `- 主机：${host?.name ?? '未知主机'}${host !== undefined ? `（${host.platform}）` : ''}`,
     `- 工作区：${workspace?.title ?? '未关联'}${workspace !== undefined ? `（${workspace.path}）` : ''}`,
+    // This is a catalog association, not the origin of any individual message.
+    ...(session.backend === 'claude' && session.claudeDesktop === true ? ['- 桌面关联：Claude Desktop · Code'] : []),
     '',
   ]
 

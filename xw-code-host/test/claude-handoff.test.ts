@@ -176,6 +176,39 @@ test('Claude release is scoped to the authenticated idle owner and waits for cal
       await gateway.close()
     }
   })
+  await t.test('an idle receipt binds the trusted project only on local IPC, ignoring a peer-supplied path', async () => {
+    const gateway = new AcpRemoteGateway({ enabled: true, backends: [] })
+    const id = '1956133e-6d32-4a54-961e-56c74db9eb05'
+    const cwd = join(dir, 'work tree')
+    const local: unknown[] = []
+    const previous = process.env.XW_NATIVE_HANDOFF
+    const original = Object.getOwnPropertyDescriptors(process)
+    Object.defineProperties(process, {
+      connected: { configurable: true, value: true },
+      send: { configurable: true, value: (message: unknown) => local.push(message) },
+    })
+    process.env.XW_NATIVE_HANDOFF = '1'
+    try {
+      gateway.sessionBackends.set(id, 'claude')
+      gateway.peers.set('here', { hasStreamFor: () => false })
+      const request = () => gateway.call('here', { method: 'xw/releaseClaudeInput', params: {
+        sessionId: id, forDesktop: true, cwd: dir,
+      } })
+      assert.deepEqual(await request(), { released: true })
+      gateway.sessionCwds.set(id, { backend: 'claude', cwd })
+      const result = await request()
+      assert.equal(typeof result.receipt, 'string')
+      assert.deepEqual(result, { released: true, receipt: result.receipt })
+      assert.deepEqual(local, [{ type: 'xw-claude-idle', id, cwd, receipt: result.receipt }])
+    } finally {
+      if (previous === undefined) delete process.env.XW_NATIVE_HANDOFF
+      else process.env.XW_NATIVE_HANDOFF = previous
+      for (const key of ['connected', 'send'] as const) {
+        if (original[key]) Object.defineProperty(process, key, original[key])
+        else Reflect.deleteProperty(process, key)
+      }
+    }
+  })
   await t.test('desktop release waits for the adapter to stop and rechecks concurrent ownership', async () => {
     const gateway = new AcpRemoteGateway({ enabled: true, backends: [] })
     const id = 'release-race'

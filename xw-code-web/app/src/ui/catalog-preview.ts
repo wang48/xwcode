@@ -35,8 +35,8 @@ export function saveCatalogPreview(scope: CacheScope, host: RemoteHostInfo, cata
   try {
     if (!scope.isCurrent()) return
     const sessions = [...catalog.sessions].sort((a, b) => (b.updatedAt ?? 0) - (a.updatedAt ?? 0)).slice(0, 600)
-      .map(({ sessionId, workspaceId, title, updatedAt, historyRevision, backend, cwd, blank, pinned }) =>
-        ({ sessionId, workspaceId, title: title.slice(0, 256), updatedAt, historyRevision, backend, cwd, blank, pinned }))
+      .map(({ sessionId, workspaceId, title, updatedAt, historyRevision, backend, cwd, blank, pinned, claudeDesktop }) =>
+        ({ sessionId, workspaceId, title: title.slice(0, 256), updatedAt, historyRevision, backend, cwd, blank, pinned, claudeDesktop }))
     const ids = new Set(sessions.map(s => s.sessionId))
     const workspaceIds = new Set(sessions.map(s => s.workspaceId))
     const workspaces = catalog.workspaces.filter(w => workspaceIds.has(w.workspaceId))
