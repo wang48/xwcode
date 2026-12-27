@@ -358,12 +358,13 @@ try {
   if (!process.env.XW_BASELINE_HOST_ENTRY) {
     await page.waitForFunction(() => document.querySelector('[data-testid=chat-title]')?.textContent.includes('Sample CSV totals'),
       { timeout: 5000 })
-    // This fixture has a DSH carrier and explicitly disables Codex. Exercise
-    // the production Host bundle and the browser's authenticated describe RPC.
+    // This fixture has a DSH carrier and explicitly disables Codex and Claude.
+    // Check the production Host bundle through the authenticated describe RPC.
     const features = await page.evaluate(() => window.__dshClient.hostRuntimeCapabilities())
     assert.deepEqual(features, {
       hostDeviceId: hostId, codexSubmit: 'unsupported', codexNativeQueue: 'unsupported', codexQueueManagement: 'unsupported',
-      codexServiceTier: 'unsupported', codexQuota: 'unsupported', dshQuota: 'supported', claudeInput: 'unsupported',
+      codexServiceTier: 'unsupported', codexQuota: 'unsupported', dshQuota: 'supported',
+      claudeInput: 'unsupported', claudeDesktop: 'unsupported', claudeDesktopText: 'unsupported',
     })
   }
   await page.goto('about:blank')
