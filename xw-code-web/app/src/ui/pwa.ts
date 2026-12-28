@@ -153,7 +153,11 @@ export function readResume(account: AccountInfo, device: string) {
 export async function discardLocalNotifications() {
   const registration = await navigator.serviceWorker?.getRegistration()
   if (!registration) return
-  const subscription = await registration.pushManager?.getSubscription()
-  await subscription?.unsubscribe()
-  for (const notification of await registration.getNotifications?.() ?? []) notification.close()
+  try {
+    const subscription = await registration.pushManager?.getSubscription()
+    await subscription?.unsubscribe()
+  } finally {
+    // A push provider outage must not leave the previous account's alerts on screen.
+    for (const notification of await registration.getNotifications?.() ?? []) notification.close()
+  }
 }

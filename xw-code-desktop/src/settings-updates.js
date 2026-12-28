@@ -19,7 +19,7 @@
       available: latestVersion ? '新版本 ' + version : '有可用更新',
       current: state.recentOnly ? '近期未发现更新' : latestVersion ? '已是最新版本' : '暂无适用版本',
       downloading: '正在下载 ' + version,
-      ready: version + ' 已下载。确认后重启安装，也可稍后更新。',
+      ready: (state.message || '') + version + ' 已下载。确认后重启安装，也可稍后更新。',
       installing: '正在重启并应用更新…',
       manual: version + ' ' + (state.message || '可从发布页下载安装。'),
       error: state.message || '更新失败，请重试。',
@@ -27,7 +27,7 @@
     // Keep the live region quiet while individual download chunks arrive.
     if (status.textContent !== summaries[phase]) status.textContent = summaries[phase]
     const retry = phase === 'error' && state.retryDownload
-    check.hidden = Boolean(retry) || ['available', 'downloading', 'ready', 'installing'].includes(phase)
+    check.hidden = Boolean(retry) || ['downloading', 'installing'].includes(phase)
     check.disabled = phase === 'checking'
     check.textContent = phase === 'error' ? '重试' : '检查更新'
     download.hidden = phase !== 'available' && !retry

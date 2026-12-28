@@ -68,6 +68,7 @@ function fixture(t, origin = remote, modules = {}, platform = 'linux', switches 
     manager.mainFrame.url = settingsUrl
     settingsView = { webContents: manager }
     managerConnection = origin
+    managerWorkspaceOrigin = origin
     managerOpenedFromLocal = origin === local
     credentials = loadOrCreateCredentials()
     serverProc = {pid: 101}
@@ -608,6 +609,86 @@ test('failed candidate startup restores the prior running service and account', 
   assert.equal(f.read('resume').running, true)
 })
 
+test('local settings follow the newly saved address and login before the old workspace reloads', async t => {
+  for (const port of [8080, 8090]) {
+    const f = fixture(t, local)
+    const next = 'http://127.0.0.1:' + port
+    f.run(`workspaceHostDirectory = async () => ({ endpoint: local, account: credentials.account, hosts: [{ deviceId: 'old' }] })`)
+    f.context.killChild = async () => {}
+    f.context.startServices = async startupSignal => {
+      f.run(`serverProc = { pid: 202, exitCode: null, signalCode: null }
+        readRelayClients = async () => [{ role: 'host', deviceId: 'new' }, { role: 'client', deviceId: 'phone' }]
+        writeStatus({ phase: 'ready', url: '${next}', hostDeviceId: 'new' })`)
+      return { url: next, hostReady: Promise.resolve(), startupSignal }
+    }
+    await f.invoke('server-configure', { port, account: 'changed@example.invalid' })
+    assert.equal(f.invoke('list-endpoints').current, next)
+    const directory = await f.invoke('managed-hosts')
+    assert.equal(directory.account, 'changed@example.invalid')
+    assert.equal(directory.endpoint, next)
+    assert.deepEqual(Array.from(directory.hosts, host => host.deviceId), ['new'])
+    assert.equal(directory.thisHostId, 'new')
+    assert.equal(directory.requiresPassword, false)
+    await assert.rejects(f.invoke('remove-managed-host', {
+      endpoint: local, account: f.old.account, deviceId: 'old',
+    }), /重新选择|账号已变化/)
+    await assert.rejects(f.invokeWorkspace('managed-hosts'), /仅本机设置/)
+    assert.throws(() => f.invokeWorkspace('server-password'), /仅本机设置/)
+    assert.equal(f.run('reloadWorkspaceOnReturn'), true)
+    assert.deepEqual(f.loads, [])
+    await f.invoke('return-home')
+    assert.deepEqual(f.loads, [next])
+  }
+})
+
+test('local configuration from a remote workspace keeps its account and never exposes the local Relay directory', async t => {
+  const f = fixture(t, remote)
+  f.context.killChild = async () => {}
+  f.context.startServices = async startupSignal => {
+    f.run(`serverProc = { pid: 202, exitCode: null, signalCode: null }
+      workspaceHostDirectory = async () => ({ endpoint: origin, account: 'remote@example.invalid', hosts: [{ deviceId: 'remote' }] })
+      readRelayClients = async () => { throw Error('remote settings must not read local devices') }
+      writeStatus({ phase: 'ready', url: 'http://127.0.0.1:8090', hostDeviceId: 'local' })`)
+    return { url: 'http://127.0.0.1:8090', hostReady: Promise.resolve(), startupSignal }
+  }
+  await f.invoke('server-configure', { port: 8090, account: 'changed@example.invalid' })
+  assert.equal(f.invoke('list-endpoints').current, remote)
+  const directory = await f.invoke('managed-hosts')
+  assert.equal(directory.endpoint, remote)
+  assert.equal(directory.account, 'remote@example.invalid')
+  assert.equal(directory.requiresPassword, true)
+  assert.equal(directory.thisHostId, undefined)
+  assert.equal(f.read('resume').destination, remote)
+  assert.equal(f.run('reloadWorkspaceOnReturn'), false)
+})
+
+test('a pending local directory read cannot overwrite the current login after a restart', async t => {
+  const f = fixture(t, local)
+  const old = Promise.withResolvers()
+  f.context.workspaceHostDirectory = () => old.promise
+  const pending = f.invoke('managed-hosts')
+  f.run("serverProc = { pid: 202 }; credentials.account = 'new@example.invalid'")
+  old.resolve({ endpoint: local, account: f.old.account, hosts: [] })
+  await assert.rejects(pending, /服务器已切换/)
+})
+
+test('a workspace remount during a service change cannot close the settings editor', async t => {
+  const f = fixture(t, local)
+  const entered = Promise.withResolvers()
+  const finish = Promise.withResolvers()
+  const operation = f.context.changeServices(() => { entered.resolve(); return finish.promise })
+  await entered.promise
+  try {
+    f.run(`workspaceLayout = { left: 56, top: 87 }
+      ipcMain.emit('desktop:workspace-layout', { sender: win.webContents, senderFrame: win.webContents.mainFrame }, null)`)
+    assert.equal(f.run('settingsView?.webContents === manager'), true)
+    assert.deepEqual(f.loads, [])
+  } finally {
+    finish.resolve()
+    await operation
+  }
+})
+
 test('host log opens the runtime log when available and keeps the process log accessible', t => {
   const f = fixture(t)
   const wrapper = path.join(f.profile, 'logs', 'host.log')
@@ -1127,6 +1208,42 @@ test('Claude desktop starts off and only the current manager can confirm a scope
   assert.equal(f.read('credentials').account, f.old.account)
 })
 
+test('Claude read access upgrades to text with one explicit confirmation and a single Host restart', async t => {
+  const f = await desktopFixture(t, 'read', { platform: 'win32' })
+  f.answer = 1
+  await assert.rejects(f.set('text'), /变化/)
+  await f.set(true)
+  const { token, canRequestText } = f.access()
+  assert.equal(canRequestText, true)
+  const count = f.children.length
+  await assert.rejects(f.invokeWorkspace('set-claude-desktop', 'text', token), /仅本机设置/)
+  await assert.rejects(f.set('text', 'stale'), /变化/)
+  await assert.rejects(f.set('text'), /仍可查看/)
+  assert.equal(f.prompts.length, 1)
+  assert.equal(f.children.length, count)
+  f.runtime.mode = 'text'
+  f.context.resolveClaudeAdapter = () => 'installed-after-read.cjs'
+  f.answer = 0
+  assert.equal(await f.set('text'), false)
+  const confirmation = f.prompts.at(-1)
+  assert.equal(confirmation.buttons[confirmation.defaultId], '取消')
+  assert.match(confirmation.message, /发送文字/)
+  assert.match(confirmation.detail, /可文字续聊，不能使用工具/)
+  assert.equal(f.access().mode, 'read')
+  assert.equal(f.children.length, count)
+  f.answer = 1
+  assert.equal(await f.set('text', token), true)
+  assert.equal(f.children.length, count + 1)
+  assert.equal(f.access().mode, 'text')
+  assert.equal(f.access().canRequestText, undefined)
+  assert.equal(f.env().CLAUDE_CODE_EXECUTABLE, f.runtime.binary)
+  assert.equal(f.env().DSH_HOST_CLAUDE_COMMAND, undefined)
+  assert.ok(f.probes.every(adapter => !adapter))
+  await assert.rejects(f.set('text'), /变化/)
+  await f.restart()
+  assert.equal(f.access().mode, 'text')
+})
+
 test('Claude desktop read access never upgrades to a CLI or adapter without fresh consent', async t => {
   const f = await desktopFixture(t, 'read')
   f.answer = 1
@@ -1342,10 +1459,20 @@ test('Claude desktop settings hide during guides and show the live capability un
   assert.equal(button.textContent, '启用', 'a cancelled dialog never toggles optimistically')
   const detail = el('claude-desktop-detail')
   assert.match(detail.textContent, /启用后.*本地 Code/)
+  const upgrade = el('enable-claude-text')
+  assert.equal(upgrade.hidden, true)
+  access = { enabled: true, mode: 'read', token: 'readonly', canRequestText: true, busy: false }
+  await context.refreshSharing()
+  assert.equal(upgrade.hidden, false)
+  assert.equal(upgrade.disabled, false)
+  await upgrade.onclick()
+  assert.deepEqual(calls.pop(), ['text', 'readonly'])
+  assert.equal(status.textContent, '仅查看', 'cancellation does not change the displayed permission')
   for (const [mode, label] of Object.entries({ read: '仅查看', text: '可文字续聊', acp: '可使用工具' })) {
     access = { enabled: true, mode, token: 'next' }
     await context.refreshSharing()
     assert.equal(button.textContent, '停用')
+    assert.equal(upgrade.hidden, true)
     assert.equal(status.textContent, label)
   }
   assert.match(detail.textContent, /等待核对/)

@@ -3,6 +3,61 @@ import assert from 'node:assert/strict'
 const search = '[data-testid="session-search"]'
 const back = '[data-testid="back-button"]'
 
+export async function verifyDirectorySearch(browser, prepare) {
+  for (const mobile of [false, true]) {
+    const {ctx, page, root} = await prepare(browser, mobile, 'ready', true, () => {
+      const client = window.__dshClient
+      const list = client.listSessions
+      const others = Array.from({length: 10}, (_, i) => ({
+        sessionId: 'codex:jobs-' + i, workspaceId: 'ws-web', backend: 'codex',
+        title: '进度检查 ' + i, updatedAt: Date.now() - 20000 - i * 1000, running: i === 8,
+      }))
+      client.listSessions = async () => [...await list(), ...others]
+      client.history = async () => []
+      client.openSession = async () => {}
+    })
+    try {
+      const job = i => root + ' [data-session-id="codex:jobs-' + i + '"]'
+      assert.ok(await page.$(job(8) + '[data-running=true]'), 'running jobs stay visible beyond the recent five')
+      assert.equal(await page.$(job(9)), null)
+      await page.click(root + ' [aria-label="调整来源顺序"]')
+      await page.waitForSelector(root + ' .source-order-list')
+      if (mobile) await page.tap('[data-testid=search-toggle]')
+      await page.type(search, 'no-such-job')
+      await page.waitForSelector(root + ' .session-empty-state')
+      assert.equal(await page.$(root + ' .source-order-list'), null)
+      await page.$eval(search, el => { el.focus(); el.select() })
+      await page.keyboard.sendCharacter('进度')
+      await page.waitForSelector(job(9))
+      assert.equal((await page.$$(root + ' [data-testid=session-item]')).length, 10)
+      if (mobile) continue
+      const shortcut = async () => {
+        await page.keyboard.down('Control')
+        await page.keyboard.press('k')
+        await page.keyboard.up('Control')
+      }
+      await page.click('[data-testid=sidebar-toggle]')
+      await page.waitForSelector('.shell.sidebar-collapsed')
+      await shortcut()
+      await page.waitForFunction(sel => document.activeElement === document.querySelector(sel), {}, search)
+      assert.equal(await page.$eval(search, el => el.value.slice(el.selectionStart, el.selectionEnd)), '进度')
+      const focus = selector => page.$eval(selector, el => el === document.activeElement)
+      await page.$eval(search, el => el.dispatchEvent(new KeyboardEvent('keydown', { key:'ArrowDown', isComposing:true, bubbles:true })))
+      assert.ok(await focus(search))
+      await page.keyboard.press('ArrowDown')
+      assert.ok(await focus(job(0)))
+      await page.keyboard.press('ArrowDown')
+      assert.ok(await focus(job(1)))
+      await page.keyboard.press('Escape')
+      assert.ok(await focus(search))
+      await page.keyboard.press('ArrowUp')
+      assert.ok(await focus(job(9)))
+      await page.keyboard.press('Enter')
+      await page.waitForSelector(job(9) + '[aria-current=true]')
+    } finally { await ctx.close() }
+  }
+}
+
 export async function verifySessionNavigation(browser, prepare) {
   const phone = await prepare(browser, true, 'ready', false, () => {
     const client = window.__dshClient

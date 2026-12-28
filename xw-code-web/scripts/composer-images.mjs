@@ -44,9 +44,19 @@ export async function verifyImagePaste(browser, prepare) {
         window.pasteFiles([file(images[2], 'application/octet-stream')]),
         window.pasteFiles([], 'ordinary text'),
       ]
+      window.dropImage = () => {
+        const transfer = new DataTransfer()
+        transfer.items.add(file(images[2], 'image/webp'))
+        return ['dragover', 'drop'].map(type => !document.getElementById('composer-input').dispatchEvent(
+          new DragEvent(type, { bubbles: true, cancelable: true, dataTransfer: transfer })))
+      }
       return images
     })
     await page.waitForSelector(previews)
+    assert.deepEqual(await page.evaluate(() => window.dropImage()), [true, true])
+    await page.waitForSelector(previews + '[alt="other.webp"]')
+    await page.click('.composer-image:last-child [data-testid="remove-image"]')
+    await page.waitForSelector(previews + '[alt="other.webp"]', { hidden: true })
     await page.click(send)
     await page.waitForSelector('dialog[open] [data-testid="choose-codex"]')
     await page.click('dialog [data-testid="choose-codex"]')

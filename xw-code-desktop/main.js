@@ -1672,6 +1672,7 @@ let managerSection = 'overview'
 let desktopOffer
 let managerConnection = ''
 let managerOpenedFromLocal = false
+let managerWorkspaceOrigin = ''
 let workspaceLayout = null
 let settingsView = null
 let settingsAttached = false
@@ -1809,6 +1810,7 @@ function openServerManager(section = 'hosts') {
   const current = mainWindow?.webContents.getURL() ?? sleepingLogin?.url
   if (!settingsView && current !== settingsUrl) {
     managerConnection = current && /^https?:/.test(current) ? new URL(current).origin : ''
+    managerWorkspaceOrigin = managerConnection
     managerOpenedFromLocal = Boolean(state.url && current === state.url + '/')
   }
 
@@ -1834,7 +1836,9 @@ function requireManager(event) {
 ipcMain.on('desktop:workspace-layout', (event, layout) => {
   if (!isWorkspaceFrame(event) || event.senderFrame.url === settingsUrl) return
   if (layout === null) {
-    if (workspaceHasDrafts && settingsView) return
+    // A service restart can briefly unmount the workspace shell. Replacing
+    // the settings document here discards the editor and its pending IPC.
+    if (settingsView && (workspaceHasDrafts || services.busy || reloadWorkspaceOnReturn)) return
     workspaceLayout = null
     if (settingsView) loadWorkspacePage(settingsUrl)
   } else if (Number.isFinite(layout?.left) && layout.left >= 0 && Number.isFinite(layout.top) && layout.top >= 0) {
@@ -1915,12 +1919,15 @@ async function managedHosts(event) {
   const endpoint = managerConnection
   if (!endpoint) return { endpoint: '', hosts: [], requiresPassword: false }
   const local = managerOpenedFromLocal
+  const owner = serverProc
   if (local && (endpoint !== state.url || state.phase !== 'ready')) throw new Error('本机服务器未就绪，请启动服务后刷新。')
   const sender = event.sender
   const frame = event.senderFrame
   const attached = settingsView && mainWindow.webContents.getURL().split('#')[0]
   let directory
-  if (attached && (attached === clientUrl || attached === state.url + '/')) {
+  // While a reload is deferred, even a matching URL can still belong to the
+  // previous login. Read the newly started local Relay directly.
+  if (attached && !(local && reloadWorkspaceOnReturn) && (attached === clientUrl || attached === state.url + '/')) {
     directory = await workspaceHostDirectory()
   } else if (local && readRelayClients) {
     const devices = await readRelayClients()
@@ -1932,7 +1939,7 @@ async function managedHosts(event) {
     return { endpoint: '', hosts: [], requiresPassword: false }
   }
   requireManager(event)
-  if (endpoint !== managerConnection) throw new Error('服务器已切换，请刷新主机列表。')
+  if (endpoint !== managerConnection || (local && owner !== serverProc)) throw new Error('服务器已切换，请刷新主机列表。')
   if (!directory?.account) return { endpoint, hosts: [], requiresPassword: !local }
   if (directory.endpoint !== endpoint || !Array.isArray(directory.hosts)) throw new Error('工作区服务器已变化，请重新打开主机列表。')
   const thisHostId = publication
@@ -1964,12 +1971,15 @@ function desktopAccess(event, busy = services.busy) {
   const ready = (state.hostStatus === 'ready' && hostProc) || state.hostStatus === 'error'
   const catalog = state.hostStatus === 'ready' && currentDesktopGrant(consent)?.catalog
   return { section: managerSection, token: desktopOffer.token, enabled: Boolean(consent.mode || mode), mode, stopping,
+    ...(consent.mode === 'read' && mode === 'read' && { canRequestText: true }),
     ...(catalog && { catalog }), busy: stopping || busy || dshMaintenance.snapshot().changing || !ready }
 }
 
-ipcMain.handle('desktop:set-claude-desktop', async (event, enabled, token) => {
+ipcMain.handle('desktop:set-claude-desktop', async (event, action, token) => {
   requireManager(event)
   if (services.busy) throw new Error('服务正在切换，请稍后重试。')
+  const requestText = action === 'text'
+  const enabled = requestText || action === true
   const { sender, senderFrame } = event
   const stale = new Error('本机会话服务或授权已变化，请刷新后重试。')
   return changeServices(async signal => {
@@ -1979,7 +1989,8 @@ ipcMain.handle('desktop:set-claude-desktop', async (event, enabled, token) => {
           (settingsView && (!settingsAttached || settingsView.webContents !== sender))) throw stale
       requireManager(event)
       const access = desktopAccess(event, false)
-      if (!access || access.token !== token || typeof enabled !== 'boolean' || enabled === access.enabled || access.busy) throw stale
+      if (!access || access.token !== token || access.busy) throw stale
+      if (requestText ? !access.canRequestText : typeof action !== 'boolean' || enabled === access.enabled) throw stale
     }
     async function verifyDetail() {
       const directory = await managedHosts(event)
@@ -1987,16 +1998,20 @@ ipcMain.handle('desktop:set-claude-desktop', async (event, enabled, token) => {
         host.deviceId === directory.thisHostId && host.section === managerSection)) throw stale
     }
     check()
-    const desktop = enabled ? await probeDesktop(claudeDesktopIntegration, resolveClaudeAdapter()) : null
+    // An explicit text upgrade never requests the adapter, even if installed.
+    const desktop = enabled ? await probeDesktop(claudeDesktopIntegration, requestText ? '' : resolveClaudeAdapter()) : null
     check()
     if (managerSection !== 'hosts') {
       await verifyDetail()
       check()
     }
+    if (requestText && desktop?.mode !== 'text') {
+      throw new Error('未检测到支持文字续聊的 Claude Code CLI。请在本机更新 CLI 并确认已登录。当前仍可查看会话。')
+    }
     if (enabled && !desktop) throw new Error('未检测到可用的 Claude 桌面端 Code 项目。')
     const service = publication?.endpoint ?? `本机服务 ${state.url}`
     const account = publication?.account ?? credentials.account
-    const { response } = await dialog.showMessageBox(mainWindow, desktopConfirmation(service, account, desktop?.mode, enabled))
+    const { response } = await dialog.showMessageBox(mainWindow, desktopConfirmation(service, account, desktop?.mode, enabled, requestText))
     if (response !== 1) return false
     check()
     if (managerSection !== 'hosts') {
@@ -2010,6 +2025,7 @@ ipcMain.handle('desktop:set-claude-desktop', async (event, enabled, token) => {
     const live = liveDesktopMode(consent.scope)
     if (!enabled && live) throw new Error('Claude 桌面端仍在共享，完全退出并重启 XW Code 后停用。')
     if (result?.mode !== 'real' || result.error) throw new Error('权限已保存，本机会话服务未能重新连接。')
+    if (requestText && live === 'read') throw new Error('已授权文字续聊，但 CLI 暂不可用。当前仅可查看，请检查本机 CLI 后重启会话服务。')
     if (enabled && live !== desktop.mode && live !== 'read') throw new Error('Claude 桌面端暂不可用，请检查本机安装和授权。')
     return true
   })
@@ -2186,7 +2202,7 @@ function requireServiceWorkspace(event) {
   // An embedded settings view can stop the service behind its own workspace.
   // The original document remains on screen until the user leaves settings.
   const stoppedWorkspace = settingsView && managerOpenedFromLocal && isWorkspaceFrame(event) &&
-    event.senderFrame.url.split('#')[0] === managerConnection + '/'
+    event.senderFrame.url.split('#')[0] === managerWorkspaceOrigin + '/'
   if (!stoppedWorkspace && !isClientWorkspace(event)) throw new Error('仅限桌面工作区')
 }
 ipcMain.handle('desktop:local-server-state', event => {
@@ -2566,6 +2582,10 @@ async function applyServerConfig(signal, config) {
   const inSettings = settingsView || currentPage === settingsUrl
   const chooseLocal = !currentOrigin || currentOrigin === state.url || resumeState.destination === 'local' || (inSettings && managerOpenedFromLocal)
   saveResume({ running: true, destination: chooseLocal ? 'local' : resumeState.destination })
+  if (inSettings && chooseLocal && (managerOpenedFromLocal || !currentOrigin)) {
+    managerConnection = state.url
+    managerOpenedFromLocal = true
+  }
   if (chooseLocal && mainWindow?.webContents.getURL().split('#')[0] === homeUrl) {
     if (settingsView) reloadWorkspaceOnReturn = true
     else openConsole()

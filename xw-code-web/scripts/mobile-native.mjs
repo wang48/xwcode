@@ -131,6 +131,15 @@ try {
   await page.setUserAgent('Mozilla/5.0 (Linux; Android 14) Mobile XWCodeMobile/1.0')
   await page.goto('https://mobile.test/?mock=1')
   await visible('#login-email')
+  await page.evaluate(shell)
+  await tap(field)
+  await visible('.login-suggestions')
+  assert.equal(await navigate(true), 'handled')
+  await page.waitForSelector('.login-suggestions', { hidden: true })
+  assert.equal(await page.$eval(field, el => el.closest('dialog').open && el.value), 'https://mobile.test',
+    'Back should close address suggestions without dismissing the login form')
+  await page.reload() // Continue with the old-shell compatibility checks.
+  await visible('#login-email')
   await page.type('#login-email', 'test@example.test')
   await page.type('#login-password', 'fixture')
   await tap('[data-testid="login-submit"]')
@@ -225,6 +234,16 @@ try {
   await tap('[data-testid="account-menu"]')
   await tap('[data-testid="theme-light"]')
   await systemTheme(true, 'light')
+  assert.equal(await navigate(true), 'clean')
+  await page.setViewport({ width: 1024, height: 768, isMobile: true, hasTouch: true })
+  for (const [trigger, panel] of [['server-menu', 'server-popover'], ['host-quota-button', 'host-quota-popover']]) {
+    // Let the rail settle after switching from the compact layout.
+    await page.locator('[data-testid="' + trigger + '"]').click()
+    const selector = '[data-testid="' + panel + '"]'
+    await visible(selector)
+    assert.equal(await navigate(true), 'handled', 'Back should close the ' + panel + ' on a tablet')
+    await page.waitForSelector(selector, { hidden: true })
+  }
   assert.equal(await navigate(true), 'clean')
   await page.evaluate(() => { delete window.xwNativePendingDrafts })
   assert.equal(await navigate(), 'confirm', 'an older page cannot certify that drafts are empty')

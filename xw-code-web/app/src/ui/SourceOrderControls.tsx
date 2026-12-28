@@ -1,21 +1,25 @@
-import { useState, type MouseEvent } from 'react'
+import { useEffect, useState, type MouseEvent } from 'react'
 import type { AgentBackend } from '../lib/types.js'
 import { BACKEND_META } from './backend.js'
 import { IconArrowDown, IconCheck, IconGrip, IconSourceOrder } from './icons'
 import type { SessionGroup, SourceNotices } from './session-groups.js'
 import { useSourceOrder } from './source-order'
 
-export function useSessionSourceOrder(groups: SessionGroup[], notices: SourceNotices) {
+export function useSessionSourceOrder(groups: SessionGroup[], notices: SourceNotices, query: string) {
   const { sourceOrder, moveSource } = useSourceOrder()
   const [editing, setEditing] = useState(false)
   const sources = sourceOrder.filter(source => groups.some(group => group.backend === source) || notices[source])
-  return { sources, editing, setEditing, moveSource }
+  // Sorting replaces the list. Never leave a filtered list behind an empty
+  // order editor, or let a search change the saved order of only some sources.
+  const sortable = !query && sources.length > 1
+  useEffect(() => { if (!sortable) setEditing(false) }, [sortable])
+  return { sources, sortable, editing: sortable && editing, setEditing, moveSource }
 }
 
 type SourceOrder = ReturnType<typeof useSessionSourceOrder>
 
 export function SourceOrderToggle({ order }: { order: SourceOrder }) {
-  if (!order.editing && order.sources.length < 2) return null
+  if (!order.sortable) return null
   const label = order.editing ? '完成排序' : '调整来源顺序'
   return <button type="button" className="source-order-toggle" title={label} aria-label={label}
     aria-pressed={order.editing} onClick={() => order.setEditing(!order.editing)}>

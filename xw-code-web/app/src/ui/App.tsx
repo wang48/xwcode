@@ -26,7 +26,7 @@ import { SessionHistoryCache } from './session-history-cache.js'
 import { SessionActivity } from './session-activity.js'
 import { clearCatalogPreviews } from './catalog-preview'
 import { BackgroundHost } from './BackgroundHost'
-import { replaceCatalogSource, type CatalogSnapshot, type HostFilter } from './session-groups.js'
+import { matchingCatalogs, replaceCatalogSource, type CatalogSnapshot, type HostFilter } from './session-groups.js'
 import { useTheme } from './theme'
 import { useServerHealth } from './useServerHealth'
 import { useMobileViewport } from './useMobileViewport'
@@ -181,12 +181,16 @@ export function App({ client, isMock }: AppProps) {
     return { ...host, name: duplicate ? `${name} · ${host.deviceId.slice(-6)}` : name }
   }, [preferences, hosts])
   const displayCurrent = useMemo(() => currentHost && displayHost(currentHost), [currentHost, displayHost])
-  const visibleCatalogs = useMemo(() => Object.fromEntries(Object.entries(catalogs).map(([id, snapshot]) => {
+  const pairedCatalogs = useMemo(() => matchingCatalogs(catalogs, hosts), [catalogs, hosts])
+  useEffect(() => {
+    if (pairedCatalogs !== catalogs) setCatalogs(previous => matchingCatalogs(previous, hosts))
+  }, [pairedCatalogs, catalogs, hosts])
+  const visibleCatalogs = useMemo(() => Object.fromEntries(Object.entries(pairedCatalogs).map(([id, snapshot]) => {
     const sources = (preferences[id] ?? defaultHostPreferences).sources
     const original = hosts.find(host => host.deviceId === id) ?? snapshot.host
-    return [id, { ...snapshot, host: displayHost(original), sessions: sameHost(original, snapshot.host)
-      ? snapshot.sessions.filter(item => sources.includes(item.backend ?? 'harness')) : [] }]
-  })), [catalogs, preferences, displayHost, hosts])
+    return [id, { ...snapshot, host: displayHost(original),
+      sessions: snapshot.sessions.filter(item => sources.includes(item.backend ?? 'harness')) }]
+  })), [pairedCatalogs, preferences, displayHost, hosts])
 
   const readHostDirectory = useCallback(() => {
     if (fetchingHosts.current) return fetchingHosts.current
@@ -697,6 +701,7 @@ export function App({ client, isMock }: AppProps) {
     // Ignore any directory request started before the removal was confirmed.
     ++directoryRequest.current
     fetchingHosts.current = undefined
+    pool.invalidateDirectory()
     setHostsLoading(false)
     setHosts(previous => previous.filter(host => host.deviceId !== deviceId))
     disconnectHost(deviceId)
@@ -704,7 +709,7 @@ export function App({ client, isMock }: AppProps) {
     drafts.forgetHost(deviceId)
     if (readChoice(hostKey(account)) === deviceId) rememberChoice(hostKey(account), '')
     setHostFilter(filter => filter === deviceId ? 'all' : filter)
-  }), [settings, account, activity, drafts, disconnectHost])
+  }), [settings, account, activity, drafts, disconnectHost, pool])
 
   if (phase === 'boot') {
     return (
@@ -810,7 +815,7 @@ export function App({ client, isMock }: AppProps) {
         }}
         preferences={preferences}
         onSave={savePreferences}
-        catalogs={catalogs}
+        catalogs={pairedCatalogs}
         onDismiss={() => {
           if (loginIntent.current) leaveLogin()
           else setPhase('shell')

@@ -48,11 +48,11 @@ async function probeDesktop(integration, adapter) {
   } catch { /* Keep probe failures and CLI paths out of IPC responses. */ }
 }
 
-function desktopConfirmation(service, account, mode, enable) {
-  const action = enable ? '启用' : '停用'
+function desktopConfirmation(service, account, mode, enable, requestText = false) {
+  const action = requestText ? '启用文字续聊' : enable ? '启用' : '停用'
   return {
     type: 'warning', defaultId: 0, cancelId: 0, buttons: ['取消', action],
-    message: `${action} Claude 桌面端的 Code 项目共享？`,
+    message: requestText ? '允许此账号在已有的 Claude 桌面端 Code 会话中发送文字？' : `${action} Claude 桌面端的 Code 项目共享？`,
     detail: [service, `账号 ${account}`,
       enable ? `该服务下登录此账号的设备能查看本机 Claude 和 Claude-3p 配置中的 Code 项目历史，不包括普通聊天。${capabilities[mode]}`
         : '该账号的设备将不能再通过此功能查看本机 Claude 和 Claude-3p 的 Code 项目历史。原会话保留在本机。',

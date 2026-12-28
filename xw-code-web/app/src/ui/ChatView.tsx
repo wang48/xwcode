@@ -378,7 +378,7 @@ export function ChatView({
   // message. Only follow the latest reply for readers already at the end.
   useLayoutEffect(() => {
     const element = scrollRef.current
-    if (!compactUsage || !element) return
+    if (!element) return
     const size = { width: element.clientWidth, height: element.clientHeight }
     paneSize.current = size
     const observer = new ResizeObserver(() => {
@@ -386,7 +386,7 @@ export function ChatView({
       size.height = element.clientHeight
       size.width = element.clientWidth
       if (window.visualViewport && window.visualViewport.scale !== 1) return
-      if (atBottomRef.current || (followKeyboard.current && document.activeElement?.closest('.composer-dock'))) scrollToBottom()
+      if (atBottomRef.current || (compactUsage && followKeyboard.current && document.activeElement?.closest('.composer-dock'))) scrollToBottom()
     })
     observer.observe(element)
     return () => {
@@ -424,11 +424,13 @@ export function ChatView({
     if (userScroll) followKeyboard.current = next
     handleChromeScroll(element, userScroll)
     if (atBottomRef.current !== next) {
-      // Rotation can dispatch scroll after text reflows but before ResizeObserver
-      // runs. Keep following until that observer catches up, unless the reader moved.
+      // Rotation or a shrinking pane can hide the last line before the
+      // resize callback runs. A larger jump is a reader moving up, even
+      // when a footer or the composer happens to resize in the same frame.
       const size = paneSize.current
       if (!next && !userScroll && size && (window.visualViewport?.scale ?? 1) === 1 &&
-          (size.width !== element.clientWidth || size.height !== element.clientHeight)) return
+          (size.width !== element.clientWidth || (size.height !== element.clientHeight &&
+            (compactUsage || element.scrollHeight - element.scrollTop - size.height < 96)))) return
       atBottomRef.current = next
     }
     // The follow threshold is deliberately generous. It does not mean the

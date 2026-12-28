@@ -153,7 +153,10 @@
           <div><strong>Claude 桌面端</strong><p id="claude-desktop-status" role="status"></p>
             <p id="claude-desktop-detail" role="status"></p></div>
         </div>
-        <button type="button" id="toggle-claude-desktop" aria-describedby="claude-desktop-status claude-desktop-detail" aria-haspopup="dialog">启用</button>
+        <div class="actions">
+          <button type="button" id="enable-claude-text" class="primary" aria-describedby="claude-desktop-status claude-desktop-detail" aria-haspopup="dialog" hidden>启用文字续聊</button>
+          <button type="button" id="toggle-claude-desktop" aria-describedby="claude-desktop-status claude-desktop-detail" aria-haspopup="dialog">启用</button>
+        </div>
       </div>
       <div id="join-actions" hidden>
         <button type="button" id="join-retry" hidden>重新检查</button>
@@ -443,9 +446,11 @@ el('reset-changes').onclick = () => {
   el('page-title').focus()
 }
 function showAccountEditor(open) {
+  const wasOpen = !el('account-editor').hidden
   el('account-editor').hidden = !open
   el('change-account').setAttribute('aria-expanded', String(open))
-  el('new-account').value = open ? el('account').value : ''
+  if (!open) el('new-account').value = ''
+  else if (!wasOpen) el('new-account').value = el('account').value
   updateSaveRow()
   if (open) {
     el('new-account').focus()
@@ -518,7 +523,12 @@ function notice(text = '', kind = 'info') {
   if (message.textContent !== text) message.textContent = text
   if (text && kind === 'info') noticeTimer = setTimeout(() => notice(), text.length > 20 ? 6000 : 3200)
 }
-async function run(action){try{notice();await action()}catch(error){notice(error.message, 'error')}}
+async function run(action) {
+  try { notice(); await action() }
+  catch (error) {
+    notice(error.message?.replace(/^Error invoking remote method '[^']+': (Error: )?/, '') || '操作失败，请重试。', 'error')
+  }
+}
 let initialized = false
 let listedAddresses
 let pollInFlight = false
@@ -778,6 +788,12 @@ async function refreshClients() {
   }
 }
 let refreshRequest = 0
+let savingNetwork = false
+function refreshSaveLabel() {
+  const firstSetup = !el('address-intro').hidden
+  el('save').textContent = savingNetwork ? firstSetup ? '正在创建…' : '正在保存并重启服务…'
+    : firstSetup ? '创建登录地址' : el('server-switch').checked ? '保存并重启服务' : '保存并启动服务'
+}
 async function refresh() {
   const request = ++refreshRequest
   const [info, health] = await Promise.all([bridge.getServerInfo(), bridge.serviceHealth()])
@@ -803,7 +819,7 @@ async function refresh() {
   el('password').placeholder = info.passwordSet ? '密码已隐藏' : '启动服务后生成密码'
   for (const id of ['console','restart']) el(id).disabled = !ready
   el('retry-host').disabled = !(info.hostEnabled ?? ready)
-  el('save').textContent = firstSetup ? '创建登录地址' : ready ? '保存并重启服务' : '保存并启动服务'
+  refreshSaveLabel()
   updateUrlOptions(el('url'), info.urls, ready ? '当前监听地址不可用' : '启动后显示')
   document.querySelector('[data-copy=url]').disabled = !el('url').value
   el('url-label').textContent = info.instanceKind === 'preview' ? '预览版登录地址' : '登录地址'
@@ -912,14 +928,15 @@ el('reveal').onclick=()=>run(async()=>{
 el('copy-password').onclick=()=>run(async()=>copy(await bridge.getServerPassword()))
 el('save').onclick = () => run(async () => {
   updateSaveRow()
-  if (el('save-row').hidden || switchingService) return
+  if (el('save-row').hidden || switchingService || savingNetwork) return
   const values = networkValues()
   if (!values) return
   const creating = !el('address-intro').hidden
   hidePassword()
   networkPanel.inert = true
   el('save').disabled = true
-  if (creating) el('save').textContent = '正在创建…'
+  savingNetwork = true
+  refreshSaveLabel()
   try {
     const selected = networkSelection()
     await bridge.configureServer(values)
@@ -931,7 +948,8 @@ el('save').onclick = () => run(async () => {
     notice(creating ? '登录地址已创建' : values.account ? '登录信息已保存' : values.password ? '密码已更新' : '设置已保存')
   } finally {
     networkPanel.inert = false
-    if (!el('address-intro').hidden) el('save').textContent = '创建登录地址'
+    savingNetwork = false
+    refreshSaveLabel()
     el('save').disabled = false
   }
 })

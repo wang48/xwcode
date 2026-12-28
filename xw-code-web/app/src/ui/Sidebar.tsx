@@ -1,4 +1,4 @@
-import { useLayoutEffect, useRef, type ReactNode } from 'react'
+import { useLayoutEffect, useRef, type KeyboardEvent, type ReactNode } from 'react'
 import type { ConnectionState, RemoteHostInfo, SessionInfo } from '../lib/types.js'
 import { CONNECTION_LABEL } from './host-connection'
 import { IconArchive, IconPlus, IconX } from './icons'
@@ -64,7 +64,7 @@ export function Sidebar({
   onCloseDrawer,
 }: SidebarProps) {
   const totalSessions = groups.reduce((total, group) => total + group.sessions.length, 0)
-  const order = useSessionSourceOrder(groups, sourceNotices)
+  const order = useSessionSourceOrder(groups, sourceNotices, folds.query)
   const scroll = useRef<HTMLDivElement>(null)
   const savedTop = useRef(0)
   const hidden = inert || showSettingsHeading
@@ -74,9 +74,33 @@ export function Sidebar({
   useLayoutEffect(() => {
     if (!hidden && scroll.current) scroll.current.scrollTop = savedTop.current
   }, [folds.scope, hidden])
+  // Use actual visible rows so pinned items, folds and source order match
+  // what the user sees. Never keep an index across catalog refreshes.
+  function navigateResults(event: KeyboardEvent<HTMLElement>) {
+    if (!wide || hidden || event.defaultPrevented || event.nativeEvent.isComposing || event.keyCode === 229 ||
+        event.shiftKey || event.metaKey || event.altKey || event.ctrlKey ||
+        !['ArrowDown', 'ArrowUp', 'Escape'].includes(event.key)) return
+    const input = event.currentTarget.querySelector<HTMLInputElement>('input[type=search]')
+    const fromSearch = event.target === input
+    if (!input || !(event.target instanceof HTMLElement) || (!fromSearch && !event.target.matches('button.session-row'))) return
+    if (event.key === 'Escape') {
+      if (fromSearch) return
+      event.preventDefault()
+      input.focus()
+      return
+    }
+    const rows = Array.from(event.currentTarget.querySelectorAll<HTMLElement>('button.session-row:enabled'))
+    if (!rows.length) return
+    const index = fromSearch ? (event.key === 'ArrowUp' ? rows.length : -1) : rows.indexOf(event.target)
+    const next = rows[index + (event.key === 'ArrowUp' ? -1 : 1)] ?? input
+    event.preventDefault()
+    next.focus({ preventScroll: true })
+    next.scrollIntoView({ block: 'nearest' })
+  }
   const state = !host && !onReconnectHost && connection === 'disconnected' ? 'idle' : connection
   return (
-    <aside id="workspace-sidebar" className="sidebar" data-testid="sidebar" aria-label={showSettingsHeading ? '设置' : '会话侧栏'} inert={inert}>
+    <aside id="workspace-sidebar" className="sidebar" data-testid="sidebar" aria-label={showSettingsHeading ? '设置' : '会话侧栏'} inert={inert}
+      onKeyDown={navigateResults}>
       {showSettingsHeading && <h1 className="sidebar-settings-heading">设置</h1>}
       <div className="sidebar-inner" hidden={showSettingsHeading}>
         <div className="sidebar-actions">

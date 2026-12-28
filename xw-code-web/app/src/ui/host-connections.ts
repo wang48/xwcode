@@ -25,6 +25,7 @@ export class HostConnections {
   private readonly listeners = new Set<() => void>()
   private channels: HostChannel[] = []
   private closingRoot?: Promise<void>
+  private directoryGeneration = 0
 
   constructor(
     private readonly root: RemoteClient,
@@ -49,6 +50,12 @@ export class HostConnections {
     return !!entry && sameHost(entry.host, host)
   }
 
+  // Removing one computer invalidates directory reads by every channel,
+  // including retries for other computers that can still finish normally.
+  invalidateDirectory() {
+    this.directoryGeneration++
+  }
+
   private add(host: RemoteHostInfo) {
     const id = host.deviceId
     const client = this.entries.size ? this.root.createHostClient?.() : this.root
@@ -69,8 +76,13 @@ export class HostConnections {
       }
       this.publish()
     }
+    let directoryRead: number
+    let interrupted: Error | undefined
     const recovery = new HostReconnect({
-      listHosts: this.listHosts,
+      listHosts: () => {
+        directoryRead = this.directoryGeneration
+        return this.listHosts()
+      },
       connect: async target => {
         if (!sameHost(host, target)) throw new Error('Host identity changed')
         if (channel === this.root && this.closingRoot) await this.closingRoot
@@ -78,9 +90,17 @@ export class HostConnections {
         await channel.connect(target)
       },
     }, {
-      attempting: () => update('connecting'),
-      hosts: this.onDirectory,
-      connected: target => { entry.host = target; update('connected') },
+      attempting: () => { interrupted = undefined; update('connecting') },
+      hosts: list => {
+        if (directoryRead === this.directoryGeneration) this.onDirectory(list)
+      },
+      connected: target => {
+        // The peer can close after the handshake resolves but before the
+        // continuation runs. Let this attempt fail so its retry isn't lost.
+        if (channel.getState() !== 'connected') throw interrupted ?? new Error('主机连接已中断。')
+        entry.host = target
+        update('connected')
+      },
       failed: (error, stage) => update('error', connectionIssue(error, stage), stage),
     })
     const entry: Entry = {
@@ -90,9 +110,13 @@ export class HostConnections {
         if (state === 'connecting' || state === 'connected') {
           // Managed attempts publish readiness after connect() resolves and the
           // fresh Host is installed. Also reflect out-of-band transport recovery.
-          if (!recovery.inFlight && entry.state !== state) update(state)
+          if (!recovery.inFlight) {
+            if (state === 'connected') recovery.recovered()
+            if (entry.state !== state) update(state)
+          }
         } else if (state === 'disconnected' || state === 'error') {
           // The in-flight rejection is handled by HostReconnect exactly once.
+          if (recovery.inFlight && error) interrupted = error
           if (state === 'error' && recovery.inFlight) return
           update(state, error && connectionIssue(error, 'host'))
           recovery.schedule(error)

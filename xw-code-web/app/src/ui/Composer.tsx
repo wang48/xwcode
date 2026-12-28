@@ -357,9 +357,29 @@ export function Composer({
     element.style.height = `${Math.min(element.scrollHeight, MAX_HEIGHT)}px`
   }, [])
 
-  useEffect(() => {
+  useLayoutEffect(() => {
     resize()
   }, [resize, value])
+
+  // Wrapping also changes when the sidebar, viewport or attachment strip
+  // changes width. Ignore height changes made by resize() itself.
+  useLayoutEffect(() => {
+    const element = textareaRef.current
+    if (!element) return
+    let width = element.offsetWidth
+    let frame = 0
+    const observer = new ResizeObserver(() => {
+      if (element.offsetWidth === width) return
+      width = element.offsetWidth
+      cancelAnimationFrame(frame)
+      frame = requestAnimationFrame(resize)
+    })
+    observer.observe(element, { box: 'border-box' })
+    return () => {
+      observer.disconnect()
+      cancelAnimationFrame(frame)
+    }
+  }, [resize])
 
   useLayoutEffect(() => {
     const panel = menuRef.current
@@ -641,12 +661,13 @@ export function Composer({
 
   const runHostCommand = async (command: string): Promise<void> => {
     if (busy || !hasSession) return
+    const panel = menuRef.current
     setBusy(true)
     setActionError(undefined)
     try {
       const text = await onExecuteCommand(command)
       showToast('success', text)
-      closeMenu()
+      if (panel && panel === menuRef.current) dismissMenu()
     } catch (cause) {
       showToast('error', errorMessage(cause, `${command} 执行失败`))
     } finally {
@@ -656,12 +677,13 @@ export function Composer({
 
   const handleDownloadLogs = async (): Promise<void> => {
     if (busy || !hasSession) return
+    const panel = menuRef.current
     setBusy(true)
     setActionError(undefined)
     try {
       const text = await onDownloadLogs()
       showToast('success', text)
-      closeMenu()
+      if (panel && panel === menuRef.current) dismissMenu()
     } catch (cause) {
       showToast('error', errorMessage(cause, '导出会话日志失败'))
     } finally {
@@ -1115,6 +1137,19 @@ export function Composer({
         event.preventDefault()
         submit()
       }}
+      onDragOver={event => {
+        if (!event.dataTransfer.types.includes('Files')) return
+        event.preventDefault()
+        event.dataTransfer.dropEffect = 'copy'
+      }}
+      onDrop={event => {
+        const { files, types } = event.dataTransfer
+        if (!files.length && !types.includes('Files')) return
+        event.preventDefault()
+        if (!canAttach) return showToast('error', '当前会话不支持图片，请发送文字。')
+        if (!files.length) return showToast('error', '无法读取拖入的文件，请用「+」选择图片。')
+        void draft.addFiles(Array.from(files))
+      }}
     >
       {!popOpen && feedback}
 
@@ -1158,7 +1193,12 @@ export function Composer({
         onChange={event => setValue(event.target.value)}
         onKeyDown={handleKeyDown}
         onPaste={event => {
-          if (canAttach && draft.paste(event.clipboardData)) event.preventDefault()
+          if (canAttach) {
+            if (draft.paste(event.clipboardData)) event.preventDefault()
+          } else if (event.clipboardData.files.length || event.clipboardData.types.includes('Files')) {
+            event.preventDefault()
+            showToast('error', '当前会话不支持图片，请发送文字。')
+          }
         }}
         autoComplete="off"
         enterKeyHint={startingSession ? 'next' : 'send'}

@@ -55,12 +55,18 @@ export class HostReconnect {
     return this.pending !== undefined
   }
 
-  clear() {
+  // An out-of-band recovery also supersedes any queued retry. Keep watching
+  // the same target so a subsequent outage starts with the shortest delay.
+  recovered() {
     clearTimeout(this.timer)
     this.timer = undefined
+    this.attempts = 0
+  }
+
+  clear() {
+    this.recovered()
     this.pending = undefined
     this.target = undefined
-    this.attempts = 0
     this.waitForUser = false
     this.generation++
   }
@@ -117,8 +123,8 @@ export class HostReconnect {
         await this.client.connect(host)
         if (this.generation !== generation || this.waitForUser) return
         this.target = host
-        this.attempts = 0
         this.events.connected(host)
+        this.attempts = 0
       } catch (error) {
         if (this.generation !== generation || this.waitForUser) return
         this.pending = undefined

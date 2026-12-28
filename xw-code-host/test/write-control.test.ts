@@ -269,6 +269,98 @@ test('Codex writer recovery respects the precise turn, authenticated device and 
     assert.deepEqual(writes, ['visible'])
   })
 
+  for (const method of ['thread/closed', 'thread/status/changed', 'turn/completed']) {
+    await t.test(`${method} alone retires the writer, pending questions and approvals before the next send`, async () => {
+      const threadId = 'retired-' + method
+      const instance = new CodexRemoteDomain({enabled:true, dataDir:directory}, {warn() {}})
+      let status = 'idle'
+      let starts = 0
+      const thread = () => ({id:threadId, cwd:directory, status:{type:status}})
+      const calls: string[] = []
+      instance.available = true
+      instance.readKnownThread = async () => ({thread:thread(), cwd:directory})
+      instance.appServer = {
+        isReady: () => true,
+        async respond() {},
+        async call(method: string) {
+          calls.push(method)
+          if (method === 'thread/resume') { status = 'idle'; return {thread:thread(), model:'test'} }
+          if (method === 'turn/start') { status = 'active'; return {turn:{id:'turn-' + ++starts}} }
+          if (method === 'thread/unsubscribe') return {status:'notLoaded'}
+          throw Error('unexpected ' + method)
+        },
+      }
+      const frames: any[] = []
+      const peer = instance.createPeer({connectionId:'here',peerDeviceId:'phone'}, async (_event: string, data: any) => {
+        if (data.frame) frames.push(data.frame)
+      })
+      const send = () => peer.call({method:'dsh/submitInput', params:{threadId, clientUserMessageId:randomUUID(),
+        input:[{type:'text',text:'test'}]}})
+      await peer.openStream({streamId:'observed',threadId})
+      assert.equal((await send()).turnId,'turn-1')
+      await instance.handleInbound({kind:'request', id:71, method:'item/tool/requestUserInput', params:{
+        threadId, turnId:'turn-1', itemId:'ask', questions:[{id:'option',header:'Title',question:'Choice?'}],
+      }})
+      await instance.handleInbound({kind:'request', id:72, method:'item/commandExecution/requestApproval',
+        params:{threadId, turnId:'turn-1', command:'review'}})
+      const latest = (event: string) => [...frames].reverse().find(f => f.method === event)?.params
+      const request = () => latest('dsh/question/changed').request
+      assert.equal(request().canAnswer, true)
+      assert.equal(instance.approvals.size, 1)
+      await instance.handleInbound({kind:'notification', method:'turn/completed', params:{threadId, turn:{id:'older'}}})
+      assert.equal(request().canAnswer, true)
+      assert.equal(instance.approvals.size, 1)
+      status = 'notLoaded'
+      const params = method === 'turn/completed' ? {threadId,turn:{id:'turn-1'}}
+        : method === 'thread/status/changed' ? {threadId,status:{type:status}} : {threadId}
+      await instance.handleInbound({kind:'notification',method,params})
+      const read = await peer.call({method:'thread/read',params:{threadId}})
+      assert.deepEqual(read.writeControl, {canRelease:false})
+      if (method !== 'turn/completed') {
+        assert.ok(frames.some(f => f.method === 'thread/status/changed' && f.params.status.type === 'notLoaded'))
+      }
+      assert.deepEqual(latest('dsh/writeControl/changed').writeControl, read.writeControl)
+      assert.equal(request(), null)
+      assert.equal(instance.approvals.size, 0)
+      assert.equal(instance.turnOwners.has(threadId), false)
+      assert.equal((await send()).turnId,'turn-2')
+      assert.deepEqual(calls, ['thread/resume','turn/start',...(method === 'turn/completed' ? ['thread/unsubscribe'] : []),
+        'thread/resume','turn/start'])
+    })
+  }
+
+  await t.test('a completion racing turn/start retires only the matching turn, even after a disconnect', async () => {
+    const instance = new CodexRemoteDomain({enabled:true}, {warn() {}})
+    const threadId = 'quick-turn'
+    const peer = (id: string) => instance.createPeer({connectionId:id,peerDeviceId:id}, async () => {})
+    const start = {method:'turn/start', params:{threadId,input:[{type:'text',text:'test'}]}}
+    const complete = (id: string) => instance.handleInbound({kind:'notification',method:'turn/completed',params:{threadId,turn:{id}}})
+    let attempt = 0
+    instance.available = true
+    instance.readKnownThread = async () => ({thread:{id:threadId, cwd:directory, status:{type:'idle'}}, cwd:directory})
+    instance.appServer = {
+      isReady: () => true,
+      async call(method: string) {
+        if (method === 'thread/unsubscribe') return {status:'notLoaded'}
+        assert.equal(method,'turn/start')
+        const id = 'quick-' + ++attempt
+        if (attempt === 1) await instance.detachPeer('first')
+        if (attempt < 3) await complete(id)
+        // A late completion for another turn cannot overwrite a match or drop
+        // the current connection's authority before the start reply arrives.
+        await complete('late')
+        return {turn:{id}}
+      },
+    }
+    await assert.rejects(peer('first').call(start), {code:'CODEX_CONNECTION_CLOSED'})
+    const next = peer('next')
+    assert.equal((await next.call(start)).turn.id, 'quick-2')
+    assert.equal(instance.turnOwners.has(threadId), false)
+    assert.equal((await next.call(start)).turn.id, 'quick-3')
+    assert.equal(instance.turnOwners.get(threadId)?.turnId, 'quick-3')
+    await complete('quick-3')
+  })
+
   await t.test('concurrent sends start then steer, recover their receipts and respect approvals', async () => {
     const threadId = 'auto-thread'
     let state = 'idle'

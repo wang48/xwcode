@@ -221,11 +221,21 @@ export async function verifyAddComputer(browser, url) {
         onReadHostDirectory: handler => { window.readDirectory = handler },
       }
     })
+    // A button can already be mounted while the previous dialog intercepts clicks.
+    const clickWhenReady = async selector => {
+      await page.waitForFunction(selector => {
+        const button = document.querySelector(selector)
+        if (!button) return false
+        const rect = button.getBoundingClientRect()
+        return button.contains(document.elementFromPoint(rect.x + rect.width / 2, rect.y + rect.height / 2))
+      }, {}, selector)
+      await page.click(selector)
+    }
     const login = async () => {
       await page.waitForSelector('#login-email')
       await page.type('#login-email', 'reader@example.test')
       await page.type('#login-password', 'local-fixture')
-      await page.click('[data-testid=login-submit]')
+      await clickWhenReady('[data-testid=login-submit]')
       await page.waitForSelector('[data-testid=host-item][data-online=true]')
     }
     const sections = () => page.evaluate(() => [location.hash, window.openedSections])
@@ -239,15 +249,15 @@ export async function verifyAddComputer(browser, url) {
     await page.goto(url + '#settings-use-computer')
     await page.waitForSelector('#login-email', { visible: true })
     assert.notEqual(await page.$eval('#login-title', title => title.textContent), '添加这台电脑')
-    await page.click('[aria-label="关闭登录"]')
+    await clickWhenReady('[aria-label="关闭登录"]')
     assert.deepEqual(await sections(), ['', ['hosts', 'hosts']])
-    await page.click('[data-testid=start-open-computers]')
+    await clickWhenReady('[data-testid=start-open-computers]')
     await login()
     assert.deepEqual(await sections(), ['', ['hosts', 'hosts']])
     await page.evaluate(() => { window.openedSections = [] })
     const centered = '[data-testid=host-picker][data-placement=center]'
-    await page.click(centered + ' [data-details-for=host-studio]')
-    await page.click('[data-testid=host-details-connect]')
+    await clickWhenReady(centered + ' [data-details-for=host-studio]')
+    await clickWhenReady('[data-testid=host-details-connect]')
     await page.waitForSelector('[data-testid=host-details-disconnect]')
     await page.waitForSelector(centered + ' [data-testid=account-quota]')
     assert.ok(await page.$eval(centered, el => {
@@ -259,11 +269,11 @@ export async function verifyAddComputer(browser, url) {
     await page.waitForSelector(centered + '[data-page=list]')
     await page.keyboard.press('Escape')
     await page.waitForSelector('[data-testid=computer-switch]', { visible: true })
-    await page.click('[data-testid=computer-switch]')
+    await clickWhenReady('[data-testid=computer-switch]')
     await page.waitForSelector('[data-testid=add-computer]')
-    await page.click('[data-testid=add-computer]')
+    await clickWhenReady('[data-testid=add-computer]')
     assert.deepEqual(await page.evaluate(() => window.openedSections), ['join'])
-    await page.click('[data-testid=invite-computer]')
+    await clickWhenReady('[data-testid=invite-computer]')
     assert.deepEqual(await page.evaluate(() => window.openedSections), ['join', 'invite'])
     // An explicit add request takes priority over restoring the previous computer.
     await page.goto(url + '#add-computer')
@@ -290,12 +300,12 @@ export async function verifyAddComputer(browser, url) {
       await page.waitForSelector('#login-email', { visible: true })
       await page.type('#login-email', 'reader@example.test')
       await page.type('#login-password', 'wrong')
-      await page.click('[data-testid=login-submit]')
+      await clickWhenReady('[data-testid=login-submit]')
       await page.waitForSelector('[data-testid=login-error]')
       assert.deepEqual(await sections(), [hash, []])
       await page.$eval('#login-password', input => input.select())
       await page.keyboard.type('local-fixture')
-      await page.click('[data-testid=login-submit]')
+      await clickWhenReady('[data-testid=login-submit]')
       await page.waitForSelector('[data-testid=host-item][data-online=true]')
       await page.waitForFunction(() => !location.hash)
       assert.deepEqual(await sections(), ['', expected])

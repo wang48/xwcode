@@ -51,7 +51,7 @@ export function SessionsScreen({
   onNewSession,
 }: SessionsScreenProps) {
   const scrollRef = useRef<HTMLDivElement>(null)
-  const order = useSessionSourceOrder(groups, sourceNotices)
+  const order = useSessionSourceOrder(groups, sourceNotices, folds.query)
   const { handleChromeScroll, resetChrome } = useChromeAutoHide(onChromeAutoHide)
 
   // Opening a chat unmounts this screen. Keep the row under the user's thumb

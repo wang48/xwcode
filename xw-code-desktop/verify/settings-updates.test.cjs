@@ -135,6 +135,28 @@ test('automatic downloads are optional, and preview builds explain their limitat
   assert.match(el('update-status').textContent, /预览版/)
 })
 
+test('About keeps a manual check for a deferred installer and displays the updated offer', async () => {
+  const ready = { phase: 'ready', latestVersion: '0.1.0-rc.24' }
+  const { el, publish } = loadSettings({
+    getUpdateState: async () => ready,
+    checkForUpdates: async () => ({ phase: 'available', latestVersion: '0.1.0-rc.25' }),
+  })
+  await nextTick()
+  assert.equal(el('check-updates').hidden, false)
+  assert.equal(el('install-update').hidden, false)
+  await el('check-updates').onclick()
+  assert.equal(el('check-updates').hidden, false)
+  assert.equal(el('install-update').hidden, true)
+  assert.equal(el('download-update').hidden, false)
+  assert.match(el('update-status').textContent, /rc\.25/)
+  publish({ ...ready, message: '检查未完成' })
+  assert.match(el('update-status').textContent, /检查未完成.*rc\.24/)
+  for (const phase of ['downloading', 'installing']) {
+    publish({ ...ready, phase })
+    assert.equal(el('check-updates').hidden, true)
+  }
+})
+
 test('ready notification takes precedence over a late initial snapshot; restart is explicit', async () => {
   let resolveInitial
   let installs = 0

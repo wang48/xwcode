@@ -225,7 +225,7 @@ export function SessionList({
             const rows = wide || mobileHome ? group.sessions.filter(session => !session.pinned) : group.sessions
             const limitRows = wide ? !wide.searching : mobileHome && !mobileHome.searching
             const collapsedRows = limitRows && rows.length > 5
-              ? rows.filter((session, i) => i < 5 || isSelected(group, session)) : rows
+              ? rows.filter((session, i) => i < 5 || session.running || isSelected(group, session)) : rows
             const canExpand = collapsedRows.length < rows.length
             const expanded = !!expandedProjects[group.key]
             const open = collapsed[group.key] !== true

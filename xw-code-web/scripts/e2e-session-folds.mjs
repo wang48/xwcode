@@ -14,8 +14,9 @@ import { verifyProjectActions } from './project-actions.mjs'
 import { verifyMobileKeyboard } from './mobile-keyboard.mjs'
 import { verifySessionStart } from './session-start.mjs'
 import { verifyComposerMenu } from './composer-menu.mjs'
+import { verifyComposerChat } from './composer-chat.mjs'
 import { verifyImagePaste } from './composer-images.mjs'
-import { verifySessionNavigation, verifyStartDraft } from './session-navigation.mjs'
+import { verifyDirectorySearch, verifySessionNavigation, verifyStartDraft } from './session-navigation.mjs'
 import { verifySessionCreateRace } from './session-create-race.mjs'
 import { verifyDelayedFork, verifyQueueEditReconnect, verifyUnindexedDraft } from './session-drafts.mjs'
 import { verifyQuestionInput } from './question-input.mjs'
@@ -1659,7 +1660,9 @@ try {
   await check('Desktop / late sends respect search focus and usage follows the session', () => verifyUsageSwitch(browser, prepare, row))
   await check('Mobile / live usage, rotation and process-only replies', () => verifyUsageRotation(browser, prepare, row))
   await check('Sessions / deep navigation, search and keyboard intent', () => verifySessionNavigation(browser, prepare))
+  await check('Sessions / running jobs, searching from sort mode and keyboard navigation', () => verifyDirectorySearch(browser, prepare))
   await check('Composer / keyboard selection, late responses and compact touch menus', () => verifyComposerMenu(browser, prepare, row))
+  await check('Composer / resizing drafts, session-specific controls and delayed replies', () => verifyComposerChat(browser, prepare, row))
   await check('Web / saved server and account selection isolates login credentials', () => verifyLoginServerPicker(browser, url))
   await check('Mobile / permission label and selected option follow the current Codex conversation', async () => {
     const { ctx, page, root } = await prepare(browser, true)

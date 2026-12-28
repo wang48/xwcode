@@ -1,5 +1,6 @@
 import type { AgentBackend, RemoteHostInfo, SessionInfo, WorkspaceInfo } from '../lib/types.js'
 import { sameSnapshot } from '../lib/history-memory.js'
+import { sameHost } from './host-connections.js'
 
 // Priority items remain in their original positions and do not consume the
 // ordinary page. Loading another page always reveals additional rows.
@@ -28,6 +29,19 @@ export interface CatalogSnapshot {
   host: RemoteHostInfo
   workspaces: WorkspaceInfo[]
   sessions: SessionInfo[]
+}
+
+// A reused device ID must not relabel the old pairing's workspace paths, even
+// during the first render before its replacement has loaded a fresh catalog.
+export function matchingCatalogs(catalogs: Record<string, CatalogSnapshot>, hosts: RemoteHostInfo[]) {
+  let result = catalogs
+  for (const host of hosts) {
+    const snapshot = catalogs[host.deviceId]
+    if (!snapshot || sameHost(host, snapshot.host)) continue
+    if (result === catalogs) result = { ...catalogs }
+    delete result[host.deviceId]
+  }
+  return result
 }
 
 export interface SessionGroup {

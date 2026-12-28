@@ -674,9 +674,9 @@ function reduceCodexFrame(
   frame: { method: string; params: unknown },
 ): CodexTimelineState {
   const params = isRecord(frame.params) ? frame.params : {}
-  if (frame.method === 'thread/status/changed') {
+  if (frame.method === 'thread/status/changed' || frame.method === 'thread/closed') {
     const status = projectThreadStatus(params.status)
-    if (isRecord(params.status) && params.status.type === 'notLoaded') {
+    if (frame.method === 'thread/closed' || (isRecord(params.status) && params.status.type === 'notLoaded')) {
       // Losing live observation invalidates the turn handle without proving that
       // the last received tool call or assistant message completed.
       return { ...state, session: { ...state.session, status }, activeTurnId: undefined, activeTurnStartedAt: undefined, approval: undefined }
@@ -698,6 +698,7 @@ function reduceCodexFrame(
       }
       delete next.activeTurnId
       delete next.activeTurnStartedAt
+      delete next.approval
       return next
     }
     return { ...state, session: { ...state.session, status } }
@@ -715,6 +716,7 @@ function reduceCodexFrame(
     return {
       ...state,
       items: turn === undefined ? state.items : upsertItems(state.items, projectTurn(turn, state.session.nativeId)),
+      ...(turnId && turnId !== state.activeTurnId ? { approval: undefined } : {}),
       ...(turnId === undefined ? {} : { activeTurnId: turnId }),
       activeTurnStartedAt: start || undefined,
       session: { ...state.session, status: 'running' },

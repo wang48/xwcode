@@ -263,7 +263,7 @@ button.danger:enabled:hover { background: var(--danger-bg); }
 #claude-desktop-status, #claude-desktop-detail { margin: 0; }
 #claude-desktop-detail { flex-basis: 100%; }
 #claude-desktop-detail:empty { display: none; }
-#claude-desktop > button, #claude-desktop svg { flex: none; }
+#claude-desktop .actions, #claude-desktop svg { flex: none; }
 #manage-endpoints { border-top: 1px solid var(--line); }
 #switch-address { color: var(--rail-muted); font-size: 13px; }
 #sharing-target { user-select: text; }

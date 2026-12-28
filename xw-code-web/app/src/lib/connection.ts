@@ -1208,15 +1208,41 @@ export class RemoteConnection {
           && typeof turnId === 'string' && timeline.items.some(item => item.usageLimit && item.nativeRef.turnId === turnId)
         const alreadyEnded = this.lastTerminalCodexTurn?.sessionId === sessionId && this.lastTerminalCodexTurn.turnId === turnId
         const terminal = (completion || quotaFailure) && !timeline.activeTurnId && !alreadyEnded
+        const statusType = frame.method === 'thread/status/changed' && isRecord(params.status) ? params.status.type : undefined
+        const unloaded = frame.method === 'thread/closed' || statusType === 'notLoaded'
+        const stopped = statusType === 'idle' || statusType === 'systemError'
+        // A close or a status update may be the only notice the client sees.
+        // Invalidate turn-specific actions even when we joined mid-turn and
+        // never received turn/started. Losing observation is not completion.
+        if (unloaded || stopped || terminal) {
+          if (this.question) {
+            this.question = undefined
+            this.options.onEvent({ type: 'session/questionChanged', sessionId })
+          }
+          const control = this.lastWriteControl
+          if (control?.turnId && (!terminal || !turnId || turnId === control.turnId)) {
+            ++this.writeControlVersion
+            this.publishWriteControl(sessionId, { canRelease: !unloaded && control.canRelease })
+          }
+          if (unloaded || stopped) {
+            const retired = previous.activeTurnId ?? this.codexTurnByThread.get(nativeId) ?? control?.turnId
+            if (retired) this.lastTerminalCodexTurn = { sessionId, turnId: retired }
+            this.codexTurnByThread.delete(nativeId)
+          }
+        }
         if (terminal && typeof turnId === 'string') this.lastTerminalCodexTurn = { sessionId, turnId }
         if (terminal) this.invalidateAccountQuota('codex')
-        if (frame.method === 'thread/status/changed' && isRecord(frame.params)) {
+        if (unloaded) observe('unknown')
+        else if (frame.method === 'thread/status/changed' && isRecord(frame.params)) {
           const state = codexObservedState({thread: {status: frame.params.status}})
           observe(state)
         } else if (frame.method === 'turn/started') {
           ++this.liveTurnVersion
           observe('active')
         } else if (terminal) observe('idle')
+        else if (frame.method === 'serverRequest/resolved' && previous.approval && !timeline.approval) {
+          observe(timeline.activeTurnId ? 'active' : 'idle')
+        }
         else if (timeline.approval && timeline.approval !== previous.approval) observe('waitingApproval')
         if (timeline === previous) return
         this.historyCache.delete(sessionId)
@@ -1229,7 +1255,7 @@ export class RemoteConnection {
           this.codexTurnByThread.delete(nativeId)
           if (this.observedCodexState !== 'unknown') this.options.onEvent({ type: 'assistant/done', sessionId, ...(quotaFailure && { failed: true as const }) })
         }
-        if (frame.method === 'thread/status/changed' && this.observedCodexState === 'unknown') {
+        if (unloaded || (frame.method === 'thread/status/changed' && this.observedCodexState === 'unknown')) {
           publishActivity('unknown')
         } else if (previous.session.status !== timeline.session.status || terminal) {
           publishActivity(timeline.activeTurnId || timeline.session.status === 'running' || timeline.session.status === 'waiting' ? 'active' : 'idle')

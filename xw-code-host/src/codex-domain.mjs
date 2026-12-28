@@ -433,7 +433,8 @@ export class CodexRemoteDomain extends UpstreamDomain {
       this.#rememberServiceTier(threadId, message.params.threadSettings?.serviceTier)
       this.#pendingPermissions.get(threadId)?.(codexPermissionMode(message.params))
     }
-    if (message.method === 'thread/closed' || status?.type === 'notLoaded') this.#serviceTiers.delete(threadId)
+    const closed = message.kind === 'notification' && message.method === 'thread/closed'
+    const unloaded = closed || (message.kind === 'notification' && message.method === 'thread/status/changed' && status?.type === 'notLoaded')
     let questionNotice
     if (threadId && message.kind === 'notification') {
       const changed = this.#questions.clear(this.appServer, q => q.threadId === threadId && (
@@ -441,7 +442,7 @@ export class CodexRemoteDomain extends UpstreamDomain {
         (message.method === 'turn/completed' && q.turnId === turn?.id) ||
         (message.method === 'turn/started' && turn?.id && q.turnId !== turn.id) ||
         (message.method === 'thread/status/changed' && ['idle', 'systemError'].includes(status?.type)) ||
-        message.method === 'thread/closed'))
+        unloaded))
       if (changed) questionNotice = this.#notifyQuestions(threadId)
     }
     if (message.kind === 'notification' && message.method === 'turn/completed' && threadId &&
@@ -466,10 +467,18 @@ export class CodexRemoteDomain extends UpstreamDomain {
     }
     if (threadId && (['thread/closed','turn/started','turn/completed'].includes(message.method) ||
         (message.method === 'thread/status/changed' && status?.type !== 'active'))) this.#joiningThreads.delete(threadId)
-    if (threadId && message.method === 'thread/closed') {
+    let lostTurn = false
+    if (threadId && unloaded) {
+      // App Server can unload without a final turn/completed. A later send must
+      // reacquire the native writer instead of steering a no-longer-live turn.
+      lostTurn = this.#runningTurns.delete(threadId)
+      this.turnOwners.delete(threadId)
+      this.permissionPresets.delete(threadId)
+      this.#serviceTiers.delete(threadId)
+      this.#externalQueues.delete(threadId)
       this.#goalWriters.delete(threadId)
       this.#forgetOwnedQueue(threadId)
-      this.#releases.get(threadId)?.closed(true)
+      if (closed) this.#releases.get(threadId)?.closed(true)
       this.#clearIdleClaim(threadId)
       this.#emptyThreads.delete(threadId)
       this.#resumedBy.delete(threadId)
@@ -511,18 +520,36 @@ export class CodexRemoteDomain extends UpstreamDomain {
     if (threadId && quotaTurn && this.#questions.clear(this.appServer, q => q.threadId === threadId && q.turnId === quotaTurn)) {
       questionNotice = this.#notifyQuestions(threadId)
     }
-    // Some App Servers emit only a terminal error. Wait for the start reply
-    // to identify its turn if the notification won the race with the reply.
-    if (active && !activeId && typeof quotaTurn === 'string') active.pendingQuotaTurn = quotaTurn
+    // The start reply may lag both the current completion and late frames
+    // from another turn. Match by id once the App Server identifies this turn.
+    const finished = message.method === 'turn/completed' ? turn?.id : quotaTurn
+    if (active && !activeId && typeof finished === 'string') {
+      active.pendingCompletions ??= new Set()
+      active.pendingCompletions.add(finished)
+    }
     const quotaEnded = activeId && quotaTurn === activeId
     const terminal = activeId && ((message.method === 'turn/completed' && turn?.id === activeId)
       || quotaEnded
       || (message.method === 'thread/status/changed' && (status?.type === 'idle' || status?.type === 'systemError')))
     const owner = this.turnOwners.get(threadId)
+    // A terminal frame can arrive without serverRequest/resolved. Retire only
+    // that turn's approvals: an older completion must not dismiss a new prompt.
+    if (threadId && (closed || finished) && this.approvals.size) {
+      for (const [handle, approval] of this.approvals) {
+        if (approval.threadId === threadId && (closed || (approval.frame?.params?.turnId ?? activeId) === finished)) {
+          this.approvals.delete(handle)
+        }
+      }
+      this.scheduleApprovalExpiry()
+    }
+    // Tell subscribers to invalidate the Stop button and any pending approval
+    // without marking an interrupted answer as successfully completed.
+    const unloadedNotice = closed && lostTurn && super.handleInbound({kind:'notification', method:'thread/status/changed',
+      params:{threadId, status:{type:'notLoaded'}}})
     const publish = super.handleInbound(message)
     // Upstream clears ownership for any completion, even a late completion
     // from the rejected turn arriving during the user's next attempt.
-    if (owner && activeId && message.method === 'turn/completed' && turn?.id && turn.id !== activeId)
+    if (owner && active && message.method === 'turn/completed' && turn?.id && turn.id !== activeId)
       this.turnOwners.set(threadId, owner)
     if (terminal) {
       this.#runningTurns.delete(threadId)
@@ -530,9 +557,10 @@ export class CodexRemoteDomain extends UpstreamDomain {
       await this.releaseNativeWriter(threadId)
     }
     if (goalEnded && !terminal) await this.releaseNativeWriter(threadId)
-    await publish
+    if (unloadedNotice) await Promise.all([publish, unloadedNotice])
+    else await publish
     await questionNotice
-    if (threadId && (terminal || restoredSender || message.method === 'turn/started' || message.method === 'thread/closed')) {
+    if (threadId && (terminal || restoredSender || message.method === 'turn/started' || unloaded)) {
       await this.#publishControl(threadId)
     }
   }
@@ -889,10 +917,21 @@ export class CodexRemoteDomain extends UpstreamDomain {
       const result = await super.callUpstream(method, params)
       if (['thread/start','thread/resume','thread/fork'].includes(method)) this.#rememberServiceTier(result?.thread?.id, result?.serviceTier)
       if (method === 'thread/resume' && result?.thread?.id === id && result.approvalsReviewer) this.rememberPermission(id, result)
-      if (active && result?.turn?.id) {
+      if (active && result?.turn?.id && this.#runningTurns.get(id) === active) {
         this.#clearIdleClaim(id)
         active.id = result.turn.id
         this.#emptyThreads.delete(id)
+        // This has to run before the peer scope check: a phone disconnecting
+        // while turn/start is in flight must not leave a completed turn locked.
+        const finished = active.pendingCompletions?.has(active.id)
+        delete active.pendingCompletions
+        if (finished || hasTerminalTurn(result.turn) || isRpcUsageLimit(result.turn.error)) {
+          this.#runningTurns.delete(id)
+          const current = this.turnOwners.get(id)
+          if (current === owner || current?.turnId === active.id) this.turnOwners.delete(id)
+          await this.releaseNativeWriter(id)
+          await this.#publishControl(id)
+        }
       }
       return result
     } catch (error) {
@@ -1951,13 +1990,6 @@ export class CodexRemoteDomain extends UpstreamDomain {
       if (call.method === 'turn/start') {
         try {
           result = await super.callInternal(connectionId, call, assertCurrent)
-          const active = this.#runningTurns.get(threadId)
-          const id = result?.turn?.id
-          if (active && id && active.id === id && (active.pendingQuotaTurn === id || isRpcUsageLimit(result.turn.error))) {
-            this.#runningTurns.delete(threadId)
-            if (this.turnOwners.get(threadId)?.turnId === id) this.turnOwners.delete(threadId)
-            await this.releaseNativeWriter(threadId)
-          }
         } catch (error) {
           // A rejected start may leave a successful resume's idle writer open.
           // An unmaterialized first draft cannot be resumed after an unload.

@@ -23,8 +23,13 @@ self.addEventListener('activate', event => {
   })())
 })
 
+async function cachedShellFile(request) {
+  // Storage can become unavailable after installation. Keep online loads usable.
+  try { return await caches.match(request, { cacheName }) } catch { return undefined }
+}
+
 async function shellNavigation(request, hasQuery) {
-  const cached = await caches.match('/index.html', { cacheName }).catch(() => undefined)
+  const cached = await cachedShellFile('/index.html')
   if (!cached) return fetch(request)
   // A query may carry pairing or login parameters. Keep its normal navigation
   // lifetime and never put its response in the offline cache.
@@ -57,10 +62,7 @@ self.addEventListener('fetch', event => {
   if (request.mode === 'navigate' && (url.pathname === '/' || url.pathname === '/index.html')) {
     event.respondWith(shellNavigation(request, !!url.search))
   } else if (!url.search && shell.has(url.pathname)) {
-    event.respondWith((async () => {
-      const cache = await caches.open(cacheName)
-      return await cache.match(request) ?? fetch(request)
-    })())
+    event.respondWith(cachedShellFile(request).then(cached => cached ?? fetch(request)))
   }
 })
 

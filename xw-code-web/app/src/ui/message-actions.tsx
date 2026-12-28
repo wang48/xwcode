@@ -1,5 +1,6 @@
 import { useEffect, useMemo, useRef, useState, type ReactNode } from 'react'
 import type { ChatMessage, RemoteClient } from '../lib/types.js'
+import { sessionBackendFromId } from '../lib/session-id.js'
 import { IconClipboard, IconShare, IconThumbDown, IconThumbUp } from './icons'
 import { formatMessageClock, formatMessageTimestamp } from './format'
 import { formatTokens } from './usage.js'
@@ -69,9 +70,40 @@ export function UserMessageActions({ text, sentAt }: { text: string; sentAt?: nu
   </div>
 }
 
+// Feedback is persisted through the Harness API. Only one update can use
+// the current server revision at a time, even if the reader switches votes.
+function MessageFeedback({ client, sessionId, replyId, onError }: {
+  client: RemoteClient; sessionId: string; replyId: string; onError: () => void
+}) {
+  const [rating, setRating] = useState<FeedbackRating | undefined>(undefined)
+  const [saving, setSaving] = useState(false)
+  async function rate(next: FeedbackRating) {
+    if (saving || rating === next) return
+    setSaving(true)
+    try {
+      await client.setMessageFeedback(sessionId, replyId, next)
+      setRating(next)
+    } catch {
+      onError()
+    } finally {
+      setSaving(false)
+    }
+  }
+  return (['positive', 'negative'] as const).map(value => {
+    const up = value === 'positive'
+    const title = up ? '有帮助' : '没有帮助'
+    return <button key={value} type="button"
+      className={rating === value ? 'message-action-btn message-action-active' : 'message-action-btn'}
+      data-testid={up ? 'message-feedback-up' : 'message-feedback-down'}
+      title={title} aria-label={title} aria-pressed={rating === value}
+      data-active={rating === value} disabled={saving} onClick={() => void rate(value)}>
+      {up ? <IconThumbUp size={14} /> : <IconThumbDown size={14} />}
+    </button>
+  })
+}
+
 /** DSH-style copy / feedback / share bar under one completed assistant reply. */
 export function MessageActions({ client, sessionId, messages, text, completedAt, replyId, usageSlot }: MessageActionsProps) {
-  const [rating, setRating] = useState<FeedbackRating | undefined>(undefined)
   const { showToast, status } = useMessageToast()
   const assistantMessages = useMemo(
     () => messages.filter(message => message.role === 'assistant'),
@@ -85,18 +117,6 @@ export function MessageActions({ client, sessionId, messages, text, completedAt,
   const handleCopy = async (share: boolean): Promise<void> => {
     const copied = await copyText(text)
     showToast(copied ? (share ? '已复制分享内容' : '已复制') : '复制失败')
-  }
-
-  const handleFeedback = (next: FeedbackRating): void => {
-    if (client === undefined || sessionId === undefined || replyId === undefined) return
-    const previous = rating
-    setRating(next)
-    void client
-      .setMessageFeedback(sessionId, replyId, next)
-      .catch(() => {
-        setRating(previous)
-        showToast('反馈提交失败')
-      })
   }
 
   if (text.trim() === '' || assistantMessages.length === 0) return null
@@ -116,34 +136,9 @@ export function MessageActions({ client, sessionId, messages, text, completedAt,
         >
           <IconClipboard size={14} />
         </button>
-        <button
-          type="button"
-          className={
-            rating === 'positive' ? 'message-action-btn message-action-active' : 'message-action-btn'
-          }
-          data-testid="message-feedback-up"
-          data-active={rating === 'positive'}
-          title="有帮助"
-          aria-label="有帮助"
-          aria-pressed={rating === 'positive'}
-          onClick={() => handleFeedback('positive')}
-        >
-          <IconThumbUp size={14} />
-        </button>
-        <button
-          type="button"
-          className={
-            rating === 'negative' ? 'message-action-btn message-action-active' : 'message-action-btn'
-          }
-          data-testid="message-feedback-down"
-          data-active={rating === 'negative'}
-          title="没有帮助"
-          aria-label="没有帮助"
-          aria-pressed={rating === 'negative'}
-          onClick={() => handleFeedback('negative')}
-        >
-          <IconThumbDown size={14} />
-        </button>
+        {client && sessionId && replyId && sessionBackendFromId(sessionId) === 'harness' &&
+          <MessageFeedback key={replyId} client={client} sessionId={sessionId} replyId={replyId}
+            onError={() => showToast('反馈提交失败')} />}
         <button
           type="button"
           className="message-action-btn"

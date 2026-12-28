@@ -240,6 +240,50 @@ async function checkNotificationClick(worker, page, target) {
   assert.deepEqual(await click(), [new URL('/#conversation?' + query, page.url()).href])
 }
 
+async function checkStorageFailure(worker) {
+  // A running worker can lose access to storage between page loads.
+  const result = await worker.evaluate(async () => {
+    const { open, match } = caches
+    caches.open = caches.match = async () => { throw new DOMException('Storage unavailable', 'SecurityError') }
+    try {
+      let response
+      self.dispatchEvent(Object.assign(new Event('fetch'), {
+        request: new Request('/favicon.svg', { cache: 'reload' }),
+        respondWith(promise) { response = promise },
+      }))
+      const asset = await response
+      return asset.ok && (await asset.text()).includes('<svg')
+    } finally {
+      caches.open = open
+      caches.match = match
+    }
+  })
+  assert.ok(result, 'online shell assets should load even if Cache Storage is unavailable')
+}
+
+async function checkLogoutNotifications(page) {
+  await page.evaluate(() => {
+    window.__dshClient.login = async () => ({ account: 'reader@example.test', serverUrl: location.origin })
+    window.__dshClient.listHosts = async () => []
+    window.__dshClient.logout = async () => {}
+    PushManager.prototype.getSubscription = async () => ({
+      async unsubscribe() {
+        window.unsubscribeAttempted = true
+        throw new Error('Push service unavailable')
+      },
+    })
+  })
+  await page.type('#login-email', 'reader@example.test')
+  await page.type('#login-password', 'local-fixture')
+  await page.click('[data-testid="login-submit"]')
+  await page.locator('[aria-label="关闭电脑列表"]').click()
+  await page.locator('[data-testid="account-menu"]').click()
+  await page.locator('[data-testid="logout"]').click()
+  await page.waitForSelector('#login-password', { visible: true })
+  await page.waitForFunction(async () => window.unsubscribeAttempted &&
+    !(await (await navigator.serviceWorker.ready).getNotifications()).length, { timeout: 5000 })
+}
+
 async function checkPushNotifications(browser, page, origin, target) {
   // The install tests opened other contexts with the same scope. Select the
   // activated worker controlling this page, after all those contexts have closed.
@@ -267,6 +311,7 @@ async function checkPushNotifications(browser, page, origin, target) {
     const workerTarget = await browser.waitForTarget(t => t.browserContext() === page.browserContext() &&
       t.type() === 'service_worker' && t.url() === active.scriptURL)
     const worker = await workerTarget.worker()
+    await checkStorageFailure(worker)
     for (const kind of ['approval', 'completed']) {
       await cdp.send('ServiceWorker.deliverPushMessage', { origin, registrationId: active.registrationId,
         data: JSON.stringify({ ...target, kind }) })
@@ -285,6 +330,7 @@ async function checkPushNotifications(browser, page, origin, target) {
       } while (!notification && Date.now() < until)
       assert.deepEqual(notification, { title: 'XW Code', body, data: target }, kind + ' push must display its notification')
     }
+    await checkLogoutNotifications(page)
     await checkNotificationClick(worker, page, target)
   } finally { await cdp.detach() }
 }

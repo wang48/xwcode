@@ -16,6 +16,7 @@
  */
 import assert from 'node:assert/strict'
 import { register } from 'node:module'
+import { mock } from 'node:test'
 
 // `src/lib` imports siblings with `.js` specifiers; the browser build maps them
 // to `.ts`, so the test needs the same mapping (see ts-resolve-hooks.mjs).
@@ -31,7 +32,7 @@ const { turnAnswers, turnTiming } = await import(new URL('turn-presentation.ts',
 const { currentTurnActivity } = await import(new URL('turn-activity.ts', lib))
 const { codexQuestionHistory, codexQuestionReplies, encodeCodexQuestionReplies } = await import(new URL('codex-question-reply.ts', lib))
 const { codexMessageText } = await import(new URL('../ui/codex-message-text.ts', lib))
-const { HostReconnect, connectionIssue } = await import(new URL('../ui/host-reconnect.ts', lib))
+const { HOST_RETRY_DELAYS, HostReconnect, connectionIssue } = await import(new URL('../ui/host-reconnect.ts', lib))
 const { HostConnections } = await import(new URL('../ui/host-connections.ts', lib))
 const { toReadableError, SignInRequiredError } = await import(new URL('errors.ts', lib))
 const { ServerApi, ServerApiError } = await import(new URL('server-api.ts', lib))
@@ -96,7 +97,7 @@ const {
   validateReadFileInput,
 } = await import(new URL('host-files.ts', lib))
 const { RemoteConnection } = await import(new URL('connection.ts', lib))
-const { buildSessionGroups, directoryPage, reconcileSessionActivity, replaceCatalogSource } = await import(new URL('../ui/session-groups.ts', lib))
+const { buildSessionGroups, directoryPage, matchingCatalogs, reconcileSessionActivity, replaceCatalogSource } = await import(new URL('../ui/session-groups.ts', lib))
 const { SessionActivity, sessionActivityKey } = await import(new URL('../ui/session-activity.ts', lib))
 const { buildComposerStats } = await import(new URL('../ui/usage.ts', lib))
 const { SessionHistoryCache } = await import(new URL('../ui/session-history-cache.ts', lib))
@@ -2536,6 +2537,59 @@ await checkAsync('joining a shared turn preserves its partial text and receives 
     send('dsh/writeControl/changed', { threadId: 'thread', writeControl: owner })
     assert.deepEqual(events.filter(e => e.type === 'session/writeControl').at(-1).control, owner)
   } finally { await connection.closeSession() }
+})
+
+await checkAsync('Codex status-only endings clear stale controls, approvals and questions without claiming unloaded work finished', async () => {
+  const thread = { id: 'thread', status: { type: 'idle' }, turns: [] }
+  const question = { handle: 'answer', canAnswer: true, questions: [
+    { id: 'one', header: '', question: 'Continue?', isSecret: false, isOther: false },
+  ] }
+  for (const ending of ['idle', 'systemError', 'notLoaded', 'closed']) {
+    const connection = makeConnection()
+    const events = []
+    let notify, streamId
+    connection.options.onEvent = event => events.push(event)
+    connection.core = {
+      onEvent(callback) { notify = callback; return () => {} },
+      async rpc(method, payload) {
+        if (method === 'codex.app.stream.open') streamId = payload.streamId
+        if (method === 'codex.app.transfer.commit') return { kind: 'inline', response: { thread } }
+        if (payload.method === 'thread/read') return { thread }
+        return {}
+      },
+    }
+    const emit = (method, params) => notify({ event:'codex.app.frame', data:{streamId, frame:{method, params:{threadId:'thread', ...params}}} })
+    const observed = () => events.filter(e => e.type === 'session/observed').at(-1)?.state
+    await connection.openSession('codex:thread')
+    try {
+      emit('turn/started', { turn: { id:'t1', items:[] } })
+      emit('dsh/writeControl/changed', { writeControl: { turnId: 't1', canRelease: true, canSteer: true } })
+      emit('item/commandExecution/requestApproval', { turnId:'t1', requestHandle:'a1' })
+      assert.equal(observed(), 'waitingApproval')
+      emit('serverRequest/resolved', {})
+      assert.equal(observed(), 'active')
+      emit('item/fileChange/requestApproval', { turnId:'t1', requestHandle:'a2' })
+      emit('dsh/question/changed', { request: question })
+      assert.equal(observed(), 'waitingInput')
+      emit('thread/closed', { threadId:'unrelated' })
+      assert.equal(connection.codexQuestion('codex:thread').handle, 'answer')
+      if (ending === 'closed') emit('thread/closed', {})
+      else emit('thread/status/changed', {status:{type:ending}})
+      const lost = ending === 'closed' || ending === 'notLoaded'
+      assert.equal(observed(), lost ? 'unknown' : 'idle')
+      assert.equal(events.filter(e => e.type === 'assistant/done').length, lost ? 0 : 1)
+      assert.equal(connection.codexQuestion('codex:thread'), undefined)
+      assert.equal(connection.lastWriteControl?.turnId, undefined)
+      assert.equal(connection.codexTurnByThread.has('thread'), false)
+      await assert.rejects(connection.cancel('codex:thread'), /已变化/)
+      emit('turn/started', {turn:{id:'t2', items:[]}})
+      emit('dsh/question/changed', { request: question })
+      emit('turn/completed', {turn:{id:'t1', status:'completed', items:[]}})
+      assert.equal(connection.codexQuestion('codex:thread').handle, 'answer')
+      emit('dsh/question/changed', { request:null })
+      assert.equal(observed(), 'active', 'an approval from the old turn cannot revive')
+    } finally { await connection.closeSession() }
+  }
 })
 
 await checkAsync('Codex stream handles a terminal quota before start acknowledgement without interrupting the next turn', async () => {
@@ -5030,6 +5084,22 @@ check('DSH and Codex projects with the same ids keep their metadata, order and f
   }
 })
 
+check('replacement pairings cannot inherit workspaces or sessions while the new catalog loads', () => {
+  const host = { deviceId: 'pc', membershipId: 'first', identityKey: 'original' }
+  const other = { ...host, deviceId: 'other' }
+  const catalogs = {
+    pc: { host, workspaces: [{ path: '/previous-pairing' }], sessions: [{ sessionId: 'old' }] },
+    other: { host: other, workspaces: [], sessions: [] },
+  }
+  assert.equal(matchingCatalogs(catalogs, [{ ...host, name: 'renamed' }]), catalogs)
+  for (const replacement of [{ membershipId: 'second' }, { identityKey: 'replaced' }]) {
+    const next = matchingCatalogs(catalogs, [{ ...host, ...replacement }, other])
+    assert.deepEqual(Object.keys(next), ['other'])
+    assert.equal(next.other, catalogs.other)
+    assert.equal(catalogs.pc.host, host)
+  }
+})
+
 check('project recency follows the first real turn across incomplete and delayed catalogs', () => {
   const host = { deviceId: 'pc', name: 'Computer', online: true }
   const workspaces = ['a', 'b'].map(id => ({ workspaceId: id, title: id, path: '/' + id, sessionIds: [] }))
@@ -5563,7 +5633,7 @@ check('connection failures explain which side to check in Chinese', () => {
   assert.match(connectionIssue(new Error('noise handshake failed'), 'host'), /无法连接这台电脑.*XW Code/)
 })
 
-function hostPoolFixture() {
+function hostPoolFixture({ listHosts, onDirectory } = {}) {
   const hosts = ['studio', 'office'].map(deviceId => ({ deviceId, name: deviceId, online: true, membershipId: 'm', identityKey: deviceId }))
   const calls = []
   function channel() {
@@ -5580,9 +5650,79 @@ function hostPoolFixture() {
     }
   }
   const root = { ...channel(), supportsMultiHost: true, createHostClient() { if (this.supportsMultiHost) return channel() } }
-  const pool = new HostConnections(root, async () => hosts, () => {})
+  const pool = new HostConnections(root, listHosts ?? (async () => hosts), onDirectory ?? (() => {}))
   return { root, pool, hosts, calls }
 }
+
+await checkAsync('a disconnect as a handshake resolves cannot leave the Host falsely connected', async () => {
+  const { root, pool, hosts: [host], calls } = hostPoolFixture()
+  const connect = root.connect.bind(root)
+  root.connect = async target => {
+    await connect(target)
+    if (calls.length === 1) queueMicrotask(() => root.emit('disconnected', new Error('Host timed out')))
+  }
+  mock.timers.enable({ apis: ['setTimeout'] })
+  try {
+    await assert.rejects(pool.open(host), /响应超时/)
+    assert.equal(pool.snapshot()[0].state, 'error')
+    mock.timers.tick(HOST_RETRY_DELAYS[0])
+    await new Promise(resolve => setImmediate(resolve))
+    assert.deepEqual(calls, [host.deviceId, host.deviceId])
+    assert.equal(pool.snapshot()[0].state, 'connected')
+    assert.equal(pool.snapshot()[0].error, undefined)
+  } finally {
+    mock.timers.reset()
+    await pool.clear()
+  }
+})
+
+await checkAsync('transport recovery cancels a queued reconnect and still watches for the next outage', async () => {
+  const { root, pool, hosts: [host], calls } = hostPoolFixture()
+  mock.timers.enable({ apis: ['setTimeout'] })
+  try {
+    await pool.open(host)
+    root.emit('disconnected')
+    root.emit('connected')
+    mock.timers.tick(HOST_RETRY_DELAYS[0])
+    await new Promise(resolve => setImmediate(resolve))
+    assert.deepEqual(calls, [host.deviceId])
+    root.emit('disconnected')
+    mock.timers.tick(HOST_RETRY_DELAYS[0])
+    await new Promise(resolve => setImmediate(resolve))
+    assert.deepEqual(calls, [host.deviceId, host.deviceId])
+  } finally {
+    mock.timers.reset()
+    await pool.clear()
+  }
+})
+
+await checkAsync('a background retry cannot restore a computer removed while the directory was loading', async () => {
+  const gate = Promise.withResolvers()
+  const published = []
+  let directory = gate.promise
+  const { root, pool, hosts: [a, b] } = hostPoolFixture({
+    listHosts: () => directory, onDirectory: rows => published.push(rows),
+  })
+  try {
+    await pool.open(a)
+    await pool.open(b)
+    root.emit('disconnected')
+    const retry = pool.open(a, true)
+    await Promise.resolve()
+    pool.invalidateDirectory()
+    await pool.remove(b.deviceId)
+    gate.resolve([a, b])
+    assert.equal(await retry, root)
+    assert.deepEqual(published, [])
+    assert.equal(pool.has(b), false)
+    directory = Promise.resolve([a])
+    root.emit('disconnected')
+    assert.equal(await pool.open(a, true), root)
+    assert.deepEqual(published, [[a]])
+  } finally {
+    await pool.clear()
+  }
+})
 
 await checkAsync('an offline retry keeps the last Host failure until that channel recovers or is replaced', async () => {
   const { pool, hosts, calls } = hostPoolFixture()

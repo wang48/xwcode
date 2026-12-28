@@ -96,6 +96,19 @@
   height: 32px;
   margin-block: 2px 6px;
 }
+.session-shortcut {
+  flex: none;
+  padding: 2px 5px;
+  border: 1px solid var(--border);
+  border-radius: 5px;
+  color: var(--text-secondary);
+  font: 11px/1.2 var(--font-sans);
+  white-space: nowrap;
+}
+.topbar-search:focus-within .session-shortcut { display: none; }
+@media (max-width: 900px), (pointer: coarse) {
+  .session-shortcut { display: none; }
+}
 .sidebar-settings-heading {
   padding-inline: 22px;
   font-size: var(--type-page);

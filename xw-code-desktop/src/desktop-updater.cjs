@@ -43,8 +43,8 @@ function createDesktopUpdater({ currentVersion, cacheDir, getTarget, checkReleas
     await fs.rm(marker, { force: true })
     pending = null
   }
-  function ready() {
-    return set('ready', { latestVersion: pending.version, downloadedBytes: pending.size, totalBytes: pending.size })
+  function ready(message = '') {
+    return set('ready', { latestVersion: pending.version, downloadedBytes: pending.size, totalBytes: pending.size, message })
   }
   async function restore() {
     target = await getTarget()
@@ -83,7 +83,9 @@ function createDesktopUpdater({ currentVersion, cacheDir, getTarget, checkReleas
   }
   async function discover(background) {
     await initialize()
-    if (abort.signal.aborted || transferring || state.phase === 'installing' || state.phase === 'ready') return snapshot()
+    // Keep a deferred installer until a manual check finds a newer offer.
+    // The old package stays on disk until its replacement passes verification.
+    if (abort.signal.aborted || transferring || state.phase === 'installing' || (background && state.phase === 'ready')) return snapshot()
     const previous = pending
     // Leave the verified offer clickable during a background refresh. A
     // download started during the lookup takes precedence over its response.
@@ -98,7 +100,7 @@ function createDesktopUpdater({ currentVersion, cacheDir, getTarget, checkReleas
     try { result = await checkRelease(currentVersion, { background, offeredVersion: offer?.version }) }
     catch (error) {
       if (offer) return { ...snapshot(), refreshFailed: state === before }
-      if (previous && !background && !abort.signal.aborted) return ready()
+      if (previous && !background && !abort.signal.aborted) return ready('暂时无法检查更新。')
       throw error
     }
     if (offer && state !== before) return snapshot()
@@ -113,7 +115,7 @@ function createDesktopUpdater({ currentVersion, cacheDir, getTarget, checkReleas
     candidate = null
     releaseUrl = RELEASES_PAGE
     if (previous && (!result.updateAvailable || (validVersion(version) && !semver.gt(version, previous.version)))) {
-      if (!background) return ready()
+      if (!background || !previous.attempted) return ready()
       return set('error', { latestVersion: previous.version, message: '上次安装未完成。请重试或从发布页下载安装。' })
     }
     if (!result.updateAvailable) return set('current', { latestVersion: version, recentOnly: Boolean(result.recentOnly) })

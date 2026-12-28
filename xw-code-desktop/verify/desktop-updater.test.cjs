@@ -551,6 +551,40 @@ test('failed helper leaves the current session usable and can retry offline', as
   assert.equal(f.requests.length, 2)
 })
 
+test('a deferred download can be rechecked without installing an obsolete RC or losing it offline', async t => {
+  const f = await fixture(t)
+  const old = f.create()
+  await acceptDownload(old)
+  const next = '0.1.0-rc.11'
+  const name = assetName(next, { kind: 'nsis' })
+  let online = false
+  let lookups = 0
+  f.config.checkRelease = async () => {
+    lookups++
+    if (!online) throw Error('offline')
+    return { updateAvailable: true, latestVersion: next, releaseUrl: RELEASES_PAGE + '/tag/v' + next }
+  }
+  f.config.request = async url => new Response(url.endsWith('.txt') ? sha256 + '  ' + name : binary)
+  const updater = f.create()
+  assert.equal((await updater.initialize()).phase, 'ready')
+  await updater.check({ background: true })
+  assert.equal(lookups, 0)
+  const offline = await updater.check()
+  assert.equal(lookups, 1)
+  assert.equal(offline.phase, 'ready')
+  assert.equal(offline.latestVersion, version)
+  assert.match(offline.message, /检查/)
+  online = true
+  const newer = await updater.check()
+  assert.equal(newer.phase, 'available')
+  assert.equal(newer.latestVersion, next)
+  assert.deepEqual(await fs.readFile(path.join(f.cacheDir, f.name)), binary)
+  await promptFixture(updater).request('ready', version)
+  assert.equal(f.applied.length, 0)
+  assert.equal((await updater.download(next)).phase, 'ready')
+  assert.deepEqual((await fs.readdir(f.cacheDir)).sort(), [name, 'pending.json'].sort())
+})
+
 test('a newer release supersedes a failed install and removes its old package', async t => {
   const f = await fixture(t, { applyUpdate: async () => { throw Error('failed') } })
   const original = f.create()

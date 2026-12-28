@@ -273,6 +273,7 @@ export function Shell({
   const [drawerOpen, setDrawerOpen] = useState(false)
   const [collapsedGroups, setCollapsedGroups] = useState<Record<string, boolean>>({})
   const [sidebarCollapsed, setSidebarCollapsed] = useState(() => !host && !!window.desktopSettings)
+  const searchInput = useRef<HTMLInputElement>(null)
   const [mobileScreen, setMobileScreen] = useState<MobileScreen>('sessions')
   useEffect(() => {
     const device = client.getDeviceId?.()
@@ -287,7 +288,8 @@ export function Shell({
     const previousFocus = document.activeElement
     shellViewport.current?.querySelector<HTMLButtonElement>('.sidebar-close')?.focus()
     const closeOnEscape = (event: KeyboardEvent) => {
-      if (event.key === 'Escape') setDrawerOpen(false)
+      if (event.key === 'Escape' && !event.defaultPrevented && !event.isComposing &&
+          !document.querySelector('dialog[open]')) setDrawerOpen(false)
     }
     document.addEventListener('keydown', closeOnEscape)
     return () => {
@@ -1129,15 +1131,25 @@ export function Shell({
   }, [isMobile])
 
   useEffect(() => {
-    if (drawerOpen && isMobile) {
-      const handleKeyDown = (event: KeyboardEvent): void => {
-        if (event.key === 'Escape') setDrawerOpen(false)
-      }
-      document.addEventListener('keydown', handleKeyDown)
-      return () => document.removeEventListener('keydown', handleKeyDown)
+    if (isMobile || !host || settingsSection !== null || pickerOpen) return
+    let pending: number | undefined
+    const focusSearch = (event: KeyboardEvent) => {
+      if (event.defaultPrevented || event.isComposing || event.keyCode === 229 || event.repeat ||
+          event.altKey || event.shiftKey || !(event.ctrlKey || event.metaKey) ||
+          event.key.toLowerCase() !== 'k' || document.querySelector('dialog[open]')) return
+      event.preventDefault()
+      setSidebarCollapsed(false)
+      pending = requestAnimationFrame(() => {
+        searchInput.current?.focus({ preventScroll: true })
+        searchInput.current?.select()
+      })
     }
-    return undefined
-  }, [drawerOpen, isMobile])
+    document.addEventListener('keydown', focusSearch)
+    return () => {
+      document.removeEventListener('keydown', focusSearch)
+      if (pending !== undefined) cancelAnimationFrame(pending)
+    }
+  }, [isMobile, host?.deviceId, settingsSection, pickerOpen])
 
   useEffect(() => {
     document.title =
@@ -1856,7 +1868,7 @@ export function Shell({
       showSettingsHeading={settingsVisible && !guidedSetup && !isMobile}
       showConnectionFooter={isMobile}
       searchField={!isMobile && !settingsVisible && <>
-        <SessionSearch query={query} onQueryChange={changeQuery} onOpenMatch={singleMatch ? openMatch : undefined} />
+        <SessionSearch inputRef={searchInput} query={query} onQueryChange={changeQuery} onOpenMatch={singleMatch ? openMatch : undefined} />
         {showDesktopSetup && deviceId && <ClaudeDesktopSetup key={hostScope} hostId={deviceId}
           checked={claudeCatalog !== undefined} onError={setShellError} />}
       </>}

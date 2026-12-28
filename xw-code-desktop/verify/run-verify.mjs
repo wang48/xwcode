@@ -1134,8 +1134,17 @@ async function main() {
       const loginEmail = 'operator@example.invalid'
       await manager.evaluate("document.getElementById('change-account').click()")
       record('change account focuses editable field', await manager.evaluate("document.activeElement.id === 'new-account'"))
-      await manager.evaluate(`document.getElementById('new-account').value=${JSON.stringify(loginEmail)};document.getElementById('new-password').value=${JSON.stringify(replacement)};document.getElementById('save').click()`)
+      record('reopening the account editor keeps its unsaved email', await manager.evaluate(`(() => {
+        const email = document.getElementById('new-account')
+        email.value = ${JSON.stringify(loginEmail)}
+        document.getElementById('change-account').click()
+        return email.value === ${JSON.stringify(loginEmail)}
+      })()`))
+      await manager.evaluate(`document.getElementById('new-password').value=${JSON.stringify(replacement)};document.getElementById('save').click()`)
       await manager.waitFor("document.getElementById('message').textContent.includes('登录信息已保存')",60000,'login credentials updated')
+      record('computer settings follow the saved login before returning to the workspace', await manager.evaluate(`
+        window.desktopShell.getManagedHosts().then(directory => directory.endpoint === ${JSON.stringify(restarted.url)} &&
+          directory.account === ${JSON.stringify(loginEmail)})`))
       if (sharedControl) {
         const info = await manager.evaluate('window.desktopShell.getServerInfo()')
         testEndpoint = info.sharedTerminal?.match(/ws:\/\/127\.0\.0\.1:\d+/)?.[0]

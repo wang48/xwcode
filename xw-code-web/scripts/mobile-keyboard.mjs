@@ -81,9 +81,12 @@ async function verifyRootKeyboardPan(page, resize, input) {
         // WKWebView after foregrounding can keep a 233px pan while its
         // layout height (611) still exceeds the visual height (447).
         await resize(611)
+        // Chrome can still clamp scrollTop to the previous 793px document
+        // for one frame. Establish the fixture's full scroll range first.
+        await page.evaluate(() => { document.body.style.minHeight = '844px' })
+        await page.waitForFunction(() => innerHeight === 611 && document.scrollingElement.scrollHeight >= 844)
         await page.evaluate(() => {
           Object.defineProperty(visualViewport, 'height', { configurable: true, value: 447 })
-          document.body.style.minHeight = '844px'
           document.scrollingElement.scrollTop = 233
           visualViewport.dispatchEvent(new Event('resize'))
         })

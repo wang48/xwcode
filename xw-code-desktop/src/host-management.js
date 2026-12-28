@@ -211,19 +211,27 @@ function renderClaudeDesktop(access) {
   button.textContent = access.enabled ? '停用' : '启用'
   button.setAttribute('aria-label', `${button.textContent} Claude 桌面端`)
   button.disabled = sharingBusy || access.busy
+  const textButton = el('enable-claude-text')
+  textButton.hidden = !access.canRequestText
+  textButton.disabled = textButton.hidden || button.disabled
 }
-el('toggle-claude-desktop').onclick = () => run(async () => {
+async function changeClaudeDesktop(requestText) {
   const access = sharingSnapshot?.claudeDesktop
   if (!canManageClaudeDesktop(access) || sharingBusy || access.busy) return
+  if (requestText && !access.canRequestText) return
   sharingBusy = true
   renderClaudeDesktop(access)
+  if (requestText) el('enable-claude-text').textContent = '正在确认…'
   try {
-    await bridge.setClaudeDesktop(!access.enabled, access.token)
+    await bridge.setClaudeDesktop(requestText ? 'text' : !access.enabled, access.token)
   } finally {
+    if (requestText) el('enable-claude-text').textContent = '启用文字续聊'
     sharingBusy = false
     await refreshSharing()
   }
-})
+}
+el('toggle-claude-desktop').onclick = () => run(() => changeClaudeDesktop(false))
+el('enable-claude-text').onclick = () => run(() => changeClaudeDesktop(true))
 function renderSharing(data) {
   renderClaudeDesktop(data.claudeDesktop)
   const current = data.target

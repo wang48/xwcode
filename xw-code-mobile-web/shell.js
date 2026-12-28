@@ -7,6 +7,12 @@
   style.textContent = '.pwa-install-notice,.pwa-install-action,[data-testid="pwa-settings"]{display:none!important}'
   document.head.append(style)
 
+  function sendEscape(target) {
+    const event = new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true })
+    target.dispatchEvent(event)
+    return event.defaultPrevented
+  }
+
   // Native callers evaluate this synchronously in the main frame. A missing
   // draft report (older server) is never permission to discard the page.
   window.xwNativeNavigation = back => {
@@ -14,15 +20,18 @@
       const dialogs = document.querySelectorAll('dialog[open]')
       const dialog = document.activeElement?.closest('dialog[open]') || dialogs[dialogs.length - 1]
       if (dialog) {
+        // Escape belongs to the expanded input before the surrounding login sheet.
+        const field = dialog.querySelector('.login-suggestion-field input[aria-expanded="true"]')
+        if (field && sendEscape(field)) return 'handled'
         // Closing this editor discards its draft. Leave that to its own buttons.
         if (dialog.matches('.codex-queue-editor') && window.xwNativePendingDrafts !== false) return 'handled'
         if (dialog.requestClose) dialog.requestClose()
         else if (dialog.dispatchEvent(new Event('cancel', { cancelable: true }))) dialog.close()
         return 'handled'
       }
-      const popup = document.querySelector('[role="menu"], .host-picker-dropdown, .stats-detail-close')
+      const popup = document.querySelector('[role="menu"], .host-picker-dropdown, .stats-detail-close, .rail-menu-panel[role="dialog"]')
       if (popup) {
-        popup.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }))
+        sendEscape(popup)
         return 'handled'
       }
       const button = document.querySelector('.drawer-open .scrim')
