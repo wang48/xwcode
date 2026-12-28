@@ -54,6 +54,7 @@ interface StandaloneOptions {
 interface HealthState {
   status: 'starting' | 'ready' | 'error'
   error?: string
+  connectionError?: 'SERVER_CREDENTIALS_BUSY' | 'CONNECTION_FAILED'
   hostDeviceId?: string
   online: boolean
   reconnecting: boolean
@@ -370,6 +371,11 @@ export async function startHost(localGateway?: import('../vendor/ds-harness-remo
         return
       }
       health.reconnecting = status?.reconnecting ?? false
+      // The runtime can be ready before the published Host reaches the Relay.
+      // Only expose known control-channel codes, never the underlying exception.
+      const code = status?.error
+      health.connectionError = desktop && !health.online &&
+        (code === 'SERVER_CREDENTIALS_BUSY' || code === 'CONNECTION_FAILED') ? code : undefined
       health.account = status?.account ?? health.account
     }, 1000)
     refresh.unref()

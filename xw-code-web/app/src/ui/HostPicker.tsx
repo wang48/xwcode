@@ -36,6 +36,31 @@ function displayPlatform(platform: string) {
 
 type PickerPage = 'guide' | { id: string; settings: boolean }
 
+// Only the desktop publishing this device can explain a directory "offline".
+// The main process verifies the workspace origin, account and device ID.
+function usePublishedHostIssue(account?: AccountInfo, host?: RemoteHostInfo) {
+  const [issue, setIssue] = useState<{ account: AccountInfo; host: RemoteHostInfo; message: string }>()
+  const read = window.desktopSettings?.publishedHostIssue
+  useEffect(() => {
+    if (!read || !account || !host || account.serverUrl !== location.origin) {
+      setIssue(undefined)
+      return
+    }
+    let active = true
+    let timer: number
+    const refresh = async () => {
+      const message = await read(account.account, host.deviceId).catch(() => undefined)
+      if (!active) return
+      setIssue(previous => !message ? undefined : previous?.account === account &&
+        sameHost(previous.host, host) && previous.message === message ? previous : { account, host, message })
+      timer = window.setTimeout(refresh, 5000)
+    }
+    void refresh()
+    return () => { active = false; window.clearTimeout(timer) }
+  }, [read, account, host?.deviceId, host?.membershipId, host?.identityKey])
+  return issue && issue.account === account && host && sameHost(issue.host, host) ? issue.message : undefined
+}
+
 function localAddress(origin: string) {
   // URL canonicalizes shorthand IPv4 and IPv4-mapped IPv6 literals.
   const host = new URL(origin).hostname.replace(/\.$/, '')
@@ -237,9 +262,13 @@ export function HostPicker({
   const detailClient = detailChannel?.state === 'connected' ? detailChannel.client : undefined
   const connectedCount = channels.filter(entry => entry.state === 'connected').length
   const currentError = currentHost && channels.find(entry => sameHost(entry.host, currentHost))?.error
-  const error = directoryError ?? (detailHost
+  const target = detailHost ?? switchError?.host ?? (currentError ? currentHost : undefined)
+  const localIssue = usePublishedHostIssue(account, !isMock && target && !channels.some(entry =>
+    sameHost(entry.host, target) && entry.state === 'connected') ? target : undefined)
+  const hostError = localIssue ?? (detailHost
     ? detailChannel?.error ?? (switchError && sameHost(switchError.host, detailHost) ? switchError.message : undefined)
     : switchError?.message ?? currentError)
+  const error = directoryError ?? hostError
   const retryServer = retryConnection || serverHealth.state === 'error'
   const ready = !loading && !error && !retryServer
   const empty = ready && !visibleHosts.length
@@ -298,7 +327,11 @@ export function HostPicker({
     }
   }, [page, onDismiss, mobile, fromSidebar])
   const errorBanner = error ? <div className="banner-error" role="alert" data-testid="host-error">
-    <IconAlertCircle size={15} /><span>{error}</span>
+    <IconAlertCircle size={15} /><span>{error}
+      {detailHost && hostError && hostError !== error && <><br />{hostError}</>}
+      {detailChannel?.lastHostError && detailChannel.lastHostError !== hostError &&
+        <><br />上次连接失败时，客户端提示「{detailChannel.lastHostError}」</>}
+    </span>
     {onSignIn && <button type="button" className="connection-retry" onClick={onSignIn}>重新登录</button>}
   </div> : null
 

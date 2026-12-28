@@ -137,7 +137,7 @@ export function App({ client, isMock }: AppProps) {
   const [pickerMode, setPickerMode] = useState<'session-scope' | 'sidebar'>()
   const [hostFilter, setHostFilter] = useState<HostFilter>('all')
   const [switchingHostId, setSwitchingHostId] = useState<string | undefined>(undefined)
-  const [switchError, setSwitchError] = useState<{ host: RemoteHostInfo; message: string }>()
+  const [failedSwitch, setSwitchError] = useState<{ host: RemoteHostInfo; message?: string }>()
   const [directoryError, setReconnectError] = useState<string | null>(null)
   const [retryDirectory, setRetryDirectory] = useState(false)
   const directoryRequest = useRef(0)
@@ -203,6 +203,13 @@ export function App({ client, isMock }: AppProps) {
   const activeClient = active?.client ?? client
   const connection = active?.state ?? directoryState
   const reconnectError = active ? active.error ?? null : directoryError
+  // A retained channel keeps retrying in the background. Follow its current
+  // reason instead of copying it into a banner that outlives the outage.
+  const switchMessage = failedSwitch?.message ?? (failedSwitch && channels.find(entry => sameHost(entry.host, failedSwitch.host))?.error)
+  const switchError = failedSwitch && switchMessage ? { host: failedSwitch.host, message: switchMessage } : undefined
+  useEffect(() => {
+    if (failedSwitch && !switchMessage) setSwitchError(undefined)
+  }, [failedSwitch, switchMessage])
   const serverHealth = useServerHealth(account?.serverUrl, isMock, connection)
   useEffect(() => {
     if (account && active?.state === 'connected') rememberChoice(hostKey(account), active.host.deviceId)
@@ -488,7 +495,7 @@ export function App({ client, isMock }: AppProps) {
       setHostsLoading(false)
       setReconnectError(null)
       setSwitchingHostId(target.deviceId)
-      setSwitchError(undefined)
+      setSwitchError(previous => previous && !previous.message && sameHost(previous.host, target) ? previous : undefined)
 
       try {
         const next = await pool.open(target, existing)
@@ -517,7 +524,8 @@ export function App({ client, isMock }: AppProps) {
         if (hostOperation.current !== operation) return
         const message = connectionIssue(error, 'host')
         if (!existing && pool.has(target)) void pool.remove(target.deviceId)
-        setSwitchError({ host: target, message })
+        const followChannel = existing && pool.snapshot().some(entry => sameHost(entry.host, target) && entry.error === message)
+        setSwitchError({ host: target, message: followChannel ? undefined : message })
         // Only a legacy Relay has displaced the original channel.
         if (previousHost && !pool.has(previousHost) && previousHost.deviceId !== target.deviceId) {
           await pool.open(previousHost, true).catch(() => {})

@@ -87,6 +87,12 @@ test('the workspace preload sends one token per confirmation and invalidates sta
     setTimeout(callback) { expire = callback },
   })
   assert.equal(exposed.desktopShell, undefined)
+  const calls = []
+  ipcRenderer.invoke = (...args) => { calls.push(args); return 'offline' }
+  const readIssue = exposed.desktopSettings.publishedHostIssue
+  assert.equal(await readIssue('another', 'host'), undefined)
+  assert.equal(await readIssue(account, 'host'), 'offline')
+  assert.deepEqual(calls, [['desktop:published-host-issue', account, 'host']])
   class Channel {
     port1 = Object.assign(new EventEmitter(), { start() {}, close() {} })
     port2 = { postMessage: data => this.port1.emit('message', { data }), close() {} }

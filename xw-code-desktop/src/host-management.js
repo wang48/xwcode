@@ -154,6 +154,7 @@ function renderJoin(data, mayJoin, same) {
   el('join-endpoint').textContent = hostDirectory?.endpoint || ''
   el('join-intro').textContent = data?.error || (!complete ? hostDirectory ? '请先登录。' : el('managed-host-message').textContent
     : online ? '在其他设备的电脑列表中选择这台电脑。'
+    : enabled && target.issue ? target.issue
     : failed ? '已授权，但无法连接。请检查网络后重试。'
     : enabled ? '已允许远程访问，正在等待上线。'
     : mayJoin ? '该账号的设备可以查看本机会话、发送消息和执行任务。'
@@ -237,7 +238,7 @@ function renderSharing(data) {
   if (current) {
     const note = current.enabled ? '退出登录或切换地址不会停止共享。'
       : same ? '配对已保留。' : '更换账号前需解除配对。'
-    description = `${state}。${note}`
+    description = (current.issue || `${state}。`) + note
   } else if (data.local) {
     description = !data.localOnline ? '尚未上线，请在「应用与维护」检查连接。'
       : data.localOnly ? '仅本机可用' : data.localAddresses?.length ? '允许局域网登录' : '暂无可用的内网地址'

@@ -14,6 +14,7 @@ const { code } = transformSync(source, { loader: 'ts', format: 'cjs', platform: 
 const load = compileFunction(code, ['module', 'require', 'process', 'setInterval', 'clearInterval'])
 
 function fixture(options: {
+  published?: boolean
   failStart?: boolean
   failBind?: boolean
   failClose?: boolean
@@ -22,7 +23,7 @@ function fixture(options: {
   const events: string[] = []
   const output: string[] = []
   const proc = Object.assign(new EventEmitter(), {
-    argv: ['node', 'standalone'], env: {}, cwd: () => '/', execPath: process.execPath,
+    argv: ['node', 'standalone'], env: options.published ? { XW_DESKTOP_HOST: '1' } : {}, cwd: () => '/', execPath: process.execPath,
     exitCode: 0, exit: (code: number) => { events.push(`exit ${code}`) },
   })
   const server = Object.assign(new EventEmitter(), {
@@ -41,9 +42,14 @@ function fixture(options: {
       done()
     },
   })
+  let update: () => void
+  let handle: (req: object, res: object) => void
+  let status = {}
   const mocks = {
     existsSync: () => false, mkdir: async () => {}, hostPath: () => '/',
-    createServer: () => server, DEFAULT_REMOTE_SERVER_URL: 'https://example.invalid',
+    createServer: (listener: typeof handle) => { handle = listener; return server }, DEFAULT_REMOTE_SERVER_URL: 'https://example.invalid',
+    desktopBootstrap: async () => ({ endpoint: 'https://example.invalid', account: 'test', deviceId: 'test', operation: 'run' }),
+    unlockDesktopStore() {},
     normalizeServerUrl: (url: string) => new URL(url).origin,
     diagnosticOutput: () => (line: string) => output.push(line),
     createLog: () => ({ async end() {
@@ -52,9 +58,11 @@ function fixture(options: {
     } }),
     SafeLogger: class { error(message: string) { output.push(message) } },
     IdentityStore: class { directory = '/'; async loadOrCreate() { return { deviceId: 'test' } } },
-    ServerCredentialStore: class { async load() { return { account: 'test' } } },
+    ServerCredentialStore: class { async load() { return { account: 'test', authorizationMethod: 'owned_device', refreshTokenExpiresAt: Infinity } } },
     HostServerApi: class { bindIdentity() {} async loadStoredPolicy() {} },
     HostPluginRuntime: class {
+      hostStatus() { return status }
+      acpStatus() {}
       async start() {
         events.push('runtime.start')
         if (options.failStart) throw new Error('runtime start failed')
@@ -72,9 +80,33 @@ function fixture(options: {
   const entry = { exports: {} as { startHost(gateway?: object): Promise<void> } }
   const timer = { unref() {} }
   load(entry, (id: string) => ['node:path', 'node:os'].includes(id) ? require(id) : mocks,
-    proc, () => timer, (handle: unknown) => { if (handle === timer) events.push('clearInterval') })
-  return { startHost: entry.exports.startHost, events, output, proc }
+    proc, (tick: typeof update) => { update = tick; return timer }, (handle: unknown) => { if (handle === timer) events.push('clearInterval') })
+  function health(next: object) {
+    status = next
+    update()
+    let body = ''
+    handle({ method: 'GET', url: '/health' }, { writeHead() {}, end(value: string) { body = value } })
+    return JSON.parse(body)
+  }
+  return { startHost: entry.exports.startHost, events, output, proc, health }
 }
+
+test('published Host health distinguishes a terminal refresh lock from a retry without leaking raw errors', async () => {
+  for (const embedded of [true, false]) {
+    const f = fixture({ published: true })
+    await f.startHost(embedded ? {} : undefined)
+    for (const error of ['CONNECTION_FAILED', 'SERVER_CREDENTIALS_BUSY']) {
+      const data = f.health({ online: false, reconnecting: error === 'CONNECTION_FAILED', error })
+      assert.equal(data.connectionError, error)
+      assert.equal(data.online, false)
+    }
+    assert.doesNotMatch(JSON.stringify(f.health({ error: 'private-detail' })), /private-detail/)
+    assert.equal(f.health({ online: true, error: 'CONNECTION_FAILED' }).connectionError, undefined)
+  }
+  const local = fixture()
+  await local.startHost()
+  assert.equal(local.health({ error: 'SERVER_CREDENTIALS_BUSY' }).connectionError, undefined)
+})
 
 test('a failed health bind releases the embedded runtime and reports the original error', async () => {
   const { startHost, events, output, proc } = fixture({ failBind: true, failClose: true })

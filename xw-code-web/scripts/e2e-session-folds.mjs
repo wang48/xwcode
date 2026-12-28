@@ -1534,6 +1534,46 @@ try {
   await check('Desktop / unavailable local computer keeps other computers usable and startup still connects', () => verifyLocalComputer(browser, url))
   await check('Desktop / add computer opens trusted settings once, normal login only lists computers', () => verifyAddComputer(browser, url))
   await check('Web / first login opens the destination and discovers a new host', () => verifyFirstConnection(browser, url))
+  await check('Desktop / an offline retry retains the previous failure only on the affected computer', async () => {
+    const { ctx, page } = await prepare(browser, false, null)
+    const menu = '[data-testid=host-menu]'
+    const retry = '[data-testid=host-details-connect]'
+    const alert = '[data-testid=host-error]'
+    try {
+      await page.click(menu)
+      await page.locator('[data-testid=host-item][data-host-id=host-office]').click()
+      await page.waitForSelector('.host-shortcuts [data-host-id=host-office][aria-current=true]')
+      await page.evaluate(async () => {
+        const client = window.__dshClient
+        client.connect = async () => { throw new Error('The Host did not answer in time.') }
+        await client.disconnect()
+      })
+      await page.click(menu)
+      await page.locator(hostDetailsButton('host-studio')).click()
+      await page.waitForFunction(() => document.querySelector('[data-testid=host-error]')?.innerText.includes('电脑响应超时'))
+      await page.evaluate(selector => {
+        const client = window.__dshClient
+        client.hosts.find(item => item.deviceId === 'host-studio').online = false
+        const list = client.listHosts.bind(client)
+        const gate = new Promise(resolve => { window.releaseDirectory = resolve })
+        client.listHosts = async () => { window.readingDirectory = true; await gate; return list() }
+        // Do not let an automatic retry take the gate before the manual click.
+        document.querySelector(selector).click()
+      }, retry)
+      await page.waitForFunction(() => window.readingDirectory)
+      await page.waitForSelector(retry + ':disabled')
+      assert.match(await page.$eval(alert, el => el.innerText), /电脑响应超时/)
+      await page.evaluate(() => window.releaseDirectory())
+      await page.waitForFunction(() => document.querySelector('[data-testid=host-error]')?.innerText.includes('当前离线'))
+      const text = await page.$eval(hostDetails, el => el.innerText)
+      assert.match(text, /电脑响应超时/)
+      assert.doesNotMatch(text, /连接已中断/)
+      await page.click(hostDetailsBack)
+      await page.locator(hostDetailsButton('host-office')).click()
+      await page.waitForSelector('[data-testid=account-quota]')
+      assert.equal(await page.$(alert), null)
+    } finally { await ctx.close() }
+  })
   await check('Desktop / a slow third Host cannot take over after a quick switch', async () => {
     const { ctx, page } = await prepare(browser, false, null, false, () => {
       const client = window.__dshClient

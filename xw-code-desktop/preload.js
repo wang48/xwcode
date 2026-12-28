@@ -251,6 +251,13 @@ if (process.isMainFrame) contextBridge.exposeInMainWorld('desktopSettings', {
   open: openSettings,
   confirmLogout: () => ipcRenderer.invoke('desktop:confirm-logout'),
   ...(!settingsDocument && supportsWorkspaceSettings && {
+    async publishedHostIssue(account, deviceId) {
+      if (location.pathname !== '/__dsh_console__/index.html') return
+      const session = JSON.parse(localStorage.getItem('dshRemote.credentials.v1') || 'null')
+      if (session?.serverUrl === location.origin && session.account === account) {
+        return ipcRenderer.invoke('desktop:published-host-issue', account, deviceId)
+      }
+    },
     onReadHostDirectory: callback => {
       const listener = async event => {
         const [reply] = event.ports

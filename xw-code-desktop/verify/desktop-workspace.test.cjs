@@ -812,6 +812,7 @@ async function desktopFixture(t, mode = 'text', { platform = 'darwin', disabled,
   runtime.binary = path.join(f.profile, 'CLI directory', 'claude')
   const owner = Object.assign(new EventEmitter(), { enabled: true, endpoint: remote, account: 'published@example.invalid',
     deviceId: 'host-1', id: 'enrollment-1', dataDir: path.join(f.profile, 'published-hosts', 'host-1') })
+  const monitor = f.run('startHostMonitor')
   Object.assign(f.context, {
     relay: Object.assign(new EventEmitter(), { pid: 101, exitCode: null, signalCode: null }),
     publishedOwner: published ? owner : null,
@@ -834,8 +835,73 @@ async function desktopFixture(t, mode = 'text', { platform = 'darwin', disabled,
   const env = () => f.children.at(-1).env
   const restart = () => f.run('startEmbeddedHost()')
   assert.equal((await restart()).mode, 'real')
-  return Object.assign(f, { probes, runtime, stops, owner, access, set, env, restart })
+  return Object.assign(f, { probes, runtime, stops, owner, access, set, env, restart, monitor })
 }
+
+test('a published Host keeps retrying a control outage without reporting an online computer', async t => {
+  const f = await desktopFixture(t, 'text', { published: true })
+  const data = { status: 'ready', online: false, reconnecting: true, backends: [{}], connectionError: 'CONNECTION_FAILED' }
+  f.context.fetch = async () => ({ json: async () => data })
+  f.context.sleep = async () => { throw new Error('unexpected readiness timeout') }
+  const result = await f.restart()
+  assert.equal(result.error, undefined)
+  assert.equal(f.run('hostProc.pid'), f.children.at(-1).pid)
+  assert.equal(f.read('desktop-status').hostOnline, false)
+  assert.equal(f.stops.length, 1, 'only the old fixture process was stopped')
+  const issue = (...args) => f.invokeWorkspace('published-host-issue', ...args)
+  const { account, deviceId } = f.owner
+  assert.match(issue(account, deviceId), /正在自动重连/)
+  assert.equal(issue(account, 'other'), undefined)
+  assert.equal(issue('other', deviceId), undefined)
+  assert.equal(f.invoke('published-host-issue', account, deviceId), undefined)
+  f.run("win.webContents.mainFrame.url = 'https://other.invalid/__dsh_console__/index.html'")
+  assert.equal(issue(account, deviceId), undefined)
+  f.run('win.webContents.mainFrame.url = clientUrl')
+  let tick
+  f.context.setInterval = callback => { tick = callback; return {} }
+  f.monitor(18080)
+  f.context.fetch = async () => ({ json: async () => ({ ...data, reconnecting: false, connectionError: 'SERVER_CREDENTIALS_BUSY' }) })
+  await tick()
+  assert.equal(f.read('desktop-status').hostStatus, 'error')
+  assert.match(issue(account, deviceId), /SERVER_CREDENTIALS_BUSY/)
+  f.context.fetch = async () => ({ json: async () => ({ ...data, online: true, reconnecting: false }) })
+  await tick()
+  assert.equal(issue(account, deviceId), undefined)
+  assert.equal(f.read('desktop-status').hostOnline, true)
+  assert.equal(f.read('desktop-status').hostStatus, 'ready')
+  assert.equal(f.read('desktop-status').lastError, '')
+  assert.equal(f.stops.length, 1)
+  f.context.fetch = async () => ({ json: async () => data })
+  await tick()
+  assert.match(issue(account, deviceId), /正在自动重连/)
+  f.context.clearInterval = noop
+  f.children.at(-1).exit(1)
+  assert.equal(issue(account, deviceId), undefined)
+})
+
+test('a published refresh lock surfaces immediately without gateway fallback or loss of the pairing', async t => {
+  const f = await desktopFixture(t, 'text', { published: true })
+  f.context.fetch = async () => ({ json: async () => ({
+    status: 'ready', online: false, reconnecting: false, backends: [{}],
+    connectionError: 'SERVER_CREDENTIALS_BUSY', error: 'private-detail',
+  }) })
+  f.context.sleep = async () => { throw new Error('unexpected readiness timeout') }
+  const result = await f.restart()
+  assert.match(result.error, /SERVER_CREDENTIALS_BUSY/)
+  const issue = f.invokeWorkspace('published-host-issue', f.owner.account, f.owner.deviceId)
+  assert.match(issue, /SERVER_CREDENTIALS_BUSY/)
+  assert.doesNotMatch(issue, /private-detail/)
+  assert.equal((await f.invoke('host-sharing')).target.issue, issue)
+  assert.equal(f.read('desktop-status').hostStatus, 'error')
+  assert.equal(f.read('desktop-status').hostOnline, false)
+  assert.equal(f.owner.enabled, true)
+  f.run(`dshMaintenance.runtimeForStart = () => ({ cli: 'mock' })
+    spawnHostProcess = async (_port, _entry, mode, options) => {
+      if (!options?.dsh) throw new Error('unexpected fallback')
+      return { mode, error: 'locked', code: 'SERVER_CREDENTIALS_BUSY' }
+    }`)
+  assert.equal((await f.restart()).code, 'SERVER_CREDENTIALS_BUSY')
+})
 
 test('Claude desktop sidebar hint is local, independent of DSH and never probes the CLI', async t => {
   const f = await desktopFixture(t)

@@ -5569,8 +5569,9 @@ function hostPoolFixture() {
   function channel() {
     const listeners = new Set()
     let state = 'disconnected'
-    const emit = next => { state = next; listeners.forEach(fn => fn(next)) }
+    const emit = (next, error) => { state = next; listeners.forEach(fn => fn(next, error)) }
     return {
+      emit,
       getState: () => state,
       onState(fn) { listeners.add(fn); return () => listeners.delete(fn) },
       async connect(host) { calls.push(host.deviceId); emit('connecting'); await this.gate; emit('connected') },
@@ -5582,6 +5583,52 @@ function hostPoolFixture() {
   const pool = new HostConnections(root, async () => hosts, () => {})
   return { root, pool, hosts, calls }
 }
+
+await checkAsync('an offline retry keeps the last Host failure until that channel recovers or is replaced', async () => {
+  const { pool, hosts, calls } = hostPoolFixture()
+  const [a, b] = hosts
+  try {
+    const active = await pool.open(a)
+    const background = await pool.open(b)
+    const status = () => pool.snapshot().find(item => item.host.deviceId === b.deviceId)
+    background.emit('disconnected', new Error('The Host did not answer in time.'))
+    const reason = status().error
+    assert.match(reason, /电脑响应超时/)
+    background.emit('disconnected')
+    assert.equal(status().error, reason)
+
+    hosts[1] = { ...b, online: false }
+    const retry = pool.open(b, true)
+    await Promise.resolve()
+    assert.equal(status().state, 'connecting')
+    assert.equal(status().error, reason)
+    await assert.rejects(retry, /当前离线/)
+    assert.match(status().error, /当前离线/)
+    assert.equal(status().lastHostError, reason)
+    assert.deepEqual(calls, [a.deviceId, b.deviceId])
+    assert.equal(await pool.open(a), active)
+    assert.equal(pool.snapshot()[0].error, undefined)
+    assert.equal(pool.snapshot()[0].lastHostError, undefined)
+
+    hosts[1] = b
+    const restored = pool.open(b, true)
+    await Promise.resolve()
+    assert.match(status().error, /当前离线/)
+    assert.equal(status().lastHostError, reason)
+    assert.equal(await restored, background)
+    assert.equal(status().error, undefined)
+    assert.equal(status().lastHostError, undefined)
+
+    background.emit('disconnected', new Error('Failed to fetch'))
+    assert.match(status().error, /登录地址/)
+    const next = pool.open({ ...b, membershipId: 'new' })
+    assert.equal(status().error, undefined)
+    assert.equal(status().lastHostError, undefined)
+    await next
+  } finally {
+    await pool.clear()
+  }
+})
 
 await checkAsync('a pending Host does not block another, duplicate opens share the pending connection', async () => {
   const { root, pool, hosts: [a, b], calls } = hostPoolFixture()
@@ -5671,8 +5718,9 @@ await checkAsync('a remembered host recovers automatically after a prolonged out
     async connect(entry) { connections.push(entry.deviceId) },
   }, {
     attempting() {}, hosts() {}, connected() { restored.resolve() },
-    failed(error) {
+    failed(error, stage) {
       assert.match(error.message, /Studio/)
+      assert.equal(stage, 'directory')
       failures++
     },
   }, [0, 0])

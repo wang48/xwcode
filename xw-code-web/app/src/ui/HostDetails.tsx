@@ -142,8 +142,8 @@ export function HostDetails({ host, platform, deviceLabel, preferences, catalog,
         <HostPreferencesForm host={host} preferences={preferences} catalog={catalog} onSave={onSave} onBack={onBack} />
         <HostInfo key={host.deviceId} host={host} connected={!!client} capabilities={capabilities} onDismiss={onDismiss} />
       </> : client ? <HostAccountQuota client={client} provider={provider} onProviderChange={setProvider} /> : <div className="host-quota-unavailable">
-        <p role="status">{connecting ? '正在连接电脑…' : onDisconnect ? '连接已中断。请检查这台电脑的网络，并保持 XW Code 运行。'
-          : canConnect ? '连接后就能查看这台电脑的会话和账户额度。' : '这台电脑已离线。请唤醒电脑，检查网络，并打开 XW Code。'}</p>
+        {(connecting || !error) && <p role="status">{connecting ? '正在连接电脑…' : onDisconnect ? '连接已中断。请检查这台电脑的网络，并保持 XW Code 运行。'
+          : canConnect ? '连接后就能查看这台电脑的会话和账户额度。' : '这台电脑已离线。请唤醒电脑，检查网络，并打开 XW Code。'}</p>}
         {canConnect ? <button type="button" className="btn-primary" data-testid="host-details-connect"
           disabled={connecting || switchingHost} onClick={onConnect}>{onDisconnect ? '重新连接' : '连接这台电脑'}</button>
           : <button type="button" className="btn-primary" data-testid="host-details-refresh"

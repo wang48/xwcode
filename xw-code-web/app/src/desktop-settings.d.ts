@@ -48,6 +48,7 @@ interface Window {
     resumeClaude(hostId: string, nativeId: string, cwd: string, receipt: string): Promise<boolean>
   }
   desktopSettings?: {
+    publishedHostIssue?(account: string, deviceId: string): Promise<string | undefined>
     confirmLogout?(): Promise<boolean>
     onReadHostDirectory?(callback: () => Promise<{
       endpoint: string; account: string; activeHostId?: string

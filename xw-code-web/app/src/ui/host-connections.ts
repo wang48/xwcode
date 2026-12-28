@@ -10,6 +10,7 @@ export interface HostChannel {
   client: RemoteClient
   state: ConnectionState
   error?: string
+  lastHostError?: string
 }
 
 interface Entry extends HostChannel {
@@ -38,7 +39,8 @@ export class HostConnections {
   }
 
   private publish() {
-    this.channels = Array.from(this.entries.values(), ({ host, client, state, error }) => ({ host, client, state, error }))
+    this.channels = Array.from(this.entries.values(), ({ host, client, state, error, lastHostError }) =>
+      ({ host, client, state, error, lastHostError }))
     this.listeners.forEach(listener => listener())
   }
 
@@ -54,10 +56,17 @@ export class HostConnections {
     // old watcher before reusing that channel, including queued retries.
     if (!client) void this.clear()
     const channel = client ?? this.root
-    const update = (state: ConnectionState, error?: string) => {
+    const update = (state: ConnectionState, error?: string, stage: 'host' | 'directory' = 'host') => {
       if (this.entries.get(id) !== entry) return
       entry.state = state
-      entry.error = error
+      // A retry (or a close without a reason) isn't recovery. A directory
+      // failure can explain why we didn't retry the last failed Host handshake.
+      if (state === 'connected') {
+        entry.error = entry.lastHostError = undefined
+      } else if (error) {
+        entry.error = error
+        if (stage === 'host') entry.lastHostError = error
+      }
       this.publish()
     }
     const recovery = new HostReconnect({
@@ -72,7 +81,7 @@ export class HostConnections {
       attempting: () => update('connecting'),
       hosts: this.onDirectory,
       connected: target => { entry.host = target; update('connected') },
-      failed: (error, stage) => update('error', connectionIssue(error, stage)),
+      failed: (error, stage) => update('error', connectionIssue(error, stage), stage),
     })
     const entry: Entry = {
       host, client: channel, recovery, state: 'connecting',

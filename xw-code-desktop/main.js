@@ -347,6 +347,7 @@ function spawnEmbedded(name, entry, env, options = {}) {
         if (tray) buildTrayMenu()
         hostProc = null
         stopHostMonitor()
+        if (publication) publication.issue = undefined
         writeStatus({ hostPid: 0, hostStatus: 'error', hostOnline: false, hostHealth: null, hostHealthPort: 0,
           lastError: `host exited (code=${code} signal=${signal})` })
         return
@@ -529,9 +530,19 @@ function normalizeHostHealth(health) {
   }
 }
 
-// The real host answers /health with { status, online, backends, hostDeviceId, ... }
-// and only fills `backends` after it has finished agent detection. Wait until the
-// host is ready, connected to the embedded Relay Server and has detected agents.
+// Only these fixed messages may reach the workspace. Never forward a raw
+// health error, server URL or account information to a connected client.
+const refreshLocked = '本机的登录凭据刷新锁被占用（SERVER_CREDENTIALS_BUSY）。请检查是否有其他实例正在运行，确认后在「应用与维护」中重试启动。'
+function publishedHostIssue(data) {
+  if (data.status !== 'ready' || data.online !== false) return
+  if (data.connectionError === 'SERVER_CREDENTIALS_BUSY') return refreshLocked
+  if (data.connectionError === 'CONNECTION_FAILED' && data.reconnecting === true) {
+    return '本机的会话服务未连上服务器，正在自动重连（CONNECTION_FAILED）。'
+  }
+}
+
+// A published Host owns its own retry loop. Once it has detected agents,
+// restarting it for a remote outage can interrupt a credential refresh.
 async function waitForRealHostReady(healthPort, timeoutMs, child, signal) {
   const url = `http://127.0.0.1:${healthPort}/health`
   const deadline = Date.now() + timeoutMs
@@ -547,14 +558,18 @@ async function waitForRealHostReady(healthPort, timeoutMs, child, signal) {
       if (data && typeof data === 'object') {
         if (data.status === 'error') throw new Error(`host reported error: ${data.error ?? 'unknown'}`)
         const backends = Array.isArray(data.backends) ? data.backends : []
-        if (data.status === 'ready' && data.online === true && backends.length > 0) return data
+        const issue = publication && publishedHostIssue(data)
+        if (issue && data.connectionError === 'SERVER_CREDENTIALS_BUSY') {
+          throw Object.assign(new Error(issue), { code: data.connectionError })
+        }
+        if (data.status === 'ready' && backends.length > 0 && (data.online === true || issue)) return data
         last = `status=${data.status} online=${data.online} backends=${backends.length}`
       } else {
         last = `HTTP ${response.status}`
       }
     } catch (error) {
       signal.throwIfAborted()
-      if (error.message.startsWith('host reported error')) throw error
+      if (error.code === 'SERVER_CREDENTIALS_BUSY' || error.message.startsWith('host reported error')) throw error
       last = error.message
     }
     await sleep(400)
@@ -575,11 +590,20 @@ function startHostMonitor(healthPort) {
       const nextSignature = JSON.stringify({
         status: data.status,
         online: data.online,
+        connectionError: data.connectionError,
+        reconnecting: data.reconnecting,
         error: data.error,
         claudeDesktop: data.acp?.claudeDesktopMode,
         backends: backends.map(backend => `${backend.backend}:${backend.version ?? backend.status ?? ''}`),
       })
       const patch = hostHealthPatch(state, data)
+      if (publication) {
+        publication.issue = publishedHostIssue(data)
+        if (publication.issue && data.connectionError === 'SERVER_CREDENTIALS_BUSY') {
+          patch.hostStatus = 'error'
+          if (!state.lastError || state.lastError.startsWith('host: ')) patch.lastError = 'host: ' + refreshLocked
+        }
+      }
       if (nextSignature !== signature) {
         signature = nextSignature
         writeStatus(patch)
@@ -802,6 +826,7 @@ async function spawnHostProcess(serverPort, entry, mode, extra = {}) {
     disconnected.signal.throwIfAborted()
     if (owner !== hostOwner() || child !== hostProc) return { mode, error: 'host stopped' }
     const info = normalizeHostHealth(health)
+    if (publication) publication.issue = publishedHostIssue(health)
     writeStatus({
       hostStatus: 'ready',
       hostHealth: health,
@@ -827,11 +852,13 @@ async function spawnHostProcess(serverPort, entry, mode, extra = {}) {
       return { mode, error: 'server stopped' }
     }
     // Host failure must never break the Web console.
+    const locked = publication && error.code === 'SERVER_CREDENTIALS_BUSY'
+    if (publication) publication.issue = locked ? refreshLocked : undefined
     appLog(`embedded host failed (${mode}): ${error.message} — Web continues`)
     writeStatus({ hostStatus: 'error', hostHealth: null, hostPid: 0, hostOnline: false, hostHealthPort: 0,
       lastError: `host: ${error.message}` })
     await stopHost()
-    return { mode, error: error.message }
+    return { mode, error: error.message, ...(locked && { code: error.code }) }
   } finally {
     owner.off('exit', onExit)
   }
@@ -875,7 +902,7 @@ async function startHost(serverPort, options) {
     if (dsh) {
       appLog('DSH runtime: ' + dsh.cli)
       const combined = await spawnHostProcess(serverPort, resolved.entry, 'real', { dsh })
-      if (!combined.error || !liveHostOwner(owningServer)) return combined
+      if (!combined.error || combined.code === 'SERVER_CREDENTIALS_BUSY' || !liveHostOwner(owningServer)) return combined
       appLog('DSH gateway unavailable, starting standalone Host: ' + combined.error)
     }
   }
@@ -911,6 +938,7 @@ const startEmbeddedHost = createHostStarter({
   stop: stopHost,
   launch: options => startHost(state.serverPort, options),
   onError(error) {
+    if (publication) publication.issue = undefined
     appLog(`embedded host startup failed: ${error.message}`)
     writeStatus({ hostStatus: 'error', hostPid: 0, hostHealth: null, hostHealthPort: 0,
       hostOnline: false, lastError: `host: ${error.message}` })
@@ -1980,6 +2008,13 @@ ipcMain.handle('desktop:set-claude-desktop', async (event, enabled, token) => {
   })
 })
 
+ipcMain.handle('desktop:published-host-issue', (event, account, deviceId) => {
+  if (publication?.enabled && publication.account === account && publication.deviceId === deviceId &&
+      isClientWorkspace(event) && event.senderFrame.url.split('#')[0] === publication.endpoint + clientPrefix + 'index.html') {
+    return publication.issue
+  }
+})
+
 ipcMain.handle('desktop:host-sharing', event => {
   requireManager(event)
   return {
@@ -1990,6 +2025,7 @@ ipcMain.handle('desktop:host-sharing', event => {
     localAddresses: managerOpenedFromLocal ? serviceUrls().filter(url => sharingOrigin(url) && new URL(url).hostname !== '127.0.0.1') : [],
     canJoin: Boolean(!managerOpenedFromLocal && settingsView && sharingOrigin(managerConnection)),
     target: publication && { endpoint: publication.endpoint, account: publication.account, enabled: publication.enabled,
+      issue: publication.enabled ? publication.issue : undefined,
       online: state.hostOnline, status: state.hostStatus, id: publication.id },
   }
 })

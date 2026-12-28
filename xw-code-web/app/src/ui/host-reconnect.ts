@@ -101,7 +101,8 @@ export class HostReconnect {
     const generation = this.generation
     const attempt = async () => {
       this.events.attempting(target)
-      let stage: 'directory' | 'host' = known ? 'host' : 'directory'
+      // A cached offline entry also stops here, before the first handshake.
+      let stage: 'directory' | 'host' = 'directory'
       try {
         let host = known
         if (!host) {
