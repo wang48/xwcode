@@ -169,6 +169,59 @@ for (const platform of ['darwin', 'win32']) {
   })
 }
 
+test('Windows text mode can fall back to a verified Desktop CLI without changing ACP or explicit CLI choices', async t => {
+  const f = desktopFixture(t, 'win32')
+  f.env.SystemRoot = path.join(f.home, 'Windows')
+  f.env.APPDATA = path.join(f.home, 'Roaming')
+  f.write(f.app)
+  f.write(f.binary)
+  const local = path.join(f.env.LOCALAPPDATA, 'Claude-3p', 'claude-code')
+  const newest = path.join(local, '2.1.358', '30b9c0b19dc4', 'claude.exe')
+  const older = path.join(f.env.APPDATA, 'Claude', 'claude-code', '2.1.99', 'aaaaaaaaaaaa', 'claude.exe')
+  for (const file of [newest, older, path.join(local, '3.0.0', 'not-a-build', 'claude.exe')]) f.write(file)
+  const required = '--resume\n--print\n--output-format json\n--safe-mode\n--tools\n--strict-mcp-config\n--disable-slash-commands'
+  const supported = required + '\n--permission-prompts <target>'
+  const verified = new Set([newest])
+  const launched = []
+  const checked = []
+  const help = new Map([[newest, supported], [older, supported]])
+  f.run.mock.mockImplementation(async (exe, args, opts) => {
+    if (exe.endsWith('powershell.exe')) {
+      const candidate = opts.env.XW_CLAUDE_CANDIDATE
+      checked.push(candidate)
+      assert.equal(args.join(' ').includes(candidate), false)
+      assert.equal(opts.shell, false)
+      return { stdout: verified.has(candidate) ? 'verified\r\n' : '' }
+    }
+    launched.push(exe)
+    assert.deepEqual(args, ['--help'])
+    return { stdout: help.get(exe) ?? required }
+  })
+  const probe = f.claudeDesktopIntegration
+  assert.deepEqual(await probe(), { installed: true, mode: 'text', binary: newest })
+  assert.deepEqual(launched, [f.binary, newest])
+  assert.deepEqual(checked, [newest])
+  assert.equal((await probe({ adapter: true })).binary, f.binary)
+  f.env.CLAUDE_CODE_EXECUTABLE = f.binary
+  assert.equal((await probe()).mode, 'read')
+  delete f.env.CLAUDE_CODE_EXECUTABLE
+  help.set(f.binary, supported)
+  assert.equal((await probe()).binary, f.binary)
+  assert.deepEqual(checked, [newest])
+
+  fs.unlinkSync(f.binary)
+  launched.length = 0
+  verified.clear()
+  assert.equal((await probe()).mode, 'read')
+  assert.deepEqual(checked.slice(1), [newest, older])
+  assert.deepEqual(launched, [], 'unverified files must never be executed')
+  verified.add(newest)
+  help.set(newest, required)
+  assert.equal((await probe()).mode, 'read', 'signature alone is insufficient')
+  verified.add(older)
+  assert.deepEqual(await probe(), { installed: true, mode: 'text', binary: older })
+})
+
 test('Windows detects the LocalAppData Claude-3p index and prevents a duplicate import', async t => {
   const f = desktopFixture(t, 'win32')
   const sessionId = `local_${otherId}`

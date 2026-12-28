@@ -297,6 +297,33 @@ test('only verified Claude Code tabs keep the native ID and desktop search label
   assert.deepEqual(changed.map(row => row.claudeDesktop), [undefined, true])
 })
 
+test('Claude Desktop history uses a UUID transfer ID on LAN HTTP without crypto.randomUUID', async t => {
+  replace(t, 'crypto', { getRandomValues: crypto.getRandomValues.bind(crypto) })
+  const connection = new RemoteConnection(options)
+  connection.state = 'connected'
+  connection.features = { capabilities: ['agent.acp.claude.v1', 'xw.claude.desktop.v1'] }
+  const calls = []
+  const event = { type: 'user/message', seq: 1, time: 10, data: { message: { content: [{ type: 'text', text: 'hello' }] } } }
+  connection.core = {
+    async rpc(method, params) {
+      calls.push([method, params.transferId])
+      if (method === 'agent.acp.transfer.open') {
+        // The Host validates transferId before decoding the history request.
+        assert.match(params.transferId, /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i)
+      }
+      if (method === 'agent.acp.transfer.chunk') {
+        assert.deepEqual(JSON.parse(atob(params.data)), { method: 'dsh/sessionHistory', params: { sessionId: 'native', backend: 'claude' } })
+      }
+      if (method === 'agent.acp.transfer.commit') return { kind: 'inline', response: { events: [{ event }] } }
+    },
+  }
+  await connection.openSession('claude:native')
+  const messages = await connection.history('claude:native')
+  assert.equal(messages[0]?.text, 'hello')
+  assert.deepEqual(calls, ['open', 'chunk', 'commit', 'close'].map(step => ['agent.acp.transfer.' + step, calls[0][1]]))
+  await connection.closeSession()
+})
+
 test('Claude Desktop text mode needs an advertised writer and a current verified row, with no model, creation or tool RPC', async () => {
   const { claudeMode, canContinueClaude } = await import('../src/lib/host-runtime-capabilities.ts')
   const connection = new RemoteConnection(options)

@@ -34,6 +34,58 @@ function resolveClaudeExecutable({ env = process.env, platform = process.platfor
   return candidates.find(isFile) ?? ''
 }
 
+// Windows Desktop keeps its own Code CLI, sometimes newer than the npm one.
+// Limit discovery to the versioned install layout, never a project or index value.
+function desktopCliCandidates(options) {
+  const children = directory => {
+    try {
+      if (fs.realpathSync.native(directory) === directory) return fs.readdirSync(directory, { withFileTypes: true })
+    } catch { /* Other Desktop profiles are optional. */ }
+    return []
+  }
+  const versions = []
+  for (const root of claudeDesktopRoots(options)) {
+    const dir = path.join(path.dirname(root), 'claude-code')
+    for (const entry of children(dir)) {
+      if (entry.isDirectory() && /^\d+\.\d+\.\d+$/.test(entry.name)) {
+        versions.push({ version: entry.name, dir: path.join(dir, entry.name) })
+      }
+    }
+  }
+  const candidates = []
+  for (const { dir } of versions.sort((a, b) => b.version.localeCompare(a.version, 'en', { numeric: true })).slice(0, 6)) {
+    for (const build of children(dir)) {
+      if (!build.isDirectory() || !/^[0-9a-f]{12}$/i.test(build.name)) continue
+      const binary = path.join(dir, build.name, 'claude.exe')
+      try {
+        if (fs.realpathSync.native(binary) === binary && fs.lstatSync(binary).isFile()) candidates.push(binary)
+      } catch { /* Incomplete or removed build. */ }
+      if (candidates.length === 3) return candidates
+    }
+  }
+  return candidates
+}
+
+// These executables are outside PATH. Check the Windows signature and product
+// before even asking for --help. The path is data, never PowerShell source.
+async function signedDesktopCli(binary, env, run) {
+  if (!env.SystemRoot || !path.isAbsolute(env.SystemRoot)) return false
+  const powershell = path.join(env.SystemRoot, 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe')
+  const script = `
+    $ErrorActionPreference = 'Stop'
+    $env:PSModulePath = $PSHOME + '\\Modules'
+    $s = Get-AuthenticodeSignature -LiteralPath $env:XW_CLAUDE_CANDIDATE
+    if ($s.Status -eq 'Valid' -and $s.SignerCertificate.GetNameInfo('SimpleName', $false) -eq 'Anthropic, PBC' -and
+        [Diagnostics.FileVersionInfo]::GetVersionInfo($env:XW_CLAUDE_CANDIDATE).ProductName -eq 'Claude Code') { 'verified' }
+  `
+  try {
+    const { stdout } = await run(powershell, ['-NoLogo', '-NoProfile', '-NonInteractive', '-Command', script], {
+      env: { ...env, XW_CLAUDE_CANDIDATE: binary }, shell: false, windowsHide: true, timeout: 8000,
+    })
+    return stdout.trim() === 'verified'
+  } catch { return false }
+}
+
 // Prefer system Node for the ACP adapter. The CLI can lose access to its
 // transcript files (EPERM) when launched through Electron-as-node.
 function resolveNodeExecutable({ env = process.env, platform = process.platform, execPath = process.execPath } = {}) {
@@ -78,21 +130,29 @@ function createClaudeDesktopRuntime({ platform = process.platform, env = process
       }))
   }
 
+  async function supportsText(binary) {
+    try {
+      const { stdout } = await run(binary, ['--help'], { cwd: home, env, shell: false, windowsHide: true, timeout: 5000 })
+      const flags = new Set([...stdout.matchAll(/^\s*(?:-\w,\s*)?(--[\w-]+)(?:\s|$)/gm)].map(match => match[1]))
+      return ['--resume', '--print', '--output-format', '--safe-mode', '--tools', '--strict-mcp-config',
+        '--disable-slash-commands', '--permission-prompts'].every(flag => flags.has(flag))
+    } catch { return false }
+  }
+
   async function claudeDesktopIntegration({ adapter = false } = {}) {
     const installed = claudeDesktopInstalled()
     const read = { installed, mode: 'read', binary: '' }
     if (!installed || env.DSH_HOST_CLAUDE === '0') return read
     const binary = resolveClaudeExecutable(options)
-    if (!binary) return read
-    if (adapter) return { installed, mode: 'acp', binary }
-    try {
-      const { stdout } = await run(binary, ['--help'], { cwd: home, env, shell: false, windowsHide: true, timeout: 5000 })
-      const flags = new Set([...stdout.matchAll(/^\s*(?:-\w,\s*)?(--[\w-]+)(?:\s|$)/gm)].map(match => match[1]))
-      if (['--resume', '--print', '--output-format', '--safe-mode', '--tools', '--strict-mcp-config',
-        '--disable-slash-commands', '--permission-prompts'].every(flag => flags.has(flag))) {
-        return { installed, mode: 'text', binary }
+    if (adapter) return binary ? { installed, mode: 'acp', binary } : read
+    if (binary && await supportsText(binary)) return { installed, mode: 'text', binary }
+    if (platform === 'win32' && !env.CLAUDE_CODE_EXECUTABLE) {
+      for (const candidate of desktopCliCandidates(options)) {
+        if (candidate !== binary && await signedDesktopCli(candidate, env, run) && await supportsText(candidate)) {
+          return { installed, mode: 'text', binary: candidate }
+        }
       }
-    } catch { /* Unsupported or unavailable CLI: keep the verified catalog readable. */ }
+    }
     return read
   }
 

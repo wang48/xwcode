@@ -420,7 +420,7 @@ export class CodexRemoteClient {
     if (encoded.byteLength === 0 || encoded.byteLength > MAX_CODEX_APP_TRANSFER_BYTES) {
       throw new RemoteGatewayError('INVALID_MESSAGE', 'The Codex request exceeds the transfer limit.')
     }
-    const transferId = createCodexTransferId()
+    const transferId = createRemoteId()
     const totalChunks = Math.ceil(encoded.byteLength / CODEX_APP_TRANSFER_CHUNK_BYTES)
     const opened = this.core.rpc('codex.app.transfer.open', { transferId, totalBytes: encoded.byteLength, totalChunks })
     let allocation: Promise<unknown> = opened
@@ -1467,20 +1467,6 @@ function codexStreamCloseReason(value: unknown): CodexAppStreamClosedData['reaso
     || value === 'peer-disconnected'
     ? value
     : 'failed'
-}
-
-function createCodexTransferId(): string {
-  if (globalThis.crypto?.randomUUID !== undefined) return globalThis.crypto.randomUUID()
-  const bytes = new Uint8Array(16)
-  if (globalThis.crypto?.getRandomValues !== undefined) {
-    globalThis.crypto.getRandomValues(bytes)
-  } else {
-    for (let index = 0; index < bytes.length; index += 1) bytes[index] = Math.floor(Math.random() * 256)
-  }
-  bytes[6] = (bytes[6]! & 0x0f) | 0x40
-  bytes[8] = (bytes[8]! & 0x3f) | 0x80
-  const hex = [...bytes].map(value => value.toString(16).padStart(2, '0')).join('')
-  return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20)}`
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {

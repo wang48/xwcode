@@ -710,7 +710,10 @@ async function spawnHostProcess(serverPort, entry, mode, extra = {}) {
       hostEnv.XW_CODE_CODEX_TOKEN_FILE = sharedCodex.tokenFile
     }
     const adapterEntry = process.env.DSH_HOST_CLAUDE === '0' ? '' : resolveClaudeAdapter()
-    if (consent?.mode) {
+    if (consent?.mode === 'read') {
+      // Restoring read access never requires starting or discovering a CLI.
+      if (claudeDesktopInstalled()) desktop = { mode: 'read' }
+    } else if (consent?.mode) {
       // Keep the granted writer when a new adapter appears. Never let its
       // automatic discovery turn an existing read grant into tool access.
       desktop = await probeDesktop(claudeDesktopIntegration, consent.mode === 'text' ? '' : adapterEntry)

@@ -576,8 +576,18 @@ function base64ToBytes(value: string): Uint8Array {
 
 export function createRemoteId(): string {
   const crypto = globalThis.crypto
-  if (crypto?.randomUUID !== undefined) return crypto.randomUUID()
-  return `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`
+  if (typeof crypto?.randomUUID === 'function') return crypto.randomUUID()
+  // LAN HTTP may lack randomUUID. Host transfer endpoints still require UUIDs.
+  const bytes = new Uint8Array(16)
+  if (typeof crypto?.getRandomValues === 'function') {
+    crypto.getRandomValues(bytes)
+  } else {
+    for (let index = 0; index < bytes.length; index += 1) bytes[index] = Math.floor(Math.random() * 256)
+  }
+  bytes[6] = (bytes[6]! & 0x0f) | 0x40
+  bytes[8] = (bytes[8]! & 0x3f) | 0x80
+  const hex = [...bytes].map(value => value.toString(16).padStart(2, '0')).join('')
+  return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20)}`
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {

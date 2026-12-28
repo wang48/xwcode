@@ -1136,6 +1136,7 @@ test('Claude desktop read access never upgrades to a CLI or adapter without fres
   assert.equal(f.env().DSH_HOST_CLAUDE, '1')
   assert.equal('CLAUDE_CODE_EXECUTABLE' in f.env(), false)
   assert.equal('DSH_HOST_CLAUDE_COMMAND' in f.env(), false)
+  const readProbes = f.probes.length
   await f.restart()
   assert.equal(f.access().mode, 'read')
   for (const installed of ['text', 'acp']) {
@@ -1148,6 +1149,7 @@ test('Claude desktop read access never upgrades to a CLI or adapter without fres
     assert.equal(f.access().enabled, true)
     assert.equal(f.access().mode, 'read')
   }
+  assert.equal(f.probes.length, readProbes, 'restoring a read grant must not run a CLI')
   await f.set(false)
   await f.set(true)
   assert.match(f.prompts.at(-1).detail, /使用工具执行任务/)
