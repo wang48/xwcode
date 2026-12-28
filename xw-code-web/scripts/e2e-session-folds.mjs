@@ -6,7 +6,7 @@ import { createServer } from 'node:http'
 import { createRequire } from 'node:module'
 import path from 'node:path'
 import { once } from 'node:events'
-import { assertWorkspaceAction, verifyAddComputer, verifyFirstConnection, verifyLocalComputer, verifyLoginServerPicker } from './e2e-first-connection.mjs'
+import { assertWorkspaceAction, verifyAddComputer, verifyFirstConnection, verifyLocalComputer, verifyLoginServerPicker, waitForConnectionButton } from './e2e-first-connection.mjs'
 import { verifyArchiveSearch } from './archive-search.mjs'
 import { verifyOfflineDraft } from './offline-draft.mjs'
 import { verifyBackgroundSync, verifyCatalogStatus, verifyColdCodexPreview, verifyIndependentCatalogs, verifyHostPairingIsolation } from './background-sync.mjs'
@@ -1550,6 +1550,7 @@ try {
         await client.disconnect()
       })
       await page.click(menu)
+      await waitForConnectionButton(page, hostDetailsButton('host-studio'))
       await page.locator(hostDetailsButton('host-studio')).click()
       await page.waitForFunction(() => document.querySelector('[data-testid=host-error]')?.innerText.includes('电脑响应超时'))
       await page.evaluate(selector => {
@@ -3532,6 +3533,9 @@ try {
           const anchor = scroll.querySelector('[data-message-id="a97"]')
           anchor.scrollIntoView({ block: 'center' })
           scroll.dispatchEvent(new Event('scroll'))
+          // A second scroll while React is rendering the first batch must
+          // not enqueue another prepend against the same reading position.
+          requestAnimationFrame(() => scroll.dispatchEvent(new Event('scroll')))
           window.firstTop = anchor.getBoundingClientRect().top
         })
         firstPaint.observe(document.body, { childList: true, subtree: true })

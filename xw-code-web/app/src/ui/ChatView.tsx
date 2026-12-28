@@ -160,6 +160,7 @@ type HistoryWindow = ReturnType<typeof initialHistoryWindow>
 class HistoryList extends Component<HistoryListProps, HistoryWindow> {
   state = initialHistoryWindow(this.props.groups)
   private frame?: number
+  private batchPending = false
   private showAll = false
 
   static getDerivedStateFromProps({ groups }: HistoryListProps, previous: HistoryWindow) {
@@ -174,7 +175,7 @@ class HistoryList extends Component<HistoryListProps, HistoryWindow> {
   }
 
   scheduleHistory() {
-    if (!this.state.start || this.frame !== undefined) return
+    if (!this.state.start || this.frame !== undefined || this.batchPending) return
     this.frame = requestAnimationFrame(() => {
       this.frame = undefined
       const { paged, start } = this.state
@@ -182,9 +183,15 @@ class HistoryList extends Component<HistoryListProps, HistoryWindow> {
       if (!viewport || !start) return
       // Leave a viewport of scrollback ready even on tall desktop screens.
       if (!this.showAll && paged && viewport.scrollTop > viewport.clientHeight) return
+      // Rendering a Markdown batch can span frames. Until it commits and
+      // restores the anchor, scroll events still see the previous viewport.
+      this.batchPending = true
       startTransition(() => this.setState(({ groups, paged, start }) => ({
         start: paged && !this.showAll ? batchStart(groups, start, historyBatch) : Math.max(0, start - historyBatch),
-      })))
+      }), () => {
+        this.batchPending = false
+        this.scheduleHistory()
+      }))
     })
   }
 

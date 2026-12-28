@@ -24,13 +24,21 @@ export async function verifyComposerChat(browser, prepare, row) {
   const input = '#composer-input'
   const up = '[data-testid=message-feedback-up]'
   const down = '[data-testid=message-feedback-down]'
-  const atEnd = () => page.waitForFunction(() => {
+  const atEnd = () => page.waitForFunction(async () => {
     const pane = document.querySelector('.chat-scroll')
-    return pane.scrollHeight - pane.clientHeight - pane.scrollTop <= 1
+    // The textarea can finish wrapping before the pane's resize observer
+    // follows the reply. Require a stable layout at the end across frames.
+    const { clientWidth, clientHeight, scrollHeight } = pane
+    if (scrollHeight - clientHeight - pane.scrollTop > 1) return false
+    await new Promise(resolve => requestAnimationFrame(resolve))
+    return pane.clientWidth === clientWidth && pane.clientHeight === clientHeight &&
+      pane.scrollHeight === scrollHeight && scrollHeight - clientHeight - pane.scrollTop <= 1
   })
   try {
     await page.click(row(root, 'Codex', 'codex:review-1'))
     await page.waitForSelector('[data-message-id="codex:review-1-reply"]')
+    // The mock's delayed usage response also changes the pane height.
+    await page.waitForSelector('[data-testid=composer-stats]', { visible: true })
     assert.equal(await page.$(up), null)
     await page.focus(input)
     await page.keyboard.sendCharacter('wrap this draft '.repeat(24))
@@ -46,8 +54,14 @@ export async function verifyComposerChat(browser, prepare, row) {
     await page.setViewport({ width: 1440, height: 900 })
     await page.waitForFunction(h => document.querySelector('#composer-input').clientHeight === h, {}, wide)
     await atEnd()
-    await page.$eval('.chat-scroll', el => { el.scrollTop = 150 })
-    await page.waitForSelector('.scroll-bottom-btn')
+    const pane = await page.$('.chat-scroll')
+    const box = await pane.boundingBox()
+    await page.mouse.move(box.x + box.width / 2, box.y + box.height / 2)
+    const from = await pane.evaluate(el => el.scrollTop)
+    assert.ok(from - 150 > 96, 'the fixture must scroll beyond the follow threshold')
+    await page.mouse.wheel({ deltaY: 150 - from })
+    await page.waitForSelector('.scroll-bottom-btn', { visible: true })
+    await page.waitForFunction(el => Math.abs(el.scrollTop - 150) <= 2, {}, pane)
     await page.keyboard.sendCharacter('\nmore\nlines')
     await page.waitForFunction(h => document.querySelector('#composer-input').clientHeight > h, {}, wide)
     await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))))

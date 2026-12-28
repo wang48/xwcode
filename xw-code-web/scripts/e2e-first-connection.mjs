@@ -209,6 +209,16 @@ export async function verifyLocalComputer(browser, url) {
   } finally { await context.close() }
 }
 
+// Login and host popovers can mount before their controls receive pointer events.
+export async function waitForConnectionButton(page, selector) {
+  await page.waitForFunction(selector => {
+    const button = document.querySelector(selector)
+    if (!button || button.disabled) return false
+    const rect = button.getBoundingClientRect()
+    return button.contains(document.elementFromPoint(rect.x + rect.width / 2, rect.y + rect.height / 2))
+  }, {}, selector)
+}
+
 export async function verifyAddComputer(browser, url) {
   const context = await browser.createBrowserContext()
   try {
@@ -221,14 +231,8 @@ export async function verifyAddComputer(browser, url) {
         onReadHostDirectory: handler => { window.readDirectory = handler },
       }
     })
-    // A button can already be mounted while the previous dialog intercepts clicks.
     const clickWhenReady = async selector => {
-      await page.waitForFunction(selector => {
-        const button = document.querySelector(selector)
-        if (!button) return false
-        const rect = button.getBoundingClientRect()
-        return button.contains(document.elementFromPoint(rect.x + rect.width / 2, rect.y + rect.height / 2))
-      }, {}, selector)
+      await waitForConnectionButton(page, selector)
       await page.click(selector)
     }
     const login = async () => {
