@@ -106,7 +106,11 @@ const PRELOAD = path.join(ROOT, 'preload.js')
 const WINDOW_ICON = process.platform === 'win32'
   ? path.join(IS_PACKAGED ? path.join(process.resourcesPath, 'app.asar.unpacked') : ROOT, 'assets', 'icon.ico')
   : path.join(ROOT, 'assets', 'icon.png')
-const TRAY_ICON = path.join(ROOT, 'assets', process.platform === 'darwin' ? 'trayTemplate.png' : 'tray.png')
+// Use the native ICO frames in the Windows notification area too. The tray
+// PNG's translucent corners pick up a dark outline on light taskbars.
+const TRAY_ICON = process.platform === 'win32'
+  ? WINDOW_ICON
+  : path.join(ROOT, 'assets', process.platform === 'darwin' ? 'trayTemplate.png' : 'tray.png')
 const HOST_DIR = path.join(RESOURCES_DIR, 'host')
 const HOST_REAL_ENTRY = path.join(HOST_DIR, 'standalone.mjs')
 const HOST_STUB_ENTRY = path.join(HOST_DIR, 'stub-host.mjs')

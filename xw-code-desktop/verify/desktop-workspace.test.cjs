@@ -430,6 +430,14 @@ test('disabling sharing stops access even if persisting the opt-out fails', asyn
   assert.match(f.run('sharingError'), /无法保存/)
 })
 
+test('Windows tray uses the same multi-size ICO as the window, without changing other platforms', t => {
+  const windows = fixture(t, remote, {}, 'win32')
+  assert.equal(windows.run('TRAY_ICON'), windows.run('WINDOW_ICON'))
+  assert.equal(path.basename(windows.run('TRAY_ICON')), 'icon.ico')
+  assert.equal(path.basename(fixture(t, remote, {}, 'darwin').run('TRAY_ICON')), 'trayTemplate.png')
+  assert.equal(path.basename(fixture(t).run('TRAY_ICON')), 'tray.png')
+})
+
 test('macOS renderers favor smaller heaps unless explicit V8 flags are present', t => {
   const switches = new Map()
   fixture(t, remote, {}, 'darwin', switches)
