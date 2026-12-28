@@ -1571,6 +1571,7 @@ try {
       assert.match(text, /电脑响应超时/)
       assert.doesNotMatch(text, /连接已中断/)
       await page.click(hostDetailsBack)
+      await waitForConnectionButton(page, hostDetailsButton('host-office'))
       await page.locator(hostDetailsButton('host-office')).click()
       await page.waitForSelector('[data-testid=account-quota]')
       assert.equal(await page.$(alert), null)
@@ -1614,10 +1615,21 @@ try {
     try {
       await page.click('[data-testid=computer-switch]')
       for (const [id, action] of [['host-laptop', 'refresh'], ['host-office', 'connect'], ['host-studio', 'disconnect']]) {
+        await waitForConnectionButton(page, hostDetailsButton(id))
         await page.locator(hostDetailsButton(id)).click()
         const selector = `[data-testid=host-details-${action}]`
         await page.waitForSelector(selector, { visible: true })
-        if (action !== 'disconnect') await assertWorkspaceAction(page, selector)
+        if (action !== 'disconnect') {
+          // The details button can appear under the pointer. Measure the
+          // default colors once its hover transition has ended.
+          await page.mouse.move(2, 2)
+          await page.waitForFunction(selector => {
+            const button = document.querySelector(selector)
+            return button && !button.matches(':hover') &&
+              !button.getAnimations().some(a => ['background-color', 'color'].includes(a.transitionProperty))
+          }, {}, selector)
+          await assertWorkspaceAction(page, selector)
+        }
         assert.ok(await page.$eval(selector, button => {
           const label = document.createRange()
           label.selectNodeContents(button)
