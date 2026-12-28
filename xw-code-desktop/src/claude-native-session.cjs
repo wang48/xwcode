@@ -16,11 +16,16 @@ function configDir({ env = process.env, home = os.homedir() } = {}) {
 // Electron's appData may point at XW's preview profile. Use only the OS roots
 // for Claude's Code tab, never a peer-supplied directory or the Cowork store.
 function claudeDesktopRoots({ platform = process.platform, home = os.homedir(), env = process.env } = {}) {
-  const roots = platform === 'darwin' ? [path.join(home, 'Library', 'Application Support')]
-    : platform === 'win32' ? [env.APPDATA || path.join(home, 'AppData', 'Roaming'),
-      path.join(env.LOCALAPPDATA || path.join(home, 'AppData', 'Local'), 'Packages', 'Claude_pzs8sxrjxfjjc', 'LocalCache', 'Roaming')]
-    : []
-  return roots.filter(root => path.isAbsolute(root)).flatMap(root =>
+  const roots = new Set()
+  if (platform === 'darwin') roots.add(path.join(home, 'Library', 'Application Support'))
+  if (platform === 'win32') {
+    // Claude-3p can keep active Code tabs in Local alongside older Roaming indexes.
+    const local = env.LOCALAPPDATA || path.join(home, 'AppData', 'Local')
+    roots.add(env.APPDATA || path.join(home, 'AppData', 'Roaming'))
+    roots.add(local)
+    roots.add(path.join(local, 'Packages', 'Claude_pzs8sxrjxfjjc', 'LocalCache', 'Roaming'))
+  }
+  return [...roots].filter(root => path.isAbsolute(root)).flatMap(root =>
     ['Claude', 'Claude-3p'].map(name => path.join(root, name, 'claude-code-sessions')))
 }
 

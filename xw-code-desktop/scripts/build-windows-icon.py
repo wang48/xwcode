@@ -43,12 +43,21 @@ def render(svg, size, *, scale=1, edge="tile"):
     return canvas.resize((size, size), Image.Resampling.BOX)
 
 
+def windows_frame(svg, size):
+    frame = render(svg, size)
+    if size <= 64:
+        # Explorer can apply the rounded tile's alpha twice, leaving a dark
+        # fringe on light taskbars. Keep the supersampled lettering intact.
+        frame.putalpha(frame.getchannel("A").point(lambda a: 255 if a >= 128 else 0))
+    return frame
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--all", action="store_true", help="also generate macOS, tray, and Web icons")
     args = parser.parse_args()
     svg = ElementTree.parse(PUBLIC / "favicon.svg").getroot()
-    frames = [render(svg, size) for size in SIZES]
+    frames = [windows_frame(svg, size) for size in SIZES]
     frames[-1].save(ASSETS / "icon.ico", sizes=[frame.size for frame in frames],
                     append_images=frames[:-1])
     if args.all:

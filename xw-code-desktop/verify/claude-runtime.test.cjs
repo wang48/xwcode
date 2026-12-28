@@ -169,6 +169,19 @@ for (const platform of ['darwin', 'win32']) {
   })
 }
 
+test('Windows detects the LocalAppData Claude-3p index and prevents a duplicate import', async t => {
+  const f = desktopFixture(t, 'win32')
+  const sessionId = `local_${otherId}`
+  const file = path.join(f.env.LOCALAPPDATA, 'Claude-3p', 'claude-code-sessions', nativeId, otherId, `${sessionId}.json`)
+  f.write(file, JSON.stringify({ recordKind: 'ccd', sessionId, cliSessionId: nativeId, cwd: f.cwd }))
+  assert.equal(f.claudeDesktopInstalled(), true)
+  f.write(f.app)
+  f.write(f.binary)
+  f.write(f.transcript, JSON.stringify(f.message))
+  await assert.rejects(f.resumeClaudeDesktop(nativeId, f.cwd, () => true, { checkDesktopIndex: true }), /原来的 Code 标签页/)
+  assert.equal(f.launch.mock.callCount(), 0)
+})
+
 test('Claude Desktop rejects unsupported systems, relative PATH overrides and Windows shell shims', async t => {
   const f = desktopFixture(t, 'linux')
   assert.equal((await f.claudeDesktopStatus()).available, false)

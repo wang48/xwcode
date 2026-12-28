@@ -77,9 +77,10 @@ test('Claude Desktop Code discovery and independent read/text permissions', asyn
       history: () => call('dsh/sessionHistory', { sessionId: id }), list: () => call('dsh/sessionList', { path: cwd }) }
   }
 
-  await t.test('macOS (both profiles) and Windows (Roaming and MSIX) match the original UUID, not the display ID', async () => {
+  await t.test('macOS (both profiles) and Windows (Roaming, Local and MSIX) match the original UUID, not the display ID', async () => {
     for (const [base, platform, name] of [[mac, 'darwin', 'Claude'], [mac, 'darwin', 'Claude-3p'],
-      [env.APPDATA, 'win32', 'Claude'], [join(env.LOCALAPPDATA, 'Packages', 'Claude_pzs8sxrjxfjjc', 'LocalCache', 'Roaming'), 'win32', 'Claude']] as const) {
+      [env.APPDATA, 'win32', 'Claude'], [env.LOCALAPPDATA, 'win32', 'Claude'], [env.LOCALAPPDATA, 'win32', 'Claude-3p'],
+      [join(env.LOCALAPPDATA, 'Packages', 'Claude_pzs8sxrjxfjjc', 'LocalCache', 'Roaming'), 'win32', 'Claude']] as const) {
       const folder = dir(base, name)
       await mkdir(folder, { recursive: true })
       await writeFile(index(alias, folder), json(record))
