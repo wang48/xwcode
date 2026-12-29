@@ -3,42 +3,82 @@
   XW Code
 </h1>
 
-<p align="center">Use one self-hosted account to switch computers and reply from your phone. Codex, Claude Code and DeepSeek Harness (DSH) run on the computers that own the sessions.</p>
+<p align="center">
+  <strong>Code at your desk. Continue on your phone.</strong><br>
+  Manage Codex, Claude Code and DeepSeek Harness sessions in XW Code.<br>
+  Work locally or connect multiple computers with one self-hosted account.
+</p>
 
 <p align="center">
-  <a href="https://github.com/wang48/xwcode/releases"><strong>Download the desktop app</strong></a> ·
-  <a href="#deploy-the-server-with-docker-compose">Docker Compose</a> ·
-  <a href="https://xw.do/">xw.do</a> ·
+  <a href="https://github.com/wang48/xwcode/releases"><strong>Download for desktop</strong></a> ·
+  <a href="#get-started">Get started</a> ·
+  <a href="#supported-tools">Compatibility</a> ·
+  <a href="#deploy-the-server-with-docker-compose">Self-hosting</a> ·
+  <a href="https://xw.do/en">Website</a> ·
   <a href="README.md" lang="zh-CN">简体中文</a>
 </p>
 
-## Start on this computer
+<p align="center">
+  <a href="docs/screenshots/desktop-dark-chat.png"><img src="docs/screenshots/desktop-dark-chat.png" width="72%" alt="Projects, sessions and an open conversation in the desktop app"></a>
+  <a href="docs/screenshots/mobile-dark-sessions.png"><img src="docs/screenshots/mobile-dark-sessions.png" width="21%" alt="Projects and sessions on a phone"></a>
+</p>
 
-Open the desktop app and choose **Use this computer** (使用这台电脑). A new workspace listens only on this computer. You can skip sign-in address setup. If you already have a service or pairing, XW Code reuses it. After an update or reinstall, keep the original data directory so XW Code can restore your last workspace and enabled services. Services you turned off stay off.
+- **Find a session by project.** Search by title, review the conversation and check progress. Select the title to confirm the computer, project directory and session ID.
+- **Reply from your phone.** Open the same session in your browser to add instructions. In supported sessions, approve or decline tool requests.
+- **Switch computers.** When multiple computers are connected, select All computers to search across them. The page keeps each computer’s last session and draft while it stays open. Save drafts before refreshing or signing out.
 
-## Connect your phone
+## Get started
 
-1. On a computer you can leave on, choose **Create a sign-in address and connect a phone** (自建登录地址并连接手机), then Connect a phone and other computers (连接手机和其他电脑). If you already use a local workspace, go to Settings → My computers → Connect a phone (设置 → 我的电脑 → 连接手机). Check that you trust the selected network before allowing other devices to sign in.
-2. Connect your phone to the same trusted Wi-Fi or Tailscale network. Scan the QR code with the phone camera and check the address and account. Choose Show password (显示密码) on the computer and type it on the phone. The QR code contains no password.
-3. Once the computer shows **Online** (已上线), tap its name on the phone and open your conversation. Tap the conversation title to check its project and session ID.
+Download a pre-release from [GitHub Releases](https://github.com/wang48/xwcode/releases). You can verify the file against the matching `SHA256SUMS.txt`. Set up [your coding tools](#supported-tools) on the computer that runs the project.
 
-### Already have a sign-in address?
+- **Windows x64** offers an installer (Setup) and a portable build. Both are unsigned.
+- **macOS** offers DMG and ZIP files for Apple silicon (arm64) and Intel (x64). The app has an ad hoc signature and has not been notarized by Apple.
 
-**To add a second computer**, open [Settings → My computers](docs/screenshots/desktop-settings.png) on a computer where you’re signed in. Select Add another computer (添加另一台电脑) in the top right and copy the address. On the new computer, choose Add this computer (添加这台电脑), sign in to the same account, review the details and confirm Allow remote access to this computer (允许远程访问这台电脑). You can also use an address from an [existing deployment](#deploy-the-server-with-docker-compose).
+### Start on this computer
 
-**To work on another computer without sharing yours**, choose Use other computers (使用其他电脑). Tap the computer icon on mobile or a computer name in the desktop sidebar to switch. Each keeps its own session and draft while the page stays open.
+Open the desktop app and choose **Use this computer** (使用这台电脑). A fresh setup creates a local-only workspace with no sign-in address to enter. Choose a project to resume a session or start one.
 
-Keep XW Code running on each host. Each connection tries WebRTC directly and can fall back to a relay. Host details show the current route. Signing out leaves sharing enabled. To disable access, choose Stop sharing (停止共享) on the original computer.
+XW Code reuses an existing service or pairing. Keep the original data directory when updating or reinstalling so it can try to restore your last workspace and enabled services. Services you turned off stay off, and paused sharing stays paused.
 
-If the service uses HTTPS, you can also add XW Code to your home screen and enable alerts when a task finishes or needs approval. [Home screen setup and notifications](xw-code-web/DEPLOYMENT.md#手机主屏应用与通知)
+### Connect your phone
 
-The Android and iPhone apps open the mobile web client at your own server address. [Build and try the mobile apps (Chinese)](docs/MOBILE-APP.md)
+Your coding tools run on the original computer. For remote access, keep it online with XW Code running.
 
-[Desktop screenshot](docs/screenshots/desktop-dark-chat.png) · [Phone screenshot](docs/screenshots/mobile-dark-sessions.png) · [Connection guide](docs/SERVER-MANAGEMENT.md)
+1. **Allow connections on the computer.** Join the same trusted Wi-Fi or Tailscale network on both devices. Open Settings → My computers → Connect a phone (设置 → 我的电脑 → 连接手机). On first launch, you can also choose Create a sign-in address and connect a phone (自建登录地址并连接手机), then Connect a phone and other computers. Check the network, save drafts and wait for tasks to finish before allowing other devices to sign in.
+2. **Sign in on your phone.** Scan the QR code with the camera and check the address and account in the browser. HTTP does not encrypt sign-in information. For a private HTTP address, check the confirmation box only after verifying the network is trusted. Select Show password (显示密码) on the computer and enter it on the phone. The QR code contains no password.
+3. **Resume a session.** When the computer shows Online (已上线), tap its name on your phone and find the session by project. [Connection guide in Chinese](docs/SERVER-MANAGEMENT.md#设置第一台电脑并连接手机)
+
+Sign in over trusted HTTPS in a browser that supports Web Push to subscribe to task completion and approval alerts. On iPhone, open XW Code from the Home Screen on iOS 16.4 or later. [Home Screen and notifications in Chinese](xw-code-web/DEPLOYMENT.md#手机主屏应用与通知)
+
+A phone browser is enough. You can also build the Android or iPhone app from source. Enter the full sign-in address to load the same mobile web client. Sign in separately in the app and browser. [Mobile build guide in Chinese](docs/MOBILE-APP.md)
+
+### Add another computer
+
+On a computer where you’re signed in, open [Settings → My computers → Add another computer](docs/screenshots/desktop-settings.png) and copy the sign-in address. If you [deployed a separate server](#deploy-the-server-with-docker-compose), use its address.
+
+- **Share this computer.** Choose Add this computer (添加这台电脑) on the new computer. Sign in with the same address and account. Review the account and permissions, then confirm Allow remote access to this computer (允许远程访问这台电脑). Devices on that account can view shared sessions, send messages and run tasks.
+- **Access other computers only.** Choose Use other computers (使用其他电脑). Signing in does not start sharing this computer. Select the computer icon on your phone or a computer name in the desktop sidebar to switch.
+- **Stop sharing.** Signing out does not stop sharing. Choose Stop sharing (停止共享) on the computer you added to pause access and keep the pairing. To close the desktop app’s LAN sign-in address, open Settings → Self-hosted sign-in address (自建登录地址) on the computer providing it. Turn off Allow LAN connections (允许局域网设备连接), save and restart. This affects all devices using that address. [Disconnection and unpairing in Chinese](docs/SERVER-MANAGEMENT.md#断开停止共享与解除配对)
+
+Each computer tries a direct WebRTC connection and can fall back to a relay. Computer details show the current route. Older Relay versions may allow only one connection at a time. [Switching and connection details in Chinese](docs/SERVER-MANAGEMENT.md#同时连接多台电脑)
+
+## Supported tools
+
+Available actions depend on the tool version, sign-in status and permissions on the original computer.
+
+- **Codex** needs a working Codex App Server, an available model and access to the workspace. Start or resume sessions, review history and follow progress.
+- **Claude Code** requires a signed-in official CLI and a separate ACP adapter (`@agentclientprotocol/claude-agent-acp`) for new sessions and tool approvals.
+- **DeepSeek Harness (DSH)** needs a local Harness runtime or an authorized plugin. Start or reopen sessions, send text and images, and read replies.
+
+**Claude Desktop** support covers verified local Code projects only. Regular chats are excluded. Search for “Claude Desktop” (桌面端) to find a session. Access may be read-only without a compatible CLI. With text replies enabled, a compatible, signed-in CLI can continue an existing conversation without tools or attachments. Finish any active task and close the Code tab using that session first. Two-way continuation in the original Code window still needs testing. [Compatibility and testing limits in Chinese](docs/COMPATIBILITY.md#claude-的交还与恢复)
+
+**Local and remote permissions.** In a local-only workspace with no saved preferences, XW Code tries to detect Claude Desktop Code projects and enable the local Codex terminal connection. To access Code projects from a phone, grant permission separately under Settings → My computers → Claude Desktop (Claude 桌面端) on the original computer. Configure Codex terminal access separately for LAN or remote pairings.
 
 ## Deploy the server with Docker Compose
 
-Create `xw-code-web/app/deploy/.env` and set a password of at least 12 characters. For HTTP on a trusted tailnet, replace both example IPs with the server’s actual Tailscale IPv4 address and restrict access to trusted devices. Both Compose configurations now bind to `127.0.0.1` by default. Check `DSH_WEB_BIND` before upgrading an existing deployment.
+The desktop app can provide a sign-in address. To run Web and Relay separately, create `xw-code-web/app/deploy/.env` with an account and a password of at least 12 characters. Both Compose configurations bind to `127.0.0.1` by default. Check `DSH_WEB_BIND` before upgrading an existing deployment.
+
+This example assumes a trusted Tailscale network. Replace both IPs with the server’s actual Tailscale IPv4 address and restrict access to trusted devices. HTTP itself does not encrypt sign-in information.
 
 ```dotenv
 DSH_SERVER_ACCOUNT=you@example.com
@@ -55,12 +95,8 @@ cd xw-code-web/app/deploy
 docker compose up -d --build
 ```
 
-Sign in at the configured address, then pair the computer running your agent with the same address. For public access, use HTTPS and forward WebSocket connections through your reverse proxy. Keep the `server-data` volume when upgrading. [Pair a host](xw-code-host/README.md) · [Deployment and troubleshooting](xw-code-web/DEPLOYMENT.md)
+Sign in at the configured address in a browser, then pair the computer running your tools with that address. For public access, use HTTPS and forward WebSocket connections. Keep the `server-data` volume when upgrading this two-container deployment. [Host pairing](xw-code-host/README.md) · [Deployment and troubleshooting in Chinese](xw-code-web/DEPLOYMENT.md)
 
 ## Project notes
 
-For local use, XW Code tries to show verified **Claude Desktop Code projects** and enable the **local Codex terminal connection** by default. It respects your saved preferences. To share Code projects with a phone, go to Settings → My computers (设置 → 我的电脑) on the original computer, enable Claude Desktop (Claude 桌面端), and confirm the account and permissions. For LAN access, enable the Codex terminal connection separately if you need it.
-
-Search for “Claude Desktop” to find Code sessions. A compatible, signed-in Claude Code CLI can continue text conversations. New sessions and tool approvals require a separate ACP adapter. Two-way continuation in the original Claude Desktop Code window still needs testing. [Agent requirements and testing limits](docs/COMPATIBILITY.md#claude-的交还与恢复)
-
-XW Code uses the DSH Remote Host runtime, protocol, and Relay. XW Code’s own code is MIT-licensed. [Upstream credits](docs/UPSTREAM.md) · [License](LICENSE) · [Contributing](CONTRIBUTING.md)
+XW Code uses the DSH Remote Host runtime, protocol and Relay. XW Code’s own code is MIT-licensed. [Upstream credits](docs/UPSTREAM.md) · [License](LICENSE) · [Contributing](CONTRIBUTING.md)
