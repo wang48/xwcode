@@ -1461,18 +1461,6 @@ select:focus-visible {
   .turn-status, .turn-activity-summary { min-height: 44px; }
 }
 
-/* respect users who prefer less motion */
-@media (prefers-reduced-motion: reduce) {
-  *,
-  *::before,
-  *::after {
-    animation-duration: 0.01ms !important;
-    animation-iteration-count: 1 !important;
-    transition-duration: 0.01ms !important;
-    scroll-behavior: auto !important;
-  }
-}
-
 /* Desktop entry and server sign-in share one responsive surface. */
 .auth-page {
   background: var(--bg);

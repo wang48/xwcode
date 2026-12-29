@@ -85,6 +85,12 @@ try {
     const settle = () => page.evaluate(() => new Promise(resolve =>
       requestAnimationFrame(() => requestAnimationFrame(() => resolve(document.activeElement.dataset.testid)))))
     await settle()
+    if (mode === 'remote') {
+      // Even a sub-frame transition of inherited visibility can make a
+      // revealed button unfocusable during the native settings handoff.
+      assert.equal(await page.$eval('[data-testid=invite-computer]', el =>
+        getComputedStyle(el).transitionDuration), '0s', 'reduced motion must not delay picker visibility')
+    }
     const targets = [
       ['[data-testid=invite-computer]', mode === 'direct' ? 'use-computer' : 'invite'],
       ['[data-testid=add-computer]', mode === 'direct' ? 'hosts' : mode === 'local' ? 'setup' : 'join'],

@@ -1476,6 +1476,7 @@
       "xw-code-desktop/verify/computer-settings.mjs#Invitation keeps a visible close button and restores keyboard focus after success or failure",
       "xw-code-desktop/verify/computer-settings.mjs#Invitations opened directly from the workspace request one return for each exit",
       "xw-code-web/scripts/e2e-picker-focus.mjs#PASS HostPicker restores native settings triggers on desktop and narrow sheets",
+      "xw-code-web/scripts/e2e-picker-focus.mjs#reduced motion must not delay picker visibility",
       "xw-code-web/app/scripts/smoke-lib.mjs#settings reads one directory snapshot and the picker tolerates a host removed mid-read",
       "xw-code-desktop/verify/computer-settings.mjs#Remote offline, retry, connection and same-page switching use distinct actions",
       "xw-code-desktop/verify/workspace-resume.test.cjs#restoring a direct workspace never requires",
