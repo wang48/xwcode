@@ -808,7 +808,7 @@ Codex 会话卸载后仍显示运行中、待回答或待审批，上一轮结�
 
 **复测**　查看已连接和离线电脑，确认进入设置后才会显示额度。切换到另一台电脑设置，核对名称与来源不会相互覆盖。
 
-对照 [81d8a0d](https://github.com/wang48/xwcode/commit/81d8a0d) · [run-verify.mjs](../xw-code-desktop/verify/run-verify.mjs) · [e2e-session-folds.mjs](../xw-code-web/scripts/e2e-session-folds.mjs) · [desktop-workspace.test.cjs](../xw-code-desktop/verify/desktop-workspace.test.cjs) · [e2e-first-connection.mjs](../xw-code-web/scripts/e2e-first-connection.mjs)
+[c265721](https://github.com/wang48/xwcode/commit/c265721) · [run-verify.mjs](../xw-code-desktop/verify/run-verify.mjs) · [e2e-session-folds.mjs](../xw-code-web/scripts/e2e-session-folds.mjs) · [desktop-workspace.test.cjs](../xw-code-desktop/verify/desktop-workspace.test.cjs) · [e2e-first-connection.mjs](../xw-code-web/scripts/e2e-first-connection.mjs)
 
 ## service-rail
 
@@ -816,7 +816,7 @@ Codex 会话卸载后仍显示运行中、待回答或待审批，上一轮结�
 
 **验收**　停止、未配置或仅供本机的工作区隐藏服务入口。已开启的自建服务可从侧栏查看，关闭后不残留浮层。
 
-对照 [81d8a0d](https://github.com/wang48/xwcode/commit/81d8a0d) · [run-verify.mjs](../xw-code-desktop/verify/run-verify.mjs) · [e2e-session-folds.mjs](../xw-code-web/scripts/e2e-session-folds.mjs)
+[c265721](https://github.com/wang48/xwcode/commit/c265721) · [run-verify.mjs](../xw-code-desktop/verify/run-verify.mjs) · [e2e-session-folds.mjs](../xw-code-web/scripts/e2e-session-folds.mjs)
 
 ## one-computer
 
@@ -826,7 +826,7 @@ Codex 会话卸载后仍显示运行中、待回答或待审批，上一轮结�
 
 **复测**　从全新配置进入本机，退出后重开并核对设备身份。另用配对配置打开同一台电脑，更换账号、暂停共享各试一次，确认没有新增服务或自动恢复共享。
 
-对照 [81d8a0d](https://github.com/wang48/xwcode/commit/81d8a0d) · [desktop-workspace.test.cjs](../xw-code-desktop/verify/desktop-workspace.test.cjs) · [e2e-session-folds.mjs](../xw-code-web/scripts/e2e-session-folds.mjs) · [run-verify.mjs](../xw-code-desktop/verify/run-verify.mjs)
+[c265721](https://github.com/wang48/xwcode/commit/c265721) · [desktop-workspace.test.cjs](../xw-code-desktop/verify/desktop-workspace.test.cjs) · [e2e-session-folds.mjs](../xw-code-web/scripts/e2e-session-folds.mjs) · [run-verify.mjs](../xw-code-desktop/verify/run-verify.mjs)
 
 ## service-resume
 
@@ -836,7 +836,7 @@ Codex 会话卸载后仍显示运行中、待回答或待审批，上一轮结�
 
 **复测**　在可丢弃的测试机分别从运行、停止和远端前台升级，核对原端口、账号、设备、登录会话及主题。不要在日常安装上测试卸载。
 
-对照 [81d8a0d](https://github.com/wang48/xwcode/commit/81d8a0d) · [workspace-resume.test.cjs](../xw-code-desktop/verify/workspace-resume.test.cjs) · [windows-workspace-upgrade.mjs](../xw-code-desktop/verify/windows-workspace-upgrade.mjs) · [windows-update.test.cjs](../xw-code-desktop/verify/windows-update.test.cjs)
+[c265721](https://github.com/wang48/xwcode/commit/c265721) · [workspace-resume.test.cjs](../xw-code-desktop/verify/workspace-resume.test.cjs) · [windows-workspace-upgrade.mjs](../xw-code-desktop/verify/windows-workspace-upgrade.mjs) · [windows-update.test.cjs](../xw-code-desktop/verify/windows-update.test.cjs)
 
 ## local-defaults
 
@@ -846,4 +846,4 @@ Codex 会话卸载后仍显示运行中、待回答或待审批，上一轮结�
 
 **复测**　使用合成 Code 索引分别验证只读、文本和 ACP。停用并重启，再切换到局域网和配对账号，核对本机的自动许可没有带过去。
 
-对照 [81d8a0d](https://github.com/wang48/xwcode/commit/81d8a0d) · [desktop-workspace.test.cjs](../xw-code-desktop/verify/desktop-workspace.test.cjs) · [windows-claude-default.mjs](../xw-code-desktop/verify/windows-claude-default.mjs) · [run-verify.mjs](../xw-code-desktop/verify/run-verify.mjs)
+[c265721](https://github.com/wang48/xwcode/commit/c265721) · [desktop-workspace.test.cjs](../xw-code-desktop/verify/desktop-workspace.test.cjs) · [windows-claude-default.mjs](../xw-code-desktop/verify/windows-claude-default.mjs) · [run-verify.mjs](../xw-code-desktop/verify/run-verify.mjs)
