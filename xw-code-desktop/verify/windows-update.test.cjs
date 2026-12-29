@@ -11,6 +11,28 @@ const { applyWindowsUpdate, getWindowsUpdateTarget } = require('../src/windows-u
 const run = promisify(execFile)
 const windows = { skip: process.platform !== 'win32' || process.arch !== 'x64' }
 
+async function temporaryProfile(t, prefix) {
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), prefix))
+  // The worker can acknowledge rejection just before releasing the staged file.
+  t.after(() => fs.rm(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 }))
+  return dir
+}
+
+// Measure the runner's first Windows PowerShell startup separately. The real
+// target probe below still runs once with its production deadline.
+test('Windows PowerShell can serialize a fixture before probing update targets', windows, async t => {
+  const shell = path.join(process.env.SystemRoot, 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe')
+  const start = performance.now()
+  try {
+    const { stdout } = await run(shell, [
+      '-NoLogo', '-NoProfile', '-NonInteractive', '-Command', '@{ ready = $true } | ConvertTo-Json -Compress',
+    ], { windowsHide: true, timeout: 60000 })
+    assert.deepEqual(JSON.parse(stdout), { ready: true })
+  } finally {
+    t.diagnostic(`Windows PowerShell startup and JSON serialization took ${Math.round(performance.now() - start)} ms`)
+  }
+})
+
 test('unpacked Windows executables and inherited portable variables are not update targets', windows, async () => {
   assert.equal(await getWindowsUpdateTarget({
     execPath: process.execPath, env: { ...process.env, PORTABLE_EXECUTABLE_FILE: 'C:\\stale.exe' }, arch: 'x64',
@@ -18,8 +40,7 @@ test('unpacked Windows executables and inherited portable variables are not upda
 })
 
 test('Windows helper rejects a changed staged file before shutdown', windows, async t => {
-  const userData = await fs.mkdtemp(path.join(os.tmpdir(), 'xw-staged-'))
-  t.after(() => fs.rm(userData, { recursive: true, force: true }))
+  const userData = await temporaryProfile(t, 'xw-staged-')
   const file = path.join(userData, 'candidate.exe')
   await fs.writeFile(file, 'changed')
   await assert.rejects(applyWindowsUpdate({
@@ -89,8 +110,7 @@ class Launcher {
 }`
 
 async function compileFixtures(t, sources) {
-  const dir = await fs.mkdtemp(path.join(os.tmpdir(), "xw update 空格 & '-"))
-  t.after(() => fs.rm(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 }))
+  const dir = await temporaryProfile(t, "xw update 空格 & '-")
   const csc = path.join(process.env.SystemRoot, 'Microsoft.NET', 'Framework64', 'v4.0.30319', 'csc.exe')
   for (const [name, source] of Object.entries(sources)) {
     const input = path.join(dir, name + '.cs')

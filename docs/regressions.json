@@ -236,6 +236,8 @@
     "checks": [
       "xw-code-web/scripts/e2e-pwa-shell.mjs#the worker should try the current online shell",
       "xw-code-web/scripts/e2e-pwa-shell.mjs#online shell assets should load even if Cache Storage is unavailable",
+      "xw-code-web/scripts/e2e-pwa-shell.mjs#the waiting shell must have matching HTML and JavaScript before shutdown",
+      "xw-code-web/scripts/e2e-pwa-shell.mjs#the replacement worker must activate after the last client closes",
       "xw-code-web/scripts/e2e-pwa-shell.mjs#PWA shell passed: install notices and guides, browser installability, notifications, shell upgrade, offline and stalled-origin cold starts, and private-request isolation.",
       "xw-code-web/scripts/e2e-pwa-shell.mjs#assert.equal(await page.evaluate(async url => (await fetch(url)).status, script), 200)"
     ]
@@ -454,6 +456,7 @@
     "problem": "Windows 安装版与便携版采用不同的替换方式，旧进程未完成退出、管道断开或启动器更新失败可能让应用无法重新打开。",
     "expected": "更新器先验证包和安装类型，等待退出再替换。安装版正常重启，便携版启动失败时恢复旧启动器，用户数据目录保留。",
     "checks": [
+      "xw-code-desktop/verify/windows-update.test.cjs#Windows PowerShell can serialize a fixture before probing update targets",
       "xw-code-desktop/verify/windows-update.test.cjs#unpacked Windows executables and inherited portable variables are not update targets",
       "xw-code-desktop/verify/windows-update.test.cjs#Windows helper rejects a changed staged file before shutdown",
       "xw-code-desktop/verify/windows-update.test.cjs#NSIS helper launches the installer and updated app without broker pipes",

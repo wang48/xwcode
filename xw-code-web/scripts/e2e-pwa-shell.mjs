@@ -444,16 +444,51 @@ try {
   }, otherCache)
   await page.waitForFunction(async () => (await navigator.serviceWorker.ready).waiting?.state === 'installed')
   assert.equal(await page.evaluate(async url => (await fetch(url)).status, script), 200)
+  assert.ok(await page.evaluate(async file => {
+    const key = (await caches.keys()).find(name => name.endsWith('-test-upgrade'))
+    if (!key) return false
+    const cache = await caches.open(key)
+    const index = await cache.match('/index.html')
+    return index?.ok && (await index.text()).includes(file.slice(1)) && (await cache.match(file))?.ok
+  }, replacement), 'the waiting shell must have matching HTML and JavaScript before shutdown')
 
-  // Cold start using the installed shell after stopping the actual origin server.
+  // Closing the last controlled document starts activation asynchronously.
+  // Observe the replacement from an unrelated blank tab so the observer
+  // neither keeps the old worker alive nor races the first offline navigation.
+  const offline = await browser.newPage()
+  const observer = await offline.createCDPSession()
+  const versions = new Map()
+  observer.on('ServiceWorker.workerVersionUpdated', ({ versions: updates }) => {
+    for (const version of updates) {
+      if (version.scriptURL === origin + '/sw.js') versions.set(version.versionId, version.status)
+    }
+  })
+  await observer.send('ServiceWorker.enable')
+  const installed = () => [...versions].find(([, state]) => state === 'installed')?.[0]
+  const waitingUntil = Date.now() + 5000
+  while (!installed() && Date.now() < waitingUntil) await delay(25)
+  const replacementId = installed()
+  assert.ok(replacementId, 'missing waiting shell worker: ' + JSON.stringify([...versions]))
   await page.close()
   const stopped = once(server, 'exit')
   server.kill()
   await stopped
-  page = await browser.newPage()
-  const response = await page.goto(origin + '/#conversation?host=host-A&session=session-B&device=device-C')
+  const deadline = Date.now() + 30000
+  while (versions.get(replacementId) !== 'activated' && Date.now() < deadline) await delay(25)
+  assert.equal(versions.get(replacementId), 'activated', 'the replacement worker must activate after the last client closes')
+  await observer.detach()
+  page = offline
+  console.log('Replacement shell activated. Navigating without the origin server.')
+  page.on('requestfailed', request => {
+    if (['document', 'script', 'stylesheet'].includes(request.resourceType())) {
+      console.error('Offline shell request failed', request.resourceType(), request.failure()?.errorText)
+    }
+  })
+  const remaining = () => Math.max(1, deadline - Date.now())
+  const response = await page.goto(origin + '/#conversation?host=host-A&session=session-B&device=device-C',
+    { waitUntil: 'domcontentloaded', timeout: remaining() })
   assert.equal(response.fromServiceWorker(), true)
-  await page.waitForFunction(() => !!window.__dshClient)
+  await page.waitForFunction(() => document.readyState === 'complete' && !!window.__dshClient, { timeout: remaining() })
   await page.waitForFunction(() => [...document.scripts].some(script => script.src.endsWith('-upgrade.js')))
   const cachesAfterUpgrade = await page.evaluate(() => caches.keys())
   assert.ok(cachesAfterUpgrade.includes(otherCache))
