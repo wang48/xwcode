@@ -250,7 +250,7 @@ Mac 更新替换旧应用后，新包启动失败可能导致旧版也无法恢�
 
 Windows 安装版与便携版采用不同的替换方式，旧进程未完成退出、管道断开或启动器更新失败可能让应用无法重新打开。
 
-**验收**　更新器先验证包和安装类型，等待退出再替换。安装版正常重启，便携版启动失败时恢复旧启动器，用户数据目录保留。
+**验收**　更新器先验证包和安装类型，等待退出再替换。校验失败时，更新助手退出并释放文件和工作目录后返回错误。安装版正常重启，便携版启动失败时恢复旧启动器，用户数据目录保留。
 
 **复测**　在两套独立 Windows 测试环境分别运行 Setup 和便携版升级。关闭原终端后检查新版本自动打开、设置页可见、登录信息保留且无旧进程残留。
 
@@ -372,7 +372,7 @@ DSH 正在被 Host 使用时无法更新，更新替换后仍可能使用旧安�
 
 **复测**　在独立 Windows 环境同时打开 XW Code 和 DeepSeek Harness，确认 XW 的 Host 从独立目录运行。让官方客户端执行升级，检查 XW 会话可继续使用。任务结束后暂停和恢复 DSH，确认本机登录地址仍可访问、新安装已载入且能打开原会话。
 
-[356fd19](https://github.com/wang48/xwcode/commit/356fd19)、[3343562](https://github.com/wang48/xwcode/commit/3343562) · [windows-agent-runtime.test.cjs](../xw-code-desktop/verify/windows-agent-runtime.test.cjs) · [desktop-workspace.test.cjs](../xw-code-desktop/verify/desktop-workspace.test.cjs) · [dsh-maintenance.test.cjs](../xw-code-desktop/verify/dsh-maintenance.test.cjs) · [dsh-runtime.test.cjs](../xw-code-desktop/verify/dsh-runtime.test.cjs)
+[356fd19](https://github.com/wang48/xwcode/commit/356fd19)、[3343562](https://github.com/wang48/xwcode/commit/3343562)、[c8c1909](https://github.com/wang48/xwcode/commit/c8c1909) · [windows-agent-cases.cjs](../xw-code-desktop/verify/windows-agent-cases.cjs) · [desktop-workspace.test.cjs](../xw-code-desktop/verify/desktop-workspace.test.cjs) · [dsh-maintenance.test.cjs](../xw-code-desktop/verify/dsh-maintenance.test.cjs) · [dsh-runtime.test.cjs](../xw-code-desktop/verify/dsh-runtime.test.cjs)
 
 ## codex-desktop-update
 
@@ -382,7 +382,7 @@ Windows 桌面端的 Codex 子进程可能占用安装文件。共享进程退�
 
 **复测**　在可丢弃的 Windows 环境分别开启和关闭终端共享，检查官方客户端可替换安装文件，任务结束后重启 XW Code 并确认原线程能继续使用。
 
-对照 [f1879c8](https://github.com/wang48/xwcode/commit/f1879c8) · [windows-agent-runtime.test.cjs](../xw-code-desktop/verify/windows-agent-runtime.test.cjs) · [desktop-workspace.test.cjs](../xw-code-desktop/verify/desktop-workspace.test.cjs)
+[c8c1909](https://github.com/wang48/xwcode/commit/c8c1909) · [windows-agent-cases.cjs](../xw-code-desktop/verify/windows-agent-cases.cjs) · [desktop-workspace.test.cjs](../xw-code-desktop/verify/desktop-workspace.test.cjs)
 
 ## dsh-model-route
 

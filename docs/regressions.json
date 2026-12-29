@@ -434,10 +434,11 @@
       "04ee905"
     ],
     "problem": "Windows 安装版与便携版采用不同的替换方式，旧进程未完成退出、管道断开或启动器更新失败可能让应用无法重新打开。",
-    "expected": "更新器先验证包和安装类型，等待退出再替换。安装版正常重启，便携版启动失败时恢复旧启动器，用户数据目录保留。",
+    "expected": "更新器先验证包和安装类型，等待退出再替换。校验失败时，更新助手退出并释放文件和工作目录后返回错误。安装版正常重启，便携版启动失败时恢复旧启动器，用户数据目录保留。",
     "checks": [
       "xw-code-desktop/verify/windows-update.test.cjs#unpacked Windows executables and inherited portable variables are not update targets",
       "xw-code-desktop/verify/windows-update.test.cjs#Windows helper rejects a changed staged file before shutdown",
+      "xw-code-desktop/verify/windows-update.test.cjs#await fs.truncate(file, 0)",
       "xw-code-desktop/verify/windows-update.test.cjs#NSIS helper launches the installer and updated app without broker pipes",
       "xw-code-desktop/verify/windows-update.test.cjs#portable restart swaps verified bytes, and restores the old launcher if starting the new file fails",
       "xw-code-desktop/verify/windows-update-install.cjs#Expected the packaged app to relaunch with --updated"
@@ -650,15 +651,16 @@
     "id": "dsh-maintenance",
     "history": [
       "356fd19",
-      "3343562"
+      "3343562",
+      "c8c1909"
     ],
     "problem": "DSH 正在被 Host 使用时无法更新，更新替换后仍可能使用旧安装路径。",
     "expected": "Windows 上使用独立的进程名与运行文件，原安装可替换。确认后暂停与恢复只重启 Host，恢复时重新检测原安装及其组件，失败不重占源文件。",
     "checks": [
-      "xw-code-desktop/verify/windows-agent-runtime.test.cjs#Windows Harness runs outside the installation and refreshes only after replacement",
-      "xw-code-desktop/verify/windows-agent-runtime.test.cjs#Harness update isolation leaves a CLI and macOS unchanged and rejects linked payloads",
-      "xw-code-desktop/verify/windows-agent-runtime.test.cjs#Windows updater can replace the original exe while the isolated Host runs",
-      "xw-code-desktop/verify/windows-agent-runtime.test.cjs#Windows Electron runs the renamed Host with its own ASAR across installer replacement",
+      "xw-code-desktop/verify/windows-agent-cases.cjs#Windows Harness runs outside the installation and refreshes only after replacement",
+      "xw-code-desktop/verify/windows-agent-cases.cjs#Harness update isolation leaves a CLI and macOS unchanged and rejects linked payloads",
+      "xw-code-desktop/verify/windows-agent-cases.cjs#Windows updater can replace the original exe while the isolated Host runs",
+      "xw-code-desktop/verify/windows-agent-cases.cjs#Windows Electron runs the renamed Host with its own ASAR across installer replacement",
       "xw-code-desktop/verify/desktop-workspace.test.cjs#the Windows desktop gives the combined Host an isolated Harness and keeps its native profile",
       "xw-code-desktop/verify/dsh-maintenance.test.cjs#pause and resume each require confirmation, restart only the Host and re-detect Harness",
       "xw-code-desktop/verify/dsh-maintenance.test.cjs#a missing, incompatible or failed desktop runtime stays paused without silently switching to CLI",
@@ -669,13 +671,14 @@
   },
   {
     "id": "codex-desktop-update",
-    "history": [],
-    "baseline": "f1879c8",
+    "history": [
+      "c8c1909"
+    ],
     "problem": "Windows 桌面端的 Codex 子进程可能占用安装文件。共享进程退出后，重试启动仍可能沿用已退出的实例。",
     "expected": "Windows 的共享与私有服务使用桌面 CLI 的独立副本，保留外部服务和独立 CLI。重试重新检测已退出的实例，不打断活跃服务，旧退出通知不覆盖新实例。",
     "checks": [
-      "xw-code-desktop/verify/windows-agent-runtime.test.cjs#Windows Codex copies only desktop CLI resources and respects independent installations",
-      "xw-code-desktop/verify/windows-agent-runtime.test.cjs#Windows Codex can replace its CLI while the isolated app server executable runs",
+      "xw-code-desktop/verify/windows-agent-cases.cjs#Windows Codex copies only desktop CLI resources and respects independent installations",
+      "xw-code-desktop/verify/windows-agent-cases.cjs#Windows Codex can replace its CLI while the isolated app server executable runs",
       "xw-code-desktop/verify/desktop-workspace.test.cjs#Windows private and shared Codex both use the isolated desktop runtime but external servers stay external",
       "xw-code-desktop/verify/desktop-workspace.test.cjs#a failed Windows Codex snapshot does not re-open the original installation and can recover",
       "xw-code-desktop/verify/desktop-workspace.test.cjs#Host retry rediscovers an updated Codex after exit and ignores a late close from the old server",

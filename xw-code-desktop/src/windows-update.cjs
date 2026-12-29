@@ -36,6 +36,12 @@ try {
     }
     if ($clock.ElapsedMilliseconds -ge 120000) { $worker.Kill(); exit 1 }
   }
+  # Only a ready worker must outlive this broker. A rejected package
+  # still has an open stream and working directory until the worker exits.
+  if ([IO.File]::ReadAllText($ack) -ne 'ready') {
+    $remaining = [Math]::Max(0, 120000 - [int]$clock.ElapsedMilliseconds)
+    if (!$worker.WaitForExit($remaining)) { $worker.Kill(); exit 1 }
+  }
 } finally {
   $worker.Dispose()
 }
