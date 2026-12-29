@@ -1,5 +1,5 @@
 import { useEffect, useState } from 'react'
-import { IconChevronRight, IconMonitor, IconPlus } from './icons'
+import { IconChevronRight, IconMonitor, IconPlus, IconSmartphone } from './icons'
 import { ConnectedDevices } from './ConnectedDevices'
 import './computer-start.css'
 
@@ -13,73 +13,106 @@ interface Props {
 export function ComputerStart({ signedIn, settingsSection, onOpen, guide }: Props) {
   const home = window.desktopClient
   const [error, setError] = useState('')
+  const [settingsError, setSettingsError] = useState('')
+  const [readAttempt, setReadAttempt] = useState(0)
+  const [readFailed, setReadFailed] = useState(false)
   const [opening, setOpening] = useState(false)
   const [status, setStatus] = useState<Awaited<ReturnType<NonNullable<Window['desktopClient']>['status']>>>()
   useEffect(() => {
     if (!home || settingsSection) return
     let active = true
     let timer: number | undefined
+    setReadFailed(false)
     const read = () => void home.status().then(info => {
       if (!active) return
       setStatus(info)
-      if (info.restoring) timer = window.setTimeout(read, 500)
-    }).catch(() => { if (active) setError('暂时无法读取本机状态，请打开设置检查连接。') })
+      if (info.restoring || info.localHost?.status === 'starting') timer = window.setTimeout(read, 750)
+    }).catch(() => {
+      if (active) {
+        setStatus(undefined)
+        setReadFailed(true)
+      }
+    })
     read()
     return () => { active = false; clearTimeout(timer) }
-  }, [home, settingsSection])
+  }, [home, settingsSection, readAttempt])
   const ready = status?.phase === 'ready'
   const configured = ready || status?.configured
   const returning = !configured && status?.hasAddresses
-  async function openSetup() {
+  async function openSettings(section: string) {
     try {
-      setError('')
-      await window.desktopSettings!.open('setup')
-    } catch { setError('请从「设置 → 我的电脑」重新打开设置。') }
+      setSettingsError('')
+      await window.desktopSettings!.open(section)
+    } catch { setSettingsError('无法打开设置，请重试。') }
   }
+  const openSetup = () => openSettings('setup')
   const route = status?.route
   const paired = route === 'paired'
   const manage = route === 'paused' || route === 'locked'
   const busy = opening || status?.restoring
   async function openThisComputer() {
     if (!home?.openThisComputer || busy) return
+    if (readFailed) { setReadAttempt(n => n + 1); return }
     setOpening(true)
     setError('')
+    setSettingsError('')
     try { await home.openThisComputer() }
     catch (e) {
       setError(e instanceof Error ? e.message.replace(/^Error invoking remote method '[^']+': (Error: )?/, '') : '无法打开这台电脑，请检查连接。')
     } finally { setOpening(false) }
   }
   if (home?.openThisComputer) {
-    const note = status?.restoring ? '正在恢复上次的工作区…'
+    const local = status?.localHost
+    const sharing = status?.sharing
+    const note = readFailed ? '暂时无法读取本机状态，请重试。'
+      : !status ? '正在读取本机状态…'
+      : status.restoring ? '正在恢复上次的工作区…'
+      : local?.status === 'missing' ? '缺少本机会话服务，请安装完整的 XW Code 桌面版。'
+      : local?.status === 'disabled' ? '本机会话服务已停用，请检查应用设置。'
+      : local?.status === 'error' ? '本机会话服务启动失败。请重试或在「应用与维护」中检查。'
+      : local?.status === 'starting' ? '正在启动本机会话服务…'
+      : route === 'direct' ? '直接打开本机 Agent 和历史会话，无需连接远程服务器。'
       : paired ? '这台电脑已配对，将通过已有账号打开本机会话。'
       : route === 'paused' ? '本机共享已暂停。你可以恢复共享，或解除配对后仅在本机使用。'
       : route === 'locked' ? '无法读取本机配对，请在设置中检查共享状态。'
       : route === 'network' ? '上次的登录地址已关闭。重新开启前请确认网络范围。'
       : ready && !status?.privateWorkspace ? '复用已开启的本机服务，无需再次添加电脑。'
       : '直接使用本机的编程助手，无需配置登录地址。'
+    const shareHint = sharing === 'paused' ? '共享已暂停，配对已保留。使用本机不会恢复共享'
+      : sharing === 'locked' ? '无法读取配对信息，打开设置检查'
+      : sharing === 'active' ? '已授权，查看本机共享状态或停止共享'
+      : sharing === 'lan' ? '局域网登录地址已开启，查看手机连接方式'
+      : '尚未共享。可连接手机或使用已有登录地址'
+    const unavailable = local?.status === 'missing' || local?.status === 'disabled'
     return <div className="computer-start" data-testid="computer-start">
       <section aria-labelledby="computer-start-title" className="local-start">
         <ConnectedDevices />
-        <h1 id="computer-start-title">{configured || paired || manage ? '我的电脑' : '欢迎使用 XW Code'}</h1>
-        <p role="status">{note}</p>
+        <h1 id="computer-start-title">{configured || route === 'direct' || paired || manage ? '我的电脑' : '欢迎使用 XW Code'}</h1>
+        <p role={readFailed ? 'alert' : 'status'}>{note}</p>
         <button type="button" className="btn-primary" data-testid="start-this-computer"
-          aria-busy={!!busy} disabled={!!busy || (!status && !error)} onClick={openThisComputer}>
-          {busy ? (status?.restoring ? '正在恢复…' : '正在打开…') : manage ? '管理本机配对'
+          aria-busy={!!busy || (!status && !readFailed)} disabled={!!busy || (!status && !readFailed)}
+          onClick={unavailable ? () => openSettings('tools') : openThisComputer}>
+          {busy ? (status?.restoring ? '正在恢复…' : '正在打开…') : readFailed ? '重试读取状态'
+            : unavailable ? '检查本机会话服务' : error || local?.status === 'error' ? '重试使用这台电脑'
+            : manage ? '管理本机配对'
             : route === 'network' ? '确认并开启登录地址' : '使用这台电脑'}
         </button>
-        {status?.computer && <small className="own-computer-name">{status.computer} · {paired ? '已配对' :
-          manage ? '检查共享设置' : ready && !status.privateWorkspace ? '本机服务' : route === 'network' ? '已停用' : '仅本机'}</small>}
-        {error && <p role="alert">{error}</p>}
-        {!busy && <div className="start-group" role="group" aria-labelledby="existing-account">
+        {status?.computer && <small className="own-computer-name">{status.computer}
+          {local?.status === 'ready' && ' · 本机会话服务可用'}</small>}
+        {(error || settingsError) && <p role="alert">{settingsError || error}</p>}
+        {!busy && (status || readFailed) && <div className="start-group" role="group" aria-labelledby="existing-account">
           <h2 id="existing-account">跨设备使用</h2>
+          {sharing && <button type="button" className="start-option" data-testid="start-share-computer" onClick={() => openSettings('hosts')}>
+            <IconSmartphone size={22}/><span>允许其他设备访问这台电脑<small>{shareHint}</small></span><IconChevronRight size={16}/>
+          </button>}
           <button type="button" className="start-option" data-testid="start-open-computers" onClick={() => { location.hash = 'use-computer' }}>
-            <IconMonitor size={22}/><span>使用其他电脑<small>登录已有账号，仅访问其他电脑的会话</small></span><IconChevronRight size={16}/>
+            <IconMonitor size={22}/><span>从这台电脑连接其他设备<small>登录已有账号，查看其他电脑的会话。不会开启本机共享</small></span><IconChevronRight size={16}/>
           </button>
-          {!paired && !manage && <button type="button" className="start-option" data-testid="start-add-computer"
+          {status && !sharing && !paired && !manage && <button type="button" className="start-option" data-testid="start-add-computer"
             onClick={() => { location.hash = 'add-computer' }}>
             <IconPlus size={22}/><span>添加这台电脑<small>把本机共享到已有账号，需在本机确认</small></span><IconChevronRight size={16}/>
           </button>}
-          {!paired && !manage && route !== 'network' && <button type="button" className="start-link" data-testid="create-address" onClick={openSetup}>
+          {status && !sharing && !paired && !manage && route !== 'network' && <button type="button" className="start-link" data-testid="create-address" onClick={openSetup}>
             {ready ? '连接手机或其他设备' : '自建登录地址并连接手机'}
           </button>}
         </div>}
@@ -119,7 +152,7 @@ export function ComputerStart({ signedIn, settingsSection, onOpen, guide }: Prop
         {returning && setupButton}
         {guide && <button type="button" id="skip-guide" className="start-link" onClick={() => { location.hash = '' }}>返回主页</button>}
       </> : useComputer}
-      {error && <p role="alert">{error}</p>}
+      {(error || settingsError) && <p role="alert">{settingsError || error}</p>}
     </section>
   </div>
 }

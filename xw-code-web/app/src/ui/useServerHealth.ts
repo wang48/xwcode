@@ -10,11 +10,11 @@ const relayLabels = {
 }
 type RelayState = keyof typeof relayLabels
 
-export function useServerHealth(server: string | undefined, isMock: boolean, connection: ConnectionState) {
+export function useServerHealth(server: string | null | undefined, isMock: boolean, connection: ConnectionState) {
   const [sample, setSample] = useState<{ server: string; state: RelayState }>()
   const probe = useRef<((manual?: boolean) => void) | undefined>(undefined)
   const hostChanged = useRef(connection)
-  const target = server || (/^https?:$/.test(location.protocol) ? location.origin : undefined)
+  const target = server === null ? undefined : server || (/^https?:$/.test(location.protocol) ? location.origin : undefined)
   useEffect(() => {
     if (!target || isMock) return
     const origin = target

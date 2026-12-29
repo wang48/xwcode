@@ -93,8 +93,29 @@ function fixture(t, origin = remote, modules = {}, platform = 'linux', switches 
   return f
 }
 
-test('only an explicit add from the desktop home carries a one-time navigation hint', async t => {
-  for (const [route, hint] of [['#connect', ''], ['#add-computer', '#add-computer']]) {
+test('application and connection menus keep distinct destinations on Windows, macOS and Linux', t => {
+  for (const platform of ['win32', 'darwin', 'linux']) {
+    const f = fixture(t, remote, {}, platform)
+    const visited = []
+    f.context.visit = section => visited.push(section)
+    f.run('openServerManager = section => visit(section)')
+    const native = platform === 'win32' ? null : f.run('platformMenus(process.platform)')
+    const app = native ? native[0].submenu : f.run('workspaceMenu("file")')
+    const connections = native ? native.find(item => item.label === '连接').submenu : f.run('workspaceMenu("connections")')
+    assert.ok(app.some(item => item.label === '设置…'))
+    assert.ok(app.some(item => item.role === 'quit' || item.label === '退出'))
+    assert.ok(!app.some(item => /登录|连接|扫码/.test(item.label)))
+    app.find(item => item.label === '应用与维护…').click()
+    for (const label of ['我的电脑…', '从这台电脑连接其他设备…', '更换登录地址…', '扫码连接…', '自建登录地址…']) {
+      connections.find(item => item.label === label).click()
+    }
+    assert.deepEqual(visited, ['tools', 'hosts', 'use-computer', 'endpoints', 'pairing', 'network'])
+    assert.ok(!connections.some(item => /退出|密码|复制/.test(item.label)))
+  }
+})
+
+test('desktop home sends distinct one-time navigation hints for sharing and choosing another device', async t => {
+  for (const [route, hint] of [['#connect', ''], ['#use-computer', '#use-computer'], ['#add-computer', '#add-computer']]) {
     const f = fixture(t)
     f.context.fetch = async () => ({ ok: true })
     f.context.route = route
@@ -110,6 +131,15 @@ test('only an explicit add from the desktop home carries a one-time navigation h
     assert.equal(f.run('publication'), null)
     assert.equal(f.prompts.length, 0)
   }
+})
+
+test('choosing other devices on a self-hosted address does not automatically open the local Agent', async t => {
+  const f = fixture(t)
+  f.select('use-computer')
+  await f.invoke('connect-remote', local)
+  assert.deepEqual(f.loads, [local + '/#use-computer'])
+  assert.equal(f.run('publication'), null)
+  assert.equal(f.prompts.length, 0)
 })
 
 test('settings can reopen the current login, with distinct one-time add and use destinations', async t => {
@@ -1817,9 +1847,8 @@ test('losing a Relay leaves an already running Host alone', async t => {
   assert.equal(f.read('desktop-status').hostOnline, false)
 })
 
-test('use this computer resolves the existing pairing once without launching a second service', async t => {
-  const url = remote + '/__dsh_console__/index.html'
-  for (const changed of ['none', 'account', 'paused', 'replaced']) {
+test('use this computer opens a private desktop page even when sharing is offline, paused or locked', async t => {
+  for (const changed of ['offline', 'paused', 'locked', 'stopped-lan']) {
     const f = fixture(t)
     await assert.rejects(f.invokeWorkspace('open-this-computer'), /首页/)
     f.run(`settingsView = null
@@ -1828,12 +1857,186 @@ test('use this computer resolves the existing pairing once without launching a s
       prepareWorkspace(homeUrl)
       publication = {endpoint:origin, enabled:true, account:'owner', deviceId:'this-device'}
       serverProc = webProc = null
-      writeStatus({phase:'stopped',url:''})`)
+      writeStatus({phase:'stopped',url:'',hostOnline:false})`)
+    if (changed === 'paused') f.run('publication.enabled = false')
+    if (changed === 'locked') f.run("publication = null; sharingError = 'locked'")
+    if (changed === 'stopped-lan') f.run('publication = null; pendingNetwork = {enabled:true}')
     await f.invokeWorkspace('open-this-computer')
-    assert.deepEqual(f.loads, [url])
-    assert.equal(f.read('resume').destination, remote)
+    assert.deepEqual(f.loads, [f.run('homeUrl') + '?local'])
+    assert.equal(f.read('resume').destination, 'direct')
     assert.equal(f.run('serverProc || webProc'), null)
-    f.run("win.webContents.mainFrame.url = origin + '/__dsh_console__/index.html'")
+    assert.equal(f.run('publication?.enabled'), changed === 'offline' ? true : changed === 'paused' ? false : undefined)
+    assert.equal(f.invokeWorkspace('take-workspace-computer', 'owner'), undefined)
+  }
+})
+
+function enterDirectPage(f) {
+  f.run(`win.webContents.mainFrame.url = directUrl
+    win.webContents.getURL = () => win.webContents.mainFrame.url
+    prepareWorkspace(directUrl)
+    managerConnection = ''
+    managerOpenedFromLocal = false`)
+}
+
+test('offline publication keeps the same local Host, checks the bundled frame and reconnects without credentials', async t => {
+  const f = await desktopFixture(t, 'read', { published: true })
+  const sent = []
+  const received = []
+  const process = f.children.at(-1)
+  process.connected = true
+  process.send = (message, done) => {
+    sent.push(message)
+    if (message.type === 'xw-local-open') process.emit('message', { type: 'xw-local-ready', id: message.id })
+    done()
+  }
+  f.context.receive = (...args) => received.push(args)
+  f.run(`win.webContents.mainFrame.send = receive
+    writeStatus({hostDeviceId:'host-1',hostStatus:'ready',hostOnline:false,
+      hostHealth:{localIpc:true},hostBackends:[{backend:'claude',installed:true},{backend:'absent',installed:false}]})`)
+  await assert.rejects(f.invokeWorkspace('local-describe'), /本机工作区/)
+  await assert.rejects(f.invokeWorkspace('local-open'), /断开/)
+  await assert.rejects(f.invoke('local-open'), /断开/)
+  assert.equal(sent.length, 0)
+  enterDirectPage(f)
+  assert.equal((await f.invokeWorkspace('local-describe')).online, true)
+  const id = await f.invokeWorkspace('local-open')
+  const status = f.invoke('host-sharing')
+  assert.equal(status.localHost.current, true)
+  assert.equal(status.localHost.status, 'ready')
+  assert.deepEqual([...status.localHost.backends], ['claude'])
+  assert.equal(status.target.online, false)
+  assert.equal(status.target.enabled, true)
+  assert.equal(status.claudeDesktop.localOnly, false)
+  assert.equal(f.invokeWorkspace('host-status').hostDeviceId, 'local-desktop')
+  assert.equal(f.invokeWorkspace('host-status').claudeDesktopSetup, 'off')
+  assert.equal(f.children.length, 1)
+  assert.equal(f.env().XW_DESKTOP_LOCAL_IPC, '1')
+  assert.equal(f.env().XW_DESKTOP_LOCAL_ONLY, '0')
+  f.run('writeStatus({hostOnline:true})')
+  assert.equal(f.invoke('host-sharing').target.online, true)
+  await f.invokeWorkspace('local-send', id, new Uint8Array([1,2]))
+  assert.equal(sent.at(-1).data, 'AQI=')
+  assert.throws(() => f.invoke('local-send', id, new Uint8Array([3])), /断开/)
+  f.run("win.webContents.mainFrame.url = origin + '/__dsh_console__/index.html'")
+  assert.throws(() => f.invokeWorkspace('local-send', id, new Uint8Array([3])), /断开/)
+  process.emit('message', { type: 'xw-local-data', id, data: 'AQI=' })
+  assert.deepEqual(received, [])
+  enterDirectPage(f)
+  const next = await f.invokeWorkspace('local-open')
+  assert.notEqual(next, id)
+  assert.throws(() => f.invokeWorkspace('local-send', id, new Uint8Array([3])), /断开/)
+  process.emit('message', { type: 'xw-local-data', id: next, data: 'AQI=wrong' })
+  assert.equal(f.invoke('host-sharing').localHost.current, false)
+  assert.equal(received.at(-1).length, 2, 'malformed data closes the channel without forwarding any bytes')
+})
+
+test('cancel leaves the Host alone, stopping sharing keeps local history and starts an isolated Host without a grant', async t => {
+  const f = await desktopFixture(t, 'read', { published: true })
+  enterDirectPage(f)
+  const history = path.join(f.profile, 'local-history')
+  fs.writeFileSync(history, 'synthetic session')
+  f.run('sharing = { pause() {} }')
+  f.context.fetch = async () => ({ json: async () => ({ status: 'ready', localIpc: true, online: false,
+    hostDeviceId: 'local-desktop', acp: { claudeDesktopMode: 'read', availableBackends: ['claude'] } }) })
+  const target = { id: f.owner.id }
+  assert.equal(await f.invoke('change-host-sharing', 'stop', target), false)
+  assert.equal(f.owner.enabled, true)
+  assert.equal(f.stops.length, 0)
+  f.answer = 1
+  assert.equal(await f.invoke('change-host-sharing', 'stop', target), true)
+  assert.equal((await f.invokeWorkspace('local-describe')).online, true)
+  assert.deepEqual(f.stops, ['host'])
+  assert.equal(f.children.length, 2)
+  assert.equal(f.owner.enabled, false)
+  assert.equal(f.env().XW_DESKTOP_LOCAL_ONLY, '1')
+  assert.equal(f.env().XW_DESKTOP_HOST, '0')
+  assert.equal(f.env().DSH_SERVER_URL, '')
+  assert.equal(f.env().DSH_SERVER_PASSWORD, '')
+  assert.equal(f.env().DSH_SERVER_ACCOUNT, '')
+  assert.equal(f.access().localOnly, true)
+  assert.equal(f.access().mode, 'read')
+  assert.equal(f.access().canRequestText, true)
+  assert.equal(f.invoke('host-sharing').target.status, 'stopped')
+  assert.equal(f.invoke('host-sharing').localHost.status, 'ready')
+  assert.equal(fs.readFileSync(history, 'utf8'), 'synthetic session')
+  assert.deepEqual(f.prompts.map(item => item.defaultId), [0, 0])
+})
+
+test('locked sharing cannot prevent local startup, expose credentials or silently enable LAN', async t => {
+  const f = serviceFixture(t, { host: true })
+  enterDirectPage(f)
+  f.run(`serverProc = webProc = null
+    sharingError = 'locked'
+    startHostMonitor = () => {}
+    dshMaintenance.runtimeForStart = () => null
+    writeStatus({phase:'stopped', hostStatus:'stopped',hostOnline:false})`)
+  f.context.fetch = async () => ({ json: async () => ({ status: 'ready', localIpc: true, online: false }) })
+  const [a,b] = await Promise.all([f.invokeWorkspace('local-describe'), f.invokeWorkspace('local-describe')])
+  assert.ok(a.online && b.online)
+  assert.equal(f.children.length, 1)
+  assert.equal(f.children[0].env.XW_DESKTOP_LOCAL_ONLY, '1')
+  assert.equal(f.children[0].env.DSH_SERVER_PASSWORD, '')
+  assert.equal(f.run('serverProc || webProc'), null)
+  assert.equal(f.invoke('host-sharing').error, 'locked')
+  assert.equal(f.invoke('host-sharing').target, null)
+  assert.equal(f.run('state.hostOnline'), false)
+  assert.equal(f.run('state.phase'), 'stopped')
+})
+
+test('a failed local workspace can retry from settings without navigating away from its drafts', async t => {
+  const f = fixture(t)
+  enterDirectPage(f)
+  const messages = []
+  f.context.record = (...args) => messages.push(args)
+  f.run(`settingsAttached = true
+    win.webContents.send = record
+    publication = {enabled:false}
+    writeStatus({hostStatus:'error'})
+    saveResume({destination:'direct'})`)
+  f.pending()
+  await f.invoke('open-this-computer')
+  assert.equal(f.loads.length, 0)
+  assert.equal(f.draft.text, '待发送')
+  assert.equal(f.prompts.length, 0)
+  const retry = messages.find(([type]) => type === 'desktop:open-workspace-computer')
+  assert.deepEqual({ ...retry[1] }, {endpoint:'xw-local://desktop',account:'本机',deviceId:'local-desktop',action:'connect'})
+  assert.equal(f.run('publication.enabled'), false)
+})
+
+test('self-host settings do not replace the direct destination while viewing this computer', async t => {
+  const f = fixture(t)
+  enterDirectPage(f)
+  f.run(`publication = {enabled:false}
+    saveResume({destination:'direct'})
+    replaceServices = async () => {}`)
+  await f.invoke('server-configure', { enabled:false, address:'', port: 19001 })
+  assert.equal(f.read('resume').destination, 'direct')
+  assert.equal(f.run('managerOpenedFromLocal'), false)
+  assert.equal(f.run('managerConnection'), '')
+})
+
+test('a revoked publication releases its terminal and the next local open does not reauthorize', async t => {
+  const f = await desktopFixture(t, 'read', { published:true })
+  enterDirectPage(f)
+  let stopped = false
+  f.context.terminal = { running:true, endpoint:'mock', stop() { stopped = true } }
+  f.run('sharing = { pause() {} }; sharedCodex = terminal')
+  f.children.at(-1).emit('message', { type:'xw-host-unauthorized' })
+  assert.equal(stopped, true)
+  assert.equal(f.owner.enabled, false)
+  f.context.fetch = async () => ({ json: async () => ({ status:'ready', online:false, localIpc:true }) })
+  assert.equal((await f.invokeWorkspace('local-describe')).online, true)
+  assert.equal(f.env().XW_DESKTOP_LOCAL_ONLY, '1')
+  assert.equal(f.env().XW_CODE_CODEX_ENDPOINT, undefined)
+  assert.equal(f.invoke('host-sharing').target.enabled, false)
+  assert.equal(f.prompts.length, 0)
+})
+
+test('an older pending selection cannot select a replaced, paused or different account pairing', t => {
+  for (const changed of ['none', 'account', 'paused', 'replaced']) {
+    const f = fixture(t)
+    f.run(`publication = {endpoint:origin, enabled:true, account:'owner', deviceId:'this-device'}
+      computerSelection.set({url:win.webContents.mainFrame.url,account:'owner',deviceId:'this-device'})`)
     if (changed === 'paused') f.run('publication.enabled = false')
     if (changed === 'replaced') f.run("publication.deviceId = 'replacement'")
     assert.equal(f.invokeWorkspace('take-workspace-computer', changed === 'account' ? 'different' : 'owner'),
@@ -1847,9 +2050,10 @@ test('computer routing never resumes a paused share, overrides a damaged owner o
   const base = { network: { enabled: false } }
   assert.equal(computerRoute(base), 'private')
   assert.equal(computerRoute({ ...base, ready: true }), 'running')
-  assert.equal(computerRoute({ network: { enabled: true } }), 'network')
-  assert.equal(computerRoute({ ...base, ready: true, publication: { enabled: false } }), 'paused')
-  assert.equal(computerRoute({ ...base, ready: true, sharingError: 'failed' }), 'locked')
+  assert.equal(computerRoute({ network: { enabled: true } }), 'direct')
+  assert.equal(computerRoute({ ...base, ready: true, publication: { enabled: false } }), 'direct')
+  assert.equal(computerRoute({ ...base, ready: true, sharingError: 'failed' }), 'direct')
+  assert.equal(computerRoute({ ...base, ready: true, publication: { enabled: true } }), 'direct')
   const selection = workspaceSelection()
   selection.set({ url: remote, account: 'owner', deviceId: 'this-device' })
   assert.equal(selection.take(local, 'owner'), null)
@@ -1965,8 +2169,9 @@ test('after unpairing a running LAN service, only explicit maintenance retries r
     ensureSharedCodex = async () => note('preferences')
     startHost = async () => { note('host'); return {mode:'real'} }`)
   await f.invoke('open-this-computer')
-  assert.deepEqual(events, ['tools'])
-  assert.equal(f.loads.length, 0)
+  assert.deepEqual(events, [])
+  assert.deepEqual(f.loads, [f.run('directUrl')])
+  f.run('settingsView = {webContents:manager}')
   await f.invoke('host-retry')
-  assert.deepEqual(events, ['tools', 'preferences', 'host'])
+  assert.deepEqual(events, ['preferences', 'host'])
 })

@@ -1,0 +1,37 @@
+.archive-notice {
+  display: flex;
+  align-items: center;
+  flex: none;
+  gap: 4px;
+  min-height: 44px;
+  margin: 4px 0;
+  padding: 0 4px 0 12px;
+  border-radius: 12px;
+  background: var(--bg-elevated);
+  color: var(--text);
+  font-size: 13px;
+}
+
+.shell-main > .archive-notice { margin: 4px 12px 6px; }
+.archive-notice[data-state=success] { background: var(--success-soft); color: var(--connection-ok); }
+.archive-notice[data-state=failure] { background: var(--danger-soft); color: var(--danger); }
+.archive-notice > span { flex: 1; min-width: 0; overflow-wrap: anywhere; padding-block: 6px; }
+.archive-notice-title {
+  display: block;
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+  font-size: var(--type-caption);
+}
+.archive-notice button {
+  flex: none;
+  display: grid;
+  place-items: center;
+  min-width: 44px;
+  min-height: 44px;
+  padding-inline: 6px;
+  border-radius: 8px;
+  color: inherit;
+  font-weight: 600;
+}
+.archive-notice button:hover { background: color-mix(in srgb, currentColor 8%, transparent); }

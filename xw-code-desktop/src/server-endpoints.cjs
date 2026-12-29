@@ -10,7 +10,7 @@ function serverOrigin(value) {
 
 function restoreWorkspace(saved = {}) {
   const origin = serverOrigin(saved.destination)
-  const destination = origin || (saved.destination === 'local' ? 'local' : 'home')
+  const destination = origin || (['local', 'direct'].includes(saved.destination) ? saved.destination : 'home')
   // Editions before the endpoint list only stored the last destination.
   const bookmarks = Array.isArray(saved.endpoints) ? saved.endpoints : [origin]
   const endpoints = [...new Set(bookmarks.map(serverOrigin).filter(Boolean))]

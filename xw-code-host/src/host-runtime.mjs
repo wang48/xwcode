@@ -2,6 +2,7 @@ import { HostPluginRuntime as UpstreamRuntime } from '../vendor/ds-harness-remot
 import { ServerApiError } from '../vendor/ds-harness-remote/dist/server-api.js'
 import { loadNodeRtcFactory } from '../vendor/ds-harness-remote/dist/werift-rtc.js'
 import { desktopRtcFactory } from './desktop-rtc.mjs'
+import { desktopLocalPeer } from './desktop-local.mjs'
 import { hostExtension } from '../../xw-code-web/app/src/lib/host-runtime-capabilities.ts'
 import { createTaskPushReporter, harnessTaskListener } from './task-push.mjs'
 import { createEvent } from '@dsh-remote/protocol'
@@ -15,7 +16,8 @@ export class HostPluginRuntime extends UpstreamRuntime {
   }
 
   async start() {
-    if (!this.config.forceRelay) {
+    const localOnly = this.config.desktopIpc && !this.serverApi
+    if (!localOnly && !this.config.forceRelay) {
       this.rtc = await (process.env.XW_DESKTOP_RTC === '1'
         ? desktopRtcFactory(process, () => { this.config.forceRelay = true })
         : loadNodeRtcFactory({ routeTargets: [this.config.serverUrl] })).catch(() => undefined)
@@ -51,12 +53,22 @@ export class HostPluginRuntime extends UpstreamRuntime {
     // The pinned runtime otherwise starts ACP in the background after enabling
     // it. The first connected client can then cache an unavailable Claude for
     // the whole connection. Settle local discovery before advertising it.
-    if (this.acp.enabledBackends().includes('claude')) await this.acp.start()
-    await super.start()
+    if (localOnly || this.acp.enabledBackends().includes('claude')) await this.acp.start()
+    if (localOnly) {
+      // The upstream start() always loads or creates a device key, even
+      // without a server. Only initialize the local parts of this runtime.
+      if (this.closed) throw new Error('Host is closed')
+      await this.codex.start()
+      if (this.localGateway) this.harnessVersion = await this.readHarnessVersion()
+    } else await super.start()
+    if (this.config.desktopIpc) {
+      this.localPeer = desktopLocalPeer(process, (context, publish) => this.connections.createRouter(context, publish))
+    }
     const notify = (event, backend) => {
-      if (!this.closed && this.connections.connectionCount()) {
-        void this.connections.send(createEvent(event, { backend })).catch(() => {})
-      }
+      if (this.closed) return
+      const message = createEvent(event, { backend })
+      void this.localPeer?.send(message)
+      if (this.connections.connectionCount()) void this.connections.send(message).catch(() => {})
     }
     // Only signal staleness. Peers read the complete, sanitized multi-window snapshot.
     this.codex.onAccountQuotaChanged = () => notify('xw.accountQuota.changed', 'codex')
@@ -74,6 +86,8 @@ export class HostPluginRuntime extends UpstreamRuntime {
   }
 
   async close() {
+    await this.localPeer?.close()
+    this.localPeer = undefined
     this.stopCatalogObserver?.()
     this.stopCatalogObserver = undefined
     this.stopTaskObserver?.()

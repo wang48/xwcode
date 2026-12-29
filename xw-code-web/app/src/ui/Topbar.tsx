@@ -91,13 +91,15 @@ export function Topbar({
   const isChatScreen = isMobile && screen === 'chat'
   const showScope = isMobile && screen === 'sessions' && Boolean(host && account)
   const hostLabel = (showScope ? scopeLabel : host?.name) ?? (account ? '我的电脑' : '登录 XW Code')
-  const hostDescription = showScope ? '切换电脑，当前显示' + hostLabel + '的会话' : host ? '切换电脑，正在使用 ' + host.name : hostLabel
+  const hostDescription = showScope ? '切换电脑，当前显示' + hostLabel + '的会话' : host
+    ? '切换电脑，' + (connection === 'connected' ? '正在使用 ' : '') + host.name : hostLabel
   const hostStatus = isMobile && connection !== 'connected' && host ? '电脑' + CONNECTION_LABEL[connection] : undefined
   const subtitle = [isChatScreen && previewInstance && '预览', workspace?.title,
     isChatScreen && host?.name, session && backendLabel(backendOf(session)), hostStatus].filter(Boolean).join(' · ')
   const hostState = host ? connection : 'idle'
   const indicatorState = !host || serverHealth.state === 'error' ? serverHealth.state : hostState
-  const indicatorLabel = host ? `${serverHealth.label}，电脑${CONNECTION_LABEL[hostState]}` : serverHealth.label
+  const indicatorLabel = window.desktopLocalHost ? '本机' + CONNECTION_LABEL[hostState]
+    : host ? `${serverHealth.label}，电脑${CONNECTION_LABEL[hostState]}` : serverHealth.label
 
   return (
     <header className={isChatScreen ? 'topbar topbar-chat' : 'topbar'} data-mobile-home={isMobile && !isChatScreen || undefined}>
@@ -147,7 +149,7 @@ export function Topbar({
         ) : null}
       </div>
       {sharedDshWindow}
-      {isChatScreen && !isMock && <PwaInstallAction placement="toolbar" />}
+      {isChatScreen && !isMock && !window.desktopLocalHost && <PwaInstallAction placement="toolbar" />}
       {isChatScreen && <HostMenuButton placement="chat" label={hostLabel} description={hostDescription}
         connection={indicatorState} statusLabel={indicatorLabel}
         open={pickerOpen} busy={switchingHostId !== undefined} onClick={() => onOpenHostPicker()} />}

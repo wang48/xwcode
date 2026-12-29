@@ -27,6 +27,7 @@ import {
   type StoredCredentials,
 } from './identity.js'
 import { RemoteConnection } from './connection.js'
+import { desktopDirectory, desktopDevice, desktopScope } from './desktop-transport.js'
 import { SignInRequiredError, toReadableError } from './errors.js'
 import type {
   AccountInfo,
@@ -95,7 +96,7 @@ class BrowserRemoteClient implements RemoteClient {
   private readonly children = new Set<BrowserRemoteClient>()
   private clientGroup?: string
 
-  constructor(options: ConnectOptions = {}, owner?: BrowserRemoteClient) {
+  constructor(options: ConnectOptions = {}, owner?: BrowserRemoteClient, private readonly local?: DesktopLocalHost) {
     this.options = { ...options }
     this.owner = owner ?? this
   }
@@ -145,6 +146,7 @@ class BrowserRemoteClient implements RemoteClient {
   async restore(): Promise<AccountInfo | undefined> {
     if (this !== this.owner) return this.owner.getAccount()
     if (this.disposed) return undefined
+    if (this.local) return this.account = { ...desktopScope }
     const identity = loadIdentity()
     const stored = loadCredentials()
     if (identity === undefined || stored === undefined) return undefined
@@ -186,6 +188,7 @@ class BrowserRemoteClient implements RemoteClient {
   }
 
   async login(input: LoginInput): Promise<AccountInfo> {
+    if (this.local) throw new Error('请在「我的电脑」中连接其他设备。')
     if (this !== this.owner) return this.owner.login(input)
     const serverUrl = normalizeServerUrl(input.serverUrl ?? this.options.serverUrl ?? defaultServerUrl())
     const api = new ServerApi(serverUrl)
@@ -207,6 +210,7 @@ class BrowserRemoteClient implements RemoteClient {
   }
 
   async loginLocal(): Promise<AccountInfo | undefined> {
+    if (this.local) return this.restore()
     if (this !== this.owner) return this.owner.loginLocal()
     const authorize = (window as Window & { desktopLocalLogin?: () => Promise<AccountLogin> }).desktopLocalLogin
     if (!authorize) return undefined
@@ -248,6 +252,7 @@ class BrowserRemoteClient implements RemoteClient {
   }
 
   async logout(): Promise<void> {
+    if (this.local) return this.disconnect()
     if (this !== this.owner) return this.owner.logout()
     this.cancelConnecting()
     this.resetGroup()
@@ -271,6 +276,7 @@ class BrowserRemoteClient implements RemoteClient {
   }
 
   async listHosts(): Promise<RemoteHostInfo[]> {
+    if (this.local) return desktopDirectory(this.local)
     const owner = this.owner
     const account = owner.account
     return this.authorized(async api => {
@@ -283,8 +289,9 @@ class BrowserRemoteClient implements RemoteClient {
     })
   }
 
-  listHostSummaries() {
-    return this.authorized(api => api.hostSummaries())
+  listHostSummaries(channelIds?: readonly string[]) {
+    if (this.local) return desktopDirectory(this.local)
+    return this.authorized(api => api.hostSummaries(channelIds))
   }
 
   hostRuntimeCapabilities() {
@@ -313,7 +320,8 @@ class BrowserRemoteClient implements RemoteClient {
 
   private async connectNow(host: RemoteHostInfo, generation: number): Promise<void> {
     if (generation !== this.connectionGeneration) throw new Error('已取消连接。')
-    if (host.identityKey.length === 0) throw new Error('This Host has no published identity key and cannot be connected safely.')
+    if (this.local && host.deviceId !== desktopDevice) throw new Error('本机工作区仅能连接这台电脑。')
+    if (!this.local && host.identityKey.length === 0) throw new Error('This Host has no published identity key and cannot be connected safely.')
     if (this.disposed) throw new Error('The remote client was disposed.')
     if (this.connection !== undefined) {
       const previous = this.connection
@@ -323,24 +331,10 @@ class BrowserRemoteClient implements RemoteClient {
       await previous.close().catch(() => undefined)
       if (generation !== this.connectionGeneration) throw new Error('已取消连接。')
     }
-    const credentials = await this.owner.ensureCredentials()
+    const source = this.local ? { local: this.local, ...desktopScope } : await this.remoteOptions()
     if (generation !== this.connectionGeneration) throw new Error('已取消连接。')
-    const identity = this.owner.identity ?? loadIdentity()
-    if (identity === undefined) throw new Error('The device identity is missing. Sign in again.')
-    this.owner.identity = identity
     const connection = new RemoteConnection({
-      clientGroup: this.owner.clientGroup,
-      forceRelay: this.options.forceRelay,
-      serverUrl: credentials.serverUrl,
-      account: credentials.account,
-      identity,
-      host,
-      accessToken: credentials.accessToken,
-      refreshAccessToken: async () => {
-        const next = await this.owner.refreshCredentials()
-        if (next === undefined) throw new Error('Your session expired. Sign in again.')
-        return next.accessToken
-      },
+      ...source, host,
       onEvent: event => {
         if (this.connection === connection) this.emitEvent(event)
       },
@@ -363,6 +357,26 @@ class BrowserRemoteClient implements RemoteClient {
       if (this.connection === connection) this.connection = undefined
       await connection.close().catch(() => undefined)
       throw toReadableError(error)
+    }
+  }
+
+  private async remoteOptions() {
+    const credentials = await this.owner.ensureCredentials()
+    const identity = this.owner.identity ?? loadIdentity()
+    if (identity === undefined) throw new Error('The device identity is missing. Sign in again.')
+    this.owner.identity = identity
+    return {
+      clientGroup: this.owner.clientGroup,
+      forceRelay: this.options.forceRelay,
+      serverUrl: credentials.serverUrl,
+      account: credentials.account,
+      identity,
+      accessToken: credentials.accessToken,
+      refreshAccessToken: async () => {
+        const next = await this.owner.refreshCredentials()
+        if (next === undefined) throw new Error('Your session expired. Sign in again.')
+        return next.accessToken
+      },
     }
   }
 
@@ -745,4 +759,8 @@ class BrowserRemoteClient implements RemoteClient {
 /** Build a `RemoteClient`. Performs no I/O until `restore()`/`login()` is called. */
 export function createRemoteClient(options?: ConnectOptions): RemoteClient {
   return new BrowserRemoteClient(options)
+}
+
+export function createDesktopClient(bridge: DesktopLocalHost): RemoteClient {
+  return new BrowserRemoteClient({}, undefined, bridge)
 }

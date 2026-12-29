@@ -15,6 +15,9 @@ const load = compileFunction(code, ['module', 'require', 'process', 'setInterval
 
 function fixture(options: {
   published?: boolean
+  ipc?: boolean
+  localOnly?: boolean
+  missingPipe?: boolean
   failStart?: boolean
   failBind?: boolean
   failClose?: boolean
@@ -23,7 +26,12 @@ function fixture(options: {
   const events: string[] = []
   const output: string[] = []
   const proc = Object.assign(new EventEmitter(), {
-    argv: ['node', 'standalone'], env: options.published ? { XW_DESKTOP_HOST: '1' } : {}, cwd: () => '/', execPath: process.execPath,
+    argv: ['node', 'standalone'], env: {
+      ...(options.published && { XW_DESKTOP_HOST: '1' }),
+      ...(options.ipc && { XW_DESKTOP_LOCAL_IPC: '1' }),
+      ...(options.localOnly && { XW_DESKTOP_LOCAL_ONLY: '1', DSH_SERVER_URL: 'invalid' }),
+    }, cwd: () => '/', execPath: process.execPath,
+    ...(options.ipc && !options.missingPipe && { send: () => {} }),
     exitCode: 0, exit: (code: number) => { events.push(`exit ${code}`) },
   })
   const server = Object.assign(new EventEmitter(), {
@@ -45,10 +53,18 @@ function fixture(options: {
   let update: () => void
   let handle: (req: object, res: object) => void
   let status = {}
+  let config: { desktopIpc: boolean; serverUrl?: string; hostControl: { enabled: boolean } }
+  function remoteOnly() {
+    if (options.localOnly) throw new Error('unexpected server bootstrap or identity access')
+  }
   const mocks = {
+    PLUGIN_VERSION: 'fixture-host',
     existsSync: () => false, mkdir: async () => {}, hostPath: () => '/',
     createServer: (listener: typeof handle) => { handle = listener; return server }, DEFAULT_REMOTE_SERVER_URL: 'https://example.invalid',
-    desktopBootstrap: async () => ({ endpoint: 'https://example.invalid', account: 'test', deviceId: 'test', operation: 'run' }),
+    desktopBootstrap: async () => {
+      remoteOnly()
+      return { endpoint: 'https://example.invalid', account: 'test', deviceId: 'test', operation: 'run' }
+    },
     unlockDesktopStore() {},
     normalizeServerUrl: (url: string) => new URL(url).origin,
     diagnosticOutput: () => (line: string) => output.push(line),
@@ -57,10 +73,12 @@ function fixture(options: {
       if (options.failClose) throw new Error('log close failed')
     } }),
     SafeLogger: class { error(message: string) { output.push(message) } },
-    IdentityStore: class { directory = '/'; async loadOrCreate() { return { deviceId: 'test' } } },
-    ServerCredentialStore: class { async load() { return { account: 'test', authorizationMethod: 'owned_device', refreshTokenExpiresAt: Infinity } } },
-    HostServerApi: class { bindIdentity() {} async loadStoredPolicy() {} },
+    IdentityStore: class { directory = '/'; async loadOrCreate() { remoteOnly(); return { deviceId: 'test' } } },
+    ServerCredentialStore: class { constructor() { remoteOnly() } async load() { return { account: 'test', authorizationMethod: 'owned_device', refreshTokenExpiresAt: Infinity } } },
+    HostServerApi: class { constructor() { remoteOnly() } bindIdentity() {} async loadStoredPolicy() {} },
     HostPluginRuntime: class {
+      constructor(options: typeof config) { config = options }
+      localHarnessVersion() { return 'fixture-gateway' }
       hostStatus() { return status }
       acpStatus() {}
       async start() {
@@ -88,8 +106,50 @@ function fixture(options: {
     handle({ method: 'GET', url: '/health' }, { writeHead() {}, end(value: string) { body = value } })
     return JSON.parse(body)
   }
-  return { startHost: entry.exports.startHost, events, output, proc, health }
+  return { startHost: entry.exports.startHost, events, output, proc, health, config: () => config }
 }
+
+test('desktop IPC-only Host skips pairing and credentials and shuts down with the parent in both runtimes', async () => {
+  for (const gateway of [undefined, {}]) {
+    const f = fixture({ ipc: true, localOnly: true, published: true })
+    await f.startHost(gateway)
+    assert.equal(f.config().serverUrl, undefined)
+    assert.equal(f.config().hostControl.enabled, false)
+    assert.equal(f.config().desktopIpc, true)
+    const status = f.health({})
+    assert.equal(status.status, 'ready')
+    assert.equal(status.localIpc, true)
+    assert.equal(status.hostDeviceId, 'local-desktop')
+    assert.equal(status.clientVersion, 'fixture-host')
+    assert.equal(status.harnessVersion, gateway ? 'fixture-gateway' : undefined)
+    assert.equal(status.online, false)
+    assert.equal(status.harness, !!gateway)
+    assert.equal(status.account, undefined)
+    f.proc.emit('disconnect')
+    await new Promise(resolve => setImmediate(resolve))
+    assert.deepEqual(f.events, ['runtime.start', 'listen', 'clearInterval', 'health.close', 'runtime.close', 'log.end', 'exit 0'])
+  }
+})
+
+test('desktop IPC is explicit and cannot silently switch a local-only Host to remote service', async () => {
+  for (const options of [{ ipc: false }, { ipc: true, missingPipe: true }]) {
+    const denied = fixture({ ...options, localOnly: true })
+    await denied.startHost()
+    assert.deepEqual(denied.events, ['log.end'])
+    assert.match(denied.output.at(-1)!, /requires parent IPC/)
+    const ordinary = fixture(options)
+    await ordinary.startHost()
+    assert.equal(ordinary.health({}).localIpc, undefined)
+  }
+  const f = fixture({ ipc: true, published: true })
+  await f.startHost()
+  const status = f.health({ online: false, reconnecting: true, error: 'CONNECTION_FAILED' })
+  assert.equal(status.localIpc, true)
+  assert.equal(status.hostDeviceId, 'test')
+  assert.equal(status.status, 'ready')
+  assert.equal(f.config().serverUrl, 'https://example.invalid')
+  assert.equal(f.config().hostControl.enabled, true)
+})
 
 test('published Host health distinguishes a terminal refresh lock from a retry without leaking raw errors', async () => {
   for (const embedded of [true, false]) {

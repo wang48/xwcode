@@ -74,6 +74,7 @@ import { SessionPreferences } from './session-preferences.js'
 import { sha256 } from '@noble/hashes/sha256'
 import { bytesToHex } from '@noble/hashes/utils'
 import { SecureTransport } from './secure-transport.js'
+import { DesktopTransport, desktopDevice } from './desktop-transport.js'
 import { createdSessionInfo, harnessTitle, toCodexModelOptions, toModelSelection, toSessionModels, withSessionModel } from './session-models.js'
 import { withFrameTransfers } from './transfer-core.js'
 import {
@@ -138,6 +139,7 @@ const CONTEXT_BREAKDOWN_TTL_MS = 5 * 60_000
 const CLIENT_VERSION = '0.5.21-web'
 
 export interface RemoteConnectionOptions {
+  local?: never
   serverUrl: string
   account: string
   identity: DeviceIdentity
@@ -150,6 +152,9 @@ export interface RemoteConnectionOptions {
   onEvent: (event: ChatEvent) => void
   onState: (state: ConnectionState, error?: Error) => void
 }
+
+type DesktopConnectionOptions = Pick<RemoteConnectionOptions, 'serverUrl' | 'account' | 'host' | 'onState' | 'onEvent'> &
+  { local: DesktopLocalHost }
 
 interface HistorySnapshot {
   messages: ChatMessage[]
@@ -180,7 +185,7 @@ interface ModelWindowCacheEntry {
 export class RemoteConnection {
   private core?: RemoteClientCore
   private alpha?: HarnessAlphaClient
-  private transport?: AdaptiveTransport
+  private transport?: AdaptiveTransport | DesktopTransport
   private connecting?: AbortController
   private features?: RemoteHostFeatures
   private codexReadyTimer?: ReturnType<typeof setTimeout>
@@ -257,7 +262,7 @@ export class RemoteConnection {
 
   private readonly sidebarPreferences: SessionPreferences
 
-  constructor(private readonly options: RemoteConnectionOptions) {
+  constructor(private readonly options: RemoteConnectionOptions | DesktopConnectionOptions) {
     this.sidebarPreferences = new SessionPreferences(options.serverUrl, options.account, options.host)
   }
 
@@ -272,7 +277,7 @@ export class RemoteConnection {
 
   async connectionDetails() {
     const transport = this.transport
-    if (!transport || this.state !== 'connected' || this.closedByUser) return
+    if (!transport || transport instanceof DesktopTransport || this.state !== 'connected' || this.closedByUser) return
     const details = await hostConnectionDetails(transport, this.options.host.deviceId)
     if (transport === this.transport && !this.closedByUser) return details
   }
@@ -293,18 +298,22 @@ export class RemoteConnection {
     this.unsupportedCodexTails.clear()
     this.closedByUser = false
     this.setState('connecting')
-    const { identity, host } = this.options
+    const { host } = this.options
     let core: RemoteClientCore | undefined
     try {
-      const transport = await connectHostTransport(this.options, attempt.signal)
-      // AdaptiveTransport.connect() is idempotent while open. Don't let the
-      // secure stack reopen a carrier lost in between the two awaits.
-      if (attempt.signal.aborted || !transport.getStats().connected) {
-        await transport.close()
-        throw new Error('The remote connection closed during initialization.')
+      if (this.options.local) {
+        this.transport = new DesktopTransport(this.options.local)
+        core = new RemoteClientCore(this.transport, RPC_TIMEOUT_MS)
+      } else {
+        const transport = await connectHostTransport(this.options, attempt.signal)
+        // Never reopen a carrier lost before the secure handshake.
+        if (attempt.signal.aborted || !transport.getStats().connected) {
+          await transport.close()
+          throw new Error('The remote connection closed during initialization.')
+        }
+        this.transport = transport
+        core = new RemoteClientCore(new SecureTransport(transport, this.options.identity, host), RPC_TIMEOUT_MS)
       }
-      this.transport = transport
-      core = new RemoteClientCore(new SecureTransport(transport, identity, host), RPC_TIMEOUT_MS)
       this.core = core
       core.onEvent(event => {
         if (this.core !== core || !isRecord(event.data)) return
@@ -325,7 +334,7 @@ export class RemoteConnection {
       } catch (error) {
         // With the carrier still up, only Noise ran here. Fail closed on a
         // malformed handshake or pin mismatch, never retry it on another path.
-        if (!closed && transport.getStats().connected && !(error instanceof Error && /timed out/i.test(error.message))) {
+        if (!this.options.local && !closed && this.transport?.getStats().connected && !(error instanceof Error && /timed out/i.test(error.message))) {
           throw new Error('Host identity mismatch.')
         }
         throw closed ?? error
@@ -1680,7 +1689,7 @@ export class RemoteConnection {
   private inputReceipt(namespace: string, nativeId: string, text: string, images: PromptImage[], draftId?: string) {
     const digest = sha256.create().update(sha256(text))
     for (const { mediaType, data } of images) digest.update(sha256(mediaType)).update(sha256(data))
-    const scope = [namespace, this.options.serverUrl, this.options.identity.deviceId,
+    const scope = [namespace, this.options.serverUrl, this.options.local ? desktopDevice : this.options.identity.deviceId,
       this.options.host.membershipId, this.options.host.deviceId, nativeId]
     const key = JSON.stringify([...scope, bytesToHex(digest.digest())])
     const prefix = JSON.stringify(scope).slice(0, -1) + ','

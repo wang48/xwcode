@@ -146,7 +146,9 @@ select:focus-visible {
   *::after {
     animation-duration: 0.01ms !important;
     animation-iteration-count: 1 !important;
-    transition-duration: 0.01ms !important;
+    /* A nonzero duration implicitly transitions visibility on every child
+       and prevents immediate keyboard focus when a hidden panel returns. */
+    transition-duration: 0s !important;
     scroll-behavior: auto !important;
   }
 }

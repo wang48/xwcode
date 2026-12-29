@@ -77,7 +77,7 @@ export function isHarnessBackend(backend: AgentBackend): boolean {
 export function claudeModeHint(mode: ClaudeMode) {
   switch (mode) {
     case 'unavailable': return '请在主机的「设置 → 我的电脑 → Claude 桌面端」中点「启用」。'
-    case 'desktop-read-only': return '当前只能查看。请在原电脑的 XW Code「设置 → 我的电脑 → Claude 桌面端」中点「启用文字续聊」。若没有此按钮，请更新 Claude Code CLI 并登录，再停用并重新启用共享。'
+    case 'desktop-read-only': return '当前仅可查看 Claude 桌面端的 Code 会话。请在原电脑的「设置 → 我的电脑 → Claude 桌面端」检查能否启用文字续聊。'
     case 'desktop-text': return '仅可向已有的桌面端会话发送文字。新建会话、切换模型和使用工具需要 ACP 适配器。'
     case 'read-only': return '此主机尚未启用 Claude 输入。请检查主机上的 Claude CLI 登录、ACP 适配器和 Host 版本。'
     case 'acp': return undefined

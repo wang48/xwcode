@@ -36,4 +36,6 @@
 
 在 `docs/regressions.json` 更新已有问题或追加一条记录。使用稳定的英文短 ID，填写 `problem`、`expected` 和 `checks`。每个检查写成 `仓库相对路径#用例标题或唯一断言`，在文件中只能匹配一次。将新用例接入对应的测试命令。必要时添加 `manual`，写清设备、操作和可观察结果。已有提交填入 `history`。同一次修复尚无提交号时写 `"history": []` 并用 `baseline` 指明对照提交，后续可补上修复提交。执行 `node scripts/regressions.mjs --write` 生成说明，再运行对应场景及上述回归套件。
 
-单独复现浏览器场景时，在 `xw-code-web` 下执行 `node scripts/e2e-session-folds.mjs --match "paired computer"`。按用例名的连续子串筛选，没有匹配项会报错。部分用例沿用同一个页面前面的操作，可通过 `npm run verify` 复核完整流程。
+单独复现浏览器场景时，在 `xw-code-web` 下执行 `node scripts/e2e-session-folds.mjs --match "paired computer"`。可用多个子串选取一组用例，如 `--match "Clarity /" "Archives /" "Access UI /"`。任一子串没有匹配项会报错。部分用例沿用同一个页面前面的操作，可通过 `npm run verify` 复核完整流程。
+
+在仓库根目录执行 `node xw-code-desktop/verify/computer-settings.mjs` 可用模拟桌面接口检查设备、邀请、设置、维护与更新页面，需要 Web 浏览器测试依赖和 Chrome。构建 Web 后，在 `xw-code-desktop` 目录执行 `node_modules/.bin/electron verify/local-ipc-renderer.cjs` 可用隔离窗口检查本机直连及 Windows 菜单。两项均无需真实账号或共享设备。

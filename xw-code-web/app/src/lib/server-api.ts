@@ -215,10 +215,12 @@ export class ServerApi {
       isRecord(item) && item.role === 'host' && typeof item.deviceId === 'string')
   }
 
-  // Settings polls one directory snapshot, without fetching pairing keys or
-  // issuing a separate request per host. The Relay checks presence on removal.
-  async hostSummaries(): Promise<HostDirectoryEntry[]> {
+  // Presence comes from the directory snapshot. Only channels held by this
+  // workspace need a descriptor to verify that the device hasn't re-paired.
+  async hostSummaries(channelIds: readonly string[] = []): Promise<(HostDirectoryEntry | RemoteHostInfo)[]> {
+    const verify = new Set(channelIds)
     return Promise.all((await this.directoryRows()).map(async row => ({
+      ...(verify.has(row.deviceId) && await this.channelIdentity(row.deviceId)),
       deviceId: row.deviceId,
       name: typeof row.name === 'string' ? row.name : row.deviceId,
       platform: typeof row.platform === 'string' ? row.platform : 'unknown',
@@ -227,6 +229,21 @@ export class ServerApi {
       clientVersion: typeof row.clientVersion === 'string' ? row.clientVersion : undefined,
       harnessVersion: typeof row.harnessVersion === 'string' ? row.harnessVersion : undefined,
     })))
+  }
+
+  private async channelIdentity(deviceId: string) {
+    try {
+      const descriptor = record(await this.request(`/api/v1/devices/${encodeURIComponent(deviceId)}`), 'host descriptor')
+      const { membershipId, identityKey } = descriptor
+      if (descriptor.deviceId !== undefined && descriptor.deviceId !== deviceId) return
+      if (typeof membershipId === 'string' && membershipId && typeof identityKey === 'string' && identityKey) {
+        return { membershipId, identityKey }
+      }
+    } catch (error) {
+      // A stale or unavailable descriptor does not invalidate the list or
+      // prove that a session is connected. Still propagate login failures.
+      if (error instanceof ServerApiError && error.isUnauthorized) throw error
+    }
   }
 
   /**

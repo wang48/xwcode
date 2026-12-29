@@ -1,0 +1,96 @@
+.agent-availability {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px 14px;
+  min-width: 0;
+  padding: 12px 14px;
+  border: 1px solid var(--border-strong);
+  border-radius: 14px;
+  background: var(--bg-elevated);
+  color: var(--text);
+  font-size: 14px;
+  line-height: 1.5;
+  overflow-wrap: anywhere;
+}
+
+.composer-dock > .claude-access {
+  width: 100%;
+  max-width: var(--chat-max);
+  margin-inline: auto;
+  max-height: 42dvh;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+}
+
+.agent-availability .availability-copy {
+  display: grid;
+  gap: 3px;
+  flex: 1 1 280px;
+  min-width: 0;
+}
+
+.availability-copy strong, .availability-actions, .agent-availability button {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  font-weight: 600;
+}
+
+.availability-copy strong { font-size: 15px; }
+.availability-copy svg { flex-shrink: 0; }
+
+.agent-availability button {
+  justify-content: center;
+  min-height: 36px;
+  padding: 4px 12px;
+  border: 1px solid var(--border-strong);
+  border-radius: 10px;
+  background: var(--bg-elevated);
+  color: var(--text);
+  font-size: 14px;
+}
+
+.agent-availability button:hover { background: var(--bg-hover); }
+.agent-availability button:is(:disabled, [aria-disabled=true]) { cursor: wait; }
+.agent-availability :is(button, summary):focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+
+.agent-availability [role=alert], .agent-availability details { flex-basis: 100%; }
+.agent-availability [role=alert] { color: var(--danger); }
+.agent-availability.claude-access details { min-width: 0; margin: 0; }
+.agent-availability.claude-access summary {
+  width: fit-content;
+  padding-block: 6px;
+  color: var(--text);
+  font-size: 14px;
+  font-weight: 600;
+  cursor: pointer;
+}
+.agent-availability ol { margin: 4px 0 0; padding-inline-start: 1.4em; }
+.agent-availability li + li { margin-top: 5px; }
+.agent-availability code { display: block; margin-top: 6px; white-space: pre-wrap; }
+
+.model-availability {
+  margin-bottom: 4px;
+  padding: 8px 10px;
+  background: var(--warning-soft);
+  border-color: color-mix(in srgb, var(--warning) 65%, var(--text));
+}
+
+.model-availability .availability-copy {
+  max-height: max(72px, 18dvh);
+  overflow-y: auto;
+}
+
+.pop-error > span { min-width: 0; overflow-wrap: anywhere; }
+
+@media (max-width: 680px), (pointer: coarse) {
+  .agent-availability { padding: 10px 12px; gap: 6px; }
+  .agent-availability button { min-height: 44px; }
+  .agent-availability.claude-access summary { padding-block: 12px; }
+  .availability-actions { flex-wrap: wrap; }
+  .model-availability { padding: 6px 9px; }
+}

@@ -34,7 +34,7 @@ Codex 额度耗尽后，页面可能保持运行状态，重开会话时丢失�
 
 同名归档会话不易区分，恢复时可能选错项目或操作越权会话。
 
-**验收**　手机和桌面能按标题、目录或会话编号检索并恢复指定项。恢复前核对授权目录和归档编号，运行中的会话不能被强制归档。
+**验收**　手机和桌面能按标题、目录或会话编号检索并恢复指定项。恢复前核对授权目录和归档编号，运行中的会话不能被强制归档。归档、恢复时侧栏、首页和搜索立即一致，成功可撤销，失败回滚并保留草稿。退出后忽略旧回执。
 
 [0740308](https://github.com/wang48/xwcode/commit/0740308) · [e2e-session-folds.mjs](../xw-code-web/scripts/e2e-session-folds.mjs) · [write-control.test.ts](../xw-code-host/test/write-control.test.ts)
 
@@ -42,7 +42,7 @@ Codex 额度耗尽后，页面可能保持运行状态，重开会话时丢失�
 
 相同目录或相同工作区编号下的不同来源可能混在一起，创建空白对话也可能改变项目排序。
 
-**验收**　在项目行新建时保留指定来源和工作目录。空白对话留在原位置，首次真实对话后再按活动排序。
+**验收**　在项目行新建时保留指定来源和工作目录。空白对话留在原位置，首次真实对话后再按活动排序。新建窗口显示目标电脑、来源和目录，按来源分别保留选择。切换到不同路径或原目录编号被复用时，须重新选择。
 
 [0740308](https://github.com/wang48/xwcode/commit/0740308)、[60cb1f8](https://github.com/wang48/xwcode/commit/60cb1f8) · [e2e-session-folds.mjs](../xw-code-web/scripts/e2e-session-folds.mjs) · [smoke-lib.mjs](../xw-code-web/app/scripts/smoke-lib.mjs)
 
@@ -202,6 +202,14 @@ Codex 目标跨轮次执行时可能丢失输入控制权、收不到审批，�
 
 [7fbe26b](https://github.com/wang48/xwcode/commit/7fbe26b)、[bde0d79](https://github.com/wang48/xwcode/commit/bde0d79) · [smoke-lib.mjs](../xw-code-web/app/scripts/smoke-lib.mjs) · [e2e-session-folds.mjs](../xw-code-web/scripts/e2e-session-folds.mjs) · [server-endpoints.test.cjs](../xw-code-desktop/verify/server-endpoints.test.cjs)
 
+## camera-retry
+
+扫码遇到权限拒绝、摄像头不可用或播放失败时，用户难以判断如何重试。取消后的异步回执也可能重新占用摄像头。
+
+**验收**　区分请求中、扫描中和拒绝状态，提供重试与选择图片的提示。停止或切换图片后释放视频轨道，忽略迟到的授权和播放结果。
+
+对照 [f1879c8](https://github.com/wang48/xwcode/commit/f1879c8) · [pairing.test.cjs](../xw-code-desktop/verify/pairing.test.cjs)
+
 ## mobile-connect
 
 手机连接失败时可能保存错误地址或泄露配对参数。修改地址后重试还可能继续使用旧配对链接。
@@ -344,9 +352,9 @@ Codex 提问与普通聊天共用草稿，迟到的回答回执可能清空新�
 
 Codex 模型列表较长、加载缓慢或缓存到期时，菜单可能清空当前模型、只显示第一页或不能关闭。
 
-**验收**　按连接预热并刷新模型目录，加载完成前保留当前选择。手机可滚动到最后一个选项且能随时关闭。
+**验收**　按连接预热并刷新模型目录，加载完成前保留当前选择。手机可滚动到最后一个选项且能随时关闭。明确不可用时在输入区说明并可刷新、切换，保留草稿。列表不全或读取失败不能直接判定模型不可用。
 
-[84083ac](https://github.com/wang48/xwcode/commit/84083ac)、[3b336c4](https://github.com/wang48/xwcode/commit/3b336c4) · [smoke-lib.mjs](../xw-code-web/app/scripts/smoke-lib.mjs) · [e2e-session-folds.mjs](../xw-code-web/scripts/e2e-session-folds.mjs)
+[84083ac](https://github.com/wang48/xwcode/commit/84083ac)、[3b336c4](https://github.com/wang48/xwcode/commit/3b336c4) · [e2e-session-folds.mjs](../xw-code-web/scripts/e2e-session-folds.mjs) · [smoke-lib.mjs](../xw-code-web/app/scripts/smoke-lib.mjs)
 
 ## release-preflight
 
@@ -475,6 +483,16 @@ Claude 等 ACP 后端的后续项目可能无法显示，Windows 路径大小写
 **验收**　配置和凭据成对提交或回滚，候选启动失败恢复原服务，停止操作中止待启动任务。
 
 [60cb1f8](https://github.com/wang48/xwcode/commit/60cb1f8) · [service-config.test.cjs](../xw-code-desktop/verify/service-config.test.cjs) · [desktop-workspace.test.cjs](../xw-code-desktop/verify/desktop-workspace.test.cjs)
+
+## workspace-accessibility
+
+应用命令和连接操作混在文件菜单中，辅助文字偏小，浅深主题下状态、焦点和操作目标难以辨识。
+
+**验收**　应用和连接命令按目的分组，各平台连接入口一致。Windows 工作区支持 F10、方向键与 Esc。抽检两种主题的文字对比度、字号、按钮尺寸和无障碍名称，检查设置页缩放与窄窗布局。
+
+**复测**　检查 Windows 系统缩放与讲述人，使用键盘进入原生菜单并关闭。复核 macOS 和 Linux 系统菜单，确认系统角色、快捷键和命令目的地。
+
+对照 [f1879c8](https://github.com/wang48/xwcode/commit/f1879c8) · [e2e-session-folds.mjs](../xw-code-web/scripts/e2e-session-folds.mjs) · [desktop-workspace.test.cjs](../xw-code-desktop/verify/desktop-workspace.test.cjs) · [local-ipc-renderer.cjs](../xw-code-desktop/verify/local-ipc-renderer.cjs) · [settings-accessibility.mjs](../xw-code-desktop/verify/settings-accessibility.mjs)
 
 ## theme-switch
 
@@ -654,7 +672,7 @@ Claude 新窗口、归档、回退或导入状态变化后，网页可能仍向�
 
 **验收**　只读模式禁止发送和工具操作。升级文字续聊需要单独确认，取消或能力不足仍保持原权限。旧授权不能转给新账号或新配对。
 
-[7bc5b74](https://github.com/wang48/xwcode/commit/7bc5b74)、[f7196be](https://github.com/wang48/xwcode/commit/f7196be)、[0545915](https://github.com/wang48/xwcode/commit/0545915) · [claude-desktop.test.ts](../xw-code-host/test/claude-desktop.test.ts) · [desktop-workspace.test.cjs](../xw-code-desktop/verify/desktop-workspace.test.cjs)
+[7bc5b74](https://github.com/wang48/xwcode/commit/7bc5b74)、[f7196be](https://github.com/wang48/xwcode/commit/f7196be)、[0545915](https://github.com/wang48/xwcode/commit/0545915) · [claude-desktop.test.ts](../xw-code-host/test/claude-desktop.test.ts) · [e2e-session-folds.mjs](../xw-code-web/scripts/e2e-session-folds.mjs) · [computer-settings.mjs](../xw-code-desktop/verify/computer-settings.mjs) · [desktop-workspace.test.cjs](../xw-code-desktop/verify/desktop-workspace.test.cjs)
 
 ## claude-text
 
@@ -822,11 +840,11 @@ Codex 会话卸载后仍显示运行中、待回答或待审批，上一轮结�
 
 打开本机 Agent 需要先选择服务架构，已配对电脑还可能启动第二套服务或跳到其他电脑。
 
-**验收**　首次仅在本机创建工作区，已启用服务时复用它。已有配对按地址、账号和设备进入，暂停不自启，找不到设备时可重试或手选。
+**验收**　分开本机使用、允许远程访问和访问其他设备。已配对时通过桌面进程直连同一个 Host，远端离线不阻断本机。暂停或无法读取配对时只启动本机，不能恢复共享。目录按地址、账号和设备筛选，重试与切换不串用身份或旧请求。
 
-**复测**　从全新配置进入本机，退出后重开并核对设备身份。另用配对配置打开同一台电脑，更换账号、暂停共享各试一次，确认没有新增服务或自动恢复共享。
+**复测**　在隔离配置中用合成本机和目标设备，核对未共享、确认、取消、离线重试和切换。暂停时可进入本机，远端恢复后仍需明确同意才恢复共享。使用仅查看和文字续聊两种 Claude 授权检查可见会话和输入边界。
 
-[c265721](https://github.com/wang48/xwcode/commit/c265721) · [desktop-workspace.test.cjs](../xw-code-desktop/verify/desktop-workspace.test.cjs) · [e2e-session-folds.mjs](../xw-code-web/scripts/e2e-session-folds.mjs) · [run-verify.mjs](../xw-code-desktop/verify/run-verify.mjs)
+[c265721](https://github.com/wang48/xwcode/commit/c265721) · [desktop-workspace.test.cjs](../xw-code-desktop/verify/desktop-workspace.test.cjs) · [computer-settings.mjs](../xw-code-desktop/verify/computer-settings.mjs) · [e2e-picker-focus.mjs](../xw-code-web/scripts/e2e-picker-focus.mjs) · [smoke-lib.mjs](../xw-code-web/app/scripts/smoke-lib.mjs) · [workspace-resume.test.cjs](../xw-code-desktop/verify/workspace-resume.test.cjs) · [e2e-session-folds.mjs](../xw-code-web/scripts/e2e-session-folds.mjs) · [local-ipc-renderer.cjs](../xw-code-desktop/verify/local-ipc-renderer.cjs) · [desktop-local.test.ts](../xw-code-host/test/desktop-local.test.ts) · [standalone.test.ts](../xw-code-host/test/standalone.test.ts) · [host-transport.test.mjs](../xw-code-web/app/scripts/host-transport.test.mjs) · [run-verify.mjs](../xw-code-desktop/verify/run-verify.mjs)
 
 ## service-resume
 

@@ -31,6 +31,7 @@ export class HostConnections {
     private readonly root: RemoteClient,
     private readonly listHosts: () => Promise<RemoteHostInfo[]>,
     private readonly onDirectory: (hosts: RemoteHostInfo[]) => void,
+    private readonly direct = false,
   ) {}
 
   snapshot = () => this.channels
@@ -101,7 +102,7 @@ export class HostConnections {
         entry.host = target
         update('connected')
       },
-      failed: (error, stage) => update('error', connectionIssue(error, stage), stage),
+      failed: (error, stage) => update('error', connectionIssue(error, stage, this.direct), stage),
     })
     const entry: Entry = {
       host, client: channel, recovery, state: 'connecting',
@@ -118,7 +119,7 @@ export class HostConnections {
           // The in-flight rejection is handled by HostReconnect exactly once.
           if (recovery.inFlight && error) interrupted = error
           if (state === 'error' && recovery.inFlight) return
-          update(state, error && connectionIssue(error, 'host'))
+          update(state, error && connectionIssue(error, 'host', this.direct))
           recovery.schedule(error)
         }
       }),

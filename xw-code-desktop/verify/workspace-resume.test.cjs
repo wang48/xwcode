@@ -252,6 +252,20 @@ test('a remote workspace and its independent local service both survive an updat
   assert.deepEqual(f.read('network'), lan)
 })
 
+test('restoring a direct workspace never requires a working LAN listener or resumes a paused pairing', async t => {
+  for (const running of [true, false]) {
+    const f = fixture(t)
+    f.configure()
+    f.write('resume', { running, destination: 'direct' })
+    const d = desktop(f, { paired: 'paused', fail: running })
+    await d.ready()
+    assert.equal(d.current(), d.home + '?local')
+    assert.equal(d.events.includes('published-host'), false)
+    assert.equal(d.events.filter(event => event.startsWith('service:')).length, running ? 1 : 0)
+    assert.equal(f.read('resume').destination, 'direct')
+  }
+})
+
 test('invalid local settings do not start a listener, block independent pairing or overwrite the original file', async t => {
   const f = fixture(t)
   f.configure()

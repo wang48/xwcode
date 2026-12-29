@@ -2,7 +2,8 @@ import { useLayoutEffect, useMemo, useRef, useState } from 'react'
 import type { SessionInfo } from '../lib/types.js'
 import { IconArrowDown, IconPanelLeft } from './icons'
 
-const menus = { file: '文件', edit: '编辑', view: '视图', help: '帮助' } as const
+// Keep the IPC command "file" compatible with older Windows preloads.
+const menus = { file: '应用', edit: '编辑', view: '视图', connections: '连接', help: '帮助' } as const
 type MenuName = keyof typeof menus
 type Page = { section: string | null; sessionId?: string }
 
@@ -80,8 +81,50 @@ export function DesktopMenuBar({ section, sessionId, sessions, sidebarExpanded, 
   const forward = reachable(1)
   const toggleLabel = sidebarExpanded ? '收起会话列表' : '展开会话列表'
   const openMenu = window.desktopChrome?.openMenu
+  const toolbar = useRef<HTMLDivElement>(null)
+  const previousFocus = useRef<HTMLElement | null>(null)
+  useLayoutEffect(() => {
+    if (!openMenu) return
+    const activate = (event: KeyboardEvent) => {
+      if (event.key !== 'F10' || event.shiftKey || event.ctrlKey || event.metaKey || event.altKey ||
+          event.defaultPrevented || document.querySelector('dialog[open]')) return
+      event.preventDefault()
+      // Electron can omit relatedTarget when focus crosses a native view.
+      const origin = document.activeElement
+      if (origin instanceof HTMLElement && !toolbar.current?.contains(origin)) previousFocus.current = origin
+      toolbar.current?.querySelector<HTMLButtonElement>('[aria-haspopup]')?.focus()
+    }
+    document.addEventListener('keydown', activate)
+    return () => document.removeEventListener('keydown', activate)
+  }, [openMenu])
   return (
-    <div className="desktop-menu-bar" data-platform={window.desktopChrome?.platform} role="toolbar" aria-label="应用菜单与导航">
+    <div className="desktop-menu-bar" ref={toolbar} data-platform={window.desktopChrome?.platform} role="toolbar"
+      aria-label="应用菜单与导航" aria-keyshortcuts={openMenu ? 'F10' : undefined}
+      onFocus={event => {
+        if (event.relatedTarget instanceof HTMLElement && !event.currentTarget.contains(event.relatedTarget)) {
+          previousFocus.current = event.relatedTarget
+        }
+      }}
+      onKeyDown={event => {
+        if (event.key === 'Escape' && previousFocus.current?.isConnected) {
+          event.preventDefault()
+          previousFocus.current.focus()
+          return
+        }
+        const controls = [...event.currentTarget.querySelectorAll<HTMLButtonElement>('button:enabled')]
+        const position = controls.indexOf(event.target as HTMLButtonElement)
+        if (position < 0 || event.altKey || event.metaKey || event.ctrlKey) return
+        if (event.key === 'ArrowDown' && controls[position].hasAttribute('aria-haspopup')) {
+          event.preventDefault()
+          controls[position].click()
+          return
+        }
+        const index = event.key === 'Home' ? 0 : event.key === 'End' ? controls.length - 1 :
+          event.key === 'ArrowLeft' ? position - 1 : event.key === 'ArrowRight' ? position + 1 : undefined
+        if (index === undefined) return
+        event.preventDefault()
+        controls[(index + controls.length) % controls.length].focus()
+      }}>
       <button type="button" data-testid="sidebar-toggle" title={toggleLabel} aria-label={toggleLabel} aria-controls="workspace-sidebar"
         aria-expanded={sidebarExpanded} onClick={toggleSidebar}><IconPanelLeft size={17}/></button>
       <button type="button" data-testid="desktop-back" title="后退" aria-label="后退" disabled={back === null}

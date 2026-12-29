@@ -10,12 +10,13 @@ import type {
   SessionInfo,
 } from '../lib/types.js'
 import { hasHarnessAgent } from '../lib/harness-input.js'
+import { desktopDevice } from '../lib/desktop-transport.js'
 import { errorMessage } from './errors'
 import { SignInRequiredError } from '../lib/errors.js'
 import { defaultHostPreferences, readHostPreferences, withNativeSource, type HostPreferences } from './host-preferences'
 import { HostPicker } from './HostPicker'
 import { HostConnections, sameHost } from './host-connections'
-import { connectionIssue, HOST_RETRY_DELAYS, needsConnectionAction } from './host-reconnect'
+import { connectionIssue, HOST_RETRY_DELAYS, needsConnectionAction, needsLogin } from './host-reconnect'
 import { IconAlertCircle } from './icons'
 import { LoginScreen } from './LoginScreen'
 import { rememberLoginAccount } from './login-history'
@@ -36,7 +37,7 @@ type Phase = 'boot' | 'login' | 'hosts' | 'shell'
 
 // These fragments select the next local screen only. They never authorize a computer.
 function desktopLoginIntent(hash: string) {
-  if (hash === '#add-computer') return { hash, add: true, fromSettings: false }
+  if (hash === '#add-computer' || hash === '#use-computer') return { hash, add: hash === '#add-computer', fromSettings: false }
   if (hash === '#settings-add-computer' || hash === '#settings-use-computer') {
     return { hash, add: hash === '#settings-add-computer', fromSettings: true }
   }
@@ -79,10 +80,12 @@ export function App({ client, isMock }: AppProps) {
   useMobileViewport()
   const theme = useTheme()
   const desktopHome = 'desktopClient' in window
+  // The desktop IPC workspace has a storage scope but no Relay account.
+  const direct = !!window.desktopLocalHost
   const settings = window.desktopSettings
-  const takeWorkspaceComputer = settings?.takeWorkspaceComputer
+  const takeWorkspaceComputer = direct ? undefined : settings?.takeWorkspaceComputer
   const requestedComputer = useRef<string | null | undefined>(undefined)
-  const loginIntent = useRef(!desktopHome && settings?.onReadHostDirectory ? desktopLoginIntent(location.hash) : undefined)
+  const loginIntent = useRef(!direct && !desktopHome && settings?.onReadHostDirectory ? desktopLoginIntent(location.hash) : undefined)
   const finishLoginIntent = useCallback(() => {
     const intent = loginIntent.current
     loginIntent.current = undefined
@@ -102,17 +105,17 @@ export function App({ client, isMock }: AppProps) {
   const [account, setAccount] = useState<AccountInfo | undefined>(undefined)
   useEffect(() => {
     // Reopening the current address may only change the fragment in Chromium.
-    if (desktopHome || !settings?.onReadHostDirectory || account) return
+    if (direct || desktopHome || !settings?.onReadHostDirectory || account) return
     const reopen = () => {
       const intent = desktopLoginIntent(location.hash)
-      if (!intent?.fromSettings) return
+      if (!intent || (!intent.fromSettings && intent.add)) return
       loginIntent.current = intent
       setLoginError(undefined)
       setPhase('login')
     }
     window.addEventListener('hashchange', reopen)
     return () => window.removeEventListener('hashchange', reopen)
-  }, [account, desktopHome, settings])
+  }, [account, direct, desktopHome, settings])
   const activity = useMemo(() => new SessionActivity(account, isMock), [account?.serverUrl, account?.account, isMock])
   const unreadSessions = useSyncExternalStore(activity.subscribe, activity.snapshot)
   useEffect(() => { settings?.reportUnreadCount?.(unreadSessions.size) }, [settings, unreadSessions.size])
@@ -120,8 +123,8 @@ export function App({ client, isMock }: AppProps) {
   const knownAccount = account ?? loginHint
   useEffect(() => {
     // Include sessions restored from versions that predate the login picker.
-    if (!isMock && knownAccount) rememberLoginAccount(knownAccount)
-  }, [knownAccount, isMock])
+    if (!direct && !isMock && knownAccount) rememberLoginAccount(knownAccount)
+  }, [knownAccount, isMock, direct])
   const drafts = useMemo(() => new PromptDrafts(), [knownAccount?.serverUrl, knownAccount?.account])
   useEffect(() => settings?.reportPendingDrafts && drafts.watchPending(settings.reportPendingDrafts), [settings, drafts])
   useLayoutEffect(() => {
@@ -132,7 +135,9 @@ export function App({ client, isMock }: AppProps) {
   const [directoryState, setConnection] = useState<ConnectionState>('idle')
   const [hosts, setHosts] = useState<RemoteHostInfo[]>([])
   const [hostsLoading, setHostsLoading] = useState(false)
-  const [hostsError, setHostsError] = useState<string | undefined>(undefined)
+  const [hostNotice, setHostNotice] = useState<string>()
+  const [directoryProblem, setDirectoryProblem] = useState<{ message: string; login: boolean }>()
+  const hostsError = directoryProblem?.message ?? hostNotice
   const [localNotice, setLocalNotice] = useState<string>()
   const [currentHost, setCurrentHost] = useState<RemoteHostInfo | undefined>(undefined)
   const [catalogs, setCatalogs] = useState<Record<string, CatalogSnapshot>>({})
@@ -169,7 +174,7 @@ export function App({ client, isMock }: AppProps) {
     })
   }
   const [loggingIn, setLoggingIn] = useState(false)
-  const notificationTarget = useRef(launchTarget(location.hash))
+  const notificationTarget = useRef(direct ? undefined : launchTarget(location.hash))
 
   const preferenceKey = JSON.stringify(['remote.hostPreferences.v1', account?.serverUrl, account?.account])
   const [preferenceRevision, refreshPreferences] = useState(0)
@@ -198,14 +203,24 @@ export function App({ client, isMock }: AppProps) {
 
   const readHostDirectory = useCallback(() => {
     if (fetchingHosts.current) return fetchingHosts.current
-    const request = client.listHosts().finally(() => {
+    const request = client.listHosts().then(list => {
+      if (direct && (list.length !== 1 || list[0].deviceId !== desktopDevice)) {
+        throw new Error('暂时找不到本机会话服务，请重试。')
+      }
+      return list
+    }).finally(() => {
       if (fetchingHosts.current === request) fetchingHosts.current = undefined
     })
     fetchingHosts.current = request
     return request
-  }, [client])
+  }, [client, direct])
 
-  const pool = useMemo(() => new HostConnections(client, readHostDirectory, setHosts), [client, readHostDirectory])
+  const acceptDirectory = useCallback((list: RemoteHostInfo[]) => {
+    setHosts(list)
+    setDirectoryProblem(undefined)
+  }, [])
+  const pool = useMemo(() => new HostConnections(client, readHostDirectory, acceptDirectory, direct),
+    [client, readHostDirectory, acceptDirectory, direct])
   const channels = useSyncExternalStore(pool.subscribe, pool.snapshot)
   const active = currentHost && channels.find(entry => sameHost(entry.host, currentHost))
   const activeClient = active?.client ?? client
@@ -218,10 +233,10 @@ export function App({ client, isMock }: AppProps) {
   useEffect(() => {
     if (failedSwitch && !switchMessage) setSwitchError(undefined)
   }, [failedSwitch, switchMessage])
-  const serverHealth = useServerHealth(account?.serverUrl, isMock, connection)
+  const serverHealth = useServerHealth(direct ? null : account?.serverUrl, isMock, connection)
   useEffect(() => {
-    if (account && active?.state === 'connected') rememberChoice(hostKey(account), active.host.deviceId)
-  }, [account, active?.state, active?.host.deviceId])
+    if (account && !direct && active?.state === 'connected') rememberChoice(hostKey(account), active.host.deviceId)
+  }, [account, direct, active?.state, active?.host.deviceId])
 
   const cancelHostIntent = useCallback(() => {
     requestedComputer.current = undefined
@@ -247,14 +262,15 @@ export function App({ client, isMock }: AppProps) {
     setHostFilter('all')
     setSwitchError(undefined)
     setPendingSessionId(undefined)
-    setHostsError(undefined)
+    setHostNotice(undefined)
+    setDirectoryProblem(undefined)
     setLoginError(message)
     setPhase('login')
   }, [cancelHostIntent, pool])
 
   useEffect(() => {
     const unsubscribe = client.onState((_, error) => {
-      if (error instanceof SignInRequiredError) showLogin(error.previousAccount, error.message)
+      if (!direct && error instanceof SignInRequiredError) showLogin(error.previousAccount, error.message)
     })
     window.addEventListener('online', pool.online)
     return () => {
@@ -264,14 +280,16 @@ export function App({ client, isMock }: AppProps) {
       unsubscribe()
       window.removeEventListener('online', pool.online)
     }
-  }, [client, pool, showLogin])
+  }, [client, direct, pool, showLogin])
 
   const loadHosts = useCallback(async (resume?: AccountInfo, background = false, restoreView = false): Promise<void> => {
     const request = ++directoryRequest.current
     // Keep an explicit device selection across directory retries. Never
     // substitute the last-used computer when the pairing doesn't match.
+    const chooseComputer = !!loginIntent.current
+    if (chooseComputer) requestedComputer.current = undefined
     const own = resume && requestedComputer.current
-    const device = client.getDeviceId?.()
+    const device = direct ? undefined : client.getDeviceId?.()
     const requested = notificationTarget.current
     const notification = resume?.serverUrl === location.origin && requested?.deviceId === device ? requested : undefined
     if (resume && requested && !notification) {
@@ -279,7 +297,7 @@ export function App({ client, isMock }: AppProps) {
       clearLaunchHash()
     }
     const saved = resume && device && standalone() ? readResume(resume, device) : undefined
-    const lastHost = own !== undefined ? own : (resume && !loginIntent.current?.add ? readChoice(hostKey(resume)) : null)
+    const lastHost = direct ? desktopDevice : own !== undefined ? own : (resume && !chooseComputer ? readChoice(hostKey(resume)) : null)
     const preview = restoreView && saved && saved.host.deviceId === (notification?.hostId ?? lastHost) ? saved : undefined
     if (preview) {
       setCurrentHost(preview.host)
@@ -289,14 +307,14 @@ export function App({ client, isMock }: AppProps) {
     if (resume) setConnection('connecting')
     else if (!background) setPhase('hosts')
     if (resume || !background) setHostsLoading(true)
-    if (!background) setHostsError(undefined)
+    if (!background) setHostNotice(undefined)
     try {
       const list = await readHostDirectory()
       if (request !== directoryRequest.current) return
       // A local service may be accepting logins while its computer is unavailable.
       // A working directory never requires a new login just to start that computer.
       const requestedId = notification?.hostId ?? lastHost
-      const local = own !== null && requestedId === null && 'desktopLocalLogin' in window
+      const local = !chooseComputer && own !== null && requestedId === null && 'desktopLocalLogin' in window
         ? await window.desktopShell?.getHostStatus().catch(() => undefined) : undefined
       if (request !== directoryRequest.current) return
       const unavailable = local?.localHost === false ? '这台电脑有其他共享设置，请点「管理」查看。'
@@ -304,8 +322,8 @@ export function App({ client, isMock }: AppProps) {
         : local?.hostStatus === 'missing' ? '这台电脑缺少会话服务，请安装完整的 XW Code 桌面版。'
         : local?.hostStatus === 'error' || local?.hostStatus === 'stopped'
           ? '这台电脑未能上线。请在「设置 → 应用与维护」中点「重试启动」。' : undefined
-      setHosts(list)
-      setHostsError(undefined)
+      acceptDirectory(list)
+      setHostNotice(undefined)
       setLocalNotice(unavailable)
       if (resume) {
         setReconnectError(null)
@@ -313,7 +331,7 @@ export function App({ client, isMock }: AppProps) {
           requestedComputer.current = undefined
           setRetryDirectory(false)
           setConnection(client.getState())
-          setHostsError('本机配对信息已变化，请确认登录的是配对账号，或手动选择电脑。')
+          setHostNotice('本机配对信息已变化，请确认登录的是配对账号，或手动选择电脑。')
           setPhase('hosts')
           return
         }
@@ -352,7 +370,7 @@ export function App({ client, isMock }: AppProps) {
           }
           const reason = notification ? '暂时找不到通知对应的电脑。'
             : own ? '配对账号中暂时找不到这台电脑。请重试或选择其他电脑。' : '暂时找不到上次使用的电脑。请重试或选择其他电脑。'
-          setHostsError(reason)
+          setHostNotice(reason)
           setReconnectError(reason)
           setRetryDirectory(true)
           setConnection('error')
@@ -364,28 +382,50 @@ export function App({ client, isMock }: AppProps) {
       }
     } catch (error) {
       if (request !== directoryRequest.current) return
-      const message = connectionIssue(error, 'directory')
-      setHostsError(message)
+      const message = connectionIssue(error, 'directory', direct)
+      setDirectoryProblem({ message, login: !direct && needsLogin(error) })
       if (resume) {
         setReconnectError(message)
-        setRetryDirectory(!needsConnectionAction(error))
+        // describe() may start the local Host. Don't repeat a failed startup
+        // without the user's retry; live channel interruptions recover separately.
+        setRetryDirectory(!direct && !needsConnectionAction(error))
         setConnection('error')
       }
-      if (!background && !preview) setPhase('hosts')
+      if (!background && !preview) setPhase(direct && resume ? 'shell' : 'hosts')
     } finally {
       if (request === directoryRequest.current) setHostsLoading(false)
     }
-  }, [client, readHostDirectory, pool])
+  }, [client, direct, readHostDirectory, acceptDirectory, pool])
+
+  // Reopening the active local server can be a same-document navigation.
+  // Keep its live channels, but show the directory for an explicit selection.
+  useEffect(() => {
+    if (direct || desktopHome || !settings?.onReadHostDirectory || !account) return
+    const choose = () => {
+      const intent = desktopLoginIntent(location.hash)
+      if (!intent || intent.add) return
+      loginIntent.current = intent
+      cancelHostIntent()
+      setPickerTarget(undefined)
+      setPickerMode(undefined)
+      void loadHosts()
+    }
+    window.addEventListener('hashchange', choose)
+    return () => window.removeEventListener('hashchange', choose)
+  }, [account, cancelHostIntent, desktopHome, direct, loadHosts, settings])
 
   const previousSettings = useRef<string | null>(null)
   useEffect(() => {
     const previous = previousSettings.current
     previousSettings.current = settingsSection
-    if (account && loginIntent.current && (!loginIntent.current.add || phase === 'shell')) finishLoginIntent()
+    // Wait until both the account and its directory are loaded. The native
+    // one-shot selection can resolve after the account's first React commit.
+    if (account && loginIntent.current && (phase === 'shell' ||
+        (!loginIntent.current.add && phase === 'hosts' && !hostsLoading && !hostsError))) finishLoginIntent()
     if (settingsSection !== null || !account || phase !== 'hosts') return
     if (loginIntent.current?.add && settings && !hostsLoading && !hostsError) {
       const intent = finishLoginIntent()
-      void settings.open(intent?.fromSettings ? 'hosts-join' : 'join').catch(() => setHostsError('请打开「设置 → 我的电脑」添加这台电脑。'))
+      void settings.open(intent?.fromSettings ? 'hosts-join' : 'join').catch(() => setHostNotice('请打开「设置 → 我的电脑」检查本机共享。'))
     } else if (previous && !hostsLoading && (['hosts', 'join', 'invite', 'setup', 'hosts-join', 'hosts-setup', 'invite-setup'].includes(previous) || previous.startsWith('hosts/'))) {
       // A native selection already reads the current directory. A second
       // refresh here would invalidate it when both events arrive together.
@@ -431,9 +471,10 @@ export function App({ client, isMock }: AppProps) {
       try {
         let restored = await client.restore()
         if (cancelled) return
-        if (!restored && readChoice('remote.skipLocalLogin') !== 'yes') restored = await client.loginLocal?.()
+        if (!restored && !direct && readChoice('remote.skipLocalLogin') !== 'yes') restored = await client.loginLocal?.()
         if (cancelled) return
         if (restored === undefined) {
+          if (direct) throw new Error('本机工作区未能启动，请重新加载。')
           setPhase('login')
           return
         }
@@ -445,14 +486,14 @@ export function App({ client, isMock }: AppProps) {
         await loadHosts(restored, false, true)
       } catch (error) {
         if (cancelled) return
-        setLoginError(errorMessage(error, '恢复登录状态失败，请重新登录'))
+        setLoginError(direct ? '本机工作区未能启动，请重新加载。' : errorMessage(error, '恢复登录状态失败，请重新登录'))
         setPhase('login')
       }
     })()
     return () => {
       cancelled = true
     }
-  }, [client, desktopHome, loadHosts, takeWorkspaceComputer])
+  }, [client, desktopHome, direct, loadHosts, takeWorkspaceComputer])
 
   const handleLogin = useCallback(
     async (input: LoginInput): Promise<void> => {
@@ -481,7 +522,7 @@ export function App({ client, isMock }: AppProps) {
       ++directoryRequest.current
       setHostsLoading(false)
       setRetryDirectory(false)
-      setHostsError(undefined)
+      setHostNotice(undefined)
       setReconnectError(null)
       setCurrentHost(host)
       setHostFilter('all')
@@ -579,7 +620,7 @@ export function App({ client, isMock }: AppProps) {
   // A notification can cold-start the PWA, or focus a different, already open
   // conversation. Resolve only against this signed-in device's host directory.
   useEffect(() => {
-    if (desktopHome || isMock) return
+    if (direct || desktopHome || isMock) return
     const accept = (target: ConversationTarget) => {
       const owner = client.getAccount()
       if (!owner) { notificationTarget.current = target; return true }
@@ -611,7 +652,7 @@ export function App({ client, isMock }: AppProps) {
       window.removeEventListener('hashchange', followHash)
       navigator.serviceWorker?.removeEventListener('message', open)
     }
-  }, [client, desktopHome, isMock, hosts, switchHost, loadHosts, cancelHostIntent])
+  }, [client, desktopHome, direct, isMock, hosts, switchHost, loadHosts, cancelHostIntent])
 
   const handleCatalogLoaded = useCallback((snapshot: CatalogSnapshot): void => {
     setCatalogs(previous => ({ ...previous, [snapshot.host.deviceId]: snapshot }))
@@ -707,19 +748,32 @@ export function App({ client, isMock }: AppProps) {
     showLogin()
   }, [account, activity, cancelHostIntent, client, desktopHome, finishLoginIntent, historyCache, isMock, showLogin, pool])
 
+  const selectedHost = useRef(currentHost)
+  useLayoutEffect(() => { selectedHost.current = currentHost }, [currentHost])
   useEffect(() => settings?.onReadHostDirectory?.(async () => {
+    if (direct) return null
     const owner = client.getAccount()
     if (!owner) return null
-    const list = await (client.listHostSummaries?.() ?? readHostDirectory())
+    const channelIds = pool.snapshot().map(entry => entry.host.deviceId)
+    const list = await (client.listHostSummaries?.(channelIds) ?? readHostDirectory())
     const latest = client.getAccount()
     if (latest?.account !== owner.account || latest?.serverUrl !== owner.serverUrl) throw new Error('登录账号已变化，请刷新电脑列表。')
+    // Directory reads can outlive a switch or a disconnect. Use the latest
+    // channel snapshot, and never infer a live connection from presence.
+    const snapshot = pool.snapshot().filter(entry => list.some(row =>
+      'identityKey' in row && sameHost(row, entry.host)))
+    const selected = selectedHost.current
+    const active = selected && snapshot.find(entry => sameHost(entry.host, selected))
     return {
       endpoint: owner.serverUrl, account: owner.account,
-      activeHostId: activeClient.getState() === 'connected' ? currentHost?.deviceId : undefined,
-      hosts: list.map(({ deviceId, name, platform, online, lastSeenAt, harnessVersion, clientVersion }) =>
-        ({ deviceId, name, platform, online, lastSeenAt, harnessVersion, clientVersion })),
+      activeHostId: active?.state === 'connected' ? active.host.deviceId : undefined,
+      hosts: list.map(({ deviceId, name, platform, online, lastSeenAt, harnessVersion, clientVersion }) => {
+        const state = snapshot.find(entry => entry.host.deviceId === deviceId)?.state
+        return { deviceId, name, platform, online, lastSeenAt, harnessVersion, clientVersion,
+          connection: state === 'idle' ? undefined : state }
+      }),
     }
-  }), [settings, client, activeClient, readHostDirectory, currentHost?.deviceId])
+  }), [settings, client, direct, pool, readHostDirectory])
 
   // Settings uses account-scoped routes. Recheck the active account and use
   // the current directory rather than carrying a connection or credentials
@@ -727,31 +781,48 @@ export function App({ client, isMock }: AppProps) {
   useEffect(() => settings?.onOpenWorkspaceComputer?.(target => {
     const { endpoint, account: owner, deviceId, action } = target
     if (!account || endpoint !== account.serverUrl || owner !== account.account || !deviceId) return
+    if (direct && deviceId !== desktopDevice) return
     cancelHostIntent()
+    if (direct && action === 'connect') {
+      // A failed initial describe() has no active channel to reconnect.
+      // Retry the same local startup path, without opening a remote picker.
+      setPhase('shell')
+      if (currentHost && pool.has(currentHost)) void pool.open(currentHost, true).catch(() => {})
+      else void loadHosts(account)
+      return
+    }
     const request = ++directoryRequest.current
     setHostsLoading(true)
     void readHostDirectory().then(list => {
       if (request !== directoryRequest.current) return
+      acceptDirectory(list)
       const host = list.find(item => item.deviceId === deviceId)
-      if (!host) throw new Error('这台电脑已从当前账号移除。')
-      setHosts(list)
-      setHostsError(undefined)
+      if (!host) {
+        setHostNotice('这台电脑已从当前账号移除。')
+        setPhase('hosts')
+        return
+      }
+      setHostNotice(undefined)
       setPickerMode(undefined)
       if (action === 'settings') {
         setPickerTarget({ id: deviceId, revision: ++pickerRevision.current })
         setPhase('hosts')
+      } else if (!host.online && !pool.has(host)) {
+        setPickerTarget(undefined)
+        setPhase('hosts')
+        setHostNotice(`「${host.name}」已离线。请在那台电脑上打开 XW Code 后刷新列表。`)
       } else {
         setPickerTarget(undefined)
         void switchHost(host, { filter: deviceId })
       }
     }).catch(error => {
       if (request !== directoryRequest.current) return
-      setHostsError(connectionIssue(error, 'directory'))
+      setDirectoryProblem({ message: connectionIssue(error, 'directory', direct), login: !direct && needsLogin(error) })
       setPhase('hosts')
     }).finally(() => {
       if (request === directoryRequest.current) setHostsLoading(false)
     })
-  }), [settings, account, cancelHostIntent, readHostDirectory, switchHost])
+  }), [settings, account, currentHost, direct, pool, cancelHostIntent, readHostDirectory, acceptDirectory, loadHosts, switchHost])
 
   useEffect(() => {
     if (phase !== 'hosts') setPickerTarget(undefined)
@@ -772,6 +843,7 @@ export function App({ client, isMock }: AppProps) {
     setHostFilter(filter => filter === deviceId ? 'all' : filter)
   }), [settings, account, activity, drafts, disconnectHost, pool])
 
+  if (direct && phase === 'login') return <StartupError message={loginError ?? '本机工作区未能启动。'} />
   if (phase === 'boot') {
     return (
       <div className="boot-screen" data-testid="boot-screen" role="status">
@@ -790,7 +862,7 @@ export function App({ client, isMock }: AppProps) {
     Object.values(visibleCatalogs).some(snapshot => snapshot.host.deviceId !== currentHost.deviceId && snapshot.sessions.length > 0)
   )
   const reconnectHost = currentHost ? () => { if (!switching.current) void pool.open(currentHost, true).catch(() => {}) }
-    : retryDirectory && account ? () => { void loadHosts(account) } : undefined
+    : (direct || retryDirectory) && account ? () => { void loadHosts(account) } : undefined
   return (
     <>
     {channels.map(entry => entry.state === 'connected' && entry.client !== activeClient && entry.host.deviceId !== switchingHostId &&
@@ -803,7 +875,7 @@ export function App({ client, isMock }: AppProps) {
       drafts={drafts}
       historyCache={historyCache}
       pickerOpen={phase === 'hosts' || addressDialog}
-      showInstallNotice={phase === 'shell' && !isMock}
+      showInstallNotice={!direct && phase === 'shell' && !isMock}
       key={currentHost ? draftHostScope(currentHost) : 'none'}
       client={activeClient}
       account={account}
@@ -889,7 +961,8 @@ export function App({ client, isMock }: AppProps) {
         loading={hostsLoading}
         localNotice={currentHost ? undefined : localNotice}
         retryConnection={retryDirectory && (!localNotice || !!hostsError)}
-        onSignIn={hostsError && account && !desktopHome ? () => {
+        directoryUnavailable={!!directoryProblem}
+        onSignIn={directoryProblem?.login && account && !desktopHome ? () => {
           showLogin(account)
         } : undefined}
         directoryError={hostsError}
@@ -906,7 +979,7 @@ export function App({ client, isMock }: AppProps) {
         }}
         onRefresh={() => {
           serverHealth.retry()
-          void loadHosts(retryDirectory ? account : undefined)
+          void loadHosts(retryDirectory || (direct && !currentHost) ? account : undefined)
         }}
       />
     )}

@@ -5921,6 +5921,13 @@ await checkAsync('settings reads one directory snapshot and the picker tolerates
   }
   assert.deepEqual((await api.hostSummaries()).map(row => row.deviceId), ['previous', 'current'])
   assert.deepEqual(calls, ['/api/v1/devices'])
+  calls.length = 0
+  const summaries = await api.hostSummaries(['current'])
+  assert.deepEqual(calls, ['/api/v1/devices', '/api/v1/devices/current'])
+  assert.equal(summaries[0].identityKey, undefined)
+  assert.equal(summaries[1].identityKey, 'key')
+  assert.equal(summaries[1].membershipId, 'membership')
+  assert.equal((await api.hostSummaries(['previous']))[0].identityKey, undefined)
   assert.deepEqual((await api.hosts()).map(row => [row.deviceId, row.online]), [['current', true]])
 })
 

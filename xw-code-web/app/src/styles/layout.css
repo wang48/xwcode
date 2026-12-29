@@ -102,7 +102,7 @@
   border: 1px solid var(--border);
   border-radius: 5px;
   color: var(--text-secondary);
-  font: 11px/1.2 var(--font-sans);
+  font: var(--type-caption)/1.2 var(--font-sans);
   white-space: nowrap;
 }
 .topbar-search:focus-within .session-shortcut { display: none; }
@@ -908,11 +908,11 @@
   display: inline-grid;
   place-items: center;
   flex: none;
-  min-width: 28px;
-  height: 26px;
+  min-width: 30px;
+  height: 30px;
   padding: 0 6px;
   border-radius: 5px;
-  font-size: 13px;
+  font-size: var(--type-control);
   cursor: pointer;
   -webkit-app-region: no-drag;
 }
@@ -921,6 +921,10 @@
   background: var(--bg-sidebar);
 }
 .desktop-menu-bar button[aria-haspopup] { padding-inline: 8px; }
+@media (max-width: 550px) {
+  .desktop-menu-bar { gap: 0; padding-inline-start: 2px; }
+  .desktop-menu-bar button[aria-haspopup] { padding-inline: 4px; }
+}
 .desktop-menu-bar > button:first-child { width: 40px; }
 .desktop-menu-bar button:hover:enabled { color: var(--text); background: var(--bg-hover); }
 .desktop-menu-bar button:disabled { opacity: 0.38; cursor: default; }

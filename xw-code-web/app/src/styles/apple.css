@@ -218,7 +218,8 @@ select:focus-visible {
 }
 
 .topbar-search input {
-  font-size: 13px;
+  min-height: 24px;
+  font-size: var(--type-control);
 }
 
 /* ------------------------------------------------------ content shell ---- */
@@ -770,6 +771,7 @@ select:focus-visible {
 /* The general menu animation shifts the anchored bottom edge on first paint. */
 .rail-menu-panel[data-positioned] { animation: none; }
 .rail-account .avatar-btn > span {
+  font-size: var(--type-caption);
   display: grid;
   place-items: center;
   width: 22px;
@@ -827,7 +829,7 @@ select:focus-visible {
   .host-quota-popover[data-compact] { --quota-base-height: 11.25rem; }
 }
 .host-quota-popover[data-compact]:has(.stats-detail-rows > :nth-child(3)) {
-  height: calc(var(--quota-base-height) + 3.5rem);
+  height: calc(var(--quota-base-height) + 4.75rem);
   transform: translateY(clamp(0px, 100% - var(--quota-base-height), var(--rail-space-below, 0px)));
 }
 .host-quota-popover .host-quota-details {
@@ -1175,7 +1177,7 @@ select:focus-visible {
 .topbar-chat .shared-dsh-window span { display: none; }
 .backend-section .shared-dsh-window { margin-inline-start: auto; font-weight: 400; }
 .topbar-chat .shared-dsh-window { width: 44px; min-height: 44px; }
-.session-sync-label { flex: none; color: var(--text-secondary); font-size: .6875rem; white-space: nowrap; }
+.session-sync-label { flex: none; color: var(--text-secondary); font-size: var(--type-caption); white-space: nowrap; }
 .session-heading {
   display: flex;
   flex-direction: column;
@@ -1606,6 +1608,21 @@ select:focus-visible {
 .host-action-dialog form { gap: 16px; }
 .host-action-dialog select, .host-action-dialog input { width: 100%; padding: 4px 8px; font: inherit; border: 1px solid var(--border); border-radius: var(--radius-md); background: var(--bg); color: var(--text); }
 .host-action-dialog [role=alert] { color: var(--danger); }
+.host-action-dialog > article > header > div { min-width: 0; overflow-wrap: anywhere; }
+.host-action-dialog .create-destination {
+  display: grid;
+  min-width: 0;
+  padding: 10px 12px;
+  gap: 4px;
+  border-radius: var(--radius-md);
+  background: var(--bg-subtle);
+  color: var(--text-secondary);
+  font-size: var(--type-caption);
+  line-height: 1.5;
+  overflow-wrap: anywhere;
+}
+.create-destination strong { color: var(--text); font-weight: 600; }
+.create-destination bdi { font: 1em/1.5 var(--font-mono); user-select: text; }
 dialog.server-login {
   --login-gutter: 22px;
   overflow: auto;
@@ -1729,6 +1746,8 @@ dialog.server-login {
 .source-order-heading {
   display: inline-flex;
   align-items: center;
+  flex-wrap: wrap;
+  font-size: var(--type-caption);
   gap: 4px;
 }
 .source-order-toggle,
@@ -1742,7 +1761,7 @@ dialog.server-login {
   color: var(--text-secondary);
   cursor: pointer;
 }
-.source-order-toggle { width: 24px; height: 24px; }
+.source-order-toggle { width: 28px; height: 28px; }
 .source-order-step { width: 28px; height: 28px; }
 .source-order-toggle[aria-pressed="true"] { color: var(--accent); background: var(--accent-soft); }
 .source-order-step:disabled { opacity: 0.35; cursor: default; }
@@ -1812,7 +1831,7 @@ dialog.server-login {
 .claude-desktop-setup span:last-child { display: inline-flex; align-items: center; margin-inline-start: auto; gap: 2px; font-size: 11px; }
 .claude-desktop-setup:hover { background: var(--selection-fill); }
 .claude-desktop-setup:focus-visible { outline: 2px solid var(--text-secondary); outline-offset: -2px; }
-.backend-section-toggle { display: flex; width: 100%; align-items: center; gap: 6px; padding: 6px 9px; color: var(--text-secondary); background: transparent; border: 0; font: inherit; font-size: 12px; font-weight: 650; text-align: start; }
+.backend-section-toggle { display: flex; width: 100%; align-items: center; gap: 6px; padding: 6px 9px; color: var(--text-secondary); background: transparent; border: 0; font: inherit; font-size: var(--type-caption); font-weight: 650; text-align: start; }
 .backend-section-toggle[aria-expanded="true"] svg { transform: rotate(90deg); }
 .backend-section-toggle .ws-count { margin-inline-start: auto; font-variant-numeric: tabular-nums; }
 .backend-section .session-group { margin-inline-start: 4px; }

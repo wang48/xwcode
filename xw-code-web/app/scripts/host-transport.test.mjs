@@ -3,10 +3,10 @@ import { register } from 'node:module'
 import test from 'node:test'
 
 register(new URL('./ts-resolve-hooks.mjs', import.meta.url))
-const { createControlFrame, encodeControlFrame } = await import('@dsh-remote/protocol')
+const { createControlFrame, encodeControlFrame, createRpcResponse, decodeMessage, encodeMessage } = await import('@dsh-remote/protocol')
 const { connectHostTransport, hostConnectionDetails } = await import('../src/lib/host-transport.ts')
 const { ServerApi, normalizeServerUrl } = await import('../src/lib/server-api.ts')
-const { createRemoteClient } = await import('../src/lib/index.ts')
+const { createRemoteClient, createDesktopClient } = await import('../src/lib/index.ts')
 const { RemoteConnection } = await import('../src/lib/connection.ts')
 const { needsConnectionAction } = await import('../src/ui/host-reconnect.ts')
 
@@ -21,6 +21,47 @@ function replace(t, name, value) {
   Object.defineProperty(globalThis, name, { configurable: true, writable: true, value })
   t.after(() => previous ? Object.defineProperty(globalThis, name, previous) : delete globalThis[name])
 }
+
+test('desktop IPC restores the local catalog without a login, reconnects and re-probes Claude permissions', async t => {
+  const accessed = []
+  replace(t, 'fetch', () => { accessed.push('network'); throw new Error('no network') })
+  replace(t, 'localStorage', {
+    getItem(key) { if (/identity|credential/i.test(key)) accessed.push(key); return null },
+    setItem(key) { if (/identity|credential/i.test(key)) accessed.push(key) },
+    removeItem(key) { accessed.push(key) },
+  })
+  let notify, channel = 0
+  const client = createDesktopClient({
+    async describe() { return { name: 'fixture', platform: 'win32', online: true } },
+    async open() { return String(++channel) },
+    subscribe(callback) { notify = callback; return () => { notify = undefined } },
+    async send(id, data) {
+      const request = decodeMessage(data)
+      assert.equal(request.payload.method, 'harness.transport.describe')
+      const capabilities = ['xw.host-capabilities.v1', 'agent.acp.claude.v1', 'xw.claude.desktop.v1']
+      if (id === '2') capabilities.push('xw.claude.input.v1', 'xw.claude.desktop-text.v1')
+      notify(id, encodeMessage(createRpcResponse(request.id, { capabilities })))
+    },
+    close() {},
+  })
+  t.after(() => client.dispose())
+  assert.deepEqual(await client.restore(), { serverUrl: 'xw-local://desktop', account: '本机' })
+  assert.equal(client.getDeviceId(), undefined)
+  const [local] = await client.listHosts()
+  assert.equal(local.deviceId, 'local-desktop')
+  await assert.rejects(client.connect(host), /仅能连接这台电脑/)
+  await client.connect(local)
+  assert.equal(client.getState(), 'connected')
+  assert.equal(client.hostRuntimeCapabilities().claudeInput, 'unsupported')
+  notify('1')
+  assert.equal(client.getState(), 'disconnected')
+  await client.connect(local)
+  notify('1')
+  assert.equal(client.getState(), 'connected')
+  assert.equal(client.hostRuntimeCapabilities().claudeInput, 'supported')
+  await client.logout()
+  assert.deepEqual(accessed, [])
+})
 
 test('HTTP login requires loopback or a same-origin private literal, never a public origin or URL credentials', t => {
   replace(t, 'location', {})

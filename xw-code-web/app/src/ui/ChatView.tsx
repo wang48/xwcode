@@ -10,6 +10,7 @@ import type {
 import { backendLabel } from './backend.js'
 import { AssistantTurn, TurnStatusRow, WaitingLabel } from './AssistantTurn'
 import { Composer, type ComposerProps } from './Composer'
+import { ClaudeAccessNotice } from './ClaudeAccessNotice'
 import { CodexQuestions } from './CodexQuestions'
 import { AsyncQuestionContext, useAsyncQuestions } from './CodexAsyncQuestions'
 import { FileContextProvider } from './file-context'
@@ -597,7 +598,9 @@ export function ChatView({
           </button>
         ) : null}
         {connection === 'connected' && backend === 'codex' && session && <CodexQuestions client={client} sessionId={session.sessionId} />}
-        {readOnly ? (
+        {readOnly && composer.claudeAccess ? (
+          <ClaudeAccessNotice key={composer.claudeAccess.hostId} {...composer.claudeAccess} />
+        ) : readOnly ? (
           <p className="chat-readonly-note" data-testid="agent-readonly-notice">
             {composer.readOnlyReason ?? `只读会话。要继续对话，请在主机上打开 ${agent}。`}
           </p>

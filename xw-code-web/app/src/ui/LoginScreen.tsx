@@ -349,6 +349,11 @@ export function LoginScreen({
           )}
         </button>
 
+        {!client && message && !mobileConnect && window.desktopSettings?.onReadHostDirectory &&
+          <button type="button" className="link-btn login-new-address" disabled={loading || connecting}
+            onClick={() => void window.desktopSettings!.open('hosts').catch(() => setLocalError('无法打开「我的电脑」，请重试。'))}>
+            打开「我的电脑」使用本机
+          </button>}
         {client && <button type="button" className="link-btn login-new-address" disabled={connecting}
           onClick={() => void window.desktopSettings?.open('setup').then(onDismiss).catch(() => setLocalError('无法打开设置，请重试。'))}>
           没有登录地址？设置第一台电脑

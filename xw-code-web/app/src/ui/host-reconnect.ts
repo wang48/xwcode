@@ -1,5 +1,5 @@
 import type { RemoteClient, RemoteHostInfo } from '../lib/types.js'
-import { ConnectionReplacedError } from '../lib/errors.js'
+import { ConnectionReplacedError, SignInRequiredError } from '../lib/errors.js'
 
 export const HOST_RETRY_DELAYS = [1500, 4000, 10000, 30000] as const
 
@@ -20,8 +20,16 @@ interface HostRecoveryEvents {
   failed(error: unknown, stage: 'directory' | 'host'): void
 }
 
-export function connectionIssue(error: unknown, stage: 'directory' | 'host'): string {
+export function needsLogin(error: unknown) {
+  return error instanceof SignInRequiredError || (error instanceof Error && loginIssue.test(error.message))
+}
+
+export function connectionIssue(error: unknown, stage: 'directory' | 'host', direct = false): string {
   const message = error instanceof Error ? error.message : typeof error === 'string' ? error : ''
+  if (direct) {
+    const reason = message.replace(/^Error invoking remote method '[^']+': (Error: )?/, '')
+    return /[\u3400-\u9fff]/.test(reason) ? reason : '本机会话服务暂不可用，请重试或在「应用与维护」中检查。'
+  }
   if (/[\u3400-\u9fff]/.test(message)) return message
   if (loginIssue.test(message)) return '登录已过期，请重新登录后连接电脑。'
   if (originIssue.test(message)) return '登录地址不匹配。请核对第一台电脑上「我的电脑 → 添加另一台电脑」里的地址。'

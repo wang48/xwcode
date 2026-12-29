@@ -209,6 +209,198 @@ export async function verifyLocalComputer(browser, url) {
   } finally { await context.close() }
 }
 
+// The desktop bridge and all computers below are synthetic. No account or
+// publishing API is needed to exercise either direction of the desktop flow.
+export async function verifyComputerDirections(browser, url) {
+  const context = await browser.createBrowserContext()
+  try {
+    const page = await context.newPage()
+    page.setDefaultTimeout(6000)
+    await page.setViewport({ width: 390, height: 720 })
+    await page.evaluateOnNewDocument(() => {
+      window.actions = []
+      window.desktopSettings = { open: async section => window.actions.push(section),
+        onVisibilityChange: handler => { window.visibility = handler } }
+      window.desktopClient = {
+        status: () => new Promise(resolve => { window.resolveStatus = resolve }),
+        async openThisComputer() {
+          window.actions.push('local')
+          if (window.actions.length === 1) throw new Error('本机会话服务启动失败')
+        },
+      }
+    })
+    await page.goto(url)
+    const local = '[data-testid=start-this-computer]'
+    await page.waitForSelector(local + ':disabled')
+    assert.match(await page.$eval('[data-testid=computer-start]', el => el.innerText), /正在读取/)
+    await page.evaluate(() => window.resolveStatus({ phase: 'stopped', route: 'direct', sharing: 'paused', computer: 'Studio',
+      localHost: { status: 'stopped', current: false, direct: true, backends: [] } }))
+    await page.waitForSelector(local + ':enabled')
+    const body = await page.$eval('[data-testid=computer-start]', el => el.innerText)
+    assert.match(body, /使用这台电脑/)
+    assert.match(body, /共享已暂停/)
+    assert.match(body, /从这台电脑连接其他设备/)
+    assert.doesNotMatch(body, /解除配对后|将通过已有账号/)
+    await page.click(local)
+    await page.waitForSelector('[data-testid=computer-start] [role=alert]')
+    assert.match(await page.$eval(local, el => el.innerText), /重试/)
+    await page.click(local)
+    assert.deepEqual(await page.evaluate(() => window.actions), ['local', 'local'])
+    await page.click('[data-testid=start-open-computers]')
+    await page.waitForSelector('#login-server')
+    assert.equal(await page.evaluate(() => location.hash), '#use-computer')
+    await page.keyboard.press('Escape')
+    await page.waitForSelector('#login-server', { hidden: true })
+    assert.deepEqual(await page.evaluate(() => window.actions), ['local', 'local'])
+    await page.click('[data-testid=start-share-computer]')
+    assert.deepEqual(await page.evaluate(() => window.actions), ['local', 'local', 'hosts'])
+    await page.evaluate(() => window.visibility('hosts'))
+    await page.waitForSelector('.shell[data-settings-visible]')
+    await page.evaluate(() => {
+      window.desktopClient.status = async () => ({ phase: 'stopped', route: 'private', sharing: 'none',
+        computer: 'Studio', localHost: { status: 'ready', current: false, direct: false, backends: ['claude'] } })
+      window.visibility(null)
+    })
+    await page.waitForFunction(() => document.querySelector('[data-testid=start-share-computer]')?.textContent.includes('尚未共享'))
+    assert.match(await page.$eval('[data-testid=computer-start]', el => el.innerText), /本机会话服务可用/)
+    assert.ok(await page.$(local + ':enabled'))
+  } finally { await context.close() }
+}
+
+export async function verifyDirectComputer(browser, url) {
+  const context = await browser.createBrowserContext()
+  try {
+    const page = await context.newPage()
+    page.setDefaultTimeout(8000)
+    await page.setViewport({ width: 1200, height: 760 })
+    await page.evaluateOnNewDocument(() => {
+      window.desktopLocalHost = {}
+      window.desktopShell = { getHostStatus: async () => ({
+        hostDeviceId: 'local-desktop', localHost: true, hostOnline: true, claudeDesktopSetup: 'enabled',
+      }) }
+      window.sections = []
+      window.desktopSettings = {
+        onReadHostDirectory(handler) { window.directory = handler },
+        onOpenWorkspaceComputer(handler) { window.openComputer = handler },
+        async open(section) { window.sections.push(section) },
+        async takeWorkspaceComputer() { window.tookSelection = true; return 'host-office' },
+      }
+      // Substitute only the local RPC endpoint. Keep the real UI, client
+      // recovery, selection, catalog, and mock Agent implementation.
+      Object.defineProperty(window, '__dshClient', { set(client) {
+        Object.defineProperty(window, '__dshClient', { value: client })
+        const host = { ...client.hosts[0], deviceId: 'local-desktop', name: 'Local Studio', online: true }
+        const catalog = client.catalogs.get('host-studio')
+        const claude = catalog.sessions.find(item => item.sessionId === 'claude:spec-1')
+        Object.assign(claude, { claudeDesktop: true, cwd: '/sample-web' })
+        client.catalogs.set(host.deviceId, catalog)
+        client.hostRuntimeCapabilities = () => ({ hostDeviceId: host.deviceId, claudeDesktop: 'supported',
+          claudeInput: window.textMode ? 'supported' : 'unsupported', claudeDesktopText: window.textMode ? 'supported' : 'unsupported' })
+        client.restore = async () => client.account = { account: '本机', serverUrl: 'xw-local://desktop' }
+        client.listHosts = async () => {
+          if (!window.started) throw new Error('本机会话服务启动失败')
+          return [host]
+        }
+        const open = client.connect.bind(client)
+        client.connect = async host => {
+          if (!window.canConnect) throw new Error('本机会话服务暂时不可用')
+          await open(host)
+        }
+      }, configurable: true })
+    })
+    await page.goto(url)
+    const retry = '[data-testid=local-host-retry]'
+    await page.waitForSelector(retry)
+    assert.match(await page.$eval('[data-testid=app-shell]', el => el.innerText), /本机会话服务启动失败/)
+    assert.equal(await page.evaluate(() => window.tookSelection), undefined)
+    assert.equal(await page.evaluate(() => window.directory()), null)
+    assert.equal(await page.$('#login-email,[data-testid=host-empty]'), null)
+    await page.evaluate(() => {
+      window.started = true
+      window.openComputer({ endpoint: 'xw-local://desktop', account: '本机', deviceId: 'local-desktop', action: 'connect' })
+    })
+    await page.waitForFunction(() => document.body.innerText.includes('本机会话服务暂时不可用'))
+    assert.equal(await page.$('[data-testid=host-picker]'), null)
+    const recover = async () => {
+      await page.evaluate(() => { window.canConnect = true })
+      await page.locator(retry).click()
+      await page.waitForSelector('[data-testid=host-connection-state][data-state=connected]')
+      await page.waitForSelector('[data-testid=sidebar] [data-session-id="codex:review-1"]')
+    }
+    await recover()
+    await page.click('[data-testid=account-menu]')
+    await page.waitForSelector('[data-testid=account-settings]')
+    assert.equal(await page.$('[data-testid=logout],[data-testid=disconnect-host]'), null)
+    assert.doesNotMatch(await page.$eval('[role=menu]', el => el.innerText), /xw-local:|登录地址/)
+    await page.keyboard.press('Escape')
+    await page.click('[data-testid=computer-switch]')
+    await page.waitForSelector('[data-host-id=local-desktop] [data-current=true]', { visible: true })
+    await waitForConnectionButton(page, '[data-testid=invite-computer]')
+    await page.waitForSelector('[data-testid=invite-computer] #picker-invite', { visible: true })
+    const text = await page.$eval('[data-testid=host-picker]', el => el.innerText)
+    assert.match(text, /本机直连/)
+    assert.match(text, /从这台电脑连接其他设备/)
+    assert.doesNotMatch(text, /xw-local:|未连接服务器/)
+    await page.click('[data-testid=invite-computer]')
+    assert.deepEqual(await page.evaluate(() => window.sections), ['use-computer'])
+    await page.keyboard.press('Escape')
+    const claude = '[data-testid=sidebar] [data-session-id="claude:spec-1"]'
+    await page.waitForSelector(claude + ' [title="Claude Desktop · Code"]')
+    await page.click(claude)
+    await page.waitForSelector('[data-message-id=claude-a1]')
+    await page.waitForSelector('[data-testid=agent-readonly-notice]')
+    assert.equal(await page.$('[data-testid=composer-input]'), null)
+    await page.evaluate(async () => {
+      window.textMode = true
+      window.canConnect = false
+      await window.__dshClient.disconnect()
+    })
+    await page.waitForSelector(retry)
+    assert.ok(await page.$('[data-testid=sidebar] [data-session-id="codex:review-1"]'))
+    await recover()
+    await page.waitForSelector('[data-testid=composer-input][placeholder*="Claude"]')
+    assert.equal(await page.$('[data-testid=composer-model]'), null)
+  } finally { await context.close() }
+}
+
+export async function verifyChooseComputer(browser, url) {
+  const context = await browser.createBrowserContext()
+  try {
+    const page = await context.newPage()
+    page.setDefaultTimeout(7000)
+    await page.evaluateOnNewDocument(() => {
+      const account = 'fixture@example.test'
+      const key = JSON.stringify(['remote.lastHost.v1', location.origin, account])
+      localStorage.setItem('dsh.mock.account', JSON.stringify({ account }))
+      if (location.hash === '#use-computer') localStorage.setItem(key, 'host-studio')
+      else localStorage.removeItem(key)
+      window.desktopLocalLogin = async () => undefined
+      window.desktopSettings = {
+        onReadHostDirectory() {},
+        async takeWorkspaceComputer() { await new Promise(resolve => requestAnimationFrame(resolve)) },
+        async open() { window.openedSharing = true },
+      }
+      window.desktopShell = { getHostStatus: async () => ({ hostStatus: 'ready', hostDeviceId: 'host-studio', localHost: true }) }
+    })
+    const picker = '[data-testid=host-picker]'
+    const select = async () => {
+      await page.waitForSelector('[data-testid=host-item][data-host-id=host-office]', { visible: true })
+      assert.equal(await page.$('[data-testid=host-item] [data-current=true]'), null)
+      assert.equal(await page.evaluate(() => location.hash || window.openedSharing), undefined)
+    }
+    await page.goto(url + '#settings-use-computer')
+    await select()
+    await page.goto('about:blank')
+    await page.goto(url + '#use-computer')
+    await select()
+    await page.locator('[data-testid=host-item][data-host-id=host-office]').click()
+    await page.waitForSelector('[data-testid=host-connection-state][data-state=connected]')
+    await page.evaluate(() => { location.hash = 'use-computer' })
+    await page.waitForSelector(picker + ' [data-host-id=host-office] [data-current=true]', { visible: true })
+    assert.equal(await page.evaluate(() => window.openedSharing), undefined)
+  } finally { await context.close() }
+}
+
 // Login and host popovers can mount before their controls receive pointer events.
 export async function waitForConnectionButton(page, selector) {
   await page.waitForFunction(selector => {

@@ -15,7 +15,6 @@ import type {
   RemoteHostInfo,
   RemoteUsage,
   SessionInfo,
-  SessionModels,
   WorkspaceInfo,
 } from '../lib/types.js'
 import { backendLabel, backendOf, claudeModeHint, isHarnessBackend } from './backend.js'
@@ -51,6 +50,7 @@ import { buildSessionGroups, matchesClaudeDesktop, reconcileSessionActivity, rep
 import { useProjectPins } from './project-pins'
 import { Sidebar } from './Sidebar'
 import { ArchivedSessionsDialog } from './ArchivedSessionsDialog'
+import { applyArchiveChange, ArchiveNotice, type ArchiveChange } from './ArchiveNotice'
 import { HarnessHandoffDialog } from './HarnessHandoffDialog'
 import { SessionSearch } from './SessionSearch'
 import { AccountMenu, ThemeToggle } from './WorkspaceTools'
@@ -193,10 +193,18 @@ export function Shell({
   })
   const [allWorkspaces, setWorkspaces] = useState<WorkspaceInfo[]>(initial?.workspaces ?? [])
   const [allSessions, setSessions] = useState<SessionInfo[]>(initial?.sessions ?? [])
+  const [archiveChange, setArchiveChange] = useState<ArchiveChange>()
+  const dismissArchiveNotice = useCallback((change: ArchiveChange) =>
+    setArchiveChange(current => current === change ? undefined : current), [])
+  const pendingArchive = archiveChange?.status === 'pending' ? archiveChange : undefined
   const [loadedSources, setLoadedSources] = useState<AgentBackend[]>([])
   const [claudeCatalog, setClaudeCatalog] = useState<SessionInfo[]>()
   const workspaces = useMemo(() => allWorkspaces.filter(item => visibleSources.includes(item.backend ?? 'harness')), [allWorkspaces, visibleSources])
   const sessions = useMemo(() => allSessions.filter(item => visibleSources.includes(item.backend ?? 'harness')), [allSessions, visibleSources])
+  // Only project unconfirmed changes into the three directory views. The open
+  // conversation, remembered host catalogs and disk preview stay committed.
+  const directorySessions = useMemo(() => pendingArchive && visibleSources.includes(backendOf(pendingArchive.session))
+    ? applyArchiveChange(sessions, pendingArchive) : sessions, [sessions, pendingArchive, visibleSources])
   const [catalogSync, setCatalogSync] = useState('同步中')
   const catalogLoading = connection === 'connected' && loadedSources.length === 0 && catalogSync === '同步中'
   const [failedSources, setFailedSources] = useState<AgentBackend[]>([])
@@ -248,7 +256,7 @@ export function Shell({
   const [writeControl, setWriteControl] = useState<CodexWriteControl & { status?: CodexWriteControlResult['status'] }>()
   const [shellError, setShellError] = useState<string | undefined>(undefined)
   const [creatingSession, setCreatingSession] = useState(false)
-  const [models, setModels] = useState<SessionModels | undefined>(undefined)
+  const [models, setModels] = useState<ComposerProps['models']>()
   const [modelsLoading, setModelsLoading] = useState(false)
   const [modelsError, setModelsError] = useState<string | undefined>(undefined)
   const [permission, setPermission] = useState('')
@@ -334,7 +342,12 @@ export function Shell({
   const [handoffSession, setHandoffSession] = useState<SessionInfo>()
   useEffect(() => { setHandoffSession(undefined) }, [selectedId, connection])
   const [organizing, setOrganizing] = useState(false)
-  const organizingRef = useRef(false)
+  const organizingRef = useRef<{ change?: ArchiveChange }>(undefined)
+  useLayoutEffect(() => {
+    setOrganizing(false)
+    setArchiveChange(undefined)
+    return () => { organizingRef.current = undefined }
+  }, [hostScope, client, account?.serverUrl, account?.account, connection])
   const hostGeneration = useRef(0)
   const creatingOnGeneration = useRef<number | undefined>(undefined)
   const unindexed = useMemo(() => hostScope ? drafts.unindexedSessions(hostScope) : new Map<string, SessionInfo>(),
@@ -450,6 +463,8 @@ export function Shell({
       try {
         const catalog = await client.listBackendCatalog(source)
         if (!currentRead()) return
+        const saving = organizingRef.current?.change
+        if (saving && backendOf(saving.session) === source) return
         if (visible) {
           activity.observeCatalog(host.deviceId, source, catalog.sessions,
             preview?.sessions.filter(row => backendOf(row) === source), preview?.savedAt)
@@ -583,7 +598,10 @@ export function Shell({
       const initial = retain ? latestMessages.current : full ?? (cacheScope ? historyCache?.read(cacheScope, sessionId) : undefined) ?? []
       const hasSnapshot = full !== undefined || initial.length > 0 || (retain && loadedHistory.current === sessionId)
       openingBaseline.current = undefined
-      if (!same) setModels(undefined)
+      if (!same) {
+        setModels(undefined)
+        setModelsError(undefined)
+      }
       receivedPermission.current = false
       setPermission('')
       selectedRef.current = sessionId
@@ -817,12 +835,12 @@ export function Shell({
     () => sessions.find(session => session.sessionId === selectedId),
     [selectedId, sessions],
   )
-  const recentSessions = useMemo(() => selectedId || isMobile ? [] : liveSessions
-    .filter(session => !session.blank && session.title.trim())
+  const recentSessions = useMemo(() => selectedId || isMobile ? [] : directorySessions
+    .filter(session => loadedSources.includes(backendOf(session)) && !session.blank && session.title.trim())
     .sort((a, b) => (b.updatedAt ?? 0) - (a.updatedAt ?? 0))
     .slice(0, 3)
     .map(row => row.cwd ? row : { ...row, cwd: sessionWorkspace(row, allWorkspaces)?.path }),
-  [selectedId, isMobile, liveSessions, allWorkspaces])
+  [selectedId, isMobile, directorySessions, loadedSources, allWorkspaces])
   const selectedWorkspace = useMemo(
     () => selectedSession && sessionWorkspace(selectedSession, allWorkspaces),
     [selectedSession, allWorkspaces],
@@ -852,7 +870,6 @@ export function Shell({
     let cancelled = false
     const sessionId = selectedSession.sessionId
     setModelsLoading(true)
-    setModelsError(undefined)
     // Fetch options in parallel with openSession. Long transcripts must not
     // delay the picker, and a refresh should leave cached choices usable.
     void client
@@ -860,13 +877,19 @@ export function Shell({
         alongsideHistory: true,
         onSnapshot(snapshot) {
           if (cancelled || selectedRef.current !== sessionId) return
-          setModels(snapshot)
-          if (snapshot.groups.length) setModelsLoading(false)
+          if (snapshot.groups.length) {
+            setModels(snapshot)
+            setModelsLoading(false)
+            setModelsError(undefined)
+          } else {
+            setModels(previous => previous ?? { ...snapshot, selectionOnly: true })
+          }
         },
       })
       .then(result => {
         if (!cancelled && selectedRef.current === sessionId) {
           setModels(result)
+          setModelsError(undefined)
           if (!receivedPermission.current) setPermission(result.permissionPreset ?? '')
         }
       })
@@ -968,9 +991,9 @@ export function Shell({
         }
         case 'session/model': {
           if (event.sessionId === selectedRef.current) {
-            setModels(previous => previous
+            setModels(previous => previous && !previous.selectionOnly
               ? withSessionModel(previous, event.current, sessionBackendFromId(event.sessionId))
-              : { groups: [], routable: false, current: event.current })
+              : { groups: [], routable: false, current: event.current, selectionOnly: true })
           }
           break
         }
@@ -1187,15 +1210,20 @@ export function Shell({
 
   const { pinned: pinnedProjects, toggle: toggleProjectPin } = useProjectPins(account)
   const groups = useMemo(() => {
-    const result = buildSessionGroups(catalogs, hostFilter, query, host?.deviceId)
+    // Parent snapshots are published after paint. Use the same render as home
+    // for this Host, preserving the independent snapshots of all other Hosts.
+    const current = host && catalogs[host.deviceId]
+    const directory = host && current && draftHostScope(current.host) === hostScope
+      ? { ...catalogs, [host.deviceId]: { ...current, workspaces: allWorkspaces, sessions: directorySessions } } : catalogs
+    const result = buildSessionGroups(directory, hostFilter, query, host?.deviceId)
     return result.sort((a, b) => Number(pinnedProjects.has(b.key)) - Number(pinnedProjects.has(a.key)))
-  }, [catalogs, host?.deviceId, hostFilter, query, pinnedProjects])
+  }, [catalogs, host, hostScope, allWorkspaces, directorySessions, hostFilter, query, pinnedProjects])
   const showHostLabel = hostFilter === 'all' && multipleComputers
   const searchTerm = query.trim()
   const singleMatch = searchTerm && groups.length === 1 && groups[0]?.sessions.length === 1 ? groups[0] : undefined
   const emptyServiceHint = (!window.desktopShell || isMobile) && visibleSources.includes('claude')
     ? '可在原电脑的「设置 → 我的电脑」中启用 Claude 桌面端。' : ''
-  const searchEmptyText = searchTerm ? `没有与「${searchTerm}」匹配的会话`
+  const searchEmptyText = searchTerm ? `没有与「${searchTerm}」匹配的会话。试试项目路径、会话 ID，或清除搜索。`
     : host && noServices && (hostFilter === host.deviceId || (hostFilter === 'all' && !multipleComputers))
       ? `已连接这台电脑，暂无可用的会话服务。${emptyServiceHint}` : undefined
   const sourceNotices: SourceNotices = {}
@@ -1203,7 +1231,7 @@ export function Shell({
     const prefix = hostFilter === 'all' && Object.keys(catalogs).some(id => id !== host.deviceId) ? host.name + ' · ' : ''
     for (const { backend, available, enabled } of backendStatuses) {
       if ((backend !== 'harness' && backend !== 'codex') || !visibleSources.includes(backend) ||
-          sessions.some(item => backendOf(item) === backend)) continue
+          directorySessions.some(item => backendOf(item) === backend)) continue
       if (!available) {
         if (backend === 'harness') sourceNotices.harness = prefix + '主机未提供接入'
         else sourceNotices.codex = prefix + (enabled === false ? '未启用' : '暂不可用')
@@ -1252,6 +1280,7 @@ export function Shell({
 
   const handleSelectGroupSession = useCallback(
     (group: { hostId: string }, session: SessionInfo): void => {
+      if (group.hostId === host?.deviceId && organizingRef.current?.change?.session.sessionId === session.sessionId) return
       // Re-selecting the same row is also an explicit choice.
       projectNavigation.current++
       onConsumePendingSession()
@@ -1641,8 +1670,9 @@ export function Shell({
   const keepClaudeDraft = (checkingClaude && lastWritable && lastWritable.hostScope === hostScope && lastWritable.sessionId === selectedId) ||
     ((claude === 'desktop-text' || claude === 'acp') && unverifiedDesktop)
   const selectedReadOnly = selectedSession !== undefined && !supportsComposer && !keepClaudeDraft
-  const readOnlyReason = selectedReadOnly && selectedBackend === 'claude' && connection === 'connected' &&
-    (claude === 'desktop-text' || claude === 'desktop-read-only') ? claudeModeHint(claude) : undefined
+  const readOnlyReason = selectedReadOnly && selectedBackend === 'claude' && checkingClaude
+    ? connection === 'connected' ? '正在检查 Claude 会话的输入权限…' : '电脑未连接。重新连接后将检查 Claude 输入权限。'
+    : undefined
 
   const writeLocked = writeConflict === 'writer-held' || writeControl?.canTakeOver === true || writeControl?.canQueue === true
   const hasWriteControl = selectedBackend === 'codex' && !!client.controlCodexSession
@@ -1667,6 +1697,9 @@ export function Shell({
         : undefined,
     readOnly: selectedReadOnly,
     readOnlyReason,
+    claudeAccess: selectedReadOnly && selectedBackend === 'claude' && !checkingClaude && deviceId
+      ? { hostId: deviceId, mode: claude, reason: backendStatuses.find(item => item.backend === 'claude')?.reason }
+      : undefined,
     running,
     observedState,
     onQueueExternal: writeControl?.canQueue && client.queueExternalCodexTurn && selectedId
@@ -1795,18 +1828,32 @@ export function Shell({
     onOpenHostPicker(mode)
   }
   const setFolds = searchTerm ? setSearchFolds : setCollapsedGroups
-  async function organizeSession(session: SessionInfo, action: 'pin' | 'archive' | 'restore') {
-    if (organizingRef.current || !host || switchingHostId || client.getState() !== 'connected') {
-      throw new Error('请连接电脑后重试。')
+  async function organizeSession(session: SessionInfo, action: 'pin' | 'archive' | 'restore', undo = false) {
+    if (organizingRef.current || !host || switchingHostId) return
+    const id = session.sessionId
+    // Device-local archives may only retain a title. Keep the project, time and
+    // pin of the row we just removed so undo can restore its exact position.
+    const change: ArchiveChange | undefined = action === 'pin' ? undefined : {
+      session: action === 'restore' && archiveChange?.session.sessionId === id
+        ? { ...archiveChange.session, ...session, title: session.title === id ? archiveChange.session.title : session.title }
+        : session,
+      archived: action === 'archive', undo, status: 'pending',
+      keyboard: !!document.activeElement?.matches(':focus-visible'),
     }
-    const generation = hostGeneration.current
-    organizingRef.current = true
+    const operation = { change }
+    organizingRef.current = operation
     setOrganizing(true)
+    if (change) setArchiveChange(change)
     try {
-      const id = session.sessionId
-      if (action === 'pin') await client.setSessionPinned(id, !session.pinned)
-      else await client.setSessionArchived(id, action === 'archive')
-      if (hostGeneration.current !== generation) return
+      if (client.getState() !== 'connected') throw new Error('请连接电脑后重试。')
+      // Restored rows may have started running since the undo control appeared.
+      if (action === 'archive' && (liveSession?.sessionId === id
+        ? liveSession.state !== 'idle' : latestSessions.current.find(row => row.sessionId === id)?.running)) {
+        throw new Error('这条会话正在运行，请在本轮结束后归档。')
+      }
+      if (change) await client.setSessionArchived(id, change.archived)
+      else await client.setSessionPinned(id, !session.pinned)
+      if (organizingRef.current !== operation) return
       if (action === 'archive') {
         unindexed.delete(id)
         const turn = outgoingBySession.current.get(id)
@@ -1814,17 +1861,33 @@ export function Shell({
         activity.read(host.deviceId, id)
         if (selectedRef.current === id) clearSession()
       }
-      setSessions(rows => {
-        if (action === 'archive') return rows.filter(row => row.sessionId !== id)
-        if (action === 'restore') return rows.some(row => row.sessionId === id) ? rows : [...rows, session]
-        return rows.map(row => row.sessionId === id ? { ...row, pinned: !session.pinned } : row)
-      })
-      await refreshCatalog.current?.(backendOf(session))
+      setSessions(rows => change ? applyArchiveChange(rows, change)
+        : rows.map(row => row.sessionId === id ? { ...row, pinned: !session.pinned } : row))
+      if (change) {
+        setArchiveChange({ ...change, status: 'success' })
+        // Supersede any pre-write read now. A slow refresh must not block undo.
+        void refreshCatalog.current?.(backendOf(session))
+      } else await refreshCatalog.current?.(backendOf(session))
+    } catch (reason) {
+      if (organizingRef.current !== operation) return
+      if (change) {
+        setArchiveChange({ ...change, status: 'failure', error: errorMessage(reason) })
+        // Replace a poll that may have been ignored during the write.
+        void refreshCatalog.current?.(backendOf(session))
+      } else setShellError(errorMessage(reason))
     } finally {
-      organizingRef.current = false
-      setOrganizing(false)
+      if (organizingRef.current === operation) {
+        organizingRef.current = undefined
+        setOrganizing(false)
+      }
     }
   }
+  const archiveNotice = archiveChange && <ArchiveNotice change={archiveChange} onDismiss={dismissArchiveNotice}
+    disabled={organizing || !!switchingHostId || connection !== 'connected'}
+    onUndo={() => {
+      const archive = archiveChange.status === 'failure' ? archiveChange.archived : !archiveChange.archived
+      void organizeSession(archiveChange.session, archive ? 'archive' : 'restore', true)
+    }} />
   const listFolds = {
     query: searchTerm,
     scope: directoryScope, selectedHostId: host?.deviceId,
@@ -1861,8 +1924,8 @@ export function Shell({
         selectedHostId: host?.deviceId, connected: connection === 'connected' && !switchingHostId,
         pending: organizing, searching: !!searchTerm,
         sharedDshWindow,
-        togglePin: session => { void organizeSession(session, 'pin').catch(reason => setShellError(errorMessage(reason))) },
-        archive: session => { void organizeSession(session, 'archive').catch(reason => setShellError(errorMessage(reason))) },
+        togglePin: session => { void organizeSession(session, 'pin') },
+        archive: session => { void organizeSession(session, 'archive') },
       }}
       onShowArchive={() => setArchiveOpen(true)}
       showSettingsHeading={settingsVisible && !guidedSetup && !isMobile}
@@ -1909,10 +1972,12 @@ export function Shell({
           }} />}
       {archiveOpen && host && connection === 'connected' && <ArchivedSessionsDialog
         client={client} hostName={host.name}
+        change={archiveChange} notice={archiveNotice}
         sources={visibleSources}
-        initialSource={selectedSession?.backend ?? 'codex'}
+        initialSource={archiveChange?.archived && archiveChange.status === 'success'
+          ? backendOf(archiveChange.session) : selectedSession?.backend ?? 'codex'}
         onClose={() => setArchiveOpen(false)} onRestore={session => organizeSession(session, 'restore')} />}
-      {createDialogOpen && host && connection === 'connected' && <CreateSessionDialog key={host.deviceId}
+      {createDialogOpen && host && connection === 'connected' && <CreateSessionDialog key={hostScope} hostId={host.deviceId}
         hostName={host.name} statuses={backendStatuses} visibleSources={visibleSources} workspaces={workspaces}
         currentWorkspace={selectedWorkspace} currentBackend={selectedSession?.backend} claudeMode={claude}
         onCreate={createChosenSession} onClose={() => setCreateDialogOpen(false)} />}
@@ -1948,7 +2013,7 @@ export function Shell({
             <HostQuotaButton key={JSON.stringify([account?.serverUrl, account?.account, quotaHost?.deviceId])}
               client={client} hostName={quotaHost?.name} beforeOpen={settingsVisible ? closeSettings : undefined} />
             <HostMenuButton placement="rail" label="我的电脑" connection={host || onReconnectHost ? connection : 'idle'}
-              description={host ? '切换电脑，正在使用 ' + host.name : account ? '我的电脑' : '登录 XW Code'}
+              description={host ? '切换电脑，' + (connection === 'connected' ? '正在使用 ' : '') + host.name : account ? '我的电脑' : '登录 XW Code'}
               open={pickerOpen && !settingsVisible} busy={switchingHostId !== undefined} onClick={() => void openHostPicker()} />
           </>}
           <ServerConnectionStatus health={serverHealth} serviceSelected={settingsSection === 'network'}
@@ -2017,6 +2082,12 @@ export function Shell({
         </div>
 
         {showInstallNotice && <PwaInstallAction placement="workspace" />}
+        {window.desktopLocalHost && host && onReconnectHost && (connection === 'error' || connection === 'disconnected') &&
+          <div className="banner-error" role="alert">
+            <IconAlertCircle size={15} />
+            <span>{reconnectError || '本机会话服务已断开。重连后可继续使用本机。'}</span>
+            <button type="button" className="connection-retry" data-testid="local-host-retry" onClick={onReconnectHost}>重试</button>
+          </div>}
         {switchError !== undefined ? (
           <div className="banner-error banner-dismissable" role="alert" data-testid="switch-error">
             <IconAlertCircle size={15} />
@@ -2033,6 +2104,7 @@ export function Shell({
           </div>
         ) : null}
 
+        {!archiveOpen && archiveNotice}
         {shellError !== undefined ? (
           <div className="banner-error banner-dismissable" role="alert" data-testid="shell-error">
             <IconAlertCircle size={15} />
@@ -2049,7 +2121,19 @@ export function Shell({
           </div>
         ) : null}
 
-        {!host && !switchingHostId && !onReconnectHost ? (
+        {!host && window.desktopLocalHost ? (
+          <div className="computer-start">
+            <section>
+              <h1>使用这台电脑</h1>
+              {connection === 'connecting' ? <p role="status">正在启动本机会话服务…</p> : <>
+                <p role="alert">{reconnectError || '暂时无法打开本机会话，请重试。'}</p>
+                <button type="button" className="btn-primary" data-testid="local-host-retry" onClick={onReconnectHost}>重试</button>
+                <button type="button" className="start-link" onClick={() => void settings?.open('tools').catch(() =>
+                  setShellError('无法打开「应用与维护」，请重试。'))}>检查应用与维护</button>
+              </>}
+            </section>
+          </div>
+        ) : !host && !switchingHostId && !onReconnectHost ? (
           <ComputerStart signedIn={!!account} settingsSection={settingsSection} guide={location.hash === '#setup'} onOpen={() => void openHostPicker()} />
         ) : isMobile && screen === 'sessions' ? (
           <SessionsScreen

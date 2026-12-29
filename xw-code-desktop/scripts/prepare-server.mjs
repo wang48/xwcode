@@ -348,7 +348,7 @@ function prepareHost() {
   let hostFiles = []
   if (realHostAvailable) {
     const distDir = path.dirname(REAL_HOST)
-    for (const module of ['host-rtc.cjs', 'host-rtc-preload.cjs', 'host-sharing.cjs', 'claude-native-session.cjs', 'claude-desktop-consent.cjs']) {
+    for (const module of ['host-rtc.cjs', 'host-rtc-preload.cjs', 'host-sharing.cjs', 'desktop-peer.cjs', 'claude-native-session.cjs', 'claude-desktop-consent.cjs']) {
       fs.accessSync(path.join(ROOT, 'src', module), fs.constants.R_OK)
     }
     // Only ship the Host entry and its two runtime modules, even if the build

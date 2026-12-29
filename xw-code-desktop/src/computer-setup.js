@@ -82,7 +82,7 @@ const computerSetup = (() => {
       if (options.includes(selected)) network.value = selected
     }
     title.textContent = first ? '设置第一台电脑' : ready ? '连接手机和其他电脑' : '重新开启登录地址'
-    intro.textContent = first ? '自动创建登录地址、账号和密码。'
+    intro.textContent = first ? '确认后自动创建登录地址、账号和密码。要允许其他设备访问，请选择「连接手机和其他电脑」。'
       : ready ? '同一账号的设备将能查看本机会话、发送消息和执行任务。'
       : original ? '沿用原账号和密码，允许其他设备从原网络登录。' : '沿用原账号和密码，仅本机可用。'
     panel.querySelector('fieldset').hidden = !first

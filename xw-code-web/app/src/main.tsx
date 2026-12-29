@@ -1,6 +1,6 @@
 import { StrictMode } from 'react'
 import { createRoot } from 'react-dom/client'
-import { createRemoteClient } from './lib/index.js'
+import { createDesktopClient, createRemoteClient } from './lib/index.js'
 import './styles/index.css'
 import { App, StartupError } from './ui/App'
 import { errorMessage } from './ui/errors'
@@ -37,7 +37,7 @@ if (isMock) {
   client = new MockRemoteClient()
 } else {
   try {
-    client = createRemoteClient()
+    client = window.desktopLocalHost ? createDesktopClient(window.desktopLocalHost) : createRemoteClient()
   } catch (error) {
     fatal = errorMessage(error, '传输层尚未就绪')
   }

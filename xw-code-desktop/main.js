@@ -18,6 +18,8 @@
 // The embedded Host runs separately with its own health check and log.
 const { app, BrowserWindow, WebContentsView, MessageChannelMain, Tray, Menu, nativeImage, nativeTheme, clipboard, dialog, ipcMain, net, powerMonitor, screen, shell } = require('electron')
 const { spawn } = require('node:child_process')
+const { EventEmitter } = require('node:events')
+const { desktopPeer } = require('./src/desktop-peer.cjs')
 const crypto = require('node:crypto')
 const fs = require('node:fs')
 const { createLog, diagnosticOutput } = require('./src/desktop-logs.cjs')
@@ -152,8 +154,13 @@ let hostProc = null
 let publication = null
 let sharing
 let sharingError = ''
+// Standalone lifetime, used only when no enabled publication or running
+// self-hosted service can supply the Host. Never create a second writer.
+let localOnlyOwner
 function hostOwner() {
-  if (shuttingDown || sharingError) return null
+  if (shuttingDown) return null
+  if (localOnlyOwner) return localOnlyOwner
+  if (sharingError) return null
   if (publication) return publication.enabled ? publication : null
   return state.phase === 'ready' ? serverProc : null
 }
@@ -342,7 +349,7 @@ function spawnEmbedded(name, entry, env, options = {}) {
   child.on('exit', (code, signal) => {
     if (name === 'server' && child === serverProc) {
       readRelayClients = null
-      if (!publication) stopHostMonitor()
+      if (!publication && !localOnlyOwner) stopHostMonitor()
     }
     if (!shuttingDown) {
       // stopServices clears the owned children before their asynchronous exits.
@@ -565,6 +572,7 @@ async function waitForRealHostReady(healthPort, timeoutMs, child, signal) {
       if (data && typeof data === 'object') {
         if (data.status === 'error') throw new Error(`host reported error: ${data.error ?? 'unknown'}`)
         const backends = Array.isArray(data.backends) ? data.backends : []
+        if (data.status === 'ready' && data.localIpc === true && (localOnlyOwner || publication)) return data
         const issue = publication && publishedHostIssue(data)
         if (issue && data.connectionError === 'SERVER_CREDENTIALS_BUSY') {
           throw Object.assign(new Error(issue), { code: data.connectionError })
@@ -604,9 +612,9 @@ function startHostMonitor(healthPort) {
         backends: backends.map(backend => `${backend.backend}:${backend.version ?? backend.status ?? ''}`),
       })
       const patch = hostHealthPatch(state, data)
-      if (publication) {
+      if (publication && !localOnlyOwner) {
         publication.issue = publishedHostIssue(data)
-        if (publication.issue && data.connectionError === 'SERVER_CREDENTIALS_BUSY') {
+        if (!data.localIpc && publication.issue && data.connectionError === 'SERVER_CREDENTIALS_BUSY') {
           patch.hostStatus = 'error'
           if (!state.lastError || state.lastError.startsWith('host: ')) patch.lastError = 'host: ' + refreshLocked
         }
@@ -633,13 +641,18 @@ function stopHostMonitor() {
 // A publication owns the Host independently of either the workspace URL or
 // local Server. Object identity invalidates in-flight launches on replacement.
 function liveHostOwner(owner) {
-  return !!owner && owner === hostOwner() && (owner === publication || (owner.exitCode === null && owner.signalCode === null))
+  return !!owner && owner === hostOwner() && (owner === publication || owner === localOnlyOwner ||
+    (owner.exitCode === null && owner.signalCode === null))
 }
 
 function currentDesktopConsent() {
   if (!['darwin', 'win32'].includes(process.platform) || typeof claudeDesktopIntegration !== 'function' ||
       process.env.DSH_HOST_CLAUDE === '0' || process.env.DSH_DESKTOP_DISABLE_EMBEDDED_HOST === '1' ||
       !liveHostOwner(hostOwner()) || (!publication && state.hostMode !== 'real')) return
+  if (localOnlyOwner) {
+    const profile = credentials?.password ? credentials : { account: 'local-desktop' }
+    return desktopConsent(path.join(state.userData, 'host'), profile, null, '127.0.0.1')
+  }
   const dataDir = publication ? publication.dataDir : path.join(state.userData, 'host')
   const account = publication ? publication.account : credentials?.account
   if (!dataDir || !account || /[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/u.test(account)) return
@@ -667,7 +680,8 @@ function currentDesktopGrant(consent) {
 }
 
 function claudeDesktopSetup(event) {
-  if (sharingError || switchingEndpoint || shuttingDown || !isLocalHostWorkspace(event, state.hostDeviceId)) return
+  const id = isDirectWorkspace(event) ? 'local-desktop' : state.hostDeviceId
+  if (switchingEndpoint || shuttingDown || !isLocalHostWorkspace(event, id) || (sharingError && !localOnlyOwner)) return
   const consent = currentDesktopConsent()
   if (!consent) return
   if (!consent.mode && !liveDesktopMode(consent.scope)) return claudeDesktopInstalled?.() ? 'off' : undefined
@@ -702,14 +716,20 @@ async function spawnHostProcess(serverPort, entry, mode, extra = {}) {
     DSH_HOST_DATA_DIR: path.join(state.userData, 'host'),
     DSH_HOST_FORCE_RELAY: process.env.DSH_HOST_FORCE_RELAY ?? '0',
     XW_DESKTOP_HOST: '0', XW_NATIVE_HANDOFF: '1', XW_DESKTOP_RTC: '1', XW_CLAUDE_DESKTOP: '',
-    ...(publication && publishedEnv(publication)),
+    XW_DESKTOP_LOCAL_IPC: mode === 'real' ? '1' : '0',
+    XW_DESKTOP_LOCAL_ONLY: owner === localOnlyOwner ? '1' : '0',
+    ...(owner === publication && publishedEnv(publication)),
+    ...(owner === localOnlyOwner && {
+      DSH_SERVER_URL: '', DSH_SERVER_ACCOUNT: '', DSH_SERVER_PASSWORD: '',
+      DSH_SERVER_TURN_SECRET: '', DSH_SERVER_TURN_PASSWORD: '', XW_DESKTOP_RTC: '0',
+    }),
     DSH_HOST_HEALTH_PORT: String(healthPort),
     DSH_HOST_LOG_LEVEL: process.env.DSH_HOST_LOG_LEVEL ?? 'info',
   }
   const consent = mode === 'real' && currentDesktopConsent()
   let desktop
   if (mode === 'real') {
-    if (sharedCodex?.running) {
+    if (sharedCodex?.running && owner !== localOnlyOwner) {
       hostEnv.XW_CODE_CODEX_ENDPOINT = sharedCodex.endpoint
       hostEnv.XW_CODE_CODEX_TOKEN_FILE = sharedCodex.tokenFile
     }
@@ -799,7 +819,9 @@ async function spawnHostProcess(serverPort, entry, mode, extra = {}) {
       child.once('exit', () => desktopHosts.delete(child))
       child.once('close', () => desktopHosts.delete(child))
     }
-    if (mode === 'real' && hostEnv.DSH_HOST_FORCE_RELAY !== '1') attachHostRtc(child, { WebContentsView, MessageChannelMain })
+    if (mode === 'real' && owner !== localOnlyOwner && hostEnv.DSH_HOST_FORCE_RELAY !== '1') {
+      attachHostRtc(child, { WebContentsView, MessageChannelMain })
+    }
     child.on('message', message => {
       if (child !== hostProc) return
       if (message?.type === 'xw-claude-catalog') {
@@ -826,7 +848,7 @@ async function spawnHostProcess(serverPort, entry, mode, extra = {}) {
         owner.emit('exit')
         try { sharing.pause() } catch { sharingError = '无法保存授权状态，请检查本机存储。' }
         writeStatus({ hostStatus: 'error', hostOnline: false, lastError: '本机授权已失效，请重新加入账号。' })
-        void stopHost()
+        void Promise.all([stopHost(), stopSharedCodex()]).catch(() => appLog('Could not close revoked Host services.'))
       })
     }
     writeStatus({ hostPid: child.pid ?? 0 })
@@ -838,7 +860,7 @@ async function spawnHostProcess(serverPort, entry, mode, extra = {}) {
     disconnected.signal.throwIfAborted()
     if (owner !== hostOwner() || child !== hostProc) return { mode, error: 'host stopped' }
     const info = normalizeHostHealth(health)
-    if (publication) publication.issue = publishedHostIssue(health)
+    if (owner === publication) publication.issue = publishedHostIssue(health)
     writeStatus({
       hostStatus: 'ready',
       hostHealth: health,
@@ -902,7 +924,7 @@ async function startHost(serverPort, options) {
   const owningServer = hostOwner()
   const resolved = resolveHostEntry()
   state.hostMode = resolved.mode
-  if (publication && resolved.mode !== 'real') throw new Error('请先安装完整的电脑端服务。')
+  if ((publication || localOnlyOwner) && resolved.mode !== 'real') throw new Error('请先安装完整的电脑端服务。')
   if (!resolved.entry) {
     appLog('embedded host missing (resources/host/standalone.mjs not prepared); Web keeps running without 本机 Agent')
     writeStatus({ hostStatus: 'missing', hostMode: 'missing', hostHealth: null, hostPid: 0, hostHealthPort: 0 })
@@ -919,7 +941,7 @@ async function startHost(serverPort, options) {
     }
   }
   const result = await spawnHostProcess(serverPort, resolved.entry, resolved.mode)
-  if (!publication && result.error && liveHostOwner(owningServer) && resolved.mode === 'real' && fs.existsSync(HOST_STUB_ENTRY) && process.env.DSH_DESKTOP_NO_STUB_FALLBACK !== '1') {
+  if (!publication && !localOnlyOwner && result.error && liveHostOwner(owningServer) && resolved.mode === 'real' && fs.existsSync(HOST_STUB_ENTRY) && process.env.DSH_DESKTOP_NO_STUB_FALLBACK !== '1') {
     appLog('real host failed; falling back to the stub host so the Web console stays usable (see logs/host.log)')
     const stubResult = await spawnHostProcess(serverPort, HOST_STUB_ENTRY, 'stub-fallback', {
       fallbackFrom: 'real',
@@ -931,6 +953,7 @@ async function startHost(serverPort, options) {
 }
 
 async function stopHost() {
+  localPeer.close()
   stopHostMonitor()
   // The standalone Host handles SIGTERM/SIGINT only. Sending IPC to it
   // succeeds without a listener and would delay every restart by 500 ms.
@@ -969,7 +992,7 @@ const dshMaintenance = createDshMaintenance({
 
 async function stopServices() {
   // A remote publication survives changes to the local Web and Relay.
-  const keepHost = publication && !shuttingDown
+  const keepHost = (publication || localOnlyOwner) && !shuttingDown
   const hostStopping = keepHost ? null : stopHost()
   const stopping = [killChild(serverProc, 'server', { gracefulIpc: serverProc === webProc })]
   if (webProc !== serverProc) stopping.push(killChild(webProc, 'web', { gracefulIpc: true }))
@@ -1102,7 +1125,16 @@ async function startServices(request, network) {
     await waitForHealthz(`${publicUrl}/healthz`, READY_TIMEOUT_MS, webProc, 'web console', signal)
     signal.throwIfAborted()
 
-    if (!publication) await ensureSharedCodex(network, signal)
+    if (!publication && !sharingError) {
+      // Only an explicit local service start replaces an IPC-only Host.
+      if (localOnlyOwner) {
+        releaseLocalOwner()
+        await stopHost()
+        await stopSharedCodex()
+        signal.throwIfAborted()
+      }
+      await ensureSharedCodex(network, signal)
+    }
 
     writeStatus({ phase: 'ready', url: publicUrl, startedAt: new Date().toISOString() })
     appLog(`ready: ${publicUrl}`)
@@ -1110,7 +1142,7 @@ async function startServices(request, network) {
     // Start the embedded Host after Server+Web are up. It is intentionally NOT
     // awaited here so the window opens immediately; host progress is reported via
     // desktop-status.json and settings. A host failure never blocks the Web console.
-    return { url: publicUrl, hostReady: publication ? Promise.resolve() : startEmbeddedHost(), startupSignal: signal }
+    return { url: publicUrl, hostReady: publication || sharingError ? Promise.resolve() : startEmbeddedHost(), startupSignal: signal }
   } catch (error) {
     writeStatus({ phase: 'error', lastError: error.message })
     appLog(`startup failed: ${error.message}`)
@@ -1198,7 +1230,7 @@ function createWindow(url) {
   if (process.platform === 'win32' || process.platform === 'darwin') {
     windowStyles.push(fs.readFileSync(path.join(ROOT, 'src', 'desktop-frame.css'), 'utf8'))
   } else if (process.platform === 'linux') {
-    win.setMenu(Menu.buildFromTemplate([{ label: '设置', submenu: settingsItems() }]))
+    win.setMenu(Menu.buildFromTemplate(platformMenus('linux')))
     win.setMenuBarVisibility(true)
   }
   win.webContents.on('dom-ready', () => {
@@ -1210,6 +1242,7 @@ function createWindow(url) {
   win.webContents.on('will-redirect', restrictNavigation)
   win.webContents.on('did-start-navigation', navigation => {
     if (navigation.isMainFrame && !navigation.isSameDocument) {
+      localPeer.close()
       workspaceLayout = null
       disposeSettingsView()
     }
@@ -1217,6 +1250,7 @@ function createWindow(url) {
   win.webContents.on('did-navigate', () => { workspaceHasDrafts = false })
   win.on('resize', sizeSettingsView)
   win.on('closed', () => {
+    if (mainWindow === win) localPeer.close()
     workspaceLayout = null
     disposeSettingsView()
   })
@@ -1320,14 +1354,34 @@ function settingsItems() {
   ]
 }
 
+function platformMenus(platform) {
+  const mac = platform === 'darwin'
+  return [
+    mac ? { label: APP_TITLE, submenu: [
+      { label: '关于 ' + APP_TITLE, click: () => openServerManager('about') },
+      updateMenuItem(), { type: 'separator' },
+      { label: '设置…', accelerator: 'Command+,', click: () => openServerManager('hosts') },
+      { label: '应用与维护…', click: () => openServerManager('tools') },
+      { type: 'separator' }, { role: 'services' }, { type: 'separator' },
+      { role: 'hide' }, { role: 'hideOthers' }, { role: 'unhide' }, { type: 'separator' }, { role: 'quit' },
+    ] } : { label: '应用', submenu: workspaceMenu('file') },
+    { role: 'editMenu' }, { label: '视图', submenu: [
+      { role: 'zoomIn' }, { role: 'zoomOut' }, { role: 'resetZoom' }, { type: 'separator' }, { role: 'togglefullscreen' },
+    ] },
+    { label: '连接', submenu: workspaceMenu('connections') },
+    ...(mac ? [{ role: 'windowMenu' }] : []),
+    { label: '帮助', submenu: workspaceMenu('help') },
+  ]
+}
+
 function buildTrayMenu() {
-  const settings = { label: '设置', submenu: settingsItems() }
   if (process.platform === 'darwin') {
-    Menu.setApplicationMenu(Menu.buildFromTemplate([{ role: 'appMenu' }, { role: 'editMenu' }, settings, { role: 'windowMenu' }]))
+    Menu.setApplicationMenu(Menu.buildFromTemplate(platformMenus('darwin')))
   } else if (process.platform === 'linux') {
-    mainWindow?.setMenu(Menu.buildFromTemplate([settings]))
+    mainWindow?.setMenu(Menu.buildFromTemplate(platformMenus('linux')))
   }
-  tray?.setContextMenu(Menu.buildFromTemplate([{ label: '打开主窗口', click: showWindow }, ...settingsItems()]))
+  tray?.setContextMenu(Menu.buildFromTemplate([{ label: '打开主窗口', click: showWindow },
+    { label: '我的电脑…', click: () => openServerManager('hosts') }, ...settingsItems()]))
 }
 
 function workspaceMenu(name, win) {
@@ -1335,11 +1389,19 @@ function workspaceMenu(name, win) {
     case 'file':
       return [
         { label: '设置…', click: () => openServerManager() },
-        ...(sharedDsh?.available() ? [sharedDshItem()] : []),
-        { label: '扫码连接…', click: () => openServerManager('pairing') },
-        { label: '更换登录地址…', click: () => openServerManager('endpoints') },
+        { label: '应用与维护…', click: () => openServerManager('tools') },
         { type: 'separator' },
         { label: '退出', click: () => app.quit() },
+      ]
+    case 'connections':
+      return [
+        { label: '我的电脑…', click: () => openServerManager('hosts') },
+        { label: '从这台电脑连接其他设备…', click: () => openServerManager('use-computer') },
+        { label: '更换登录地址…', click: () => openServerManager('endpoints') },
+        { type: 'separator' },
+        { label: '扫码连接…', click: () => openServerManager('pairing') },
+        { label: '自建登录地址…', click: () => openServerManager('network') },
+        ...(sharedDsh?.available() ? [sharedDshItem()] : []),
       ]
     case 'edit': {
       const target = settingsAttached ? settingsView.webContents : win.webContents
@@ -1480,6 +1542,7 @@ async function shutdownAndExit(exitCode = 0) {
 
 const settingsUrl = require('node:url').pathToFileURL(path.join(ROOT, 'src', 'server-manager.html')).href
 const homeUrl = require('node:url').pathToFileURL(path.join(WEB_DIST, 'index.html')).href
+const directUrl = homeUrl + '?local'
 ipcMain.on('desktop:is-console-origin', event => {
   const page = URL.parse(event.senderFrame?.url || '')
   event.returnValue = Boolean(state.url && page && event.sender === mainWindow?.webContents &&
@@ -1534,6 +1597,9 @@ async function connectEndpoint(event, address, discardDrafts, checkSender) {
   if (switchingEndpoint) throw new Error('正在连接服务器，请稍候')
   const section = isManagerFrame(event) ? managerSection : null
   const settingsLogin = section === 'add-computer' || section === 'use-computer'
+  const frame = event.senderFrame
+  const fromPage = frame.url
+  const chooseComputer = section === 'use-computer' || fromPage === homeUrl + '#use-computer'
   const url = new URL(target)
   if (section === 'add-computer' && state.phase === 'ready' &&
       (target === state.url || serviceUrls().includes(target) ||
@@ -1548,15 +1614,18 @@ async function connectEndpoint(event, address, discardDrafts, checkSender) {
   }
   const confirmDrafts = () => workspaceHasDrafts && !discardDrafts
   if (state.phase === 'ready' && target === state.url) {
-    if (confirmDrafts() && (reloadWorkspaceOnReturn || mainWindow.webContents.getURL() !== target + '/')) {
+    if (confirmDrafts() && (chooseComputer || reloadWorkspaceOnReturn || mainWindow.webContents.getURL() !== target + '/')) {
       return { needsDraftConfirmation: true }
     }
+    if (chooseComputer) return loadWorkspacePage(target + '/#use-computer', {
+      discardDrafts, reload: true, onProceed: () => saveResume({ destination: 'local' }),
+    })
     return openConsole(discardDrafts)
   }
   const attempt = { section, controller: new AbortController() }
   const { signal } = attempt.controller
-  const frame = event.senderFrame
   const stale = () => signal.aborted || shuttingDown || event.sender.isDestroyed() || frame.detached ||
+    frame !== event.sender.mainFrame || frame.url !== fromPage ||
     (section && (managerSection !== section || !isManagerFrame(event)))
   switchingEndpoint = attempt
   try {
@@ -1581,7 +1650,8 @@ async function connectEndpoint(event, address, discardDrafts, checkSender) {
     saveResume({ endpoints: [target, ...resumeState.endpoints.filter(origin => origin !== target)] })
     // Only the local settings document or the bundled home page can start this flow.
     // Persist the origin alone. The fragment never grants access to this computer.
-    const hint = settingsLogin ? '#settings-' + section : frame.url === homeUrl + '#add-computer' ? '#add-computer' : ''
+    const hint = settingsLogin ? '#settings-' + section : chooseComputer ? '#use-computer'
+      : fromPage === homeUrl + '#add-computer' ? '#add-computer' : ''
     attempt.section = null
     await loadWorkspacePage(target + clientPrefix + 'index.html' + hint, { discardDrafts, reload: settingsLogin })
     saveResume({ destination: target })
@@ -1691,13 +1761,14 @@ function checkpointResume() {
   catch (error) { appLog('Could not save the current workspace: ' + error.message) }
 }
 function workspaceUrl() {
+  if (resumeState.destination === 'direct') return directUrl
   if (resumeState.destination === 'local' && state.phase === 'ready') return state.url
   const target = serverOrigin(resumeState.destination)
   return target ? target + clientPrefix + 'index.html' : homeUrl
 }
 function prepareWorkspace(url) {
   url = url.split('#')[0]
-  if (url === homeUrl) clientUrl = homeUrl
+  if (url === homeUrl || url === directUrl) clientUrl = url
   else if (url.endsWith(clientPrefix + 'index.html')) {
     clientUrl = url
     installClientRoutes()
@@ -1722,6 +1793,74 @@ function isWorkspaceFrame(event) {
   return Boolean(mainWindow && !mainWindow.isDestroyed() && event.sender === mainWindow.webContents &&
     event.senderFrame && event.senderFrame === event.sender.mainFrame)
 }
+function isDirectWorkspace(event) {
+  return !shuttingDown && clientUrl === directUrl && isWorkspaceFrame(event) &&
+    !event.senderFrame.detached && event.senderFrame.url.split('#')[0] === directUrl
+}
+function directHost() {
+  if (liveHostOwner(hostOwner()) && state.hostMode === 'real' && state.hostHealth?.localIpc === true &&
+      state.hostStatus === 'ready' && hostProc?.exitCode === null) return hostProc
+}
+const localPeer = desktopPeer({ allowed: isDirectWorkspace, current: directHost })
+
+function releaseLocalOwner() {
+  const previous = localOnlyOwner
+  localOnlyOwner = undefined
+  previous?.emit('exit')
+}
+function localHostSummary() {
+  const direct = clientUrl === directUrl && mainWindow?.webContents.getURL().split('#')[0] === directUrl
+  const status = state.hostStatus === 'ready' && (!hostProc || state.hostMode !== 'real') ? 'missing' :
+    state.hostStatus === 'starting' && !hostOwner() ? 'stopped' : state.hostStatus
+  return { direct, current: direct && localPeer.connected(), status,
+    backends: status === 'ready' ? (state.hostBackends ?? []).filter(agent => agent.installed === true)
+      .map(agent => agent.backend).filter(Boolean) : [] }
+}
+
+// Called by the bundled local page only, after navigation (including draft
+// confirmation). Never register a device, open a listener or resume sharing.
+ipcMain.handle('desktop:local-describe', async event => {
+  function check() {
+    if (!isDirectWorkspace(event)) throw new Error('请重新打开本机工作区。')
+  }
+  check()
+  if (!directHost()) {
+    await changeServices(async signal => {
+      check()
+      if (directHost()) return
+      if (hostProc && state.hostStatus !== 'starting') {
+        throw new Error('本机会话服务未提供本机连接，请检查版本并在「应用与维护」中重试。')
+      }
+      if (!hostOwner() || (!hostProc && publication && state.hostStatus === 'error')) localOnlyOwner = new EventEmitter()
+      // Never restart a LAN-facing Host implicitly just because a local
+      // client asked for the catalog. A stopped LAN service stays stopped.
+      if (!hostProc && serverProc && hostOwner() === serverProc && state.bindAddress !== '127.0.0.1') {
+        localOnlyOwner = new EventEmitter()
+      }
+      const owner = hostOwner()
+      await waitForHost(startEmbeddedHost(), signal)
+      check()
+      if (owner === publication && !hostProc && !directHost()) {
+        // The vault or the remote account can fail independently of the
+        // installed Agents. Do not retry enrollment or borrow its grants.
+        localOnlyOwner = new EventEmitter()
+        await waitForHost(startEmbeddedHost(), signal)
+      }
+      check()
+    })
+  }
+  check()
+  if (!directHost()) {
+    if (state.hostStatus === 'disabled') throw new Error('本机会话服务已停用。请检查桌面启动设置。')
+    throw new Error('本机会话服务启动失败，请在「应用与维护」中检查安装和日志后重试。')
+  }
+  return { name: os.hostname(), platform: process.platform, online: true,
+    harnessVersion: state.hostHealth.harnessVersion, clientVersion: state.hostHealth.clientVersion }
+})
+ipcMain.handle('desktop:local-open', event => localPeer.open(event))
+ipcMain.handle('desktop:local-send', (event, id, data) => localPeer.send(event, id, data))
+ipcMain.on('desktop:local-close', (event, id) => localPeer.release(event, id))
+
 function isClientWorkspace(event) {
   if (!isWorkspaceFrame(event)) return false
   const url = event.senderFrame.url.split('#')[0]
@@ -2042,6 +2181,7 @@ function desktopAccess(event, busy = services.busy) {
   const ready = (state.hostStatus === 'ready' && hostProc) || state.hostStatus === 'error'
   const catalog = state.hostStatus === 'ready' && grant?.catalog
   return { section: managerSection, token: desktopOffer.token, enabled: Boolean(consent.mode || mode), mode, stopping,
+    localOnly: consent.localOnly,
     ...(automatic && { automatic: true }),
     ...((consent.mode === 'read' || automatic) && mode === 'read' && { canRequestText: true }),
     ...(catalog && { catalog }), busy: stopping || busy || dshMaintenance.snapshot().changing || !ready }
@@ -2081,8 +2221,8 @@ ipcMain.handle('desktop:set-claude-desktop', async (event, action, token) => {
       throw new Error('未检测到支持文字续聊的 Claude Code CLI。请在本机更新 CLI 并确认已登录。当前仍可查看会话。')
     }
     if (enabled && !desktop) throw new Error('未检测到可用的 Claude 桌面端 Code 项目。')
-    const service = publication?.endpoint ?? `本机服务 ${state.url}`
-    const account = publication?.account ?? credentials.account
+    const service = localOnlyOwner ? '仅限这台电脑' : publication?.endpoint ?? `本机服务 ${state.url}`
+    const account = localOnlyOwner ? '本机' : publication?.account ?? credentials.account
     const { response } = await dialog.showMessageBox(mainWindow,
       desktopConfirmation(service, account, desktop?.mode, enabled, requestText, currentDesktopConsent().localOnly))
     if (response !== 1) return false
@@ -2115,7 +2255,7 @@ ipcMain.handle('desktop:host-sharing', event => {
   requireManager(event)
   return {
     computer: os.hostname(), error: sharingError, local: managerOpenedFromLocal,
-    route: thisComputerRoute(), privateWorkspace: privateWorkspace(readNetworkConfig()),
+    route: thisComputerRoute(), privateWorkspace: privateWorkspace(readNetworkConfig()), localHost: localHostSummary(),
     attached: Boolean(settingsView && settingsAttached && !reloadWorkspaceOnReturn),
     claudeDesktop: desktopAccess(event),
     localOnline: !publication && state.hostOnline,
@@ -2124,7 +2264,9 @@ ipcMain.handle('desktop:host-sharing', event => {
     canJoin: Boolean(!managerOpenedFromLocal && settingsView && sharingOrigin(managerConnection)),
     target: publication && { endpoint: publication.endpoint, account: publication.account, enabled: publication.enabled,
       issue: publication.enabled ? publication.issue : undefined,
-      online: state.hostOnline, status: state.hostStatus, id: publication.id },
+      online: !localOnlyOwner && publication.enabled && state.hostOnline,
+      status: !publication.enabled ? 'stopped' : localOnlyOwner || publication.issue === refreshLocked ? 'error' : state.hostStatus,
+      id: publication.id },
   }
 })
 
@@ -2137,6 +2279,7 @@ async function retirePublication() {
       sharingError = '本次已停止共享，但无法保存状态。重新打开应用前请在服务器移除此设备。'
     }
   }
+  releaseLocalOwner()
   await stopHost()
   await stopSharedCodex()
   writeStatus({ hostStatus: 'stopped', hostOnline: false, hostPid: 0, hostDeviceId: '', hostHealth: null,
@@ -2185,14 +2328,26 @@ ipcMain.handle('desktop:change-host-sharing', (event, action, target) => {
       detail: [endpoint, account, joining ? `此账号下的设备将可查看并操作本机工作区，通过已启用的 ${agents} 执行任务。重启应用后继续共享，退出客户端账号不会停止共享。` :
         action === 'stop' ? '保留配对和会话，停止向该账号提供本机工作区。' : '停止共享并撤销本机的设备授权，原生会话保留。',
         joining && endpoint.startsWith('http:') && '仅在可信局域网或已确认的 Tailscale 隧道内使用 HTTP。请核实地址后再允许。',
-        hostProc && (joining ? '这台电脑将改为向上述账号共享。' : '已连接这台电脑的设备将断开。') +
-          '运行中的任务可能中断，请先保存草稿并等待任务结束。',
+        hostProc && (joining || !localOnlyOwner) &&
+          (joining ? '这台电脑将改为向上述账号共享。' : '其他设备将断开。本机工作区会重新连接，本地数据保留。') +
+          '会话服务切换可能中断运行中的任务，请先保存草稿并等待任务结束。',
       ].filter(Boolean).join('\n'),
     })
     if (response !== 1) return false
     check()
     if (!joining) {
-      await retirePublication()
+      // Revoking an already paused binding must not stop its independent
+      // local Host. A shared process must drop all remote grants first.
+      const restoreLocal = !localOnlyOwner && localHostSummary().direct
+      if (!localOnlyOwner) await retirePublication()
+      else if (previous.enabled) {
+        previous.enabled = false
+        try { sharing.pause() } catch { sharingError = '无法保存停止共享状态，请检查本机存储。' }
+      }
+      if (restoreLocal && !shuttingDown) {
+        localOnlyOwner = new EventEmitter()
+        void startEmbeddedHost()
+      }
       if (action === 'revoke') {
         try { await authorizeHost(HOST_REAL_ENTRY, previous, 'revoke') }
         finally {
@@ -2322,7 +2477,7 @@ ipcMain.handle('desktop:setup-guide', (event, addComputer) => {
 ipcMain.handle('desktop:return-home', event => {
   requireManager(event)
   if (settingsView) return closeSettings()
-  return loadWorkspacePage(managerConnection || resumeState.destination === 'local' ? workspaceUrl() : homeUrl)
+  return loadWorkspacePage(managerConnection || ['local', 'direct'].includes(resumeState.destination) ? workspaceUrl() : homeUrl)
 })
 ipcMain.handle('desktop:home-status', event => {
   requireHome(event)
@@ -2331,9 +2486,13 @@ ipcMain.handle('desktop:home-status', event => {
   return { phase: state.phase, url: state.url, hostOnline: state.hostOnline, defaultAddress: state.url || webOrigin(address, network.port),
     configured: Boolean(credentials?.password), hasAddresses: resumeState.endpoints.length > 0,
     route: thisComputerRoute(), computer: os.hostname(), privateWorkspace: privateWorkspace(network),
+    localHost: localHostSummary(),
+    sharing: sharingError ? 'locked' : publication ? publication.enabled ? 'active' : 'paused' :
+      state.phase === 'ready' && network.enabled ? 'lan' : 'none',
     restoring: !workspaceRestored && resumeState.running && resumeState.destination === 'local' && !shuttingDown }
 })
 function thisComputerRoute() {
+  if (localOnlyOwner || (state.phase === 'ready' && !hostProc && state.bindAddress && state.bindAddress !== '127.0.0.1')) return 'direct'
   return computerRoute({ publication, sharingError, ready: state.phase === 'ready', network: readNetworkConfig() })
 }
 ipcMain.handle('desktop:take-workspace-computer', (event, account) => {
@@ -2355,9 +2514,10 @@ ipcMain.handle('desktop:take-workspace-computer', (event, account) => {
 async function retryWorkspaceHost(signal) {
   const owner = hostOwner()
   if (!liveHostOwner(owner)) throw new Error('请先检查本机服务或共享状态。')
-  await ensureSharedCodex(readNetworkConfig(), signal)
+  if (owner !== localOnlyOwner || (publication?.enabled && !sharingError)) await ensureSharedCodex(readNetworkConfig(), signal)
   signal.throwIfAborted()
   if (!liveHostOwner(owner)) throw new Error('本机连接方式已变化，请重试。')
+  if (owner === localOnlyOwner && publication?.enabled && !sharingError) releaseLocalOwner()
   return waitForHost(startEmbeddedHost(), signal)
 }
 
@@ -2373,16 +2533,16 @@ ipcMain.handle('desktop:open-this-computer', async event => {
   }
   check()
   const route = thisComputerRoute()
-  if (route === 'paused' || route === 'locked') return openServerManager('hosts')
-  if (route === 'network') return openServerManager(fromSettings ? 'hosts-setup' : 'setup')
-  if (route === 'paired') {
-    const { endpoint, account, deviceId } = publication
-    const url = endpoint + clientPrefix + 'index.html'
-    if (mainWindow.webContents.getURL().split('#')[0] === url) {
-      throw new Error('请确认已登录配对账号，然后在电脑列表中选择这台电脑。')
+  if (route === 'direct') {
+    if (fromSettings && settingsAttached && !reloadWorkspaceOnReturn &&
+        clientUrl === directUrl && mainWindow.webContents.getURL().split('#')[0] === directUrl) {
+      closeSettings()
+      if (!localPeer.connected()) mainWindow.webContents.send('desktop:open-workspace-computer', {
+        endpoint: 'xw-local://desktop', account: '本机', deviceId: 'local-desktop', action: 'connect',
+      })
+      return
     }
-    return loadWorkspacePage(url, { computer: { url, account, deviceId },
-      onProceed: () => saveResume({ destination: endpoint }) })
+    return loadWorkspacePage(directUrl, { onProceed: () => saveResume({ destination: 'direct' }) })
   }
   if (services.busy) throw new Error('本机工作区正在启动，请稍候。')
   if (route === 'running' && (!hostProc || state.hostStatus === 'starting')) {
@@ -2455,6 +2615,7 @@ ipcMain.handle('desktop:server-info', event => {
     sharedCodexPairing: publication ? (publication.enabled ? 'active' : 'paused') : undefined,
     setupAddresses: addresses.filter(address => sharingOrigin(`http://${address}`)),
     computer: os.hostname(), localHost: !publication && !sharingError, hostStatus: state.hostStatus,
+    localHostStatus: localHostSummary().status,
     dsh: dshMaintenance.snapshot(), updatePending: hostUpdatePending(), sharedTerminal: sharedCodex?.running ? sharedCodex.command : undefined, externalCodex: Boolean(process.env.XW_CODE_CODEX_ENDPOINT) }
 })
 ipcMain.handle('desktop:client-connections', async event => {
@@ -2586,7 +2747,9 @@ ipcMain.handle('desktop:open-update-release', event => {
   return shell.openExternal(updater.releasePage())
 })
 ipcMain.handle('desktop:local-login', async event => {
-  if (!isReadyWorkspace(event) || event.senderFrame.url !== state.url + '/') throw new Error('仅限本机控制台登录')
+  if (!isReadyWorkspace(event) || ![state.url + '/', state.url + '/#use-computer'].includes(event.senderFrame.url)) {
+    throw new Error('仅限本机控制台登录')
+  }
   const response = await fetch('http://127.0.0.1:' + state.serverPort + '/api/v1/auth/login', {
     method: 'POST', redirect: 'error', signal: AbortSignal.timeout(5000),
     headers: { 'content-type': 'application/json' },
@@ -2597,6 +2760,7 @@ ipcMain.handle('desktop:local-login', async event => {
   return { account, token }
 })
 function isLocalHostWorkspace(event, hostId) {
+  if (isDirectWorkspace(event)) return hostId === 'local-desktop' && localPeer.connected()
   return !publication && isReadyWorkspace(event) && event.senderFrame.url.split('#', 1)[0] === state.url + '/' &&
     hostProc?.exitCode === null && state.hostMode === 'real' && state.hostStatus === 'ready' &&
     state.hostOnline && Boolean(state.hostDeviceId) && hostId === state.hostDeviceId
@@ -2613,7 +2777,7 @@ ipcMain.handle('desktop:confirm-logout', async event => {
 })
 function localClaudeWorkspace(event, hostId) {
   if (settingsView || switchingEndpoint || shuttingDown || !isClientWorkspace(event)) return false
-  if (!publication) return isLocalHostWorkspace(event, hostId)
+  if (!publication || isDirectWorkspace(event)) return isLocalHostWorkspace(event, hostId)
   return publication.enabled && publication.deviceId === hostId && hostProc?.exitCode === null &&
     state.hostMode === 'real' && state.hostStatus === 'ready' && state.hostOnline && state.hostDeviceId === hostId &&
     event.senderFrame.url.split('#')[0] === publication.endpoint + clientPrefix + 'index.html'
@@ -2642,7 +2806,7 @@ ipcMain.handle('desktop:resume-claude', async (event, hostId, id, cwd, receipt) 
       message: '在本机 Claude 的 Code 标签页恢复会话？', detail: [os.hostname(), cwd, id].join('\n'),
     })
     if (response !== 1) return false
-    if (publication) {
+    if (publication && !isDirectWorkspace(event)) {
       const directory = await workspaceHostDirectory()
       if (directory?.endpoint !== publication?.endpoint || directory?.account !== publication?.account || directory?.activeHostId !== hostId) {
         throw new Error('当前账号或主机已变化，请重新选择会话。')
@@ -2695,7 +2859,7 @@ function toggleServer(enabled) {
       appLog('Could not persist local service stop: ' + error.message)
     }
     await stopServices()
-    writeStatus({ phase: 'stopped', url: '', lastError: '', ...(!publication && { hostOnline: false, hostStatus: 'stopped' }) })
+    writeStatus({ phase: 'stopped', url: '', lastError: '', ...(!publication && !localOnlyOwner && { hostOnline: false, hostStatus: 'stopped' }) })
     if (wasLocalWorkspace && mainWindow?.webContents.getURL() === previous) {
       if (settingsView) reloadWorkspaceOnReturn = true
       else if (mainWindow) await loadWorkspacePage(workspaceUrl())
@@ -2757,7 +2921,10 @@ async function applyServerConfig(signal, config, openingComputer = false) {
   const currentPage = mainWindow?.webContents.getURL() || sleepingLogin?.url || ''
   const currentOrigin = currentPage === settingsUrl ? managerConnection : /^https?:/.test(currentPage) ? new URL(currentPage).origin : ''
   const inSettings = settingsView || currentPage === settingsUrl
-  const chooseLocal = !currentOrigin || currentOrigin === state.url || resumeState.destination === 'local' || (inSettings && managerOpenedFromLocal)
+  const direct = currentPage.split('#')[0] === directUrl ||
+    (currentPage === settingsUrl && resumeState.destination === 'direct' && !managerConnection)
+  const chooseLocal = !direct && (!currentOrigin || currentOrigin === state.url ||
+    resumeState.destination === 'local' || (inSettings && managerOpenedFromLocal))
   saveResume({ running: true, destination: chooseLocal ? 'local' : resumeState.destination })
   if (inSettings && chooseLocal && (managerOpenedFromLocal || !currentOrigin)) {
     managerConnection = state.url
@@ -2782,6 +2949,7 @@ ipcMain.handle('desktop:open-data', () => shell.openPath(state.userData))
 ipcMain.handle('desktop:open-logs', () => shell.openPath(path.join(state.userData, 'logs')))
 // Embedded Host ("本机 Agent") controls.
 ipcMain.handle('desktop:host-status', event => ({
+  ...(isDirectWorkspace(event) && { localHost: true, claudeDesktopSetup: claudeDesktopSetup(event) }),
   // Only the local console can auto-select the Host belonging to its own service.
   ...(isReadyWorkspace(event) && event.senderFrame.url.split('#')[0] === state.url + '/' && {
     localHost: !publication && !sharingError,
@@ -2793,8 +2961,8 @@ ipcMain.handle('desktop:host-status', event => ({
   hostStatus: state.hostStatus,
   hostMode: state.hostMode,
   hostFallbackFrom: state.hostFallbackFrom,
-  hostDeviceId: state.hostDeviceId,
-  hostOnline: state.hostOnline,
+  hostDeviceId: isDirectWorkspace(event) ? 'local-desktop' : state.hostDeviceId,
+  hostOnline: isDirectWorkspace(event) ? Boolean(directHost()) : state.hostOnline,
   hostHealth: state.hostHealth,
   hostBackends: state.hostBackends,
   hostPid: state.hostPid,
@@ -2926,7 +3094,7 @@ if (!gotLock) {
           void startEmbeddedHost()
         }).catch(() => writeStatus({ hostStatus: 'error', lastError: '本机共享启动失败，请重试。' }))
       }
-      if (resumeState.running || serverOrigin(resumeState.destination)) {
+      if (resumeState.running || serverOrigin(resumeState.destination) || resumeState.destination === 'direct') {
         try {
           if (resumeState.running && !shuttingDown) {
             try {
@@ -2939,7 +3107,7 @@ if (!gotLock) {
             } catch (error) {
               if (!shuttingDown && resumeState.running && !services.busy) {
                 if (state.phase === 'stopped') writeStatus({ phase: 'error', lastError: error.message })
-                if (!serverOrigin(resumeState.destination)) throw error
+                if (resumeState.destination !== 'direct' && !serverOrigin(resumeState.destination)) throw error
                 appLog('Could not restore local services: ' + error.message)
               }
             }

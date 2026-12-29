@@ -1,10 +1,9 @@
-// Pick an existing owner before considering a new private workspace. A paused
-// pairing still owns the Host. Opening a workspace must never resume sharing.
+// A pairing controls publication, never the path back to this computer.
+// IPC also lets a stopped LAN listener stay stopped.
 function computerRoute({ publication, sharingError, ready, network }) {
-  if (sharingError) return 'locked'
-  if (publication) return publication.enabled ? 'paired' : 'paused'
+  if (sharingError || publication) return 'direct'
   if (ready) return 'running'
-  return network.enabled ? 'network' : 'private'
+  return network.enabled ? 'direct' : 'private'
 }
 
 function privateWorkspace(network) {

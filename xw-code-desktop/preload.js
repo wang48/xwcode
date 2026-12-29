@@ -4,6 +4,8 @@
 // desktop affordances (status, address copy, service restart, quit, folders).
 const { contextBridge, ipcRenderer, webFrame } = require('electron')
 const settingsDocument = location.protocol === 'file:' && location.pathname.endsWith('/server-manager.html')
+const directDocument = process.isMainFrame && location.protocol === 'file:' &&
+  location.pathname.endsWith('/index.html') && location.search === '?local'
 const supportsWorkspaceSettings = process.argv.includes('--dsh-workspace-settings')
 if (process.isMainFrame && (settingsDocument || supportsWorkspaceSettings)) {
   window.addEventListener('online', () => ipcRenderer.send('desktop:update-online'))
@@ -239,7 +241,7 @@ if (process.isMainFrame && supportsWorkspaceSettings && location.pathname === '/
   })
 }
 if (process.isMainFrame && supportsWorkspaceSettings && !settingsDocument &&
-    (location.pathname === '/' || location.pathname === '/__dsh_console__/index.html')) {
+    (directDocument || location.pathname === '/' || location.pathname === '/__dsh_console__/index.html')) {
   // The native dialog is the final consent boundary. No general shell bridge
   // or local service information is exposed to a connected server.
   contextBridge.exposeInMainWorld('desktopHandoff', {
@@ -308,7 +310,7 @@ const localConsole = process.isMainFrame && location.pathname === '/' && ipcRend
 if (localConsole) {
   contextBridge.exposeInMainWorld('desktopLocalLogin', () => ipcRenderer.invoke('desktop:local-login'))
 }
-if (process.isMainFrame && process.argv.includes('--xw-login-servers')) {
+if (!directDocument && process.isMainFrame && process.argv.includes('--xw-login-servers')) {
   const home = location.protocol === 'file:' && location.pathname.endsWith('/index.html')
   if (home || localConsole) {
     contextBridge.exposeInMainWorld('desktopLoginServers', {
@@ -335,7 +337,19 @@ if (process.isMainFrame && process.argv.includes('--xw-login-servers')) {
     })
   }
 }
-if (location.protocol === 'file:' && location.pathname.endsWith('/index.html')) {
+if (directDocument) {
+  contextBridge.exposeInMainWorld('desktopLocalHost', {
+    describe: () => ipcRenderer.invoke('desktop:local-describe'),
+    open: () => ipcRenderer.invoke('desktop:local-open'),
+    send: (id, data) => ipcRenderer.invoke('desktop:local-send', id, data),
+    close: id => ipcRenderer.send('desktop:local-close', id),
+    subscribe: receive => {
+      const listener = (_event, id, data) => receive(id, data)
+      ipcRenderer.on('desktop:local-data', listener)
+      return () => ipcRenderer.removeListener('desktop:local-data', listener)
+    },
+  })
+} else if (location.protocol === 'file:' && location.pathname.endsWith('/index.html')) {
   contextBridge.exposeInMainWorld('desktopClient', {
     status: () => ipcRenderer.invoke('desktop:home-status'),
     openThisComputer: () => ipcRenderer.invoke('desktop:open-this-computer'),
@@ -395,10 +409,10 @@ if (location.protocol === 'file:' || (!location.pathname.startsWith('/__dsh_cons
   captureWindow: () => ipcRenderer.invoke('desktop:capture-window'),
   /** Embedded Host ("本机 Agent") status/backends. */
   getHostStatus: () => ipcRenderer.invoke('desktop:host-status'),
-  ...(localConsole && !location.search && process.argv.includes('--xw-open-shared-dsh') ? {
+  ...((directDocument || (localConsole && !location.search)) && process.argv.includes('--xw-open-shared-dsh') ? {
     openSharedDsh: hostId => ipcRenderer.invoke('desktop:open-shared-dsh', hostId),
   } : {}),
-  ...(localConsole && !location.search && process.argv.includes('--xw-open-codex-thread') ? {
+  ...((directDocument || (localConsole && !location.search)) && process.argv.includes('--xw-open-codex-thread') ? {
     openCodexThread: (hostId, threadId) => ipcRenderer.invoke('desktop:open-codex-thread', hostId, threadId),
   } : {}),
   /** Retry starting the embedded Host from settings. */

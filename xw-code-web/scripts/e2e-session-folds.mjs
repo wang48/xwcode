@@ -6,13 +6,17 @@ import { createServer } from 'node:http'
 import { createRequire } from 'node:module'
 import path from 'node:path'
 import { once } from 'node:events'
-import { assertWorkspaceAction, verifyAddComputer, verifyPairedComputer, verifyFirstConnection, verifyLocalComputer, verifyLoginServerPicker, waitForConnectionButton } from './e2e-first-connection.mjs'
+import { assertWorkspaceAction, verifyAddComputer, verifyPairedComputer, verifyFirstConnection, verifyLocalComputer, verifyLoginServerPicker, waitForConnectionButton,
+  verifyChooseComputer, verifyComputerDirections, verifyDirectComputer } from './e2e-first-connection.mjs'
 import { verifyArchiveSearch } from './archive-search.mjs'
+import { verifyArchiveConsistency, verifyArchiveDraft, verifyArchiveLogout } from './e2e-archive-consistency.mjs'
 import { verifyOfflineDraft } from './offline-draft.mjs'
+import { verifyClaudeSettings, verifyClaudeCreation, verifyPendingClaudeSettings, verifyUnavailableModel, verifyCatalogFailure } from './e2e-agent-availability.mjs'
 import { verifyBackgroundSync, verifyCatalogStatus, verifyColdCodexPreview, verifyIndependentCatalogs, verifyHostPairingIsolation } from './background-sync.mjs'
 import { verifyProjectActions } from './project-actions.mjs'
 import { verifyMobileKeyboard } from './mobile-keyboard.mjs'
 import { verifySessionStart } from './session-start.mjs'
+import { checkCreateContext, checkLateDirectory, checkWorkspaceAccess } from './workspace-clarity.mjs'
 import { verifyComposerMenu } from './composer-menu.mjs'
 import { verifyComposerChat } from './composer-chat.mjs'
 import { verifyImagePaste } from './composer-images.mjs'
@@ -44,7 +48,8 @@ server.listen(0, '127.0.0.1')
 await once(server, 'listening')
 const url = `http://127.0.0.1:${server.address().port}/?mock=1`
 const failures = []
-const match = process.argv[2] === '--match' && process.argv[3]
+const filters = process.argv[2] === '--match' ? process.argv.slice(3) : []
+const unmatched = new Set(filters)
 let executed = 0
 
 // Install a host catalog with identical IDs and titles in both agents.
@@ -141,7 +146,9 @@ async function prepare(browser, mobile, harnessState = 'ready', includeClaude = 
 }
 
 async function check(name, run) {
-  if (match && !name.includes(match)) return
+  const matches = filters.filter(filter => name.includes(filter))
+  if (filters.length && !matches.length) return
+  for (const filter of matches) unmatched.delete(filter)
   executed++
   try {
     await run()
@@ -1559,6 +1566,68 @@ try {
       () => checkMobileControls(browser, width, theme))
   }
   await check('Desktop / unavailable local computer keeps other computers usable and startup still connects', () => verifyLocalComputer(browser, url))
+  await check('Desktop / local access stays separate from paused sharing and remote login', () => verifyComputerDirections(browser, url))
+  await check('Desktop / local access without an account recovers a failed Host and keeps history', () => verifyDirectComputer(browser, url))
+  await check('Desktop / explicit device selection overrides local and remembered computers', () => verifyChooseComputer(browser, url))
+  await check('Desktop / directory outage keeps live computers usable and distinguishes retries', async () => {
+    const { ctx, page } = await prepare(browser, false, null, false, () => {
+      window.desktopSettings = {
+        onReadHostDirectory(handler) { window.directory = handler },
+        async open(section) { window.openedSection = section },
+      }
+    })
+    try {
+      const office = '[data-testid=host-item][data-host-id=host-office]'
+      const studio = '[data-testid=host-item][data-host-id=host-studio]'
+      const refresh = '[data-testid=host-refresh]'
+      const status = () => page.evaluate(async () => {
+        const { activeHostId, hosts } = await window.directory()
+        return [activeHostId, ...['host-studio', 'host-office'].map(id => hosts.find(host => host.deviceId === id).connection)]
+      })
+      assert.deepEqual(await status(), ['host-studio', 'connected', null])
+      await page.evaluate(() => {
+        const client = window.__dshClient
+        window.restoreDirectory = client.listHosts.bind(client)
+        client.listHosts = async () => { throw new Error('Failed to fetch') }
+      })
+      await page.click('[data-testid=computer-switch]')
+      await page.waitForSelector('[data-testid=host-error]', { visible: true })
+      assert.ok(await page.$(studio + ':enabled [data-current=true]'))
+      assert.ok(await page.$(office + ':disabled'))
+      assert.match(await page.$eval(office, el => el.textContent), /待确认/)
+      assert.doesNotMatch(await page.$eval('[data-testid=host-error]', el => el.textContent), /重新登录/)
+      assert.equal(await page.$('[data-testid=host-empty]'), null)
+      await page.locator('[data-testid=open-local-settings]').click()
+      assert.equal(await page.evaluate(() => window.openedSection), 'hosts')
+      await page.evaluate(() => {
+        window.__dshClient.listHosts = window.restoreDirectory
+        window.__dshClient.hosts.find(host => host.deviceId === 'host-office').online = false
+      })
+      await page.locator(refresh).click()
+      await page.waitForSelector('[data-testid=host-error]', { hidden: true })
+      await page.waitForSelector('[data-testid=host-list][aria-busy=false]')
+      assert.match(await page.$eval(office, el => el.textContent), /离线/)
+      await page.evaluate(() => { window.__dshClient.hosts.find(host => host.deviceId === 'host-office').online = true })
+      await page.locator(refresh).click()
+      await page.locator(office + ':enabled').click()
+      await page.waitForSelector('.host-shortcuts [data-host-id=host-office][aria-current=true]')
+      assert.deepEqual(await status(), ['host-office', 'connected', 'connected'])
+      await page.click('[data-testid=computer-switch]')
+      await page.locator(studio + ':enabled').click()
+      await page.waitForSelector('.host-shortcuts [data-host-id=host-studio][aria-current=true]')
+      assert.deepEqual(await status(), ['host-studio', 'connected', 'connected'])
+      // The same device number may have been registered again while the
+      // workspace still has the previous session open. Never label it active.
+      await page.evaluate(() => {
+        const client = window.__dshClient
+        client.listHostSummaries = async () => client.hosts.map(host =>
+          host.deviceId === 'host-studio' ? { ...host, identityKey: 'replacement' } : host)
+      })
+      assert.deepEqual(await status(), [null, null, 'connected'])
+      assert.ok(await page.evaluate(async () => (await window.directory()).hosts.every(row =>
+        !('membershipId' in row) && !('identityKey' in row))))
+    } finally { await ctx.close() }
+  })
   await check('Desktop / paired computer uses one account-bound selection on login, restore and retry', () => verifyPairedComputer(browser, url))
   await check('Desktop / add computer opens trusted settings once, normal login only lists computers', () => verifyAddComputer(browser, url))
   await check('Web / first login opens the destination and discovers a new host', () => verifyFirstConnection(browser, url))
@@ -1647,9 +1716,11 @@ try {
   })
   await check('Desktop / native computer settings open only the requested account and computer', async () => {
     const { ctx, page } = await prepare(browser, false, 'ready', true, () => {
+      const listeners = new Set()
+      window.nativeVisibility = section => listeners.forEach(listener => listener(section))
       window.desktopSettings = {
         onOpenWorkspaceComputer(callback) { window.openComputer = callback },
-        onVisibilityChange(callback) { window.nativeVisibility = callback },
+        onVisibilityChange(callback) { listeners.add(callback); return () => listeners.delete(callback) },
         onReadHostDirectory(handler) { window.readDirectory = handler },
       }
     })
@@ -1753,6 +1824,14 @@ try {
     } finally { await ctx.close() }
   })
   await check('Desktop / recent sessions and new chat on the start screen', () => verifySessionStart(browser, prepare))
+  await check('Access UI / Claude read-only history only opens settings on its verified computer', () => verifyClaudeSettings(browser, prepare, row))
+  await check('Access UI / Claude creation explains unavailable and text-only access on mobile', () => verifyClaudeCreation(browser, prepare))
+  await check('Access UI / pending Claude settings cannot dismiss another creation form', () => verifyPendingClaudeSettings(browser, prepare))
+  await check('Access UI / DSH model recovery preserves the draft through refresh and selection errors', () => verifyUnavailableModel(browser, prepare, row))
+  await check('Access UI / a catalog failure does not mark an unlisted Codex model unavailable', () => verifyCatalogFailure(browser, prepare, row))
+  await check('Clarity / creation isolates each source directory and blocks a stale selection', () => checkCreateContext(browser, prepare))
+  await check('Clarity / late directory results cannot replace a manually entered path', () => checkLateDirectory(browser, prepare))
+  await check('Clarity / application menus, keyboard, focus, typography and contrast in both themes', () => checkWorkspaceAccess(browser, prepare))
   await check('Desktop / unsent task follows creation only', () => verifyStartDraft(browser, prepare))
   await check('Composer / copied files, screenshots and quick successive pastes survive creation and send', () => verifyImagePaste(browser, prepare))
   await check('Project / delayed creation preserves newer navigation and search', () => verifySessionCreateRace(browser, prepare, row))
@@ -1845,6 +1924,9 @@ try {
     } finally { await ctx.close() }
   })
   await check('Archives / search, distinguish and restore with touch or keyboard', () => verifyArchiveSearch(browser, prepare))
+  await check('Archives / immediate sidebar, search and home updates, undo and rollback', () => verifyArchiveConsistency(browser, prepare))
+  await check('Archives / ignore a delayed acknowledgement after logout', () => verifyArchiveLogout(browser, prepare))
+  await check('Archives / keep the selected draft on failure and focus keyboard undo', () => verifyArchiveDraft(browser, prepare))
   await check('Mobile / offscreen Codex and DSH updates prefetch before selecting, then reconcile with live history',
     () => verifyBackgroundSync(browser, prepare))
   await check('Mobile / cold Codex opens the tail and complete history concurrently and renders only inert preview text',
@@ -4863,4 +4945,5 @@ try {
   await new Promise(resolve => server.close(resolve))
 }
 assert.ok(executed, 'No matching browser scenario')
+assert.deepEqual([...unmatched], [], 'Unknown browser scenario filter')
 if (failures.length) process.exitCode = 1

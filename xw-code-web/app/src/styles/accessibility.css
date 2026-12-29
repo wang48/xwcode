@@ -1,0 +1,34 @@
+/* Keep focus inside clipped lists and native title bars. Use an outside
+   ring and a surface gap on filled buttons so it remains distinct. */
+:is(button, a[href], summary, [role="button"], [role="menuitem"], [tabindex]):focus-visible {
+  outline: 2px solid var(--focus-color);
+  outline-offset: -2px;
+}
+:is(.btn-primary, .session-start-new, .composer-send):focus-visible {
+  outline-offset: 2px;
+}
+.topbar-search:has(input:focus),
+:is(.host-action-dialog, .auth-card) :is(input, select):focus-visible {
+  outline: 2px solid var(--focus-color);
+  outline-offset: -2px;
+}
+:is(input, textarea)::placeholder { color: var(--text-tertiary); opacity: 1; }
+:is(.host-action-dialog, .auth-card) :is(input, select) { border-color: var(--text-tertiary); }
+.host-action-dialog form { grid-template-columns: minmax(0, 1fr); }
+.host-action-dialog select { min-width: 0; max-width: 100%; }
+.session-empty-state { line-height: 1.6; text-wrap: pretty; }
+@media (pointer: fine) {
+  .shell :is(.session-sync-label, .session-time, .session-shortcut, .chat-sub, .host-shortcuts small,
+    .session-start-row small, .session-empty-state, .session-title-meta, .session-title-path) {
+    font-size: var(--type-caption);
+  }
+  .shell :is(.topbar-search .input-action, .session-show-more, .source-order-toggle, [role="menuitem"]) {
+    min-height: 28px;
+    min-width: 28px;
+  }
+  .shell [role="menuitem"] { font-size: var(--type-control); }
+}
+@media (forced-colors: active) {
+  :root, :root[data-theme='dark'] { --focus-color: Highlight; }
+  button[aria-pressed=true], [aria-current=true] { border: 1px solid Highlight; }
+}

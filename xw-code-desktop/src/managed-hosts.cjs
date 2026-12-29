@@ -5,6 +5,7 @@ function publicHost(host) {
     name: host.name || host.deviceId,
     platform: host.platform || 'unknown',
     online: host.online === true,
+    ...(['connecting', 'connected', 'disconnected', 'error'].includes(host.connection) && { connection: host.connection }),
     ...(Number.isFinite(host.lastSeenAt) && host.lastSeenAt > 0 && { lastSeenAt: host.lastSeenAt }),
     ...(host.harnessVersion && { harnessVersion: host.harnessVersion }),
     ...(host.clientVersion && { clientVersion: host.clientVersion }),

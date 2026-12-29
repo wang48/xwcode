@@ -74,14 +74,10 @@
   <header id="settings-page-header">
     <button type="button" id="section-back" class="settings-back" hidden><svg aria-hidden="true"><use href="#i-next"/></svg></button>
     <h2 id="page-title" tabindex="-1">我的电脑</h2>
-    <div id="computer-actions" class="actions" data-search-page="hosts" hidden>
-      <button type="button" class="icon-button" id="refresh-hosts" title="刷新电脑列表" aria-label="刷新电脑列表"><svg aria-hidden="true"><use href="#i-refresh"/></svg></button>
-      <button type="button" class="primary" id="add-host" aria-haspopup="dialog" hidden><svg aria-hidden="true"><use href="#i-plus"/></svg>添加另一台电脑</button>
-    </div>
     <div id="address-next" class="actions" data-search-page="network" hidden><button id="address-open">打开工作区</button></div>
   </header>
   <div data-panel="overview" data-parent="tools" data-title="运行概览" data-keywords="暂停 DSH 恢复 DSH 状态" hidden>
-    <section><div class="section-heading"><h3>连接状态</h3><button id="refresh">刷新</button></div>
+    <section><div class="section-heading"><h3>连接状态</h3><button id="refresh" aria-label="刷新连接状态">刷新</button></div>
       <div class="setting-row"><strong>登录网页</strong><span class="status" id="web-health">检测中</span></div>
       <div class="setting-row"><strong>账号服务</strong><span class="status" id="server-health">检测中</span></div>
       <div class="setting-row"><div><strong>登录地址</strong><p id="connection-target" hidden></p></div><span class="status" id="connection-health">检测中</span></div>
@@ -124,55 +120,79 @@
         </dl>
         <p id="join-note"></p>
       </div>
-      <button type="button" id="open-own-computer" class="navigation-row" hidden>
-        <svg aria-hidden="true"><use href="#i-computer"/></svg>
-        <span><strong>使用这台电脑</strong><small id="own-computer-route"></small></span>
-        <svg aria-hidden="true"><use href="#i-next"/></svg>
-      </button>
-      <div id="computer-signin" hidden>
-        <button type="button" class="navigation-row" id="host-create-address">
-          <svg aria-hidden="true"><use href="#i-computer"/></svg><span><strong id="host-create-label">设置第一台电脑</strong><small id="host-create-hint">创建登录地址和账号</small></span>
-        </button>
-        <button type="button" class="navigation-row" id="host-server-login" data-destination="add-computer">
-          <svg aria-hidden="true"><use href="#i-plus"/></svg><span><strong>添加这台电脑</strong><small>用已有地址登录，确认后共享</small></span>
-        </button>
-      </div>
-      <p id="managed-host-message" role="status">正在读取电脑列表…</p>
-      <template id="computer-icon"><svg aria-hidden="true"><use href="#i-computer"/></svg></template>
-      <ul class="client-list" id="managed-host-list" aria-label="已添加的电脑"></ul>
-      <div id="computer-sharing" class="setting-row" hidden>
-        <div class="sharing-label">
-          <svg viewBox="0 0 24 24" aria-hidden="true"><rect x="4" y="10" width="16" height="11" rx="2.5"/><path d="M7 10V7a5 5 0 0 1 10 0v3m-5 5v2"/></svg>
-          <div><strong id="sharing-computer">远程访问</strong><p id="sharing-state" role="status"></p><p id="sharing-target" hidden></p></div>
+      <section id="local-computer" aria-labelledby="local-title">
+        <h3 id="local-title">使用这台电脑</h3>
+        <div class="setting-row">
+          <div class="sharing-label">
+            <svg aria-hidden="true"><use href="#i-computer"/></svg>
+            <div><strong id="own-computer-name">本机</strong><p id="own-computer-route" role="status">正在检查本机会话服务…</p></div>
+          </div>
+          <div class="actions">
+            <button type="button" id="own-computer-details" hidden>设备详情</button>
+            <button type="button" id="open-own-computer" class="primary" data-keywords="使用这台电脑 本机会话" hidden>打开本机</button>
+          </div>
         </div>
-        <div class="actions">
-          <button type="button" class="primary" id="share-computer" data-keywords="添加这台电脑 恢复共享" hidden>允许远程访问这台电脑</button>
-          <button type="button" id="connect-phone" data-keywords="连接手机" hidden>连接手机</button>
-          <button type="button" id="stop-sharing" hidden>停止共享</button>
-          <button type="button" id="revoke-sharing" class="danger" hidden>解除配对</button>
+      </section>
+      <section id="share-this-computer" aria-labelledby="sharing-title">
+        <h3 id="sharing-title">允许其他设备访问这台电脑</h3>
+        <p id="sharing-loading" role="status">正在读取共享状态…</p>
+        <div id="computer-sharing" class="setting-row" hidden>
+          <div class="sharing-label">
+            <svg viewBox="0 0 24 24" aria-hidden="true"><rect x="4" y="10" width="16" height="11" rx="2.5"/><path d="M7 10V7a5 5 0 0 1 10 0v3m-5 5v2"/></svg>
+            <div><strong id="sharing-computer">远程访问</strong><p id="sharing-state" role="status"></p><p id="sharing-target" hidden></p></div>
+          </div>
+          <div class="actions">
+            <button type="button" class="primary" id="share-computer" data-keywords="添加这台电脑 恢复共享" hidden>允许远程访问这台电脑</button>
+            <button type="button" id="connect-phone" data-keywords="连接手机" hidden>连接手机</button>
+            <button type="button" id="manage-lan" hidden>局域网设置</button>
+            <button type="button" id="retry-sharing" hidden>重试连接</button>
+            <button type="button" id="refresh-sharing" hidden>重新检查</button>
+            <button type="button" id="stop-sharing" hidden>停止共享</button>
+            <button type="button" id="revoke-sharing" class="danger" hidden>解除配对</button>
+          </div>
         </div>
-      </div>
-      <div id="claude-desktop" class="setting-row" data-keywords="Claude 桌面端 Code 项目会话" hidden>
-        <div class="sharing-label">
-          <svg aria-hidden="true"><use href="#i-chat"/></svg>
-          <div><strong>Claude 桌面端</strong><p id="claude-desktop-status" role="status"></p>
-            <p id="claude-desktop-detail" role="status"></p></div>
+        <div id="computer-signin" hidden>
+          <button type="button" class="navigation-row" id="host-create-address">
+            <svg aria-hidden="true"><use href="#i-server"/></svg><span><strong id="host-create-label">自建登录地址</strong><small id="host-create-hint">在可信网络中连接手机或其他电脑</small></span>
+          </button>
+          <button type="button" class="navigation-row" id="host-server-login" data-destination="add-computer" data-keywords="添加这台电脑 允许远程访问">
+            <svg aria-hidden="true"><use href="#i-clients"/></svg><span><strong id="host-login-title">通过已有账号共享</strong><small id="host-login-hint">登录后在这台电脑确认访问权限</small></span>
+          </button>
         </div>
-        <div class="actions">
-          <button type="button" id="enable-claude-text" class="primary" aria-describedby="claude-desktop-status claude-desktop-detail" aria-haspopup="dialog" hidden>启用文字续聊</button>
-          <button type="button" id="toggle-claude-desktop" aria-describedby="claude-desktop-status claude-desktop-detail" aria-haspopup="dialog">启用</button>
-        </div>
-      </div>
+      </section>
       <div id="join-actions" hidden>
         <button type="button" id="join-retry" hidden>重新检查</button>
         <button type="button" id="join-back" class="flow-link">取消</button>
         <button type="button" id="join-manage" class="flow-link" hidden>管理共享</button>
       </div>
-      <button type="button" id="manage-endpoints" class="navigation-row" data-destination="endpoints">
-        <svg aria-hidden="true"><use href="#i-account"/></svg>
-        <span><strong id="managed-host-account">使用其他电脑</strong><small id="managed-host-scope">选择或输入登录地址</small></span>
-        <span id="switch-address" hidden>更换登录地址</span>
-      </button>
+      <div id="claude-desktop" class="setting-row" data-keywords="Claude 桌面端 Code 项目会话" hidden>
+        <div class="sharing-label">
+          <svg aria-hidden="true"><use href="#i-chat"/></svg>
+          <div><strong>Claude 桌面端</strong><p id="claude-desktop-status" role="status"></p>
+            <p id="claude-desktop-scope"></p><p id="claude-desktop-detail" role="status"></p></div>
+        </div>
+        <div class="actions">
+          <button type="button" id="enable-claude-text" class="primary" aria-describedby="claude-desktop-status claude-desktop-scope claude-desktop-detail" aria-haspopup="dialog" hidden>启用文字续聊</button>
+          <button type="button" id="toggle-claude-desktop" aria-describedby="claude-desktop-status claude-desktop-scope claude-desktop-detail" aria-haspopup="dialog">启用</button>
+        </div>
+      </div>
+      <section id="other-computers" aria-labelledby="remote-title">
+        <div class="section-heading">
+          <h3 id="remote-title">从这台电脑连接其他设备</h3>
+          <div id="computer-actions" class="actions" data-search-page="hosts" hidden>
+            <button type="button" class="icon-button" id="refresh-hosts" title="刷新电脑列表" aria-label="刷新电脑列表"><svg aria-hidden="true"><use href="#i-refresh"/></svg></button>
+            <button type="button" id="add-host" aria-haspopup="dialog" hidden><svg aria-hidden="true"><use href="#i-plus"/></svg>添加另一台电脑</button>
+          </div>
+        </div>
+        <button type="button" id="manage-endpoints" class="navigation-row" data-destination="endpoints">
+          <svg aria-hidden="true"><use href="#i-account"/></svg>
+          <span><strong id="managed-host-account">使用其他电脑</strong><small id="managed-host-scope">选择或输入登录地址</small></span>
+          <span id="switch-address">更换登录地址</span>
+        </button>
+        <p id="managed-host-message" role="status">正在读取电脑列表…</p>
+        <template id="computer-icon"><svg aria-hidden="true"><use href="#i-computer"/></svg></template>
+        <ul class="client-list" id="managed-host-list" aria-label="其他电脑"></ul>
+      </section>
     </section>
     <section id="managed-host-detail" hidden>
       <div class="detail-heading">
@@ -180,11 +200,12 @@
         <h2 id="managed-host-name"></h2>
       </div>
       <p id="managed-host-detail-status" role="status" hidden></p>
+      <button type="button" id="recheck-host" hidden>重新检查</button>
       <button type="button" id="managed-workspace-settings" class="navigation-row" hidden>
         <span><strong>会话与连接设置</strong><small>电脑别名、会话来源、账户额度和传输详情</small></span>
         <svg aria-hidden="true"><use href="#i-next"/></svg>
       </button>
-      <div class="actions" id="managed-connect-row" hidden><button type="button" id="managed-connect" class="primary">使用这台电脑</button></div>
+      <div class="actions" id="managed-connect-row" hidden><button type="button" id="managed-connect" class="primary">连接这台电脑</button></div>
       <dl class="host-properties" id="managed-host-properties"></dl>
       <div class="actions"><button type="button" class="danger" id="remove-host" hidden>移除电脑</button></div>
     </section>
@@ -223,7 +244,7 @@
               <li>输入下方密码，选择在线电脑。</li>
             </ol>
             <ol id="setup-invite-steps" hidden>
-              <li>在另一台电脑的 XW Code 点「添加这台电脑」。</li>
+              <li>在另一台电脑打开 XW Code，在「允许其他设备访问这台电脑」中点「通过已有账号共享」。</li>
               <li>输入下方的登录地址、账号和密码。</li>
               <li>点「允许远程访问这台电脑」并确认。</li>
             </ol>
@@ -268,17 +289,17 @@
       </div></div>
       <div class="setting-row" id="account-editor" hidden>
         <div><label for="new-account">新邮箱</label><p id="account-help">下次登录请使用新邮箱。</p></div>
-        <div class="editor-actions"><input id="new-account" type="email" maxlength="254" autocomplete="off" spellcheck="false" required aria-describedby="account-help"><button id="cancel-account">取消</button></div>
+        <div class="editor-actions"><input id="new-account" type="email" maxlength="254" autocomplete="off" spellcheck="false" required aria-describedby="account-help"><button id="cancel-account" aria-label="取消修改登录账号">取消</button></div>
       </div>
       <div class="setting-row"><label for="password">密码</label><div class="controls">
         <input id="password" type="password" readonly placeholder="密码已隐藏">
-        <button id="reveal" aria-controls="password" aria-pressed="false">显示</button>
+        <button id="reveal" aria-label="显示登录密码" aria-controls="password" aria-pressed="false">显示</button>
         <button id="copy-password" class="icon-button" title="复制登录密码" aria-label="复制登录密码"><svg aria-hidden="true"><use href="#i-copy"/></svg></button>
         <button id="change-password" aria-label="修改登录密码" aria-controls="password-editor" aria-expanded="false">修改</button>
       </div></div>
       <div class="setting-row" id="password-editor" hidden>
         <div><label for="new-password">新密码</label><p id="password-help">至少 12 个字符。其他设备需用新密码登录。</p></div>
-        <div class="editor-actions"><input id="new-password" type="password" maxlength="1024" autocomplete="new-password" aria-describedby="password-help"><button id="cancel-password">取消</button></div>
+        <div class="editor-actions"><input id="new-password" type="password" maxlength="1024" autocomplete="new-password" aria-describedby="password-help"><button id="cancel-password" aria-label="取消修改登录密码">取消</button></div>
       </div>
     </details>
     <details id="network-options"><summary>网络设置</summary>
@@ -286,7 +307,7 @@
       <div class="setting-row"><label for="port">固定端口</label><input id="port" type="number" min="1024" max="65535" required></div>
     </details>
     <details class="terminal-settings"><summary>Codex 终端连接</summary>
-      <div class="setting-row"><div><label for="shared-codex">与本机终端共享会话</label><p id="shared-help" hidden></p></div><label class="toggle"><input id="shared-codex" type="checkbox" role="switch"><span aria-hidden="true"></span></label></div>
+      <div class="setting-row"><div><label for="shared-codex">与本机终端共享会话</label><p id="shared-help" hidden></p></div><label class="toggle"><input id="shared-codex" type="checkbox" role="switch" aria-describedby="shared-help"><span aria-hidden="true"></span></label></div>
       <div class="setting-row" id="terminal-row" hidden><strong>本机终端</strong><button id="copy-terminal">复制连接命令</button></div>
     </details>
     <button type="button" id="open-clients" class="navigation-row" data-destination="clients">连接记录</button>
@@ -298,10 +319,10 @@
     </div>
   </div>
   <div data-panel="clients" data-parent="network" data-title="连接记录" data-keywords="客户端连接 在线客户端" hidden>
-    <section><div class="section-heading"><h3 id="online-heading">在线设备<span class="client-count" id="online-count"></span></h3><button id="refresh-clients">刷新</button></div>
-      <p id="online-empty">正在读取…</p><ul class="client-list" id="online-clients" aria-labelledby="online-heading"></ul>
+    <section><div class="section-heading"><h3 id="online-heading">在线设备<span class="client-count" id="online-count"></span></h3><button id="refresh-clients" aria-label="刷新连接记录">刷新</button></div>
+      <p id="online-empty" role="status">正在读取…</p><ul class="client-list" id="online-clients" aria-labelledby="online-heading"></ul>
     </section>
-    <section><h3 id="history-heading">最近连接</h3><p id="history-empty">正在读取…</p><ol class="client-list" id="client-history" aria-labelledby="history-heading"></ol></section>
+    <section><h3 id="history-heading">最近连接</h3><p id="history-empty" role="status">正在读取…</p><ol class="client-list" id="client-history" aria-labelledby="history-heading"></ol></section>
   </div>
   <div data-panel="pairing" hidden>
     <section><h3>用手机登录</h3>
@@ -327,11 +348,11 @@
       <button type="button" class="navigation-row" id="open-overview" data-destination="overview">运行概览</button>
       <div class="setting-row" data-keywords="重启会话服务">
         <div><strong>本机会话服务</strong><p id="host-update" hidden>更新已就绪，请等任务结束后再重启。</p></div>
-        <button id="retry-host">重试启动</button>
+        <button id="retry-host" aria-describedby="host-update">重试启动</button>
       </div>
-      <div class="setting-row"><strong>自建登录服务</strong><button id="restart">重启服务</button></div>
+      <div class="setting-row"><strong>自建登录服务</strong><button id="restart" aria-label="重启服务（自建登录服务）">重启服务</button></div>
       <details id="maintenance-files"><summary>日志与数据</summary>
-        <div class="setting-row"><strong>本机会话服务</strong><div class="actions"><button id="host-log">查看日志</button><button id="host-process-log">进程日志</button></div></div>
+        <div class="setting-row"><strong>本机会话服务</strong><div class="actions"><button id="host-log" aria-label="查看日志，本机会话服务">查看日志</button><button id="host-process-log" aria-label="进程日志，本机会话服务">进程日志</button></div></div>
         <div class="setting-row"><strong>文件夹</strong><div class="actions"><button id="logs">打开日志目录</button><button id="data">打开数据目录</button></div></div>
       </details>
     </section>
@@ -370,30 +391,44 @@
   </div>
 </div></main>
 <dialog class="settings-dialog" id="add-host-dialog" aria-labelledby="add-host-title">
-  <h3 id="add-host-title">添加另一台电脑</h3>
-  <ol class="add-computer-steps">
-    <li>在另一台电脑打开 XW Code，点「添加这台电脑」。</li>
-    <li>用同一地址和账号登录。
-      <div id="other-address-row" class="setting-row">
-        <select id="other-address" aria-label="登录地址"></select>
-        <button type="button" id="copy-other-address">复制地址</button>
-      </div>
-      <p id="host-loopback" hidden></p>
-      <button type="button" id="other-network" hidden>设置局域网访问</button>
-      <div id="other-account"></div>
-    </li>
-    <li>点「允许远程访问这台电脑」并确认。保持 XW Code 运行。</li>
-  </ol>
-  <details class="host-command-preview" id="host-advanced"><summary>使用命令行添加</summary>
-    <div class="setting-row"><label for="host-shell">目标电脑</label><select id="host-shell">
-      <option value="powershell">Windows 桌面版</option><option value="bash">macOS 桌面版</option>
-      <option value="source-powershell">源码版 · PowerShell</option><option value="source-bash">源码版 · Bash / Zsh</option>
-    </select></div>
-    <p id="host-setup-instructions"></p>
-    <p>输入密码后保持终端开启。重新添加前，先停止旧 Host，并使用支持重新授权的版本。</p>
-    <pre id="host-command"></pre><button type="button" id="copy-host-command">复制连接命令</button>
-  </details>
-  <div class="actions"><button type="button" id="close-add-host" class="primary">返回并刷新列表</button></div>
+  <header>
+    <h3 id="add-host-title">添加另一台电脑</h3>
+    <button type="button" id="dismiss-add-host" aria-label="关闭添加另一台电脑" autofocus>
+      <svg aria-hidden="true" viewBox="0 0 24 24"><path d="m6 6 12 12M6 18 18 6"/></svg>关闭
+    </button>
+  </header>
+  <div id="invitation-body">
+    <p id="invitation-status" role="status"></p>
+    <div id="invitation-guide" hidden>
+      <ol class="add-computer-steps">
+        <li>在要访问的电脑上打开 XW Code，在「允许其他设备访问这台电脑」中点「通过已有账号共享」。</li>
+        <li>用同一地址和账号登录。
+          <div id="other-address-row" class="setting-row">
+            <select id="other-address" aria-label="登录地址"></select>
+            <button type="button" id="copy-other-address">复制地址</button>
+          </div>
+          <p id="host-loopback" hidden></p>
+          <button type="button" id="other-network" hidden>设置局域网访问</button>
+          <div id="other-account"></div>
+        </li>
+        <li>在那台电脑上点「允许远程访问这台电脑」并确认。保持 XW Code 运行。</li>
+        <li>回到这里刷新列表，选择新上线的电脑。</li>
+      </ol>
+      <details class="host-command-preview" id="host-advanced"><summary>使用命令行添加</summary>
+        <div class="setting-row"><label for="host-shell">目标电脑</label><select id="host-shell">
+          <option value="powershell">Windows 桌面版</option><option value="bash">macOS 桌面版</option>
+          <option value="source-powershell">源码版 · PowerShell</option><option value="source-bash">源码版 · Bash / Zsh</option>
+        </select></div>
+        <p id="host-setup-instructions"></p>
+        <p>输入密码后保持终端开启。重新添加前，先停止旧 Host，并使用支持重新授权的版本。</p>
+        <pre id="host-command"></pre><button type="button" id="copy-host-command">复制连接命令</button>
+      </details>
+    </div>
+  </div>
+  <div class="actions">
+    <button type="button" id="retry-invitation" hidden>重试</button>
+    <button type="button" id="close-add-host" class="primary">返回并刷新列表</button>
+  </div>
 </dialog>
 <dialog class="settings-dialog" id="remove-host-dialog" aria-labelledby="remove-host-title" aria-describedby="remove-host-description">
   <form id="remove-host-form">
@@ -636,9 +671,9 @@ document.querySelector('.settings-sidebar').addEventListener('keydown', event =>
 const computerPages = new Map([
   ['hosts-setup', { panel: 'setup', trigger: 'host-create-address' }],
   ['invite-setup', { panel: 'setup', parent: 'invite' }],
-  ['hosts-join', { panel: 'hosts', trigger: 'share-computer', title: '添加这台电脑' }],
-  ['add-computer', { panel: 'endpoints', trigger: 'host-server-login', title: '添加这台电脑' }],
-  ['use-computer', { panel: 'endpoints', trigger: 'manage-endpoints', title: '使用其他电脑' }],
+  ['hosts-join', { panel: 'hosts', trigger: 'share-computer', title: '允许其他设备访问这台电脑' }],
+  ['add-computer', { panel: 'endpoints', trigger: 'host-server-login', title: '通过已有账号共享' }],
+  ['use-computer', { panel: 'endpoints', trigger: 'manage-endpoints', title: '从这台电脑连接其他设备' }],
 ])
 let pageSelected = false
 let currentSection
@@ -843,6 +878,7 @@ async function refresh() {
   if (request !== refreshRequest) return
   const ready = info.phase === 'ready'
   const firstSetup = !ready && !info.passwordSet
+  updateComputerService(info, health)
   if (!initialized || el('address-intro').hidden === firstSetup) {
     el('address-intro').hidden = !firstSetup
     el('address-service').hidden = firstSetup
@@ -854,7 +890,6 @@ async function refresh() {
   el('address-guidance').hidden = !ready || !info.network.enabled
   el('host-create-label').textContent = ready ? '连接手机和其他设备' : firstSetup ? '自建登录地址' : '管理本机登录地址'
   el('host-create-hint').textContent = firstSetup ? '创建账号，让其他设备访问本机会话' : '查看连接方式和网络范围'
-  el('host-create-address').onclick = () => navigatePage('hosts-setup')
   el('new-password').placeholder = info.passwordSet ? '留空沿用已有密码' : '留空自动生成随机密码'
   el('copy-password').disabled = !info.passwordSet
   el('reveal').disabled = !info.passwordSet
@@ -871,10 +906,11 @@ async function refresh() {
   if (!info.passwordSet || el('account').value !== info.account) hidePassword()
   el('account').value = info.account
   el('account').title = el('account').value
-  el('host-health').textContent = info.hostOnline ? '已连接' : '未连接'
+  const hostState = info.localHostStatus || info.hostStatus
+  el('host-health').textContent = hostServiceNames[hostState] || '状态待确认'
   el('host-update').hidden = !info.updatePending
   el('retry-host').textContent = info.updatePending ? '重启会话服务' : '重试启动'
-  el('host-health').dataset.state = info.hostOnline ? 'online' : 'idle'
+  el('host-health').dataset.state = hostState === 'ready' ? 'online' : hostState === 'error' ? 'error' : 'idle'
   renderDsh(info)
   indicator('web-health', health.web, '未启动')
   indicator('server-health', health.server, '未启动')
@@ -889,7 +925,7 @@ async function refresh() {
     el('rail-service-status').dataset.state = localState
     el('rail-service-status').textContent = serverLabels[localState]
     el('rail-service-web').textContent = el('web-health').textContent
-    el('rail-service-host').textContent = info.hostOnline ? '在线' : '离线'
+    el('rail-service-host').textContent = el('host-health').textContent
     const addresses = ready && health.web && localState === 'online' ? info.urls : []
     el('rail-service-urls').hidden = !addresses.length
     el('rail-service-address').textContent = addresses.join('\n')
@@ -948,6 +984,7 @@ function hidePassword() {
   el('password').value=''
   el('password').type='password'
   el('reveal').textContent='显示'
+  el('reveal').setAttribute('aria-label','显示登录密码')
   el('reveal').setAttribute('aria-pressed','false')
 }
 window.addEventListener('blur', hidePassword)
@@ -962,6 +999,7 @@ el('reveal').onclick=()=>run(async()=>{
   el('password').value=password
   el('password').type='text'
   el('reveal').textContent='隐藏'
+  el('reveal').setAttribute('aria-label','隐藏登录密码')
   el('reveal').setAttribute('aria-pressed','true')
 })
 el('copy-password').onclick=()=>run(async()=>copy(await bridge.getServerPassword()))

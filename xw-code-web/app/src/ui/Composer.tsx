@@ -31,12 +31,15 @@ import type {
 } from '../lib/types.js'
 import { errorMessage } from './errors'
 import { SessionWriteNotice } from './SessionWriteNotice'
+import type { ClaudeAccess } from './ClaudeAccessNotice'
+import './agent-availability.css'
 import './composer-menu.css'
 import { CodexQueue } from './CodexQueue'
 import { AttachmentPreview } from './file-preview'
 import { buildComposerStats, formatTokens } from './usage.js'
 import type { ComposerStats, ContextStatsDetail, UsageDetailRow } from './usage.js'
 import {
+  IconAlertCircle,
   IconChevronDown,
   IconChevronRight,
   IconCpu,
@@ -66,6 +69,7 @@ export interface ComposerProps {
   /** Non-Harness agent sessions are read-only history in M2. */
   readOnly?: boolean
   readOnlyReason?: string
+  claudeAccess?: ClaudeAccess
   running: boolean
   automaticInput?: boolean
   observingTurn?: boolean
@@ -74,7 +78,8 @@ export interface ComposerProps {
   notice?: string
   error?: string
   placeholder?: string
-  models: SessionModels | undefined
+  /** A selection event alone cannot prove that a provider is unavailable. */
+  models: (SessionModels & { selectionOnly?: boolean }) | undefined
   modelsLoading: boolean
   modelsError?: string
   onReloadModels: () => void
@@ -299,6 +304,8 @@ export function Composer({
   const [menu, setMenu] = useState<Menu>(null)
   const [statsAtMenuOpen, setStatsAtMenuOpen] = useState<ComposerStats>()
   const menuTrigger = useRef<HTMLButtonElement | null>(null)
+  const modelTrigger = useRef<HTMLButtonElement>(null)
+  const modelStatusId = useId()
   const keyboardMenu = useRef(false)
   const [directMenu, setDirectMenu] = useState(false)
   const [busy, setBusy] = useState(false)
@@ -441,7 +448,8 @@ export function Composer({
 
   const dismissMenu = useCallback(() => {
     closeMenu()
-    menuTrigger.current?.focus({ preventScroll: true })
+    const trigger = menuTrigger.current
+    if (trigger) (trigger.isConnected && !trigger.disabled ? trigger : modelTrigger.current)?.focus({ preventScroll: true })
   }, [closeMenu])
 
   useEffect(() => {
@@ -506,11 +514,14 @@ export function Composer({
   const startingSession = !hasSession && connected
   const chooseDestination = '选择智能体和目录'
   const harnessQueue = backend === 'harness'
+  const unavailableHarnessModel = harnessQueue && models?.routable === false && !models.selectionOnly
+    ? models.current : undefined
   const goalDraft = hasSession && (backend === 'codex' || harnessQueue) && /^\/goal(?:\s|$)/.test(value.trimStart())
-  const canSubmit = canSend && !busy && (startingSession
+  const modelBlocked = !!unavailableHarnessModel && !goalDraft
+  const canSubmit = canSend && !busy && !modelBlocked && (startingSession
     ? !newSessionBusy && Boolean(value.trim() || images.length)
     : goalDraft || automaticInput || (blockedInput !== 'acquire' && (!running || harnessQueue || !!onSteer)))
-  const followUpDraft = Boolean((goalDraft || automaticInput || harnessQueue || onSteer) && (value.trim() || images.length))
+  const followUpDraft = !modelBlocked && Boolean((goalDraft || automaticInput || harnessQueue || onSteer) && (value.trim() || images.length))
   const stopUnavailable = observingTurn && !(writeControl?.canTakeOver && writeControl.turnId)
   const stopReason = writeControl?.canQueue
     ? '此轮由独立的 Codex 窗口运行，请在该窗口停止。'
@@ -739,8 +750,9 @@ export function Composer({
   const permissionLabel = permissionOptions.find(option => option.id === permission)?.label
     ?? PERMISSION_OPTIONS.find(option => option.id === permission)?.label ?? (permission === 'custom' ? '自定义' : permission || '权限未知')
   const modelLabel = modelLabelOf(models)
-  const unavailableHarnessModel = isHarness && models && !models.routable && !modelsLoading && !modelsError
-    ? models.current : undefined
+  const showModelStatus = connected && canSelectModel && !!(unavailableHarnessModel || modelsError)
+  const hasAlternatives = models?.groups.some(group => group.models.length)
+  const hasUnsentDraft = !!(value.trim() || images.length) && !sending
   const unlistedCodexModel = models?.current.provider === 'codex' && models.current.model &&
     !models.groups.some(group => group.id === 'codex' && group.models.some(option => option.id === models.current.model))
   const modelHint = models?.current.model
@@ -1151,6 +1163,24 @@ export function Composer({
         void draft.addFiles(Array.from(files))
       }}
     >
+      {showModelStatus && <div className="agent-availability model-availability" data-testid="model-availability">
+        <div className="availability-copy" id={modelStatusId} role="status" aria-busy={modelsLoading}>
+          <strong><IconAlertCircle size={17} />{unavailableHarnessModel ? '当前模型不可用' : '模型列表读取失败'}</strong>
+          {unavailableHarnessModel && <span>当前电脑未提供 {unavailableHarnessModel.provider} / {unavailableHarnessModel.model}。
+            {hasAlternatives ? '请切换模型或刷新。' : '请检查 DSH 模型配置后刷新。'}{hasUnsentDraft && '草稿已保留。'}</span>}
+          {modelsError && !modelsLoading && <span>{unavailableHarnessModel && '刷新失败。'}{modelsError}</span>}
+        </div>
+        <div className="availability-actions">
+          <button type="button" data-testid="refresh-models" aria-label="刷新模型列表" aria-disabled={modelsLoading || busy}
+            onClick={() => { if (!modelsLoading && !busy) onReloadModels() }}>
+            <IconRefresh size={15} />{modelsLoading ? '刷新中…' : '刷新'}
+          </button>
+          {hasAlternatives && !modelsError && <button type="button" data-testid="choose-model" disabled={modelsLoading || busy}
+            aria-haspopup="menu" aria-expanded={menu === 'models'} onKeyDown={openMenuWithArrows} onClick={openModels}>
+            选择模型
+          </button>}
+        </div>
+      </div>}
       {!popOpen && feedback}
 
       {canAttach && <input hidden ref={imageInput} type="file" multiple accept={PROMPT_IMAGE_TYPES.join(',')}
@@ -1182,6 +1212,7 @@ export function Composer({
         id="composer-input"
         ref={textareaRef}
         data-testid="composer-input"
+        aria-describedby={showModelStatus ? modelStatusId : undefined}
         value={value}
         rows={1}
         placeholder={
@@ -1242,6 +1273,7 @@ export function Composer({
           {canSelectModel && (<button
             type="button"
             className="composer-model"
+            ref={modelTrigger}
             data-testid="composer-model"
             title={modelHint}
             aria-label={modelHint}
@@ -1281,6 +1313,7 @@ export function Composer({
               type="submit"
               className={retrySend ? 'send-btn retry-send' : 'send-btn'}
               data-testid="composer-send"
+              aria-describedby={showModelStatus ? modelStatusId : undefined}
               data-state={automaticInput ? 'auto' : running && onSteer ? 'steer' : retrySend ? 'retry' : 'idle'}
               title={startingSession ? chooseDestination : canQueueDraft ? `发送消息（${alternateKey}+Enter 临时切换排队或引导）` : automaticInput ? '发送消息' : running && harnessQueue ? '排队发送，当前回复会继续' : running && onSteer ? '追加指令到本轮' : blockedInput === 'acquire' ? '接回输入后可发送' : observingTurn ? '等待当前回复完成' : retrySend ? '向原会话重试发送' : '发送'}
               aria-label={startingSession ? chooseDestination : running && harnessQueue ? '排队发送' : !automaticInput && running && onSteer ? '追加指令' : retrySend ? '重试发送' : '发送消息'}
@@ -1666,9 +1699,9 @@ export function Composer({
                   <span className="pop-item-title">当前会话 · {[modelLabel.name, modelLabel.detail].filter(Boolean).join(' · ')}</span>
                 </div>
               )}
-              {unavailableHarnessModel && (
+              {unavailableHarnessModel && !modelsLoading && !modelsError && (
                 <div className="pop-error" data-testid="unavailable-harness-model" role="status">
-                  <span>当前主机未提供 {unavailableHarnessModel.provider} / {unavailableHarnessModel.model}。{models?.groups.length ? '请选择其他模型。' : '请检查 DSH 的模型配置。'}</span>
+                  <span>当前主机未提供 {unavailableHarnessModel.provider} / {unavailableHarnessModel.model}。{hasAlternatives ? '请选择其他模型。' : '请检查 DSH 的模型配置。'}</span>
                   <button type="button" className="btn-ghost" onClick={onReloadModels}>
                     <IconRefresh size={13} />
                     刷新

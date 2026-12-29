@@ -60,10 +60,11 @@
   /* type */
   --text: #1c1c1e;
   --text-secondary: #494a52;
-  --text-tertiary: #676872;
+  --text-tertiary: #585963;
+  --focus-color: #1763b5;
   --text-inverse: #ffffff;
-  --type-caption: 12px;
-  --type-control: 13px;
+  --type-caption: 13px;
+  --type-control: 14px;
   --type-body: 14px;
   --type-heading: 16px;
   --type-page: 20px;
@@ -137,7 +138,8 @@
 
   --text: #f2f2f7;
   --text-secondary: #c6c6ce;
-  --text-tertiary: #a2a2ab;
+  --text-tertiary: #b8b8c1;
+  --focus-color: #91c8ff;
   --text-inverse: #1c1c1e;
 
   --success: #30d158;
@@ -147,7 +149,7 @@
   --success-soft: rgba(48, 209, 88, 0.16);
   --warning: #ffd60a;
   --warning-soft: rgba(255, 214, 10, 0.16);
-  --danger: #ff453a;
+  --danger: #ff8a80;
   --danger-soft: rgba(255, 69, 58, 0.16);
 
   --shadow-sm: 0 1px 2px rgba(0, 0, 0, 0.35);

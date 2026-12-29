@@ -138,7 +138,8 @@ export function HostDetails({ host, platform, deviceLabel, preferences, catalog,
       data-testid={settingsOpen ? 'host-settings-page' : 'host-overview'}>
       {error}
       {!client && <div className="host-quota-unavailable">
-        {(connecting || !error) && <p role="status">{connecting ? '正在连接电脑…' : onDisconnect ? '连接已中断。请检查这台电脑的网络，并保持 XW Code 运行。'
+        {(connecting || !error) && <p role="status">{connecting ? '正在连接电脑…' : checking ? '正在检查电脑状态…'
+          : window.desktopLocalHost ? '本机会话服务未连接，请重试。' : onDisconnect ? '连接已中断。请检查这台电脑的网络，并保持 XW Code 运行。'
           : canConnect ? '连接后就能查看这台电脑的会话和账户额度。' : '这台电脑已离线。请唤醒电脑，检查网络，并打开 XW Code。'}</p>}
         {canConnect ? <button type="button" className="btn-primary" data-testid="host-details-connect"
           disabled={connecting || switchingHost} onClick={onConnect}>{onDisconnect ? '重新连接' : '连接这台电脑'}</button>
@@ -146,7 +147,7 @@ export function HostDetails({ host, platform, deviceLabel, preferences, catalog,
             disabled={checking || switchingHost} onClick={onRefresh}>{checking ? '正在检查…' : '重新检查'}</button>}
       </div>}
       {settingsOpen ? <>
-        {client && !switchingHost && <ClaudeDesktopSetup hostId={host.deviceId} inDetails onError={setManageError} />}
+        {client && !switchingHost && <ClaudeDesktopSetup hostId={host.deviceId} inDetails capabilities={capabilities} onError={setManageError} />}
         {manageError && <div className="banner-error" role="alert">{manageError}</div>}
         <HostPreferencesForm host={host} preferences={preferences} catalog={catalog} onSave={onSave} onBack={onBack} />
         {client && <HostAccountQuota client={client} provider={provider} onProviderChange={setProvider} />}
@@ -157,7 +158,7 @@ export function HostDetails({ host, platform, deviceLabel, preferences, catalog,
           <span>连接状态</span>
           <span className="connection-indicator" data-state="connected" role="status">
             <span className="state-dot" aria-hidden="true" />
-            <span>已连接<HostTransport compact client={client} hostId={host.deviceId} /></span>
+            <span>已连接{window.desktopLocalHost ? ' · 本机直连' : <HostTransport compact client={client} hostId={host.deviceId} />}</span>
           </span>
         </div>}
         {onDisconnect && <button type="button" className="btn-ghost host-disconnect" disabled={switchingHost}

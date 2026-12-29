@@ -594,7 +594,7 @@ export interface DeviceDescriptor {
 }
 
 export interface TransportStats {
-  mode: 'LAN' | 'P2P' | 'TURN' | 'Relay' | 'Disconnected'
+  mode: 'LAN' | 'P2P' | 'TURN' | 'Relay' | 'IPC' | 'Disconnected'
   connected: boolean
   rttMs?: number
   bytesSent?: number

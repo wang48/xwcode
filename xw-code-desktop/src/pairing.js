@@ -11,10 +11,11 @@ async function renderShare(info) {
   pairingInfo = info
   el('check-server').textContent = info.phase === 'ready' ? '已启动' : '未就绪'
   el('check-server').dataset.state = info.phase === 'ready' ? 'online' : 'idle'
-  el('check-lan').textContent = info.network.enabled ? '已允许' : '未允许'
-  el('check-lan').dataset.state = info.network.enabled ? 'online' : 'idle'
-  el('check-host').textContent = info.hostOnline ? '已连接' : '未连接'
-  el('check-host').dataset.state = info.hostOnline ? 'online' : 'idle'
+  el('check-lan').textContent = !info.network.enabled ? '未允许' : info.phase === 'ready' ? '已允许' : '已配置，服务未启动'
+  el('check-lan').dataset.state = info.network.enabled && info.phase === 'ready' ? 'online' : 'idle'
+  const status = info.localHostStatus || info.hostStatus
+  el('check-host').textContent = hostServiceNames[status] || '状态待确认'
+  el('check-host').dataset.state = status === 'ready' ? 'online' : status === 'error' ? 'error' : 'idle'
   const urls = info.phase === 'ready' && info.network.enabled ? info.urls.filter(url => info.setupAddresses?.includes(new URL(url).hostname)) : []
   updateUrlOptions(el('share-url'), urls, '')
   el('share-url-row').hidden = urls.length < 2
@@ -45,8 +46,10 @@ function stopScanner() {
   cameraStream = undefined
   el('preview').srcObject = null
   el('preview').hidden = true
-  el('stop-camera').hidden = true
+  if (el('camera').disabled) el('scan-status').textContent = '已停止扫描。'
   el('camera').disabled = false
+  if (!document.hidden && document.activeElement === el('stop-camera')) el('camera').focus()
+  el('stop-camera').hidden = true
 }
 
 function decodeFrame(source, width, height) {
@@ -83,8 +86,10 @@ function beginScan() {
 el('camera').onclick = async () => {
   const generation = beginScan()
   const video = el('preview')
-  el('camera').disabled = true
   el('stop-camera').hidden = false
+  el('stop-camera').focus()
+  el('camera').disabled = true
+  el('scan-status').textContent = '正在请求摄像头访问权限…'
   try {
     const stream = await navigator.mediaDevices.getUserMedia({ video: { facingMode: { ideal: 'environment' } }, audio: false })
     if (generation !== scanGeneration) { stream.getTracks().forEach(track => track.stop()); return }
@@ -92,6 +97,8 @@ el('camera').onclick = async () => {
     video.srcObject = stream
     video.hidden = false
     await video.play()
+    if (generation !== scanGeneration) return
+    el('scan-status').textContent = '正在扫描，请将二维码对准摄像头。'
     function scan() {
       if (generation !== scanGeneration) return
       try {
@@ -104,10 +111,14 @@ el('camera').onclick = async () => {
       }
     }
     scan()
-  } catch {
+  } catch (error) {
     if (generation !== scanGeneration) return
+    const requestError = !cameraStream && error?.name
     stopScanner()
-    el('scan-status').textContent = '摄像头不可用。请检查相机权限，或选择二维码图片。'
+    el('scan-status').textContent = requestError === 'NotAllowedError'
+      ? '未获得摄像头权限。请允许访问后重试，或选择二维码图片。'
+      : requestError === 'NotFoundError' ? '未找到摄像头。请连接摄像头后重试，或选择二维码图片。'
+      : '摄像头不可用。请检查摄像头是否被占用后重试，或选择二维码图片。'
   }
 }
 el('stop-camera').onclick = stopScanner

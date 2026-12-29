@@ -48,8 +48,11 @@
       "0740308"
     ],
     "problem": "同名归档会话不易区分，恢复时可能选错项目或操作越权会话。",
-    "expected": "手机和桌面能按标题、目录或会话编号检索并恢复指定项。恢复前核对授权目录和归档编号，运行中的会话不能被强制归档。",
+    "expected": "手机和桌面能按标题、目录或会话编号检索并恢复指定项。恢复前核对授权目录和归档编号，运行中的会话不能被强制归档。归档、恢复时侧栏、首页和搜索立即一致，成功可撤销，失败回滚并保留草稿。退出后忽略旧回执。",
     "checks": [
+      "xw-code-web/scripts/e2e-session-folds.mjs#Archives / immediate sidebar, search and home updates, undo and rollback",
+      "xw-code-web/scripts/e2e-session-folds.mjs#Archives / ignore a delayed acknowledgement after logout",
+      "xw-code-web/scripts/e2e-session-folds.mjs#Archives / keep the selected draft on failure and focus keyboard undo",
       "xw-code-web/scripts/e2e-session-folds.mjs#Archives / search, distinguish and restore with touch or keyboard",
       "xw-code-host/test/write-control.test.ts#archive waits for concurrent starts and declines live native turns without interrupting them",
       "xw-code-host/test/write-control.test.ts#restore of a cwd-only archive requires its ID in the authorized archived catalog"
@@ -62,8 +65,10 @@
       "60cb1f8"
     ],
     "problem": "相同目录或相同工作区编号下的不同来源可能混在一起，创建空白对话也可能改变项目排序。",
-    "expected": "在项目行新建时保留指定来源和工作目录。空白对话留在原位置，首次真实对话后再按活动排序。",
+    "expected": "在项目行新建时保留指定来源和工作目录。空白对话留在原位置，首次真实对话后再按活动排序。新建窗口显示目标电脑、来源和目录，按来源分别保留选择。切换到不同路径或原目录编号被复用时，须重新选择。",
     "checks": [
+      "xw-code-web/scripts/e2e-session-folds.mjs#Clarity / creation isolates each source directory and blocks a stale selection",
+      "xw-code-web/scripts/e2e-session-folds.mjs#Clarity / late directory results cannot replace a manually entered path",
       "xw-code-web/scripts/e2e-session-folds.mjs#Desktop / project actions create in the targeted Codex workspace",
       "xw-code-web/scripts/e2e-session-folds.mjs#Mobile / project actions create in the targeted DSH workspace",
       "xw-code-web/app/scripts/smoke-lib.mjs#mock project creation uses the selected backend for colliding workspace IDs and shared legacy directories",
@@ -348,6 +353,19 @@
     "manual": "在测试服务 A 填写账号和密码，展开候选后按 Esc。确认登录框保留，再切换到测试服务 B，检查密码已清空且只提供 B 的邮箱。"
   },
   {
+    "id": "camera-retry",
+    "history": [],
+    "baseline": "f1879c8",
+    "problem": "扫码遇到权限拒绝、摄像头不可用或播放失败时，用户难以判断如何重试。取消后的异步回执也可能重新占用摄像头。",
+    "expected": "区分请求中、扫描中和拒绝状态，提供重试与选择图片的提示。停止或切换图片后释放视频轨道，忽略迟到的授权和播放结果。",
+    "checks": [
+      "xw-code-desktop/verify/pairing.test.cjs#camera denial offers retry and image fallback without automatic permission requests",
+      "xw-code-desktop/verify/pairing.test.cjs#late camera permission responses cannot restart or replace the current scan",
+      "xw-code-desktop/verify/pairing.test.cjs#switching to the image picker while video starts releases the camera and suppresses late playback",
+      "xw-code-desktop/verify/pairing.test.cjs#missing camera and failed playback offer recovery and release any tracks"
+    ]
+  },
+  {
     "id": "mobile-connect",
     "history": [
       "9bd1fd3",
@@ -609,8 +627,10 @@
       "3b336c4"
     ],
     "problem": "Codex 模型列表较长、加载缓慢或缓存到期时，菜单可能清空当前模型、只显示第一页或不能关闭。",
-    "expected": "按连接预热并刷新模型目录，加载完成前保留当前选择。手机可滚动到最后一个选项且能随时关闭。",
+    "expected": "按连接预热并刷新模型目录，加载完成前保留当前选择。手机可滚动到最后一个选项且能随时关闭。明确不可用时在输入区说明并可刷新、切换，保留草稿。列表不全或读取失败不能直接判定模型不可用。",
     "checks": [
+      "xw-code-web/scripts/e2e-session-folds.mjs#Access UI / DSH model recovery preserves the draft through refresh and selection errors",
+      "xw-code-web/scripts/e2e-session-folds.mjs#Access UI / a catalog failure does not mark an unlisted Codex model unavailable",
       "xw-code-web/app/scripts/smoke-lib.mjs#Codex model catalog follows every page for new mobile sessions",
       "xw-code-web/app/scripts/smoke-lib.mjs#Codex picker warms once per authenticated connection and refreshes cached choices without reading history",
       "xw-code-web/scripts/e2e-session-folds.mjs#Desktop / Codex shows an unlisted live model while history and the option catalog are still loading",
@@ -838,6 +858,20 @@
       "xw-code-desktop/verify/desktop-workspace.test.cjs#a LAN Web exit interrupts a pending Host and preserves the prior credentials",
       "xw-code-desktop/verify/desktop-workspace.test.cjs#a failed spawn cancels the outstanding health request even without an exit event"
     ]
+  },
+  {
+    "id": "workspace-accessibility",
+    "history": [],
+    "baseline": "f1879c8",
+    "problem": "应用命令和连接操作混在文件菜单中，辅助文字偏小，浅深主题下状态、焦点和操作目标难以辨识。",
+    "expected": "应用和连接命令按目的分组，各平台连接入口一致。Windows 工作区支持 F10、方向键与 Esc。抽检两种主题的文字对比度、字号、按钮尺寸和无障碍名称，检查设置页缩放与窄窗布局。",
+    "checks": [
+      "xw-code-web/scripts/e2e-session-folds.mjs#Clarity / application menus, keyboard, focus, typography and contrast in both themes",
+      "xw-code-desktop/verify/desktop-workspace.test.cjs#application and connection menus keep distinct destinations on Windows, macOS and Linux",
+      "xw-code-desktop/verify/local-ipc-renderer.cjs#PASS Windows menu dispatch and focus return through the isolated preload",
+      "xw-code-desktop/verify/settings-accessibility.mjs#Native settings contrast, target size, accessible names and narrow layouts passed"
+    ],
+    "manual": "检查 Windows 系统缩放与讲述人，使用键盘进入原生菜单并关闭。复核 macOS 和 Linux 系统菜单，确认系统角色、快捷键和命令目的地。"
   },
   {
     "id": "theme-switch",
@@ -1159,6 +1193,10 @@
     "expected": "只读模式禁止发送和工具操作。升级文字续聊需要单独确认，取消或能力不足仍保持原权限。旧授权不能转给新账号或新配对。",
     "checks": [
       "xw-code-host/test/claude-desktop.test.ts#read-only gateway returns current visible branch, does not expose tool output and blocks mutations",
+      "xw-code-web/scripts/e2e-session-folds.mjs#Access UI / Claude read-only history only opens settings on its verified computer",
+      "xw-code-desktop/verify/computer-settings.mjs#Claude read-only fallback explains CLI recovery without toggling sharing",
+      "xw-code-web/scripts/e2e-session-folds.mjs#Access UI / Claude creation explains unavailable and text-only access on mobile",
+      "xw-code-web/scripts/e2e-session-folds.mjs#Access UI / pending Claude settings cannot dismiss another creation form",
       "xw-code-desktop/verify/desktop-workspace.test.cjs#Claude read access upgrades to text with one explicit confirmation and a single Host restart",
       "xw-code-desktop/verify/desktop-workspace.test.cjs#Claude desktop read access never upgrades to a CLI or adapter without fresh consent",
       "xw-code-desktop/verify/desktop-workspace.test.cjs#a later ACP installation cannot replace an authorized text-only CLI",
@@ -1426,9 +1464,31 @@
       "c265721"
     ],
     "problem": "打开本机 Agent 需要先选择服务架构，已配对电脑还可能启动第二套服务或跳到其他电脑。",
-    "expected": "首次仅在本机创建工作区，已启用服务时复用它。已有配对按地址、账号和设备进入，暂停不自启，找不到设备时可重试或手选。",
+    "expected": "分开本机使用、允许远程访问和访问其他设备。已配对时通过桌面进程直连同一个 Host，远端离线不阻断本机。暂停或无法读取配对时只启动本机，不能恢复共享。目录按地址、账号和设备筛选，重试与切换不串用身份或旧请求。",
     "checks": [
-      "xw-code-desktop/verify/desktop-workspace.test.cjs#use this computer resolves the existing pairing once",
+      "xw-code-desktop/verify/desktop-workspace.test.cjs#use this computer opens a private desktop page",
+      "xw-code-desktop/verify/desktop-workspace.test.cjs#offline publication keeps the same local Host",
+      "xw-code-desktop/verify/desktop-workspace.test.cjs#cancel leaves the Host alone",
+      "xw-code-desktop/verify/desktop-workspace.test.cjs#locked sharing cannot prevent local startup",
+      "xw-code-desktop/verify/desktop-workspace.test.cjs#an older pending selection cannot select",
+      "xw-code-desktop/verify/computer-settings.mjs#Local Host and Claude access work without a signed-in directory",
+      "xw-code-desktop/verify/computer-settings.mjs#Consent cancellation and server failure leave local access independent",
+      "xw-code-desktop/verify/computer-settings.mjs#Invitation keeps a visible close button and restores keyboard focus after success or failure",
+      "xw-code-desktop/verify/computer-settings.mjs#Invitations opened directly from the workspace request one return for each exit",
+      "xw-code-web/scripts/e2e-picker-focus.mjs#PASS HostPicker restores native settings triggers on desktop and narrow sheets",
+      "xw-code-web/app/scripts/smoke-lib.mjs#settings reads one directory snapshot and the picker tolerates a host removed mid-read",
+      "xw-code-desktop/verify/computer-settings.mjs#Remote offline, retry, connection and same-page switching use distinct actions",
+      "xw-code-desktop/verify/workspace-resume.test.cjs#restoring a direct workspace never requires",
+      "xw-code-desktop/verify/desktop-workspace.test.cjs#a revoked publication releases its terminal",
+      "xw-code-desktop/verify/desktop-workspace.test.cjs#a failed local workspace can retry from settings",
+      "xw-code-web/scripts/e2e-session-folds.mjs#Desktop / explicit device selection overrides local and remembered computers",
+      "xw-code-desktop/verify/local-ipc-renderer.cjs#PASS isolated Electron renderer uses local IPC",
+      "xw-code-host/test/desktop-local.test.ts#desktop IPC carries RemoteClientCore requests",
+      "xw-code-host/test/standalone.test.ts#desktop IPC-only Host skips pairing",
+      "xw-code-web/app/scripts/host-transport.test.mjs#desktop IPC restores the local catalog",
+      "xw-code-web/scripts/e2e-session-folds.mjs#Desktop / local access stays separate from paused sharing",
+      "xw-code-web/scripts/e2e-session-folds.mjs#Desktop / local access without an account recovers a failed Host",
+      "xw-code-web/scripts/e2e-session-folds.mjs#Desktop / directory outage keeps live computers usable",
       "xw-code-desktop/verify/desktop-workspace.test.cjs#computer routing never resumes a paused share",
       "xw-code-desktop/verify/desktop-workspace.test.cjs#after unpairing, local open reuses the Relay",
       "xw-code-desktop/verify/desktop-workspace.test.cjs#after unpairing a running LAN service",
@@ -1436,7 +1496,7 @@
       "xw-code-desktop/verify/run-verify.mjs#one click opens a private loopback workspace",
       "xw-code-desktop/verify/run-verify.mjs#restart reopens the same private workspace"
     ],
-    "manual": "从全新配置进入本机，退出后重开并核对设备身份。另用配对配置打开同一台电脑，更换账号、暂停共享各试一次，确认没有新增服务或自动恢复共享。"
+    "manual": "在隔离配置中用合成本机和目标设备，核对未共享、确认、取消、离线重试和切换。暂停时可进入本机，远端恢复后仍需明确同意才恢复共享。使用仅查看和文字续聊两种 Claude 授权检查可见会话和输入边界。"
   },
   {
     "id": "service-resume",

@@ -158,7 +158,7 @@ export function Sidebar({
             unreadSessions={unreadSessions}
             showHost={showHost}
             skeletonCount={6}
-            emptyText={searchEmptyText ?? '暂无会话'}
+            emptyText={searchEmptyText ?? '暂无会话。选择「新建会话」开始。'}
             onSelect={onSelectSession}
           />}
         </div>

@@ -344,8 +344,8 @@ async function verifyManagedHosts(manager, workspace, endpoint, credentials, rem
   if (!remote) {
     const current = await manager.evaluate("window.desktopShell.getManagedHosts().then(directory => directory.activeHostId)")
     if (current) {
-      const active = row(current)
-      await click(active + ' [data-host-details]')
+      const active = '#managed-host-overview [data-host-details="' + current + '"]'
+      await click(active)
       await visible('#managed-host-properties')
       record('connected host details identify the selected host and offer a return to its list',
         await manager.evaluate(query('#managed-host-properties') + ".textContent.includes('正在使用') && " +
@@ -372,6 +372,7 @@ async function verifyManagedHosts(manager, workspace, endpoint, credentials, rem
   record(scope + ': search focuses the header action without opening the invitation', true)
   await click('#add-host')
   await visible('#add-host-dialog[open]')
+  await visible('#invitation-guide')
   record(scope + ': graphical setup comes first and commands stay collapsed', await manager.evaluate(
     "document.getElementById('add-host-dialog').innerText.includes('允许远程访问这台电脑') && !document.getElementById('host-shell').checkVisibility()"))
   await click('#host-advanced summary')
@@ -498,7 +499,7 @@ async function verifyPrivateWorkspace() {
         await clickRail(page, '设置')
         const manager = await settingsView(port, 'hosts')
         try {
-          const row = "document.querySelector('#managed-host-list [data-host-details]')"
+          const row = "document.querySelector('#own-computer-details[data-host-details]')"
           await manager.waitFor(row + '?.checkVisibility()', 15000, 'private computer appears in settings')
           await clickControl(manager, row)
           const settings = "document.querySelector('#managed-workspace-settings')"
@@ -598,10 +599,10 @@ async function clickSetting(manager, selector) {
 
 async function verifyTitleNavigation(page, debugPort, pid) {
   const button = id => `document.querySelector('[data-testid="desktop-${id}"]')`
-  record('title strip contains sidebar, history and four application menus', await page.evaluate(`(() => {
+  record('title strip contains sidebar, history and five application menus', await page.evaluate(`(() => {
     const strip = document.querySelector('.desktop-menu-bar')
     return strip && ['sidebar-toggle','desktop-back','desktop-forward','desktop-menu-file',
-      'desktop-menu-edit','desktop-menu-view','desktop-menu-help'].every(id => strip.querySelector('[data-testid="'+id+'"]')?.checkVisibility())
+      'desktop-menu-edit','desktop-menu-view','desktop-menu-connections','desktop-menu-help'].every(id => strip.querySelector('[data-testid="'+id+'"]')?.checkVisibility())
   })()`))
   const sidebarToggle = "document.querySelector('.desktop-menu-bar [data-testid=sidebar-toggle]')"
   const collapsed = sidebarToggle + ".getAttribute('aria-expanded') === 'false' && !!document.querySelector('.shell.sidebar-collapsed')"
@@ -641,7 +642,7 @@ async function verifyTitleNavigation(page, debugPort, pid) {
   }
   if (selection.status !== 0) throw new Error(selection.stderr || 'Native menu selection failed')
   const manager = await settingsView(debugPort, 'hosts')
-  record('native File menu opens the computer settings', true)
+  record('native application menu opens the computer settings', true)
   try {
     await manager.evaluate("document.querySelector('[data-page=network]').click()")
     await page.waitFor(`!${button('back')}.disabled && !document.querySelector('.desktop-rail [data-testid=server-menu]')`, 5000, 'settings accessible while stopped service is hidden')
@@ -1017,8 +1018,8 @@ async function main() {
     await clickSetting(manager, '[data-page=hosts]')
     for (const [id, title, field] of [
       ['host-create-address', '设置第一台电脑', 'setup-local'],
-      ['host-server-login', '添加这台电脑', 'endpoint-url'],
-      ['manage-endpoints', '使用其他电脑', 'endpoint-url'],
+      ['host-server-login', '通过已有账号共享', 'endpoint-url'],
+      ['manage-endpoints', '从这台电脑连接其他设备', 'endpoint-url'],
     ]) {
       const atEntry = `document.getElementById('${id}').checkVisibility()`
       const atChild = `document.getElementById('page-title').textContent === '${title}' &&

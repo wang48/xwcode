@@ -55,7 +55,8 @@ export function AccountMenu({ client, placement, account, theme, host, isMock, s
   const panelRef = useRef<HTMLDivElement>(null)
   const rail = placement === 'rail'
   const menuId = useId()
-  const name = account?.displayName ?? account?.account ?? '未登录'
+  const direct = !!window.desktopLocalHost
+  const name = direct ? '本机工作区' : account?.displayName ?? account?.account ?? '未登录'
   useToolPopup(open, setOpen, rail, buttonRef, panelRef)
   const panel = open && (
     <div className={rail ? 'menu-panel rail-menu-panel' : 'menu-panel'} role="menu" id={menuId} aria-label="账号菜单" ref={panelRef}
@@ -73,7 +74,7 @@ export function AccountMenu({ client, placement, account, theme, host, isMock, s
           <span className="menu-account-name">
             {name}
           </span>
-          {account?.displayName && account.displayName !== account.account && (
+          {!direct && account?.displayName && account.displayName !== account.account && (
             <span className="menu-account-sub">{account.account}</span>
           )}
         </span>
@@ -122,12 +123,12 @@ export function AccountMenu({ client, placement, account, theme, host, isMock, s
         <IconMonitor size={15} />
         {account ? '我的电脑' : '登录 XW Code'}
       </button>
-      {host && <button type="button" className="menu-item" role="menuitem" data-testid="disconnect-host"
+      {host && !direct && <button type="button" className="menu-item" role="menuitem" data-testid="disconnect-host"
         onClick={() => { setOpen(false); onDisconnect() }}>
         <IconWifiOff size={15} />断开连接
       </button>}
+      {account && !direct && <>
       <div className="menu-sep" />
-      {account && <>
       <div className="menu-label">登录地址</div>
       <div className="menu-account-sub" style={{ padding: '0 10px 8px' }}>
         {account?.serverUrl ?? '—'}
@@ -146,12 +147,12 @@ export function AccountMenu({ client, placement, account, theme, host, isMock, s
     </div>
   )
   return <>
-    {!isMock && <PwaInstallAction placement={rail ? 'rail' : 'toolbar'} />}
+    {!direct && !isMock && <PwaInstallAction placement={rail ? 'rail' : 'toolbar'} />}
     <div className={rail ? 'rail-account' : 'menu'} data-menu-root>
       <button type="button" className={rail ? 'rail-button avatar-btn' : 'icon-btn mobile-more-button'} ref={buttonRef} data-testid="account-menu"
         aria-current={settingsSelected ? 'page' : undefined}
         aria-haspopup="menu" aria-expanded={open} aria-controls={open ? menuId : undefined}
-        aria-label={rail ? '账号菜单' : '更多选项'} title={rail ? '账号 · ' + name : '更多选项'}
+        aria-label={rail ? '账号菜单' : '更多选项'} title={rail ? direct ? name : '账号 · ' + name : '更多选项'}
         onClick={async () => {
           if (open) { setOpen(false); return }
           if (beforeOpen && await beforeOpen() === false) return

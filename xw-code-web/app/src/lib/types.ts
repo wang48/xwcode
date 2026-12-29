@@ -480,7 +480,7 @@ export interface RemoteClient {
   logout(): Promise<void>
 
   listHosts(): Promise<RemoteHostInfo[]>
-  listHostSummaries?(): Promise<HostDirectoryEntry[]>
+  listHostSummaries?(channelIds?: readonly string[]): Promise<(HostDirectoryEntry | RemoteHostInfo)[]>
   /** Negotiated by listHosts. Can change across a Relay restart. */
   readonly supportsMultiHost?: boolean
   /** A separate event and RPC channel sharing this login, when supported by the Relay. */
