@@ -368,11 +368,21 @@ Windows 更新后旧终端管道断开可能让设置页空白、服务无法启
 
 DSH 正在被 Host 使用时无法更新，更新替换后仍可能使用旧安装路径。
 
-**验收**　暂停与恢复经过确认，只重启 Host。释放旧安装占用，恢复时重新查找兼容运行环境，检测失败保持暂停。
+**验收**　Windows 上使用独立的进程名与运行文件，原安装可替换。确认后暂停与恢复只重启 Host，恢复时重新检测原安装及其组件，失败不重占源文件。
 
-**复测**　在独立 Windows 测试环境暂停 DSH，确认本机登录地址仍可访问。替换测试版 DSH 后恢复，检查加载的是新安装且会话能重新打开。
+**复测**　在独立 Windows 环境同时打开 XW Code 和 DeepSeek Harness，确认 XW 的 Host 从独立目录运行。让官方客户端执行升级，检查 XW 会话可继续使用。任务结束后暂停和恢复 DSH，确认本机登录地址仍可访问、新安装已载入且能打开原会话。
 
-[356fd19](https://github.com/wang48/xwcode/commit/356fd19)、[3343562](https://github.com/wang48/xwcode/commit/3343562) · [dsh-maintenance.test.cjs](../xw-code-desktop/verify/dsh-maintenance.test.cjs) · [dsh-runtime.test.cjs](../xw-code-desktop/verify/dsh-runtime.test.cjs)
+[356fd19](https://github.com/wang48/xwcode/commit/356fd19)、[3343562](https://github.com/wang48/xwcode/commit/3343562) · [windows-agent-runtime.test.cjs](../xw-code-desktop/verify/windows-agent-runtime.test.cjs) · [desktop-workspace.test.cjs](../xw-code-desktop/verify/desktop-workspace.test.cjs) · [dsh-maintenance.test.cjs](../xw-code-desktop/verify/dsh-maintenance.test.cjs) · [dsh-runtime.test.cjs](../xw-code-desktop/verify/dsh-runtime.test.cjs)
+
+## codex-desktop-update
+
+Windows 桌面端的 Codex 子进程可能占用安装文件。共享进程退出后，重试启动仍可能沿用已退出的实例。
+
+**验收**　Windows 的共享与私有服务使用桌面 CLI 的独立副本，保留外部服务和独立 CLI。重试重新检测已退出的实例，不打断活跃服务，旧退出通知不覆盖新实例。
+
+**复测**　在可丢弃的 Windows 环境分别开启和关闭终端共享，检查官方客户端可替换安装文件，任务结束后重启 XW Code 并确认原线程能继续使用。
+
+对照 [f1879c8](https://github.com/wang48/xwcode/commit/f1879c8) · [windows-agent-runtime.test.cjs](../xw-code-desktop/verify/windows-agent-runtime.test.cjs) · [desktop-workspace.test.cjs](../xw-code-desktop/verify/desktop-workspace.test.cjs)
 
 ## dsh-model-route
 

@@ -519,6 +519,7 @@ function renderCodexTerminal(info) {
     terminal.checked = automaticTerminal ? !el('enabled').checked : saved
   }
   const help = info.externalCodex ? '由启动时的环境变量指定。'
+    : info.codexCopyFailed ? '无法准备 Codex 运行文件，请检查安装和磁盘空间，再到「应用与维护」点「重试启动」。'
     : active ? '正在远程共享。请先在「我的电脑」中停止共享，再修改终端连接。'
     : info.sharedCodexPairing === 'paused' ? '已停止远程共享。保存的终端设置将在恢复共享时生效。'
     : info.sharedCodexUnavailable ? '本机终端暂不可用，仍可打开普通 Codex 会话。'
@@ -872,7 +873,10 @@ async function refresh() {
   el('account').value = info.account
   el('account').title = el('account').value
   el('host-health').textContent = info.hostOnline ? '已连接' : '未连接'
-  el('host-update').hidden = !info.updatePending
+  el('host-update').hidden = !(info.updatePending || info.codexCopyFailed)
+  el('host-update').textContent = info.codexCopyFailed
+    ? '无法准备 Codex 运行文件，请检查安装和磁盘空间。等任务结束后重试。'
+    : '更新已就绪，请等任务结束后再重启。'
   el('retry-host').textContent = info.updatePending ? '重启会话服务' : '重试启动'
   el('host-health').dataset.state = info.hostOnline ? 'online' : 'idle'
   renderDsh(info)

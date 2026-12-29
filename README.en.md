@@ -16,6 +16,8 @@
 
 Open the desktop app and choose **Use this computer** (使用这台电脑). A new workspace listens only on this computer. You can skip sign-in address setup. If you already have a service or pairing, XW Code reuses it. After an update or reinstall, keep the original data directory so XW Code can restore your last workspace and enabled services. Services you turned off stay off.
 
+On Windows, XW Code runs local copies of the DeepSeek Harness runtime and supported Codex desktop CLI files so the original apps can update. This needs extra disk space. After your tasks finish, restart XW Code to pick up the new versions.
+
 ## Connect your phone
 
 1. On a computer you can leave on, choose **Create a sign-in address and connect a phone** (自建登录地址并连接手机), then Connect a phone and other computers (连接手机和其他电脑). If you already use a local workspace, go to Settings → My computers → Connect a phone (设置 → 我的电脑 → 连接手机). Check that you trust the selected network before allowing other devices to sign in.

@@ -40,6 +40,7 @@ const { getMacUpdateTarget, applyMacUpdate } = require('./src/macos-update.cjs')
 const { getWindowsUpdateTarget, applyWindowsUpdate } = require('./src/windows-update.cjs')
 const os = require('node:os')
 const path = require('node:path')
+const { createAgentRuntimes } = require('./src/windows-agent-runtime.cjs')
 const { probeDshRuntime } = require('./src/dsh-runtime.cjs')
 const { createDshMaintenance } = require('./src/dsh-maintenance.cjs')
 const { sharedDshWindow } = require('./src/shared-dsh.cjs')
@@ -157,6 +158,9 @@ function hostOwner() {
   if (publication) return publication.enabled ? publication : null
   return state.phase === 'ready' ? serverProc : null
 }
+const agentRuntimes = createAgentRuntimes(state.userData, process.platform)
+let dshCopyFailed = false
+let codexCopyFailed = false
 let sharedDsh
 let hostFilesChanged
 function hostUpdatePending() {
@@ -709,9 +713,29 @@ async function spawnHostProcess(serverPort, entry, mode, extra = {}) {
   const consent = mode === 'real' && currentDesktopConsent()
   let desktop
   if (mode === 'real') {
+    codexCopyFailed = false
     if (sharedCodex?.running) {
       hostEnv.XW_CODE_CODEX_ENDPOINT = sharedCodex.endpoint
       hostEnv.XW_CODE_CODEX_TOKEN_FILE = sharedCodex.tokenFile
+    } else if (process.platform === 'win32' && process.env.DSH_HOST_CODEX !== '0' &&
+        !process.env.XW_CODE_CODEX_ENDPOINT && !process.env.XW_CODE_CODEX_TOKEN_FILE) {
+      // The private stdio server also outlives the original Codex window.
+      try {
+        const binary = await resolveSharedCodexBinary(HOST_REAL_ENTRY)
+        const isolated = await agentRuntimes.codex(binary)
+        if (isolated !== binary) {
+          // Keep the Host's independent CLI fallbacks in automatic mode.
+          hostEnv.CODEX_APP_RUNTIME_CLI_PATH = isolated
+          if (process.env.DSH_HOST_CODEX_BINARY === binary) hostEnv.DSH_HOST_CODEX_BINARY = isolated
+        }
+      } catch (error) {
+        if (!liveHostOwner(owner)) return { mode, error: 'server stopped' }
+        // Do not launch the original through stdio after a failed copy.
+        hostEnv.DSH_HOST_CODEX = '0'
+        codexCopyFailed = true
+        appLog('Could not prepare Codex runtime: ' + error.message)
+      }
+      if (!liveHostOwner(owner)) return { mode, error: 'server stopped' }
     }
     const adapterEntry = process.env.DSH_HOST_CLAUDE === '0' ? '' : resolveClaudeAdapter()
     if (consent?.mode === 'read') {
@@ -792,6 +816,7 @@ async function spawnHostProcess(serverPort, entry, mode, extra = {}) {
       }
     }
     child = spawnEmbedded('host', entry, hostEnv, launch)
+    child.isolatedDsh = Boolean(extra.dsh && process.platform === 'win32' && launch.executable !== process.execPath)
     hostProc = child
     if (hostEnv.XW_CLAUDE_DESKTOP) {
       desktopHosts.set(child, { owner, scope: consent.scope, authorizedMode: consent.mode,
@@ -909,7 +934,21 @@ async function startHost(serverPort, options) {
     return { mode: 'missing' }
   }
   if (resolved.mode === 'real') {
-    const dsh = await dshMaintenance.runtimeForStart(options)
+    let dsh = await dshMaintenance.runtimeForStart(options)
+    if (!liveHostOwner(owningServer)) return { error: 'server stopped' }
+    dshCopyFailed = false
+    if (dsh) {
+      try {
+        dsh = await agentRuntimes.harness(dsh)
+      } catch (error) {
+        // Never reacquire a half-updated installation. Keep the standalone
+        // Host available and let the user retry after the updater finishes.
+        if (!liveHostOwner(owningServer)) return { error: 'server stopped' }
+        appLog('Could not prepare Harness runtime: ' + error.message)
+        dshCopyFailed = true
+        dsh = undefined
+      }
+    }
     if (!liveHostOwner(owningServer)) return { error: 'server stopped' }
     if (dsh) {
       appLog('DSH runtime: ' + dsh.cli)
@@ -1007,20 +1046,31 @@ function sharedCodexPreference(network) {
 
 async function ensureSharedCodex(network, signal) {
   const { automatic, enabled } = sharedCodexPreference(network)
-  if (sharedCodex || !enabled || process.env.XW_CODE_CODEX_ENDPOINT || process.env.XW_CODE_CODEX_TOKEN_FILE ||
+  if (sharedCodex?.running || !enabled || process.env.XW_CODE_CODEX_ENDPOINT || process.env.XW_CODE_CODEX_TOKEN_FILE ||
       process.env.DSH_HOST_CODEX === '0' || process.env.DSH_DESKTOP_DISABLE_EMBEDDED_HOST === '1') return
   if (automatic && (state.bindAddress !== '127.0.0.1' || resolveHostEntry().mode !== 'real')) return
   try {
     signal.throwIfAborted()
-    const binary = await resolveSharedCodexBinary(HOST_REAL_ENTRY)
+    const binary = await agentRuntimes.codex(await resolveSharedCodexBinary(HOST_REAL_ENTRY))
     const port = await getFreePort()
     signal.throwIfAborted()
-    sharedCodex = await startSharedCodex({ profile: state.userData, binary, port,
+    // An installer can replace the CLI while the old child's close event
+    // is still pending. Only the current listener may report its exit.
+    let owned
+    owned = await startSharedCodex({ profile: state.userData, binary, port,
       cwd: hostWorkingDirectory(), onExit: () => {
+        if (sharedCodex !== owned) return
+        sharedCodex = null
         sharedCodexUnavailable = automatic
         if (!shuttingDown) writeStatus({ lastError: '共享 Codex 服务已退出，请重新启动电脑端服务。' })
       } })
+    sharedCodex = owned
     signal.throwIfAborted()
+    if (!owned.running) {
+      sharedCodex = null
+      throw new Error('共享 Codex 服务在启动时已退出，请重试。')
+    }
+    sharedCodexUnavailable = false
   } catch (error) {
     // Older CLIs can still resume sessions over stdio without the optional
     // authenticated terminal listener. Don't mask a cancelled service change.
@@ -1468,6 +1518,7 @@ async function shutdownAndExit(exitCode = 0) {
   disposeSettingsView()
   mainWindow = null
   await services.stop(stopServices).catch(error => appLog(`stopServices failed: ${error.message}`))
+  await agentRuntimes.close()
   writeStatus({ phase: 'stopped', url: '' })
   await Promise.all(Object.values(logs).map(stream => stream.end()))
   app.exit(exitCode)
@@ -2451,11 +2502,12 @@ ipcMain.handle('desktop:server-info', event => {
   const network = readNetworkConfig()
   const codex = sharedCodexPreference(network)
   return { url: state.url, urls: serviceUrls(addresses), instanceKind, phase: state.phase, error: state.lastError, account: credentials.account, passwordSet: Boolean(credentials.password), hostOnline: state.hostOnline, hostEnabled: liveHostOwner(hostOwner()), addresses,
-    network: { ...network, sharedCodex: codex.enabled }, sharedCodexAutomatic: codex.automatic, sharedCodexUnavailable,
+    network: { ...network, sharedCodex: codex.enabled }, sharedCodexAutomatic: codex.automatic, sharedCodexUnavailable, codexCopyFailed,
     sharedCodexPairing: publication ? (publication.enabled ? 'active' : 'paused') : undefined,
     setupAddresses: addresses.filter(address => sharingOrigin(`http://${address}`)),
     computer: os.hostname(), localHost: !publication && !sharingError, hostStatus: state.hostStatus,
-    dsh: dshMaintenance.snapshot(), updatePending: hostUpdatePending(), sharedTerminal: sharedCodex?.running ? sharedCodex.command : undefined, externalCodex: Boolean(process.env.XW_CODE_CODEX_ENDPOINT) }
+    dsh: { ...dshMaintenance.snapshot(), copyFailed: dshCopyFailed, isolated: Boolean(hostProc?.isolatedDsh) },
+    updatePending: hostUpdatePending(), sharedTerminal: sharedCodex?.running ? sharedCodex.command : undefined, externalCodex: Boolean(process.env.XW_CODE_CODEX_ENDPOINT) }
 })
 ipcMain.handle('desktop:client-connections', async event => {
   requireManager(event)

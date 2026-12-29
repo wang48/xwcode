@@ -109,7 +109,12 @@ test('settings follow the current Host and suppress repeated pause clicks', asyn
   }
   vm.runInNewContext(source, context)
   const live = { phase: 'ready', dsh: { active: true, enabled: true } }
+  context.renderDsh({ phase: 'ready', dsh: { active: true, isolated: true } })
+  assert.match(status.textContent, /可更新原应用/)
+  context.renderDsh({ phase: 'ready', dsh: { copyFailed: true } })
+  assert.match(status.textContent, /磁盘空间/)
   context.renderDsh(live)
+  assert.match(status.textContent, /更新前请先暂停/)
   assert.equal(button.textContent, '暂停 DSH')
   const pending = button.onclick()
   context.renderDsh(live)

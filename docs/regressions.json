@@ -653,14 +653,35 @@
       "3343562"
     ],
     "problem": "DSH 正在被 Host 使用时无法更新，更新替换后仍可能使用旧安装路径。",
-    "expected": "暂停与恢复经过确认，只重启 Host。释放旧安装占用，恢复时重新查找兼容运行环境，检测失败保持暂停。",
+    "expected": "Windows 上使用独立的进程名与运行文件，原安装可替换。确认后暂停与恢复只重启 Host，恢复时重新检测原安装及其组件，失败不重占源文件。",
     "checks": [
+      "xw-code-desktop/verify/windows-agent-runtime.test.cjs#Windows Harness runs outside the installation and refreshes only after replacement",
+      "xw-code-desktop/verify/windows-agent-runtime.test.cjs#Harness update isolation leaves a CLI and macOS unchanged and rejects linked payloads",
+      "xw-code-desktop/verify/windows-agent-runtime.test.cjs#Windows updater can replace the original exe while the isolated Host runs",
+      "xw-code-desktop/verify/windows-agent-runtime.test.cjs#Windows Electron runs the renamed Host with its own ASAR across installer replacement",
+      "xw-code-desktop/verify/desktop-workspace.test.cjs#the Windows desktop gives the combined Host an isolated Harness and keeps its native profile",
       "xw-code-desktop/verify/dsh-maintenance.test.cjs#pause and resume each require confirmation, restart only the Host and re-detect Harness",
       "xw-code-desktop/verify/dsh-maintenance.test.cjs#a missing, incompatible or failed desktop runtime stays paused without silently switching to CLI",
       "xw-code-desktop/verify/dsh-runtime.test.cjs#detects a relocated Harness installation through its shortcut or PATH after an update",
       "xw-code-desktop/verify/dsh-runtime.test.cjs#the Windows probe releases the application archive and reads the replacement"
     ],
-    "manual": "在独立 Windows 测试环境暂停 DSH，确认本机登录地址仍可访问。替换测试版 DSH 后恢复，检查加载的是新安装且会话能重新打开。"
+    "manual": "在独立 Windows 环境同时打开 XW Code 和 DeepSeek Harness，确认 XW 的 Host 从独立目录运行。让官方客户端执行升级，检查 XW 会话可继续使用。任务结束后暂停和恢复 DSH，确认本机登录地址仍可访问、新安装已载入且能打开原会话。"
+  },
+  {
+    "id": "codex-desktop-update",
+    "history": [],
+    "baseline": "f1879c8",
+    "problem": "Windows 桌面端的 Codex 子进程可能占用安装文件。共享进程退出后，重试启动仍可能沿用已退出的实例。",
+    "expected": "Windows 的共享与私有服务使用桌面 CLI 的独立副本，保留外部服务和独立 CLI。重试重新检测已退出的实例，不打断活跃服务，旧退出通知不覆盖新实例。",
+    "checks": [
+      "xw-code-desktop/verify/windows-agent-runtime.test.cjs#Windows Codex copies only desktop CLI resources and respects independent installations",
+      "xw-code-desktop/verify/windows-agent-runtime.test.cjs#Windows Codex can replace its CLI while the isolated app server executable runs",
+      "xw-code-desktop/verify/desktop-workspace.test.cjs#Windows private and shared Codex both use the isolated desktop runtime but external servers stay external",
+      "xw-code-desktop/verify/desktop-workspace.test.cjs#a failed Windows Codex snapshot does not re-open the original installation and can recover",
+      "xw-code-desktop/verify/desktop-workspace.test.cjs#Host retry rediscovers an updated Codex after exit and ignores a late close from the old server",
+      "xw-code-desktop/verify/desktop-workspace.test.cjs#a Codex exit before the listener is adopted allows automatic fallback but rejects explicit startup"
+    ],
+    "manual": "在可丢弃的 Windows 环境分别开启和关闭终端共享，检查官方客户端可替换安装文件，任务结束后重启 XW Code 并确认原线程能继续使用。"
   },
   {
     "id": "dsh-model-route",

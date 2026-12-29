@@ -95,6 +95,7 @@ function desktop(f, { platform = 'win32', paired, fail, pending, handshaking } =
     Menu: { setApplicationMenu: noop }, dialog: { showErrorBox: (_title, detail) => assert.fail(detail) } }
   const modules = {
     electron,
+    './src/unread-badge.cjs': { attachUnreadBadge: noop },
     './src/desktop-logs.cjs': { createLog: () => ({ write: noop, end: noop }), diagnosticOutput: () => noop },
     './src/host-sharing.cjs': { sharingStore: () => ({ load() {
       if (paired === 'locked') throw new Error('fixture keychain unavailable')

@@ -869,7 +869,7 @@ function serviceFixture(t, { host = false, prepared = true, platform = 'linux', 
       return ['main.js', 'web-server.mjs', 'standalone.mjs', 'stub-host.mjs'].includes(path.basename(file)) || fs.existsSync(file)
     } },
     './src/web-port.cjs': { ...require('../src/web-port.cjs'), checkWebPort: noop, probePort: () => 18080 },
-    './src/shared-codex.cjs': { resolveSharedCodexBinary: () => 'mock', startSharedCodex: () => f.startCodex() },
+    './src/shared-codex.cjs': { resolveSharedCodexBinary: () => f.codexBinary, startSharedCodex: options => f.startCodex(options) },
     './src/claude-runtime.cjs': { claudeDesktopInstalled: () => false, claudeDesktopIntegration: async () => ({ installed: false }) },
     ...modules,
   }, platform)
@@ -880,7 +880,7 @@ function serviceFixture(t, { host = false, prepared = true, platform = 'linux', 
     resolveHostEntry: () => ({ mode: 'real', entry: path.join(f.profile, 'standalone.mjs') }),
   })
   if (!host) f.context.startHost = noop
-  return Object.assign(f, { children, startCodex: () => ({ running: true, stop: noop }) })
+  return Object.assign(f, { children, codexBinary: 'mock', startCodex: () => ({ running: true, stop: noop }) })
 }
 
 async function desktopFixture(t, mode = 'text', { platform = 'darwin', disabled, legacy, published, loopback } = {}) {
@@ -1650,6 +1650,50 @@ test('automatic Codex terminal failures leave ordinary Host continuation availab
   assert.equal(f.invoke('server-info').sharedCodexUnavailable, false)
 })
 
+test('Host retry rediscovers an updated Codex after exit and ignores a late close from the old server', async t => {
+  for (const delayed of [false, true]) {
+    const f = await desktopFixture(t, 'read', { loopback: true })
+    const launches = []
+    f.startCodex = ({ binary, onExit }) => {
+      const handle = { binary, running: true, command: binary + ' resume', onExit,
+        endpoint: 'ws://127.0.0.1:' + (18081 + launches.length), tokenFile: binary + '-token', stop: noop }
+      launches.push(handle)
+      return handle
+    }
+    const info = () => f.invoke('server-info')
+    await f.invoke('host-retry')
+    const old = launches[0]
+    f.codexBinary = 'updated-codex'
+    await f.invoke('host-retry')
+    assert.equal(launches.length, 1, 'do not interrupt a running terminal')
+    old.running = false
+    if (!delayed) {
+      old.onExit()
+      assert.equal(info().sharedCodexUnavailable, true)
+    }
+    await f.invoke('host-retry')
+    assert.deepEqual(launches.map(handle => handle.binary), ['mock', 'updated-codex'])
+    if (delayed) old.onExit()
+    assert.equal(info().sharedCodexUnavailable, false)
+    assert.equal(info().sharedTerminal, 'updated-codex resume')
+    assert.equal(info().error, '')
+    assert.equal(f.env().XW_CODE_CODEX_ENDPOINT, launches[1].endpoint)
+    assert.equal(f.env().XW_CODE_CODEX_TOKEN_FILE, launches[1].tokenFile)
+  }
+})
+
+test('a Codex exit before the listener is adopted allows automatic fallback but rejects explicit startup', async t => {
+  const f = await desktopFixture(t, 'read', { loopback: true })
+  f.startCodex = ({ onExit }) => {
+    onExit()
+    return { running: false, stop: noop }
+  }
+  await f.invoke('host-retry')
+  assert.equal(f.invoke('server-info').sharedCodexUnavailable, true)
+  assert.equal(f.env().XW_CODE_CODEX_ENDPOINT, undefined)
+  await assert.rejects(f.run('ensureSharedCodex({sharedCodex:true}, new AbortController().signal)'), /启动时已退出/)
+})
+
 test('automatic Codex terminal respects an external runtime, disabled agents and publication', async t => {
   for (const setup of ["process.env.DSH_HOST_CODEX = '0'", "process.env.XW_CODE_CODEX_ENDPOINT = 'ws://127.0.0.1:1'",
     "process.env.DSH_DESKTOP_DISABLE_EMBEDDED_HOST = '1'", 'publication = { enabled: true }']) {
@@ -1670,7 +1714,7 @@ test('an unexpected shared exit while Codex starts rolls back before launching t
   let disposed = false
   f.startCodex = () => {
     if (f.run('state.webPort') === 9000) f.children[0].exit(null, 'SIGKILL')
-    return { stop() { disposed = true } }
+    return { running: true, stop() { disposed = true } }
   }
   await assert.rejects(f.invoke('server-configure', { port: 9000, sharedCodex: true }), /server exited.*SIGKILL/)
   assert.ok(disposed)
@@ -1969,4 +2013,72 @@ test('after unpairing a running LAN service, only explicit maintenance retries r
   assert.equal(f.loads.length, 0)
   await f.invoke('host-retry')
   assert.deepEqual(events, ['tools', 'preferences', 'host'])
+})
+
+test('the Windows desktop gives the combined Host an isolated Harness and keeps its native profile', async t => {
+  const f = await desktopFixture(t, 'read', { platform: 'win32' })
+  const source = path.join(f.profile, 'DeepSeek Harness')
+  const executable = path.join(source, 'DeepSeek Harness.exe')
+  const archive = path.join(source, 'resources', 'app.asar')
+  const cli = path.join(archive, 'dsh', 'node_modules', '@deepseek-ai', 'dsh-desktop-host', 'lib', 'cli.js')
+  fs.mkdirSync(path.dirname(archive), { recursive:true })
+  fs.writeFileSync(executable, 'exe')
+  fs.writeFileSync(archive, 'asar')
+  const starts = []
+  Object.assign(f.context, {
+    harness: { executable, cli },
+    spawnEmbedded: (name, _entry, env, launch) => {
+      starts.push({ name, env, launch })
+      return Object.assign(new EventEmitter(), { pid: 310, exit() {} })
+    },
+  })
+  f.run('dshMaintenance.runtimeForStart = () => harness; getFreePort = async () => 18081')
+  await f.restart()
+  const { launch } = starts[0]
+  assert.equal(path.basename(launch.executable), 'XW-DSH-Host.exe')
+  assert.ok(launch.args.includes(path.join(path.dirname(launch.executable), path.relative(source, cli))))
+  assert.match(launch.args[launch.args.indexOf('--profile') + 1], /^remote-console-[a-f0-9]{12}$/)
+  assert.ok(launch.args.includes('--no-open'))
+  fs.unlinkSync(archive)
+  await f.restart()
+  assert.equal(starts[1].launch.executable, undefined, 'a missing installation must not boot a stale or locked Harness')
+  assert.equal(f.invoke('server-info').dsh.copyFailed, true)
+})
+
+test('Windows private and shared Codex both use the isolated desktop runtime but external servers stay external', async t => {
+  const f = await desktopFixture(t, 'read', { platform: 'win32', loopback: true })
+  f.codexBinary = path.join(f.profile, 'OpenAI', 'Codex', 'bin', 'build1', 'codex.exe')
+  fs.mkdirSync(path.dirname(f.codexBinary), { recursive: true })
+  fs.writeFileSync(f.codexBinary, 'v1')
+  await f.restart()
+  const staged = f.env().CODEX_APP_RUNTIME_CLI_PATH
+  assert.ok(staged && staged !== f.codexBinary)
+  assert.equal(fs.readFileSync(staged, 'utf8'), 'v1')
+  let shared
+  f.startCodex = ({ binary }) => {
+    shared = binary
+    return { running: true, endpoint: 'ws://127.0.0.1:18081', tokenFile: 'token', stop: noop }
+  }
+  await f.invoke('host-retry')
+  assert.equal(shared, staged)
+  assert.equal(f.env().DSH_HOST_CODEX_BINARY, undefined)
+  await f.run('stopSharedCodex()')
+  f.run("process.env.XW_CODE_CODEX_ENDPOINT = 'ws://127.0.0.1:18082'")
+  await f.restart()
+  assert.equal(f.env().DSH_HOST_CODEX_BINARY, undefined)
+  assert.equal(f.env().XW_CODE_CODEX_ENDPOINT, 'ws://127.0.0.1:18082')
+})
+
+test('a failed Windows Codex snapshot does not re-open the original installation and can recover', async t => {
+  const f = await desktopFixture(t, 'read', { platform: 'win32' })
+  f.codexBinary = path.join(f.profile, 'OpenAI', 'Codex', 'bin', 'updating', 'codex.exe')
+  await f.restart()
+  assert.equal(f.env().DSH_HOST_CODEX, '0')
+  assert.equal(f.invoke('server-info').codexCopyFailed, true)
+  fs.mkdirSync(path.dirname(f.codexBinary), { recursive: true })
+  fs.writeFileSync(f.codexBinary, 'v2')
+  await f.restart()
+  assert.notEqual(f.env().DSH_HOST_CODEX, '0')
+  assert.equal(f.invoke('server-info').codexCopyFailed, false)
+  assert.equal(fs.readFileSync(f.env().CODEX_APP_RUNTIME_CLI_PATH, 'utf8'), 'v2')
 })
