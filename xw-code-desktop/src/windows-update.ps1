@@ -22,6 +22,11 @@ function Start-UpdateProcess([string]$file, [string]$arguments) {
     $info.WorkingDirectory = [IO.Path]::GetDirectoryName($file)
     $info.Arguments = $arguments
     $info.UseShellExecute = $false
+    # Pin the same profile on both successful relaunch and rollback. The
+    # installer is a separate executable and needs no workspace override.
+    if ($file -eq $plan.executable) {
+        $info.EnvironmentVariables['DSH_DESKTOP_USER_DATA'] = $plan.userData
+    }
     return [Diagnostics.Process]::Start($info)
 }
 

@@ -3,6 +3,7 @@ interface DesktopServiceInfo {
   webOnline?: boolean
   hostOnline?: boolean
   urls?: string[]
+  privateWorkspace?: boolean
 }
 
 interface DesktopUpdateState {
@@ -13,7 +14,10 @@ interface DesktopUpdateState {
 
 interface Window {
   desktopClient?: {
-    status(): Promise<{ phase: string; defaultAddress: string; configured: boolean; hasAddresses: boolean }>
+    status(): Promise<{ phase: string; defaultAddress: string; configured: boolean; hasAddresses: boolean
+      restoring?: boolean; computer?: string; privateWorkspace?: boolean
+      route?: 'private' | 'running' | 'network' | 'paused' | 'locked' | 'paired' }>
+    openThisComputer?(): Promise<void>
     openConsole(): Promise<void>
     connect(address: string): Promise<void>
   }
@@ -55,6 +59,10 @@ interface Window {
       hosts: import('./lib/types.js').HostDirectoryEntry[]
     } | null>): () => void
     onManagedHostRemoved?(callback: (target: {endpoint: string; account: string; deviceId: string}) => void): () => void
+    takeWorkspaceComputer?(account: string): Promise<string | null | undefined>
+    onOpenWorkspaceComputer?(callback: (target: {
+      endpoint: string; account: string; deviceId: string; action: 'connect' | 'settings'
+    }) => void): () => void
     reportPendingDrafts?(pending: boolean): void
     reportUnreadCount?(count: number): void
     localServerState?(): Promise<DesktopServiceInfo['status']>

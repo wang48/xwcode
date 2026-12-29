@@ -11,6 +11,8 @@
     "node": ">=22.18.0"
   },
   "scripts": {
+    "pretest": "node ../scripts/regressions.mjs",
+    "preverify": "node ../scripts/regressions.mjs",
     "prepare": "node scripts/prepare-server.mjs",
     "postinstall": "node scripts/install-electron.mjs",
     "start": "node scripts/start-dev.mjs",

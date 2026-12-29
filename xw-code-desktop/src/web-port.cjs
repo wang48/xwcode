@@ -23,9 +23,22 @@ async function checkWebPort(port, host) {
   }
 }
 
+function validNetworkConfig(network) {
+  return typeof network?.enabled === 'boolean' && Number.isInteger(network.port) &&
+    network.port >= 1024 && network.port <= 65535 &&
+    (!network.enabled || (network.privateWorkspace !== true && net.isIPv4(network.address)))
+}
+
 function networkConfigReader(file, instanceKind) {
   return () => {
-    if (fs.existsSync(file)) return JSON.parse(fs.readFileSync(file, 'utf8'))
+    try {
+      const network = JSON.parse(fs.readFileSync(file, 'utf8'))
+      if (validNetworkConfig(network)) return network
+    } catch (error) {
+      if (error.code !== 'ENOENT' && !(error instanceof SyntaxError)) throw error
+    }
+    // Keep the settings form and independent remote sharing usable while a
+    // damaged file is repaired. Automatic startup validates the file itself.
     return { enabled: false, address: '', port: instanceKind === 'preview' ? 24872 : 8080 }
   }
 }
@@ -55,4 +68,4 @@ function requestOrigin(req, relayOrigin, allowPageNavigation = false) {
   return origin
 }
 
-module.exports = { probePort, checkWebPort, networkConfigReader, webOrigin, networkServiceUrls, requestOrigin }
+module.exports = { probePort, checkWebPort, validNetworkConfig, networkConfigReader, webOrigin, networkServiceUrls, requestOrigin }

@@ -12,9 +12,13 @@
   <a href="README.md" lang="zh-CN">简体中文</a>
 </p>
 
+## Start on this computer
+
+Open the desktop app and choose **Use this computer** (使用这台电脑). A new workspace listens only on this computer. You can skip sign-in address setup. If you already have a service or pairing, XW Code reuses it. After an update or reinstall, keep the original data directory so XW Code can restore your last workspace and enabled services. Services you turned off stay off.
+
 ## Connect your phone
 
-1. On a computer you can leave on, choose **Set up the first computer** (设置第一台电脑). Choose Connect a phone and other computers (连接手机和其他电脑), check the network and create the account. The default keeps access local to this computer. [See the first two screens](docs/screenshots/desktop-first-setup.png)
+1. On a computer you can leave on, choose **Create a sign-in address and connect a phone** (自建登录地址并连接手机), then Connect a phone and other computers (连接手机和其他电脑). If you already use a local workspace, go to Settings → My computers → Connect a phone (设置 → 我的电脑 → 连接手机). Check that you trust the selected network before allowing other devices to sign in.
 2. Connect your phone to the same trusted Wi-Fi or Tailscale network. Scan the QR code with the phone camera and check the address and account. Choose Show password (显示密码) on the computer and type it on the phone. The QR code contains no password.
 3. Once the computer shows **Online** (已上线), tap its name on the phone and open your conversation. Tap the conversation title to check its project and session ID.
 
@@ -55,6 +59,8 @@ Sign in at the configured address, then pair the computer running your agent wit
 
 ## Project notes
 
-On the original computer, open Switch computer, select ⓘ next to this computer, then choose Manage beside Claude Desktop. You can also go to Settings → My computers. Choose Enable and confirm the account and permissions. XW Code remembers your choice across restarts. Search for “Claude Desktop” to find verified local Code sessions. A compatible, signed-in Claude Code CLI can continue text conversations. New sessions and tool approvals require a separate ACP adapter. This setting is available from RC.21. Two-way continuation in the original Claude Desktop Code window still needs testing. [Agent requirements and testing limits](docs/COMPATIBILITY.md#claude-的交还与恢复)
+For local use, XW Code tries to show verified **Claude Desktop Code projects** and enable the **local Codex terminal connection** by default. It respects your saved preferences. To share Code projects with a phone, go to Settings → My computers (设置 → 我的电脑) on the original computer, enable Claude Desktop (Claude 桌面端), and confirm the account and permissions. For LAN access, enable the Codex terminal connection separately if you need it.
+
+Search for “Claude Desktop” to find Code sessions. A compatible, signed-in Claude Code CLI can continue text conversations. New sessions and tool approvals require a separate ACP adapter. Two-way continuation in the original Claude Desktop Code window still needs testing. [Agent requirements and testing limits](docs/COMPATIBILITY.md#claude-的交还与恢复)
 
 XW Code uses the DSH Remote Host runtime, protocol, and Relay. XW Code’s own code is MIT-licensed. [Upstream credits](docs/UPSTREAM.md) · [License](LICENSE) · [Contributing](CONTRIBUTING.md)

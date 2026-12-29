@@ -5,6 +5,8 @@
   overscroll-behavior: contain;
   font-family: var(--font-sans);
   font-size: var(--picker-body);
+  /* Changing pages must not animate the previous page's padding for a frame. */
+  transition-property: none;
 }
 
 /* Leave the title strip, sidebar and rail live while choosing the first computer. */
@@ -82,7 +84,17 @@
   font-size: var(--picker-body);
 }
 .host-detail-body .claude-desktop-setup :is(small, span:last-child) { font-size: var(--type-caption); }
-.host-detail-body .claude-desktop-setup + .host-quota-details { border-top: 1px solid var(--border); }
+.host-overview-status {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  min-height: 36px;
+  color: var(--text-secondary);
+}
+.host-overview-status .connection-indicator { display: inline-flex; align-items: center; gap: 6px; color: var(--text); }
+.host-detail-body > .host-quota-details { border-top: 1px solid var(--border); padding-block: 12px; }
+.host-detail-body > .host-version { padding-bottom: 10px; }
 .host-picker-dropdown .picker-empty { padding: 20px 8px 12px; text-align: center; }
 .picker-empty h3 { font-size: 17px; font-weight: 600; }
 .picker-empty p, .picker-message {
@@ -182,7 +194,7 @@
 }
 @media (max-width: 719px) {
   dialog.host-picker-dropdown { --picker-title: 19px; }
-  dialog.host-picker-dropdown:not([data-page=details]) {
+  dialog.host-picker-dropdown[data-page] {
     height: auto;
     max-height: min(85dvh, calc(var(--mobile-viewport-height, 100dvh) - max(12px, env(safe-area-inset-top))));
   }

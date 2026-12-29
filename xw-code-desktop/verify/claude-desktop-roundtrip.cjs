@@ -99,6 +99,9 @@ async function fixture() {
     if (otherId) assert.ok(otherVersion)
     const write = (file, value) => fs.writeFile(join(profile, file), JSON.stringify(value), { mode: 0o600 })
     await write('credentials.json', { account, password: randomBytes(24).toString('hex'), configured: true })
+    // This suite exercises the manual confirmation and revocation flow.
+    // Start the isolated loopback profile with a persisted opt-out.
+    require('../src/claude-desktop-consent.cjs').desktopConsent(join(profile, 'host'), { account }, null, '127.0.0.1').save('')
     if (preview) console.log('Temporary loopback fixture:', home)
     await write('network.json', { enabled: false, address: '', port })
     await write('resume.json', { destination: 'local', running: true })
@@ -218,7 +221,7 @@ async function desktop() {
   }
   let confirmations = 0
   dialog.showMessageBox = async (_, options) => {
-    assert.match(options.message, /Claude 桌面端的 Code 项目共享/)
+    assert.match(options.message, /本机 Claude 桌面端的 Code 项目/)
     assert.ok(options.detail.includes(account) && options.detail.includes(origin))
     assert.equal(options.defaultId, 0)
     assert.equal(options.cancelId, 0)

@@ -146,6 +146,7 @@ function AddComputerGuide({ address, account, hosts, loading, onBack, onDismiss,
 
 export interface HostPickerProps {
   fromSidebar?: boolean
+  openSettingsFor?: string
   account?: AccountInfo
   channels: HostChannel[]
   onDisconnect: (id: string) => void
@@ -175,7 +176,7 @@ export interface HostPickerProps {
 }
 
 export function HostPicker({
-  fromSidebar, account, channels, onDisconnect, activeId, currentHost, connection, onReconnectHost, isMock, sessionFilter, onShowAll, serverHealth,
+  fromSidebar, openSettingsFor, account, channels, onDisconnect, activeId, currentHost, connection, onReconnectHost, isMock, sessionFilter, onShowAll, serverHealth,
   preferences, catalogs, onSave,
   hosts,
   loading,
@@ -190,7 +191,7 @@ export function HostPicker({
   onRefresh,
   onSignIn,
 }: HostPickerProps) {
-  const [page, setPage] = useState<PickerPage>()
+  const [page, setPage] = useState<PickerPage | undefined>(() => openSettingsFor ? { id: openSettingsFor, settings: true } : undefined)
   const view = page === 'guide' ? undefined : page
   const [manageError, setManageError] = useState(false)
   const desktop = !!window.desktopSettings?.onReadHostDirectory
@@ -258,6 +259,7 @@ export function HostPicker({
   const visibleHosts = [...retained.map(host => ({ ...host, online: false, lastSeenAt: undefined })), ...hosts]
   const detailHost = view && visibleHosts.find(host => host.deviceId === view.id)
   const detailId = detailHost?.deviceId
+  const waitingForDetails = !!view && !detailId && loading
   const detailChannel = detailHost && channels.find(entry => sameHost(entry.host, detailHost))
   const detailClient = detailChannel?.state === 'connected' ? detailChannel.client : undefined
   const connectedCount = channels.filter(entry => entry.state === 'connected').length
@@ -292,7 +294,11 @@ export function HostPicker({
     if (!root) return
     const previous = previousPage.current
     previousPage.current = page
-    if (view && !detailId) { setPage(undefined); return }
+    if (view && !detailId) {
+      // Native settings may open a computer before its directory refresh completes.
+      if (!waitingForDetails) setPage(undefined)
+      return
+    }
     root.scrollTop = page ? 0 : listScroll.current
     let selector: string | undefined
     if (page === 'guide') selector = '[data-testid=add-computer-back]'
@@ -302,7 +308,7 @@ export function HostPicker({
     else if (previous) selector = `[data-details-for="${CSS.escape(previous.id)}"]`
     const target = (selector && root.querySelector<HTMLButtonElement>(selector)) || root
     target.focus({ preventScroll: true })
-  }, [page, view, detailId, mobile])
+  }, [page, view, detailId, mobile, waitingForDetails])
   function dismiss() {
     onDismiss()
     if (!mobile) hostMenuButton(fromSidebar)?.focus({ preventScroll: true })
@@ -339,7 +345,7 @@ export function HostPicker({
     <Surface ref={(element: HTMLElement | null) => { panel.current = element }} tabIndex={-1} role="dialog"
       className="host-picker-dropdown" aria-labelledby="picker-title" data-testid="host-picker"
       data-placement={mobile ? 'sheet' : centered ? 'center' : 'popover'}
-      data-page={page === 'guide' ? 'guide' : view ? 'details' : 'list'}
+      data-page={page === 'guide' ? 'guide' : detailHost ? 'details' : 'list'}
       onKeyDown={event => {
         if (!mobile || event.key !== 'Escape' || event.defaultPrevented) return
         event.preventDefault()

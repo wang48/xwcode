@@ -3,6 +3,7 @@
   "private": true,
   "type": "module",
   "scripts": {
+    "preverify": "node ../scripts/regressions.mjs",
     "verify": "node scripts/e2e-session-folds.mjs && npm run verify:mobile",
     "verify:mobile": "node app/scripts/build-mobile-connect.mjs && node scripts/mobile-native.mjs",
     "e2e": "node scripts/e2e-app.mjs"

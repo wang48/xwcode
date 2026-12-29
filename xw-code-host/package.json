@@ -8,6 +8,7 @@
     "node": ">=22.18.0"
   },
   "scripts": {
+    "pretest": "node ../scripts/regressions.mjs",
     "check": "tsc --noEmit",
     "test": "node --disable-warning=ExperimentalWarning --experimental-transform-types --test test/*.test.ts",
     "detect": "node --disable-warning=ExperimentalWarning --experimental-transform-types src/cli.ts detect",

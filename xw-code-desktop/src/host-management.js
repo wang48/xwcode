@@ -80,6 +80,7 @@ function hostListItem(host) {
 function renderHostDirectory(message) {
   const hosts = hostDirectory?.hosts || []
   const selected = hosts.find(host => host.section === hostDetailsRoute)
+  renderComputerActions()
   el('managed-host-overview').hidden = Boolean(hostDetailsRoute)
   el('managed-host-detail').hidden = !hostDetailsRoute
   if (hostDetailsRoute) renderClaudeDesktop(sharingSnapshot?.claudeDesktop)
@@ -98,6 +99,8 @@ function renderHostDirectory(message) {
     el('managed-host-name').textContent = selected.name || '未命名电脑'
     const properties = [
       ['状态', hostStatus(selected)], ['系统', hostPlatform(selected)], ['设备 ID', selected.deviceId],
+      ['连接方式', selected.deviceId === hostDirectory.thisHostId
+        ? hostDirectory.requiresPassword ? '通过已配对账号访问本机' : '本机工作区' : '通过账号访问其他电脑'],
       ['登录地址', hostDirectory.endpoint], ['账号', hostDirectory.account],
       ['上次在线', lastSeen(selected)], ['电脑端版本', selected.clientVersion], ['Harness 版本', selected.harnessVersion],
     ]
@@ -132,6 +135,41 @@ function renderHostDirectory(message) {
 
 let sharingSnapshot
 let sharingBusy = false
+let openingComputer = false
+function renderComputerActions() {
+  const data = sharingSnapshot
+  const own = hostDirectory?.hosts.find(host => host.deviceId === hostDirectory.thisHostId)
+  const selected = hostDirectory?.hosts.find(host => host.section === hostDetailsRoute)
+  const available = data?.attached && bridge.openManagedComputer
+  el('managed-workspace-settings').hidden = !available || !selected
+  el('managed-connect-row').hidden = !available || !selected?.online || selected.deviceId === hostDirectory.activeHostId
+  const open = el('open-own-computer')
+  open.hidden = !bridge.openThisComputer || !data?.route || joiningComputer() ||
+    ['paused', 'locked'].includes(data.route) || Boolean(own && (!own.online || own.deviceId === hostDirectory.activeHostId))
+  open.disabled = openingComputer
+  if (open.hidden) return
+  const route = data.route === 'paired' ? '通过已配对账号打开' :
+    data.route === 'network' ? '确认网络范围后开启' :
+    data.route === 'running' && !data.privateWorkspace ? '本机服务已开启' : '仅本机，无需配置登录地址'
+  el('own-computer-route').textContent = [data.computer, route].filter(Boolean).join(' · ')
+}
+
+function openComputer(action) {
+  return run(async () => {
+    if (openingComputer) return
+    openingComputer = true
+    renderComputerActions()
+    try { await action() }
+    finally { openingComputer = false; renderComputerActions() }
+  })
+}
+el('managed-workspace-settings').onclick = () => openComputer(() => bridge.openManagedComputer(hostDetailsRoute, 'settings'))
+el('managed-connect').onclick = () => openComputer(() => bridge.openManagedComputer(hostDetailsRoute, 'connect'))
+el('open-own-computer').onclick = () => openComputer(() => {
+  const own = hostDirectory?.hosts.find(host => host.deviceId === hostDirectory.thisHostId)
+  if (own && sharingSnapshot?.attached) return bridge.openManagedComputer(own.section, 'connect')
+  return bridge.openThisComputer()
+})
 async function refreshSharing() {
   if (!bridge.getHostSharing || sharingBusy) return
   const request = hostRequest
@@ -162,7 +200,7 @@ function renderJoin(data, mayJoin, same) {
     : '无法添加，请检查登录地址和共享设置。')
   el('join-note').textContent = enabled ? '请保持 XW Code 运行。退出登录不会停止共享。'
     : mayJoin ? '确认后才会共享。取消会保留登录。' : ''
-  el('join-back').textContent = enabled ? (currentSection === 'hosts-join' ? '返回电脑列表' : '完成') : '取消'
+  el('join-back').textContent = online && data.attached ? '进入本机会话' : enabled ? (currentSection === 'hosts-join' ? '返回电脑列表' : '完成') : '取消'
   el('join-back').className = enabled ? 'primary' : 'flow-link'
   el('join-manage').hidden = currentSection === 'hosts-join' || (!target && !data?.error)
   el('join-retry').hidden = !failed && (!!hostDirectory || hostsLoading)
@@ -207,6 +245,7 @@ function renderClaudeDesktop(access) {
   const button = el('toggle-claude-desktop')
   const mode = { read: '仅查看', text: '可文字续聊', acp: '可使用工具' }[access.mode]
   el('claude-desktop-status').textContent = access.stopping ? `${mode} · 重启 XW Code 后停用`
+    : access.automatic && mode ? mode + ' · 仅本机自动启用'
     : mode || (access.enabled ? '已授权，暂不可用，请停用后重新启用' : sharingBusy ? '正在确认…' : '未启用')
   button.textContent = access.enabled ? '停用' : '启用'
   button.setAttribute('aria-label', `${button.textContent} Claude 桌面端`)
@@ -233,6 +272,7 @@ async function changeClaudeDesktop(requestText) {
 el('toggle-claude-desktop').onclick = () => run(() => changeClaudeDesktop(false))
 el('enable-claude-text').onclick = () => run(() => changeClaudeDesktop(true))
 function renderSharing(data) {
+  renderComputerActions()
   renderClaudeDesktop(data.claudeDesktop)
   const current = data.target
   const same = current && current.endpoint === hostDirectory?.endpoint && current.account === hostDirectory?.account
@@ -259,7 +299,7 @@ function renderSharing(data) {
   el('sharing-target').textContent = current && !same ? `配对账号 ${current.account}  ${current.endpoint}` : ''
   el('share-computer').hidden = !mayJoin
   el('share-computer').textContent = current ? '恢复共享' : joiningComputer() ? '允许远程访问这台电脑' : '添加这台电脑'
-  el('connect-phone').hidden = !data.local
+  el('connect-phone').hidden = !data.local || Boolean(current)
   if (joiningComputer()) renderJoin(data, mayJoin, same)
   if (invitePending && hostDirectory?.account) {
     invitePending = false
@@ -334,6 +374,10 @@ el('refresh-hosts').onclick = refreshManagedHosts
 el('connect-phone').onclick = () => navigatePage('hosts-setup')
 el('join-manage').onclick = () => navigatePage('hosts')
 el('join-back').onclick = () => {
+  const own = hostDirectory?.hosts.find(host => host.deviceId === hostDirectory.thisHostId)
+  if (own?.online && sharingSnapshot?.target?.enabled && sharingSnapshot.attached) {
+    return openComputer(() => bridge.openManagedComputer(own.section, 'connect'))
+  }
   if (currentSection === 'hosts-join') backButton.click()
   else void run(bridge.returnHome)
 }

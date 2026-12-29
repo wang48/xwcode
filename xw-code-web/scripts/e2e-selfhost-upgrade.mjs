@@ -10,10 +10,11 @@ import { tmpdir } from 'node:os'
 import path from 'node:path'
 import { setTimeout as delay } from 'node:timers/promises'
 import puppeteer from 'puppeteer-core'
+import { waitForConnectionButton } from './e2e-first-connection.mjs'
 import { verifyPwaConversation } from './pwa-conversation.mjs'
 
 const root = path.resolve(import.meta.dirname, '../..')
-const webDist = path.join(root, 'xw-code-web/app/dist')
+const webDist = path.resolve(process.env.APP_DIST ?? path.join(root, 'xw-code-web/app/dist'))
 const webEntry = path.join(root, 'xw-code-web/app/server/serve.mjs')
 const relayEntry = path.resolve(process.env.XW_TEST_RELAY_ENTRY ?? path.join(root, 'xw-code-desktop/resources/server/dist/main.js'))
 const baselineWeb = path.resolve(process.env.XW_BASELINE_WEB_DIST ?? webDist)
@@ -26,12 +27,15 @@ const dir = await mkdtemp(path.join(tmpdir(), 'xw-code-upgrade-'))
 const dataFile = path.join(dir, 'relay.json')
 const account = 'upgrade@example.invalid'
 const password = randomUUID()
-const env = { ...process.env }
+const env = { ...process.env, HOME: dir, USERPROFILE: dir, APPDATA: dir, LOCALAPPDATA: dir }
 for (const key of Object.keys(env)) if (/^(?:DSH_|CODEX_|ANTHROPIC_|OPENAI_|DEEPSEEK_)/i.test(key)) delete env[key]
+// Keep the hidden RTC fixture independent of Windows GPU startup.
+const rtcArgs = process.platform === 'win32' && process.env.XW_TEST_ELECTRON ? ['--disable-gpu'] : []
 const children = new Set()
 function run(name, file, extra) {
   const desktop = name === 'Host' && extra.DSH_HOST_FORCE_RELAY === '0' && process.env.XW_TEST_ELECTRON
-  const child = spawn(desktop || process.execPath, desktop ? [path.join(root, 'xw-code-desktop/verify/rtc-host.cjs'), file] : [file], {
+  const args = desktop ? [path.join(root, 'xw-code-desktop/verify/rtc-host.cjs'), file, ...rtcArgs] : [file]
+  const child = spawn(desktop || process.execPath, args, {
     cwd: dir, windowsHide: true, stdio: ['ignore', 'pipe', 'pipe', ...(name === 'Host' ? ['ipc'] : [])], env: { ...env, ...extra },
   })
   children.add(child)
@@ -47,7 +51,10 @@ function run(name, file, extra) {
 async function stop(child) {
   if (!children.has(child)) return
   const closed = once(child, 'exit')
-  child.kill()
+  // The Electron carrier owns a separate Node Host. Let its disconnect
+  // handler stop that process before the carrier exits, also on Windows.
+  if (child.connected && child.spawnfile === process.env.XW_TEST_ELECTRON) child.disconnect()
+  else child.kill()
   const force = setTimeout(() => child.kill('SIGKILL'), 2500)
   try { await closed } finally { clearTimeout(force) }
 }
@@ -154,13 +161,16 @@ async function verifyParallelHosts(page, firstId) {
   const host = id => `[data-testid=host-item][data-host-id="${id}"]`
   const quick = id => `.host-shortcuts [data-host-id="${id}"]`
   const menu = '[data-testid=host-menu]'
+  const clickPicker = async selector => {
+    await waitForConnectionButton(page, selector)
+    await page.click(selector)
+  }
   await page.goto(origin)
   await openHistory(page)
   await checkMessage(page, 'Acknowledged after upgrade')
   await page.type(input, 'first unsent draft')
   await page.click(menu)
-  await page.waitForSelector(host(secondId) + ':enabled')
-  await page.click(host(secondId))
+  await clickPicker(host(secondId) + ':enabled')
   await page.waitForSelector(sessionSelector + `[data-host-id="${secondId}"]`, { visible: true })
   await openHistory(page)
   assert.equal(await page.$eval(input, el => el.value), '')
@@ -170,17 +180,23 @@ async function verifyParallelHosts(page, firstId) {
   await page.click(menu)
   await page.waitForSelector(host(firstId) + ' [data-state=connected][data-current=false]')
   await page.waitForSelector(host(secondId) + ' [data-testid=host-transport][data-mode=Relay]')
-  if (process.env.XW_TEST_ELECTRON) {
-    await page.waitForSelector(`${host(firstId)} [data-testid=host-transport]:is([data-mode=LAN],[data-mode=P2P])`)
-    await page.click(`[data-details-for="${firstId}"]`)
-    await page.waitForFunction(() => {
-      const info = document.querySelector('[data-testid=host-transport-details]')?.dataset
-      return ['LAN', 'P2P'].includes(info?.mode) && +info.bytesSent > 0 && +info.bytesReceived > 0
-    })
-    await page.click('[data-testid=host-details-back]')
-    console.log('PASS: mobile picker and details distinguish the direct Host from the Relay Host')
-  }
-  await page.click(host(firstId))
+  const mode = process.env.XW_TEST_ELECTRON ? ':is([data-mode=LAN],[data-mode=P2P])' : '[data-mode=Relay]'
+  const transport = '[data-testid=host-transport]' + mode
+  const infoButton = `[data-details-for="${firstId}"]`
+  await page.waitForSelector(host(firstId) + ' ' + transport)
+  await clickPicker(infoButton)
+  await page.waitForSelector('[data-testid=host-overview] ' + transport)
+  assert.equal(await page.$('[data-testid=host-transport-details], [data-testid=account-quota]'), null)
+  await clickPicker('[data-testid=host-details-settings]')
+  await page.waitForFunction(selector => {
+    const info = document.querySelector(selector)?.dataset
+    return info && +info.bytesSent > 0 && +info.bytesReceived > 0
+  }, {}, '[data-testid=host-transport-details]' + mode)
+  await clickPicker('[data-testid=host-details-back]')
+  await page.waitForSelector('[data-testid=host-overview]')
+  await clickPicker('[data-testid=host-details-back]')
+  console.log('PASS: mobile computer summary shows the connection and settings show two-way traffic')
+  await clickPicker(host(firstId))
   await checkMessage(page, 'Acknowledged after upgrade')
   assert.equal(await page.$eval(input, el => el.value), 'first unsent draft')
   assert.ok(!await page.evaluate(() => document.body.innerText.includes('only for second')))
@@ -211,15 +227,15 @@ async function verifyParallelHosts(page, firstId) {
   const paired = await enrollments()
   assert.equal(paired.length, 3, 'only two Hosts and one browser should be registered')
   await page.click(menu)
-  await page.locator(`[data-details-for="${firstId}"]`).click()
-  await page.locator('[data-testid=host-details-disconnect]').click()
+  await clickPicker(infoButton)
+  await clickPicker('[data-testid=host-details-disconnect]')
   await page.waitForSelector(host(secondId) + ' [data-current=true]')
   await waitFor('disconnecting only the first Host', () => live.size === 1)
   await page.keyboard.press('Escape')
   await send(page, 'second stays connected')
   assert.equal(opened, 3, 'disconnecting the original channel must preserve the second socket')
   await page.click(menu)
-  await page.locator(host(firstId) + ':enabled').click()
+  await clickPicker(host(firstId) + ':enabled')
   await checkMessage(page, 'Acknowledged first unsent draft')
   assert.equal(live.size, 2)
   assert.equal(opened, 4)
@@ -248,7 +264,7 @@ try {
   console.log('Baseline Web, Relay and enrolled Host online')
   browser = await puppeteer.launch({
     ...(process.env.CHROME_PATH ? { executablePath: process.env.CHROME_PATH } : { channel: 'chrome' }),
-    headless: true, args: ['--no-sandbox', '--disable-dev-shm-usage'],
+    headless: true, args: process.platform === 'linux' ? ['--no-sandbox', '--disable-dev-shm-usage'] : rtcArgs,
     userDataDir: path.join(dir, 'browser'), defaultViewport: { width: 393, height: 852, isMobile: true, hasTouch: true },
   })
   page = await browser.newPage()
@@ -280,7 +296,8 @@ try {
     const transport = [...report.values()].find(stat => stat.type === 'transport' && stat.selectedCandidatePairId)
     const pair = transport && report.get(transport.selectedCandidatePairId)
     if (pair?.state !== 'succeeded') return
-    return { local: report.get(pair.localCandidateId)?.candidateType, remote: report.get(pair.remoteCandidateId)?.candidateType,
+    return { iceServers: pc.getConfiguration().iceServers?.length ?? 0,
+      local: report.get(pair.localCandidateId)?.candidateType, remote: report.get(pair.remoteCandidateId)?.candidateType,
       sent: pair.bytesSent, received: pair.bytesReceived }
   })
   const rtc = !!process.env.XW_TEST_ELECTRON
@@ -289,8 +306,12 @@ try {
   const pair = rtc && await rtcStats()
   if (rtc) {
     assert.match(before.mode, /^(LAN|P2P)$/)
-    assert.equal(pair.local, 'host')
-    assert.equal(pair.remote, 'host')
+    assert.ok(pair, 'the dsh DataChannel must have a selected, successful ICE pair')
+    assert.equal(pair.iceServers, 0, 'this direct fixture must not use STUN or TURN servers')
+    // An mDNS-obscured peer may appear on either side as peer-reflexive.
+    assert.match(pair.local, /^(host|prflx)$/)
+    assert.match(pair.remote, /^(host|prflx)$/)
+    assert.ok(pair.local === 'host' || pair.remote === 'host', 'one endpoint must be a host candidate')
   } else if (baselineWeb === webDist) assert.equal(before.mode, 'Relay')
   await send(page, 'before upgrade')
   if (before) {
@@ -304,7 +325,7 @@ try {
       const latest = await rtcStats()
       return latest?.sent > pair.sent && latest.received > pair.received
     }, 5000)
-    console.log('PASS: open dsh DataChannel, selected host/host candidate pair and traffic in both directions')
+    console.log(`PASS: open dsh DataChannel, selected ${pair.local}/${pair.remote} candidate pair and traffic in both directions`)
     // Interrupt offer creation in this document only. Leave identity, signaling,
     // the server, Host and production retry logic untouched.
     const blocked = await page.evaluateOnNewDocument(() => {

@@ -281,6 +281,10 @@ button.danger:enabled:hover { background: var(--danger-bg); }
 #other-network { margin: 0 0 8px; }
 #host-command { user-select: text; }
 #managed-host-detail { margin: 0; }
+#open-own-computer, #managed-workspace-settings { min-height: 66px; border-bottom: 1px solid var(--line); padding-block: 12px; }
+#managed-connect-row { margin: 14px 0; }
+#managed-workspace-settings span { flex: 1; }
+#own-computer-route { overflow-wrap: anywhere; }
 #managed-host-detail > #claude-desktop { padding-block: 16px; border-bottom: 1px solid var(--line); }
 .host-properties { margin: 14px 0; }
 .host-properties .setting-row { min-height: 40px; }

@@ -263,12 +263,17 @@ export async function verifyAddComputer(browser, url) {
     await clickWhenReady(centered + ' [data-details-for=host-studio]')
     await clickWhenReady('[data-testid=host-details-connect]')
     await page.waitForSelector('[data-testid=host-details-disconnect]')
+    await page.waitForSelector(centered + ' [data-testid=host-overview]')
+    assert.equal(await page.$(centered + ' [data-testid=account-quota]'), null)
+    await clickWhenReady(centered + ' [data-testid=host-details-settings]')
     await page.waitForSelector(centered + ' [data-testid=account-quota]')
     assert.ok(await page.$eval(centered, el => {
       const rect = el.getBoundingClientRect()
       const main = document.querySelector('.shell-main').getBoundingClientRect()
       return Math.abs(rect.left + rect.width / 2 - (main.left + main.width / 2)) <= 1
     }))
+    await page.keyboard.press('Escape')
+    await page.waitForSelector(centered + ' [data-testid=host-overview]')
     await page.keyboard.press('Escape')
     await page.waitForSelector(centered + '[data-page=list]')
     await page.keyboard.press('Escape')
@@ -313,6 +318,56 @@ export async function verifyAddComputer(browser, url) {
       await page.waitForSelector('[data-testid=host-item][data-online=true]')
       await page.waitForFunction(() => !location.hash)
       assert.deepEqual(await sections(), ['', expected])
+    }
+  } finally { await context.close() }
+}
+
+export async function verifyPairedComputer(browser, url) {
+  const context = await browser.createBrowserContext()
+  try {
+    const page = await context.newPage()
+    page.setDefaultTimeout(8000)
+    await page.evaluateOnNewDocument(() => {
+      window.taken = []
+      window.desktopSettings = {
+        onReadHostDirectory() {},
+        async takeWorkspaceComputer(account) {
+          window.taken.push(account)
+          return JSON.parse(sessionStorage.getItem('target') || '"host-office"')
+        },
+      }
+    })
+    await page.goto(url)
+    const email = 'paired@example.test'
+    await page.waitForSelector('#login-email')
+    await page.type('#login-email', email)
+    await page.type('#login-password', 'local-fixture')
+    await waitForConnectionButton(page, '[data-testid=login-submit]')
+    await page.click('[data-testid=login-submit]')
+    const check = async name => {
+      await page.waitForFunction(name => document.querySelector('[data-testid=computer-switch]')?.innerText.includes(name), {}, name)
+      assert.deepEqual(await page.evaluate(() => window.taken), [email])
+    }
+    await check('Office Workstation')
+    const reload = async target => {
+      await page.evaluate(target => sessionStorage.setItem('target', JSON.stringify(target)), target)
+      await page.reload()
+    }
+    await reload('host-studio')
+    await check('Mac Studio')
+    for (const [id, reason] of [[null, '配对信息已变化'], ['missing-device', '找不到这台电脑']]) {
+      await reload(id)
+      const error = '[data-testid=host-error]'
+      await page.waitForSelector(error, { visible: true })
+      if (id) {
+        await waitForConnectionButton(page, '[data-testid=host-refresh]')
+        await page.click('[data-testid=host-refresh]')
+        await page.waitForSelector('[data-testid=host-list][aria-busy=false]')
+      }
+      await page.waitForFunction(selector => document.querySelector(selector)?.innerText.trim(), {}, error)
+      assert.match(await page.$eval(error, el => el.innerText), new RegExp(reason))
+      assert.equal(await page.$('[data-testid=host-item] [data-current=true]'), null)
+      assert.deepEqual(await page.evaluate(() => window.taken), [email])
     }
   } finally { await context.close() }
 }

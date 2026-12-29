@@ -14,6 +14,7 @@ jobs:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
+          fetch-depth: 0
       - uses: actions/setup-node@v4
         with:
           node-version-file: .nvmrc
@@ -25,6 +26,7 @@ jobs:
             xw-code-desktop/package-lock.json
       - name: Check Git publication candidates
         run: |
+          node scripts/regressions.mjs --history
           node xw-code-web/scripts/check-secrets.mjs
           node xw-code-desktop/scripts/release-plan.cjs
       - name: Build and test the Web client

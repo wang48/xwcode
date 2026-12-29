@@ -124,6 +124,11 @@
         </dl>
         <p id="join-note"></p>
       </div>
+      <button type="button" id="open-own-computer" class="navigation-row" hidden>
+        <svg aria-hidden="true"><use href="#i-computer"/></svg>
+        <span><strong>使用这台电脑</strong><small id="own-computer-route"></small></span>
+        <svg aria-hidden="true"><use href="#i-next"/></svg>
+      </button>
       <div id="computer-signin" hidden>
         <button type="button" class="navigation-row" id="host-create-address">
           <svg aria-hidden="true"><use href="#i-computer"/></svg><span><strong id="host-create-label">设置第一台电脑</strong><small id="host-create-hint">创建登录地址和账号</small></span>
@@ -175,6 +180,11 @@
         <h2 id="managed-host-name"></h2>
       </div>
       <p id="managed-host-detail-status" role="status" hidden></p>
+      <button type="button" id="managed-workspace-settings" class="navigation-row" hidden>
+        <span><strong>会话与连接设置</strong><small>电脑别名、会话来源、账户额度和传输详情</small></span>
+        <svg aria-hidden="true"><use href="#i-next"/></svg>
+      </button>
+      <div class="actions" id="managed-connect-row" hidden><button type="button" id="managed-connect" class="primary">使用这台电脑</button></div>
       <dl class="host-properties" id="managed-host-properties"></dl>
       <div class="actions"><button type="button" class="danger" id="remove-host" hidden>移除电脑</button></div>
     </section>
@@ -413,6 +423,8 @@ function networkSelection() {
   return [el('enabled').checked, el('address').value, el('port').value, el('shared-codex').checked]
 }
 let savedSelection
+let automaticTerminal = false
+let terminalEdited = false
 function hasNetworkChanges() {
   return savedSelection && (networkSelection().some((value, index) => value !== savedSelection[index]) ||
     (!el('account-editor').hidden && el('new-account').value !== el('account').value) || el('new-password').value !== '')
@@ -440,6 +452,7 @@ el('reset-changes').onclick = () => {
   el('address').value = address
   el('port').value = port
   el('shared-codex').checked = shared
+  terminalEdited = false
   showAccountEditor(false)
   showPasswordEditor(false)
   hidePassword()
@@ -485,6 +498,34 @@ el('new-password').placeholder='留空自动生成或沿用已有密码'
 el('enabled').onchange = () => {
   el('network-options').open = el('enabled').checked
   el('access-effect').hidden = !el('enabled').checked
+  if (automaticTerminal && !terminalEdited) el('shared-codex').checked = !el('enabled').checked
+  updateSaveRow()
+}
+el('shared-codex').onchange = () => {
+  terminalEdited = el('shared-codex').checked !== (automaticTerminal ? !el('enabled').checked : savedSelection?.[3])
+  updateSaveRow()
+}
+function renderCodexTerminal(info) {
+  const active = info.sharedCodexPairing === 'active'
+  const terminal = el('shared-codex')
+  terminal.disabled = Boolean(info.externalCodex || active)
+  automaticTerminal = Boolean(info.sharedCodexAutomatic && info.localHost && !info.externalCodex)
+  // Discard a stale switch when a remote Host takes ownership, but leave
+  // other network drafts untouched. An automatic choice follows the LAN draft.
+  if (terminal.disabled) terminalEdited = false
+  if (!terminalEdited) {
+    const saved = Boolean(info.network.sharedCodex || info.externalCodex)
+    savedSelection[3] = saved
+    terminal.checked = automaticTerminal ? !el('enabled').checked : saved
+  }
+  const help = info.externalCodex ? '由启动时的环境变量指定。'
+    : active ? '正在远程共享。请先在「我的电脑」中停止共享，再修改终端连接。'
+    : info.sharedCodexPairing === 'paused' ? '已停止远程共享。保存的终端设置将在恢复共享时生效。'
+    : info.sharedCodexUnavailable ? '本机终端暂不可用，仍可打开普通 Codex 会话。'
+    : info.sharedCodexAutomatic ? '仅本机使用时默认开启。对外共享时需单独启用。'
+    : '与本机命令行使用同一会话服务，关闭后仍可使用普通 Codex 会话。'
+  el('shared-help').hidden = false
+  if (el('shared-help').textContent !== help) el('shared-help').textContent = help
 }
 function networkValues() {
   const editingAccount = !el('account-editor').hidden
@@ -496,7 +537,9 @@ function networkValues() {
   if (!el('port').validity.valid) el('network-options').open = true
   if (!password.reportValidity() || !el('port').reportValidity()) return
   const shared = el('shared-codex')
-  return { ...(editingAccount && {account: el('new-account').value}), password: password.value, enabled: el('enabled').checked, sharedCodex: shared.disabled ? undefined : shared.checked, address: el('address').value, port: Number(el('port').value) }
+  const changed = !shared.disabled && terminalEdited
+  return { ...(editingAccount && {account: el('new-account').value}), password: password.value, enabled: el('enabled').checked,
+    ...(changed && { sharedCodex: shared.checked }), address: el('address').value, port: Number(el('port').value) }
 }
 el('server-switch').onchange=()=>run(async()=>{
   const control=el('server-switch')
@@ -809,9 +852,9 @@ async function refresh() {
   el('server-switch').checked = ready
   el('address-next').hidden = !ready || currentSection !== 'network'
   el('address-guidance').hidden = !ready || !info.network.enabled
-  el('host-create-label').textContent = ready ? '打开本机工作区' : firstSetup ? '设置第一台电脑' : '重新开启登录地址'
-  el('host-create-hint').textContent = ready ? '使用这台电脑上的登录地址' : firstSetup ? '创建登录地址和账号' : '沿用原账号和密码'
-  el('host-create-address').onclick = () => ready ? run(bridge.openConsole) : navigatePage('hosts-setup')
+  el('host-create-label').textContent = ready ? '连接手机和其他设备' : firstSetup ? '自建登录地址' : '管理本机登录地址'
+  el('host-create-hint').textContent = firstSetup ? '创建账号，让其他设备访问本机会话' : '查看连接方式和网络范围'
+  el('host-create-address').onclick = () => navigatePage('hosts-setup')
   el('new-password').placeholder = info.passwordSet ? '留空沿用已有密码' : '留空自动生成随机密码'
   el('copy-password').disabled = !info.passwordSet
   el('reveal').disabled = !info.passwordSet
@@ -825,11 +868,6 @@ async function refresh() {
   el('url-label').textContent = info.instanceKind === 'preview' ? '预览版登录地址' : '登录地址'
   el('terminal-row').hidden = !info.sharedTerminal
   el('copy-terminal').onclick = () => run(() => copy(info.sharedTerminal))
-  if (info.externalCodex) {
-    el('shared-help').hidden = false
-    el('shared-help').textContent = '由启动时的环境变量指定。'
-    el('shared-codex').disabled = true
-  }
   if (!info.passwordSet || el('account').value !== info.account) hidePassword()
   el('account').value = info.account
   el('account').title = el('account').value
@@ -843,6 +881,7 @@ async function refresh() {
   const localState = health.localServer ?? (health.server === true ? 'online' : health.server === false ? 'error' : 'stopped')
   const serverLabels = { online: '已启动', stopped: '未启动', starting: '正在启动', error: '异常' }
   const serviceButton = el('rail-network')
+  serviceButton.hidden = localState === 'stopped' || Boolean(info.network.privateWorkspace)
   serviceButton.dataset.state = localState
   serviceButton.title = '自建服务' + serverLabels[localState]
   serviceButton.setAttribute('aria-label', serviceButton.title + '，查看状态')
@@ -879,10 +918,10 @@ async function refresh() {
     el('port').value = info.network.port
     el('enabled').checked = info.network.enabled
     el('access-effect').hidden = !info.network.enabled
-    el('shared-codex').checked = Boolean(info.network.sharedCodex || info.externalCodex)
     savedSelection = networkSelection()
     initialized = true
   }
+  renderCodexTerminal(info)
   updateSaveRow()
   if (!document.querySelector('[data-panel=pairing]').hidden) await renderShare(info)
   if (info.error) notice(info.error, 'service-error')
@@ -940,6 +979,7 @@ el('save').onclick = () => run(async () => {
   try {
     const selected = networkSelection()
     await bridge.configureServer(values)
+    terminalEdited = false
     savedSelection = selected
     showAccountEditor(false)
     showPasswordEditor(false)

@@ -315,7 +315,8 @@ test('a published Host survives local service shutdown and only the manager can 
   assert.equal(f.run('hostOwner() === publication && hostProc.exitCode === null && state.hostOnline'), true)
   const view = await f.invoke('host-sharing')
   assert.equal(view.target.endpoint, remote)
-  assert.ok(!JSON.stringify(view).includes('private'))
+  assert.ok(!JSON.stringify(view).includes('"private"'))
+  assert.equal(Object.hasOwn(view.target, 'key'), false)
   assert.throws(() => f.run('requireManager({ sender: win.webContents, senderFrame: win.webContents.mainFrame })'))
   await assert.rejects(f.invoke('change-host-sharing', 'join', { id: 'old', account: 'account', endpoint: remote }), /已变化/)
   f.run('settingsView = null')
@@ -869,6 +870,7 @@ function serviceFixture(t, { host = false, prepared = true, platform = 'linux', 
     } },
     './src/web-port.cjs': { ...require('../src/web-port.cjs'), checkWebPort: noop, probePort: () => 18080 },
     './src/shared-codex.cjs': { resolveSharedCodexBinary: () => 'mock', startSharedCodex: () => f.startCodex() },
+    './src/claude-runtime.cjs': { claudeDesktopInstalled: () => false, claudeDesktopIntegration: async () => ({ installed: false }) },
     ...modules,
   }, platform)
   Object.assign(f.context, {
@@ -878,10 +880,10 @@ function serviceFixture(t, { host = false, prepared = true, platform = 'linux', 
     resolveHostEntry: () => ({ mode: 'real', entry: path.join(f.profile, 'standalone.mjs') }),
   })
   if (!host) f.context.startHost = noop
-  return Object.assign(f, { children })
+  return Object.assign(f, { children, startCodex: () => ({ running: true, stop: noop }) })
 }
 
-async function desktopFixture(t, mode = 'text', { platform = 'darwin', disabled, legacy, published } = {}) {
+async function desktopFixture(t, mode = 'text', { platform = 'darwin', disabled, legacy, published, loopback } = {}) {
   const probes = []
   const stops = []
   const runtime = { installed: true, mode }
@@ -912,6 +914,7 @@ async function desktopFixture(t, mode = 'text', { platform = 'darwin', disabled,
   f.run(`settingsAttached = true
     serverProc = relay
     publication = publishedOwner
+    state.bindAddress = '${loopback ? "127.0.0.1" : "0.0.0.0"}'
     managerConnection = 'https://unrelated.invalid'
     dshMaintenance.runtimeForStart = () => null
     process.execPath = path.join(state.userData, 'electron')
@@ -1150,7 +1153,89 @@ test('after local confirmation only the active ACP grant can request a final Des
   assert.equal(launches.length, 1)
 })
 
-test('Claude desktop starts off and only the current manager can confirm a scoped Host restart', async t => {
+test('loopback Claude uses the available desktop mode without granting LAN or publication access', async t => {
+  for (const mode of ['read', 'text', 'acp']) {
+    const f = await desktopFixture(t, mode, { loopback: true, platform: 'win32' })
+    assert.equal(f.env().XW_CLAUDE_DESKTOP, mode)
+    assert.equal(f.access().mode, mode)
+    assert.equal(f.access().automatic, true)
+    assert.equal(f.access().busy, false)
+    assert.equal(f.access().canRequestText, mode === 'read' ? true : undefined)
+    assert.equal(f.prompts.length, 0)
+    assert.equal(fs.existsSync(path.join(f.profile, 'host', 'claude-desktop-consent.json')), false)
+    assert.equal(f.env().DSH_HOST_CLAUDE_COMMAND, mode === 'acp' ? 'adapter.cjs' : undefined)
+    assert.equal(f.env().CLAUDE_CODE_EXECUTABLE, mode === 'read' ? undefined : f.runtime.binary)
+    f.children.at(-1).emit('message', { type: 'xw-claude-catalog', count: 3 })
+    assert.equal(f.access().catalog.count, 3)
+    f.run("state.bindAddress = '0.0.0.0'")
+    await f.restart()
+    assert.equal(f.env().XW_CLAUDE_DESKTOP, '')
+    assert.equal(f.access().enabled, false)
+  }
+  const published = await desktopFixture(t, 'text', { loopback: true, published: true })
+  assert.equal(published.env().XW_CLAUDE_DESKTOP, '')
+  assert.deepEqual(published.probes, [])
+})
+
+test('loopback Claude honors persistent opt-out, explicit read mode and locally scoped text upgrades', async t => {
+  const f = await desktopFixture(t, 'read', { loopback: true })
+  f.answer = 1
+  await f.set(false)
+  assert.match(f.prompts.at(-1).message, /停用本机/)
+  await f.restart()
+  assert.equal(f.env().XW_CLAUDE_DESKTOP, '')
+  assert.equal(f.access().enabled, false)
+  await f.set(true)
+  assert.equal(f.access().automatic, undefined)
+  f.runtime.mode = 'text'
+  const count = f.probes.length
+  await f.restart()
+  assert.equal(f.probes.length, count)
+  assert.equal(f.access().mode, 'read')
+  await f.set('text')
+  assert.equal(f.access().mode, 'text')
+  assert.match(f.prompts.at(-1).detail, /远程共享需要另行确认/)
+  const record = f.read('host/claude-desktop-consent')
+  assert.notEqual(record.scope, f.run('currentDesktopConsent().scope'), 'older releases must not recognize a local-only grant')
+  f.run("state.bindAddress = '192.168.1.4'")
+  await f.restart()
+  assert.equal(f.access().enabled, false)
+  assert.equal(f.env().XW_CLAUDE_DESKTOP, '')
+})
+
+test('a pre-existing read grant still limits the loopback Host after an upgrade', async t => {
+  const f = await desktopFixture(t, 'read')
+  f.answer = 1
+  await f.set(true)
+  const count = f.probes.length
+  f.run("state.bindAddress = '127.0.0.1'")
+  f.runtime.mode = 'acp'
+  await f.restart()
+  assert.equal(f.probes.length, count)
+  assert.equal(f.access().automatic, undefined)
+  assert.equal(f.env().XW_CLAUDE_DESKTOP, 'read')
+})
+
+test('loopback defaults fail closed on invalid consent, a changed binding or disabled Claude', async t => {
+  const f = await desktopFixture(t, 'text', { loopback: true })
+  f.runtime.beforeProbe = () => f.run("state.bindAddress = '0.0.0.0'")
+  await f.restart()
+  assert.equal(f.env().XW_CLAUDE_DESKTOP, '')
+  f.run("state.bindAddress = '127.0.0.1'")
+  f.runtime.beforeProbe = undefined
+  const file = path.join(f.profile, 'host', 'claude-desktop-consent.json')
+  fs.mkdirSync(path.dirname(file), { recursive: true })
+  for (const value of ['{', '{"mode":"text","scope":"another"}']) {
+    fs.writeFileSync(file, value)
+    await f.restart()
+    assert.equal(f.env().XW_CLAUDE_DESKTOP, '')
+  }
+  const disabled = await desktopFixture(t, 'text', { loopback: true, disabled: true })
+  assert.equal(disabled.env().XW_CLAUDE_DESKTOP, '')
+  assert.deepEqual(disabled.probes, [])
+})
+
+test('LAN Claude desktop starts off and only the current manager can confirm a scoped Host restart', async t => {
   const f = await desktopFixture(t)
   const before = f.env()
   const { token } = f.access()
@@ -1202,7 +1287,7 @@ test('Claude desktop starts off and only the current manager can confirm a scope
   assert.equal(f.access().enabled, false)
   assert.equal(f.env().XW_CLAUDE_DESKTOP, '')
   assert.equal(f.env().DSH_HOST_CLAUDE, '0')
-  assert.equal(fs.existsSync(file), false)
+  assert.equal(JSON.parse(fs.readFileSync(file, 'utf8')).mode, '')
   assert.deepEqual(f.stops, ['host', 'host'])
   assert.equal(f.read('network').port, 8080)
   assert.equal(f.read('credentials').account, f.old.account)
@@ -1519,13 +1604,72 @@ test('Claude desktop settings hide during guides and show the live capability un
   assert.equal(detail.textContent, '')
 })
 
+test('Codex terminal defaults to loopback only and preserves opt-outs across unrelated saves', async t => {
+  const f = serviceFixture(t)
+  let started = 0
+  f.startCodex = () => { started++; return { running: true, command: 'codex resume', stop: noop } }
+  const info = () => f.invoke('server-info')
+  const save = config => f.invoke('server-configure', { port: 8080, ...config })
+  assert.equal(info().network.sharedCodex, true)
+  assert.equal(info().sharedCodexAutomatic, true)
+  await save()
+  assert.equal(started, 1)
+  assert.equal(info().sharedTerminal, 'codex resume')
+  assert.equal(f.read('network').sharedCodex, undefined, 'no implicit opt-in on disk')
+  await save({ enabled: true, address: '0.0.0.0' })
+  assert.equal(info().network.sharedCodex, false)
+  assert.equal(info().sharedTerminal, undefined)
+  assert.equal(started, 1)
+  await save({ sharedCodex: false })
+  await save({ port: 8081 })
+  assert.equal(started, 1)
+  assert.equal(info().sharedCodexAutomatic, false)
+  assert.equal(f.read('network').sharedCodex, false)
+  await save({ sharedCodex: true })
+  assert.equal(started, 2)
+  assert.equal(f.read('network').sharedCodex, true)
+})
+
+test('automatic Codex terminal failures leave ordinary Host continuation available', async t => {
+  const f = await desktopFixture(t, 'read', { loopback: true })
+  const launch = () => f.run('ensureSharedCodex(readNetworkConfig(), new AbortController().signal)')
+  f.startCodex = () => { throw new Error('unsupported CLI') }
+  await launch()
+  await f.restart()
+  assert.equal(f.invoke('server-info').sharedCodexUnavailable, true)
+  assert.equal(f.env().XW_CODE_CODEX_ENDPOINT, undefined)
+  assert.equal(f.env().XW_CODE_CODEX_TOKEN_FILE, undefined)
+  assert.notEqual(f.env().DSH_HOST_CODEX, '0')
+  await assert.rejects(f.run('ensureSharedCodex({sharedCodex:true}, new AbortController().signal)'), /unsupported CLI/)
+  await f.run('stopSharedCodex()')
+  f.startCodex = () => ({ running: true, endpoint: 'ws://127.0.0.1:18081', tokenFile: 'private-token-file', stop: noop })
+  await launch()
+  await f.restart()
+  assert.equal(f.env().XW_CODE_CODEX_ENDPOINT, 'ws://127.0.0.1:18081')
+  assert.equal(f.env().XW_CODE_CODEX_TOKEN_FILE, 'private-token-file')
+  assert.equal(f.invoke('server-info').sharedCodexUnavailable, false)
+})
+
+test('automatic Codex terminal respects an external runtime, disabled agents and publication', async t => {
+  for (const setup of ["process.env.DSH_HOST_CODEX = '0'", "process.env.XW_CODE_CODEX_ENDPOINT = 'ws://127.0.0.1:1'",
+    "process.env.DSH_DESKTOP_DISABLE_EMBEDDED_HOST = '1'", 'publication = { enabled: true }']) {
+    const f = serviceFixture(t)
+    let launches = 0
+    f.startCodex = () => { launches++ }
+    f.run("state.bindAddress = '127.0.0.1'")
+    f.run(setup)
+    await f.run('ensureSharedCodex(readNetworkConfig(), new AbortController().signal)')
+    assert.equal(launches, 0, setup)
+  }
+})
+
 test('an unexpected shared exit while Codex starts rolls back before launching the candidate Host', async t => {
   const f = serviceFixture(t)
   const hosts = []
   f.context.startHost = () => hosts.push(f.run('state.webPort'))
   let disposed = false
   f.startCodex = () => {
-    f.children[0].exit(null, 'SIGKILL')
+    if (f.run('state.webPort') === 9000) f.children[0].exit(null, 'SIGKILL')
     return { stop() { disposed = true } }
   }
   await assert.rejects(f.invoke('server-configure', { port: 9000, sharedCodex: true }), /server exited.*SIGKILL/)
@@ -1671,4 +1815,158 @@ test('losing a Relay leaves an already running Host alone', async t => {
   relay.exit(1)
   assert.equal(f.run('hostProc'), host)
   assert.equal(f.read('desktop-status').hostOnline, false)
+})
+
+test('use this computer resolves the existing pairing once without launching a second service', async t => {
+  const url = remote + '/__dsh_console__/index.html'
+  for (const changed of ['none', 'account', 'paused', 'replaced']) {
+    const f = fixture(t)
+    await assert.rejects(f.invokeWorkspace('open-this-computer'), /首页/)
+    f.run(`settingsView = null
+      win.webContents.mainFrame.url = homeUrl
+      win.webContents.getURL = () => win.webContents.mainFrame.url
+      prepareWorkspace(homeUrl)
+      publication = {endpoint:origin, enabled:true, account:'owner', deviceId:'this-device'}
+      serverProc = webProc = null
+      writeStatus({phase:'stopped',url:''})`)
+    await f.invokeWorkspace('open-this-computer')
+    assert.deepEqual(f.loads, [url])
+    assert.equal(f.read('resume').destination, remote)
+    assert.equal(f.run('serverProc || webProc'), null)
+    f.run("win.webContents.mainFrame.url = origin + '/__dsh_console__/index.html'")
+    if (changed === 'paused') f.run('publication.enabled = false')
+    if (changed === 'replaced') f.run("publication.deviceId = 'replacement'")
+    assert.equal(f.invokeWorkspace('take-workspace-computer', changed === 'account' ? 'different' : 'owner'),
+      changed === 'none' ? 'this-device' : null)
+    assert.equal(f.invokeWorkspace('take-workspace-computer', 'owner'), undefined)
+  }
+})
+
+test('computer routing never resumes a paused share, overrides a damaged owner or silently enables LAN', () => {
+  const { computerRoute, workspaceSelection } = require('../src/computer-access.cjs')
+  const base = { network: { enabled: false } }
+  assert.equal(computerRoute(base), 'private')
+  assert.equal(computerRoute({ ...base, ready: true }), 'running')
+  assert.equal(computerRoute({ network: { enabled: true } }), 'network')
+  assert.equal(computerRoute({ ...base, ready: true, publication: { enabled: false } }), 'paused')
+  assert.equal(computerRoute({ ...base, ready: true, sharingError: 'failed' }), 'locked')
+  const selection = workspaceSelection()
+  selection.set({ url: remote, account: 'owner', deviceId: 'this-device' })
+  assert.equal(selection.take(local, 'owner'), null)
+  assert.equal(selection.take(remote, 'owner'), undefined)
+})
+
+test('managed computer actions require an attached view, exact section, live account and online target', async t => {
+  const f = fixture(t)
+  f.run(`workspaceHostDirectory = async () => ({ endpoint:origin, account:'owner', hosts:[{deviceId:'mine',online:false}] })`)
+  const section = f.run("hostSection(origin, 'owner', 'mine')")
+  f.select(section)
+  const open = (action, id = section) => f.invoke('open-managed-computer', id, action)
+  await assert.rejects(open('settings'), /工作区已变化/)
+  f.run('settingsAttached = true')
+  await assert.rejects(open('settings', f.run("hostSection(origin, 'other', 'mine')")), /重新选择/)
+  await assert.rejects(open('connect'), /未上线/)
+  await assert.rejects(open('other'), /重新选择/)
+  const events = []
+  f.context.record = (...args) => events.push(args)
+  f.run('win.webContents.send = record')
+  await open('settings')
+  const [, data] = events.find(([event]) => event === 'desktop:open-workspace-computer')
+  assert.deepEqual({ ...data }, { endpoint:remote, account:'owner', deviceId:'mine', action:'settings' })
+  assert.deepEqual(f.loads, [])
+})
+
+test('a live publication locks Codex terminal changes until paused without freezing unrelated settings', async t => {
+  const f = serviceFixture(t)
+  const info = () => f.invoke('server-info')
+  const save = config => f.invoke('server-configure', { port: 8080, ...config })
+  f.run('publication = { enabled: true }')
+  await assert.rejects(save({ sharedCodex: true }), /停止共享/)
+  assert.equal(f.children.length, 0, 'reject a stale settings request before restarting any service')
+  await save({ port: 8081, sharedCodex: false })
+  assert.equal(f.read('network').port, 8081)
+  assert.equal(f.read('network').sharedCodex, undefined, 'preserve the implicit preference')
+  assert.equal(info().sharedCodexPairing, 'active')
+
+  f.run('publication.enabled = false')
+  assert.equal(info().sharedCodexPairing, 'paused')
+  await save({ sharedCodex: true })
+  assert.equal(f.read('network').sharedCodex, true)
+  assert.equal(info().sharedTerminal, undefined)
+  f.startCodex = () => ({ running: true, command: 'codex resume', stop: noop })
+  await f.run('publication.enabled = true; ensureSharedCodex(readNetworkConfig(), new AbortController().signal)')
+  assert.equal(info().sharedTerminal, 'codex resume')
+  await assert.rejects(save({ sharedCodex: false }), /停止共享/)
+  await save({ port: 8082 })
+  assert.equal(f.read('network').sharedCodex, true)
+  assert.equal(info().sharedTerminal, 'codex resume')
+  await f.run('publication.enabled = false; stopSharedCodex()')
+  await save({ sharedCodex: false })
+  await f.run('publication.enabled = true; ensureSharedCodex(readNetworkConfig(), new AbortController().signal)')
+  assert.equal(f.read('network').sharedCodex, false)
+  assert.equal(info().sharedTerminal, undefined)
+})
+
+test('Codex terminal settings explain the publication lock and preserve editable drafts while paused', () => {
+  const html = fs.readFileSync(require.resolve('../src/server-manager.html'), 'utf8')
+  const body = html.slice(html.indexOf('function renderCodexTerminal('), html.indexOf('function networkValues('))
+  const terminal = { checked: true }
+  const help = {}
+  const controls = { 'shared-codex': terminal, 'shared-help': help, enabled: { checked: true } }
+  const state = { el: id => controls[id], terminalEdited: true, automaticTerminal: false, savedSelection: [false, '', 8080, true] }
+  const render = vm.runInNewContext(body + '\nrenderCodexTerminal', state)
+  const paired = { network: { sharedCodex: false }, sharedCodexAutomatic: true, localHost: false }
+  render({ ...paired, sharedCodexPairing: 'active' })
+  assert.equal(terminal.disabled, true)
+  assert.equal(terminal.checked, false)
+  assert.equal(state.terminalEdited, false)
+  assert.equal(state.savedSelection[3], false)
+  assert.match(help.textContent, /停止共享/)
+  render({ ...paired, sharedCodexPairing: 'paused' })
+  assert.equal(terminal.disabled, false)
+  assert.match(help.textContent, /恢复共享时生效/)
+  state.terminalEdited = terminal.checked = true
+  render({ ...paired, sharedCodexPairing: 'paused' })
+  assert.equal(terminal.checked, true)
+  state.terminalEdited = false
+  render({ ...paired, localHost: true, network: { sharedCodex: true } })
+  assert.equal(terminal.checked, false, 'an unsaved LAN selection still suppresses the loopback default')
+  assert.equal(state.savedSelection[3], true)
+})
+
+test('after unpairing, local open reuses the Relay and revives the loopback Host and terminal only once', async t => {
+  const f = fixture(t)
+  const launches = []
+  f.context.note = item => launches.push(item)
+  f.run(`serverProc.exitCode = serverProc.signalCode = null
+    writeStatus({bindAddress:'127.0.0.1',hostDeviceId:'',hostStatus:'stopped'})
+    ensureSharedCodex = async () => note('terminal')
+    startHost = async () => {
+      note('host')
+      hostProc = {pid: 103,exitCode:null}
+      writeStatus({hostStatus:'ready',hostDeviceId:'local-agent'})
+      return {mode:'real'}
+    }`)
+  await f.invoke('open-this-computer')
+  assert.deepEqual(f.loads, [local + '/'])
+  assert.equal(f.run('serverProc.pid'), 101)
+  f.run("win.webContents.mainFrame.url = local + '/'; win.webContents.getURL = () => win.webContents.mainFrame.url")
+  assert.equal(f.invokeWorkspace('take-workspace-computer', f.old.account), 'local-agent')
+  assert.deepEqual(launches, ['terminal', 'host'])
+})
+
+test('after unpairing a running LAN service, only explicit maintenance retries restart the Host', async t => {
+  const f = fixture(t)
+  const events = []
+  f.context.note = item => events.push(item)
+  f.run(`serverProc.exitCode = serverProc.signalCode = null
+    writeStatus({bindAddress:'0.0.0.0',hostDeviceId:'',hostStatus:'stopped'})
+    openServerManager = section => note(section)
+    ensureSharedCodex = async () => note('preferences')
+    startHost = async () => { note('host'); return {mode:'real'} }`)
+  await f.invoke('open-this-computer')
+  assert.deepEqual(events, ['tools'])
+  assert.equal(f.loads.length, 0)
+  await f.invoke('host-retry')
+  assert.deepEqual(events, ['tools', 'preferences', 'host'])
 })

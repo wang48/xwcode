@@ -156,6 +156,8 @@ function electronEnv(userData) {
   // The standard desktop smoke test must never open the user's real sessions.
   if (![env.DSH_VERIFY_CODEX_CHAT, env.DSH_VERIFY_COMBINED_CHAT, env.DSH_VERIFY_PLUGIN_CHAT, env.DSH_VERIFY_EXISTING_CATALOG].includes('1')) {
     env.CODEX_HOME = path.join(userData, 'codex')
+    env.DSH_HOST_CLAUDE = '0'
+    env.CLAUDE_CONFIG_DIR = path.join(userData, 'claude')
     env.DSH_HOME = path.join(userData, 'dsh')
     env.DSH_HOST_CWD = path.join(userData, 'workspace')
     for (const directory of [env.CODEX_HOME, env.DSH_HOME, env.DSH_HOST_CWD]) fs.mkdirSync(directory, { recursive: true })
@@ -167,7 +169,7 @@ function electronEnv(userData) {
   return env
 }
 
-function startElectron(userData, debugPort, extraArgs = []) {
+function startElectron(userData, debugPort, extraArgs = [], env = electronEnv(userData), executable = ELECTRON) {
   // --no-sandbox by default ONLY for this automated run: the DSH agent sandbox runs
   // files at Low mandatory level, and Chromium's sandbox aborts with
   // STATUS_BREAKPOINT (0x80000003) for such a binary. The very same Electron build
@@ -175,9 +177,13 @@ function startElectron(userData, debugPort, extraArgs = []) {
   // VERIFY.md. Interactive `npm run dev` from Explorer/Terminal does not need this
   // switch. Set DSH_DESKTOP_VERIFY_SANDBOX=1 to test the sandboxed path anyway.
   const sandboxArgs = process.env.DSH_DESKTOP_VERIFY_SANDBOX === '1' ? [] : ['--no-sandbox']
-  const child = spawn(ELECTRON, [...sandboxArgs, `--remote-debugging-port=${debugPort}`, ...(PACKAGED_EXE ? [] : ['.']), ...extraArgs], {
+  // A separate test browser or another window may occlude the shared-control
+  // fixture. Keep its renderer active without changing production visibility.
+  const controlArgs = process.platform === 'win32' && env.DSH_VERIFY_SHARED_CONTROL === '1'
+    ? ['--disable-features=CalculateNativeWinOcclusion'] : []
+  const child = spawn(executable, [...sandboxArgs, ...controlArgs, `--remote-debugging-port=${debugPort}`, ...(PACKAGED_EXE ? [] : ['.']), ...extraArgs], {
     cwd: ROOT,
-    env: electronEnv(userData),
+    env,
     stdio: ['ignore', 'pipe', 'pipe'],
     windowsHide: false,
   })
@@ -448,6 +454,77 @@ async function verifyManagedHosts(manager, workspace, endpoint, credentials, rem
   return ids
 }
 
+// Exercise the actual first-use path and a second launch without interacting
+// with any existing server configuration or real agent home directory.
+async function verifyPrivateWorkspace() {
+  const profile = fs.mkdtempSync(path.join(USER_DATA, 'local-workspace-'))
+  let previous
+  for (const first of [true, false]) {
+    const port = await getFreePort()
+    const child = startElectron(profile, port)
+    let page
+    async function findPage(prefix) {
+      const deadline = Date.now() + 90000
+      while (Date.now() < deadline && child.exitCode === null) {
+        const targets = await fetch(`http://127.0.0.1:${port}/json/list`).then(r => r.json()).catch(() => [])
+        const target = targets.find(item => item.type === 'page' && item.url.startsWith(prefix) && !item.url.includes('server-manager'))
+        if (target) return Cdp.connect(target.webSocketDebuggerUrl)
+        await sleep(150)
+      }
+      throw new Error('Could not open private computer workspace ' + prefix)
+    }
+    try {
+      if (first) {
+        page = await findPage('file:')
+        const button = "document.querySelector('[data-testid=start-this-computer]:enabled')"
+        await page.waitFor(button + '?.checkVisibility()', 15000, 'one-click local workspace')
+        captureRenderedWindow(child.pid, 'desktop-local-start')
+        await clickControl(page, button)
+        page.close()
+        page = undefined
+      }
+      page = await findPage('http://127.0.0.1:')
+      await page.waitFor("window.__dshClient?.getState() === 'connected' && !!document.querySelector('.desktop-rail')",
+        45000, 'local client and agent connected without address or login form')
+      const network = await readJson(path.join(profile, 'network.json'))
+      const state = await readJson(path.join(profile, 'desktop-status.json'))
+      const identity = state.url + '/' + state.hostDeviceId
+      const privateOnly = network.privateWorkspace && network.enabled === false && state.bindAddress === '127.0.0.1'
+      const hidden = await page.evaluate(`window.desktopSettings.localServiceInfo().then(info =>
+        info.privateWorkspace && info.status === 'online' && !document.querySelector('[data-testid=server-menu]'))`)
+      if (first) {
+        previous = identity
+        record('one click opens a private loopback workspace without a self-hosted service icon', privateOnly && hidden)
+        await clickRail(page, '设置')
+        const manager = await settingsView(port, 'hosts')
+        try {
+          const row = "document.querySelector('#managed-host-list [data-host-details]')"
+          await manager.waitFor(row + '?.checkVisibility()', 15000, 'private computer appears in settings')
+          await clickControl(manager, row)
+          const settings = "document.querySelector('#managed-workspace-settings')"
+          await manager.waitFor(settings + '?.checkVisibility()', 10000, 'per-computer settings entry')
+          await manager.evaluate(settings + '.click()')
+        } finally { manager.close() }
+        await page.waitFor("document.querySelector('[data-testid=host-settings-page] .host-preferences')?.checkVisibility()",
+          15000, 'native settings reach the corresponding computer preferences')
+        captureRenderedWindow(child.pid, 'desktop-computer-settings')
+        await clickControl(page, "document.querySelector('[data-testid=host-details-back]')")
+        await page.waitFor("document.querySelector('[data-testid=host-overview]')?.checkVisibility()", 5000, 'compact computer overview')
+        record('computer overview hides account and transport details while keeping the disconnect action',
+          await page.evaluate("!!document.querySelector('[data-testid=host-details-disconnect]') && !document.querySelector('[data-testid=account-quota], [data-testid=host-transport-details]')"))
+        captureRenderedWindow(child.pid, 'desktop-computer-overview')
+      } else record('restart reopens the same private workspace and device with no setup', privateOnly && hidden && identity === previous)
+      await page.evaluate('setTimeout(() => window.desktopShell.quitApp(), 20); true')
+      if ((await waitForExit(child, 30000)).timedOut) throw new Error('Private workspace did not quit')
+      // Simulate a lost preference file only inside this synthetic profile.
+      if (first) fs.renameSync(path.join(profile, 'resume.json'), path.join(profile, 'previous-resume.json'))
+    } finally {
+      page?.close()
+      if (child.exitCode === null) killTree(child.pid)
+    }
+  }
+}
+
 async function verifyRestoredStartup() {
   const port = await getFreePort()
   const child = startElectron(USER_DATA, port)
@@ -462,7 +539,9 @@ async function verifyRestoredStartup() {
       else await sleep(250)
     }
     if (!page) throw new Error('Local workspace did not reopen after restart')
-    await page.waitFor("Boolean(document.querySelector('.desktop-rail'))", 30000, 'restored workspace rail')
+    await page.waitFor("document.querySelector('.desktop-rail')?.checkVisibility() && window.__dshClient?.getState() === 'connected'",
+      45000, 'restored workspace connected with a visible rail')
+    await page.evaluate('new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(() => resolve(true))))')
     captureRenderedWindow(child.pid, 'desktop-restored')
     if (!await page.evaluate("!!document.querySelector('.shell.sidebar-collapsed')")) await clickRail(page, '会话')
     await page.waitFor("document.querySelector('.sidebar').getBoundingClientRect().width < 1", 5000, 'sidebar fully collapsed')
@@ -565,7 +644,7 @@ async function verifyTitleNavigation(page, debugPort, pid) {
   record('native File menu opens the computer settings', true)
   try {
     await manager.evaluate("document.querySelector('[data-page=network]').click()")
-    await page.waitFor(`!${button('back')}.disabled && Boolean(document.querySelector('.desktop-rail [data-testid=server-menu][aria-current=page]'))`, 5000, 'network visit recorded')
+    await page.waitFor(`!${button('back')}.disabled && !document.querySelector('.desktop-rail [data-testid=server-menu]')`, 5000, 'settings accessible while stopped service is hidden')
     await clickControl(page, button('back'))
     await manager.waitFor("!!document.querySelector('[data-page=hosts][aria-current]')", 5000, 'Back returns to computers')
     await clickControl(page, button('forward'))
@@ -736,8 +815,8 @@ async function main() {
     await setup.send('Emulation.setDeviceMetricsOverride', {width:719,height:800,deviceScaleFactor:1,mobile:false})
     await setup.waitFor(hostButton + '?.closest(".topbar") && !document.querySelector("[data-testid=chips]")', 5000, 'mobile host selector in toolbar')
     await setup.send('Emulation.setDeviceMetricsOverride', {width:720,height:800,deviceScaleFactor:1,mobile:false})
-    const railOrder = '.rail-bottom > [data-testid="host-menu"] + .rail-server:has([data-testid="server-menu"]) + .rail-account:last-child [data-testid="account-menu"]'
-    await setup.waitFor(`Boolean(document.querySelector(${JSON.stringify(railOrder)})) && !document.querySelector('.desktop-rail #settings')`, 5000, 'desktop host, service and account appear in order')
+    const railOrder = '.rail-bottom > [data-testid="host-menu"] ~ .rail-account:last-child [data-testid="account-menu"]'
+    await setup.waitFor(`Boolean(document.querySelector(${JSON.stringify(railOrder)})) && !document.querySelector('.desktop-rail #settings, [data-testid=server-menu]')`, 5000, 'desktop host and account appear without a stopped service')
     await setup.send('Emulation.clearDeviceMetricsOverride')
     await setup.waitFor(`innerWidth === ${nativeViewport[0]} && innerHeight === ${nativeViewport[1]} && devicePixelRatio === ${nativeViewport[2]} && ` +
       'Boolean(' + hostButton + '?.closest(".desktop-rail"))', 5000, 'native desktop viewport restored')
@@ -745,7 +824,7 @@ async function main() {
     record('desktop utilities occupy the rail and search occupies the session sidebar', await setup.evaluate(`(() => {
       const rail = document.querySelector('.desktop-rail')
       const bar = document.querySelector('.topbar')
-      const controls = ['server-menu','connection-state','theme-toggle','account-menu','host-connection-state']
+      const controls = ['theme-toggle','account-menu','host-connection-state']
       return controls.every(id => {
         const selector = '[data-testid="' + id + '"]'
         return rail?.querySelector(selector)?.checkVisibility() && !bar?.querySelector(selector)
@@ -834,7 +913,7 @@ async function main() {
       ))
       const login = await setup.evaluate(`fetch('/api/v1/auth/login',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({email:'verify@example.com',password:${JSON.stringify(remotePassword)}})}).then(r=>r.status)`)
       record('remote Relay login with embedded services stopped', login === 200 && (await readJson(statusFile)).phase === 'stopped')
-      await setup.waitFor("document.querySelector('[data-testid=server-menu] [data-testid=connection-state]')?.textContent === '自建服务未启动'", 7000, 'remote Relay online, local server stopped')
+      await setup.waitFor("!document.querySelector('[data-testid=server-menu]')", 7000, 'remote Relay online, stopped local server is hidden')
       record('remote connectivity cannot turn on the local Server indicator', true)
       record('remote workspace sees only the stopped local service status',
         await setup.evaluate("window.desktopSettings.localServiceInfo().then(info => info.status === 'stopped' && Object.keys(info).length === 1)"))
@@ -1079,7 +1158,17 @@ async function main() {
       await manager.waitFor("document.querySelector('#save:enabled')?.checkVisibility()", 5000, 'create address action')
       record('first setup offers a single action and leaves LAN access off', await manager.evaluate(
         "document.getElementById('save').textContent === '创建登录地址' && !document.getElementById('enabled').checked && !document.getElementById('port').checkVisibility() && !document.getElementById('server-switch').checkVisibility()"))
-      if (sharedControl) await manager.evaluate("document.getElementById('shared-codex').click()")
+      if (!initial.externalCodex) record('automatic Codex continuation follows the draft network scope before saving',
+        await manager.evaluate(`(() => {
+          const lan = document.getElementById('enabled')
+          const terminal = document.getElementById('shared-codex')
+          const local = terminal.checked
+          lan.click()
+          const shared = terminal.checked
+          lan.click()
+          return local && !shared && terminal.checked && !lan.checked
+        })()`))
+      if (sharedControl) await manager.evaluate("if (!document.getElementById('shared-codex').checked) document.getElementById('shared-codex').click()")
       const enabledConsole = `document.getElementById('server-switch')?.checked &&
         !document.getElementById('server-switch').disabled && !document.getElementById('console').disabled &&
         Number(document.getElementById('port').value) === ${port}`
@@ -1595,6 +1684,8 @@ async function main() {
       host: readTail(path.join(logsDir, 'host.log'), 20),
     }
     await verifyRestoredStartup()
+    if (!sharedControl && !Object.entries(process.env).some(([name, value]) =>
+      name.startsWith('DSH_VERIFY_') && value === '1')) await verifyPrivateWorkspace()
   } catch (error) {
     record('verification completed without fatal error', false, error.message)
     result.error = `${error.stack ?? error}`
@@ -1620,4 +1711,11 @@ function readTail(file, lines) {
   }
 }
 
-main()
+if (process.argv.includes('--workspace-upgrade')) {
+  if (!PACKAGED_EXE) throw new Error('Set DSH_DESKTOP_VERIFY_EXE to the unpacked candidate executable')
+  const { verifyWorkspaceUpgrade } = await import('./windows-workspace-upgrade.mjs')
+  await verifyWorkspaceUpgrade({ startElectron, getFreePort, Cdp, sleep, waitForExit, settingsView })
+} else if (process.argv.includes('--local-claude')) {
+  const { verifyLocalClaude } = await import('./windows-claude-default.mjs')
+  await verifyLocalClaude({ startElectron, getFreePort, Cdp, sleep, waitForExit, clickControl })
+} else main()

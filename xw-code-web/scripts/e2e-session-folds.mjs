@@ -6,7 +6,7 @@ import { createServer } from 'node:http'
 import { createRequire } from 'node:module'
 import path from 'node:path'
 import { once } from 'node:events'
-import { assertWorkspaceAction, verifyAddComputer, verifyFirstConnection, verifyLocalComputer, verifyLoginServerPicker, waitForConnectionButton } from './e2e-first-connection.mjs'
+import { assertWorkspaceAction, verifyAddComputer, verifyPairedComputer, verifyFirstConnection, verifyLocalComputer, verifyLoginServerPicker, waitForConnectionButton } from './e2e-first-connection.mjs'
 import { verifyArchiveSearch } from './archive-search.mjs'
 import { verifyOfflineDraft } from './offline-draft.mjs'
 import { verifyBackgroundSync, verifyCatalogStatus, verifyColdCodexPreview, verifyIndependentCatalogs, verifyHostPairingIsolation } from './background-sync.mjs'
@@ -44,6 +44,8 @@ server.listen(0, '127.0.0.1')
 await once(server, 'listening')
 const url = `http://127.0.0.1:${server.address().port}/?mock=1`
 const failures = []
+const match = process.argv[2] === '--match' && process.argv[3]
+let executed = 0
 
 // Install a host catalog with identical IDs and titles in both agents.
 // Only the mock's public data calls are substituted. Navigation, polling,
@@ -139,6 +141,8 @@ async function prepare(browser, mobile, harnessState = 'ready', includeClaude = 
 }
 
 async function check(name, run) {
+  if (match && !name.includes(match)) return
+  executed++
   try {
     await run()
     console.log('PASS', name)
@@ -411,9 +415,12 @@ async function checkMobileControls(browser, width, theme) {
     await page.tap(tid('host-menu'))
     await buttons(hostDetailsButton('host-studio'))
     await page.tap(hostDetailsButton('host-studio'))
-    await buttons(tid('host-details-back'), tid('host-details-settings'), tid('choose-codex'))
+    await buttons(tid('host-details-back'), tid('host-details-settings'), tid('host-details-disconnect'))
+    assert.equal(await page.$(tid('account-quota')), null)
+    assert.ok(await page.$eval(tid('host-picker'), el => el.clientHeight - el.querySelector('.host-detail-view').offsetHeight <= 2),
+      'the short summary should not leave an empty half sheet')
     await page.tap(tid('host-details-settings'))
-    await buttons('.host-preferences [type="submit"]')
+    await buttons('.host-preferences [type="submit"]', tid('choose-codex'))
     await fits(tid('host-picker'))
     await page.keyboard.press('Escape')
     await page.waitForSelector(tid('host-details-settings'), { visible: true })
@@ -1447,7 +1454,12 @@ async function checkHostCapabilities(page, desktop) {
         codexQuota: capability, dshQuota: capability === 'unsupported' ? 'supported' : capability,
       })
       if (localId) {
-        window.desktopShell = { getHostStatus: async () => ({ hostDeviceId: localId, updatePending: true }) }
+        window.__dshClient.connectionDetails = async () => ({
+          hostDeviceId: 'host-studio', mode: 'LAN', rttMs: 3, bytesSent: 1024, bytesReceived: 2048,
+        })
+        window.desktopShell = { getHostStatus: async () => ({
+          hostDeviceId: localId, updatePending: true, localHost: true, hostOnline: true, claudeDesktopSetup: 'enabled',
+        }) }
         window.desktopSettings = { open: async section => { window.maintenanceSection = section } }
       }
     }, capability, id, localId)
@@ -1457,8 +1469,15 @@ async function checkHostCapabilities(page, desktop) {
     await page.waitForSelector(hostDetailsButton('host-studio'), {visible: true})
     await page.click(hostDetailsButton('host-studio'))
     await page.waitForSelector(hostSettings, {visible: true})
+    assert.equal(await page.$('[data-testid=host-claude-desktop], [data-testid=host-transport-details], [data-testid=account-quota], .host-preferences'), null)
+    if (localId) await page.waitForSelector('[data-testid=host-overview] [data-testid=host-transport][data-mode=LAN]')
     await page.click(hostSettings)
     await page.waitForSelector('.host-preferences', {visible: true})
+    if (localId) {
+      const transport = '[data-testid=host-settings-page] [data-testid=host-transport-details]'
+      await page.waitForSelector(transport)
+      assert.match(await page.$eval(transport, el => el.innerText), /LAN 直连.*3 ms[\s\S]*1.0 KiB.*2.0 KiB/)
+    }
   }
   async function close() {
     if (await page.$('.host-preferences')) {
@@ -1502,11 +1521,17 @@ async function checkHostCapabilities(page, desktop) {
     assert.equal(await page.$(panel), null)
     await close()
     await open('supported', 'host-studio', desktop ? 'host-office' : undefined)
+    assert.equal(await page.$('[data-testid=host-claude-desktop]'), null)
     assert.match(await expandInfo(), /支持多端发送、原窗口排队、排队消息管理和账户额度查询/)
     assert.equal(await page.$(panel + ' button'), null)
     await close()
     if (desktop) {
       await open('supported', 'host-studio', 'host-studio')
+      const claude = '[data-testid=host-claude-desktop]'
+      await page.waitForSelector(claude, {visible: true})
+      assert.match(await page.$eval(claude, el => el.innerText), /已启用/)
+      await page.click(claude)
+      assert.equal(await page.evaluate(() => window.maintenanceSection), 'hosts')
       await page.waitForSelector(update + ' button', {visible: true})
       assert.equal(await page.$eval('.host-info', el => el.open), false)
       await page.click(update + ' button')
@@ -1518,6 +1543,7 @@ async function checkHostCapabilities(page, desktop) {
       delete window.desktopShell
       delete window.desktopSettings
       delete window.__dshClient.hostRuntimeCapabilities
+      delete window.__dshClient.connectionDetails
     })
     if (await page.$(picker)) await close()
   }
@@ -1533,6 +1559,7 @@ try {
       () => checkMobileControls(browser, width, theme))
   }
   await check('Desktop / unavailable local computer keeps other computers usable and startup still connects', () => verifyLocalComputer(browser, url))
+  await check('Desktop / paired computer uses one account-bound selection on login, restore and retry', () => verifyPairedComputer(browser, url))
   await check('Desktop / add computer opens trusted settings once, normal login only lists computers', () => verifyAddComputer(browser, url))
   await check('Web / first login opens the destination and discovers a new host', () => verifyFirstConnection(browser, url))
   await check('Desktop / an offline retry retains the previous failure only on the affected computer', async () => {
@@ -1573,6 +1600,9 @@ try {
       await page.click(hostDetailsBack)
       await waitForConnectionButton(page, hostDetailsButton('host-office'))
       await page.locator(hostDetailsButton('host-office')).click()
+      await page.waitForSelector('[data-testid=host-overview] [data-state=connected]')
+      assert.equal(await page.$(alert), null)
+      await page.click(hostSettings)
       await page.waitForSelector('[data-testid=account-quota]')
       assert.equal(await page.$(alert), null)
     } finally { await ctx.close() }
@@ -1596,18 +1626,78 @@ try {
     try {
       const quick = id => `.host-shortcuts [data-host-id="${id}"]`
       const choose = async id => {
-        await page.click('[data-testid=host-menu]')
-        await page.locator(`[data-testid=host-item][data-host-id="${id}"]:enabled`).click()
+        const menu = '[data-testid=host-menu]'
+        const item = `[data-testid=host-item][data-host-id="${id}"]:enabled`
+        await waitForConnectionButton(page, menu)
+        await page.click(menu)
+        await waitForConnectionButton(page, item)
+        await page.click(item)
       }
       await choose('host-office')
       await page.waitForSelector(quick('host-office') + '[aria-current=true]')
       await choose('host-laptop')
       await page.waitForSelector('[data-host-id=host-laptop] [data-state=connecting]')
+      await waitForConnectionButton(page, quick('host-studio') + ':enabled')
       await page.click(quick('host-studio') + ':enabled')
       await page.waitForSelector(quick('host-studio') + '[aria-current=true]')
       await page.evaluate(() => window.finishThird())
       await page.waitForSelector(quick('host-laptop'))
       assert.ok(await page.$(quick('host-studio') + '[aria-current=true]'))
+    } finally { await ctx.close() }
+  })
+  await check('Desktop / native computer settings open only the requested account and computer', async () => {
+    const { ctx, page } = await prepare(browser, false, 'ready', true, () => {
+      window.desktopSettings = {
+        onOpenWorkspaceComputer(callback) { window.openComputer = callback },
+        onVisibilityChange(callback) { window.nativeVisibility = callback },
+        onReadHostDirectory(handler) { window.readDirectory = handler },
+      }
+    })
+    const settingsPage = id => hostDetails + '[data-host-id="' + id + '"] [data-testid=host-settings-page]'
+    try {
+      await page.waitForFunction(() => typeof window.openComputer === 'function' && typeof window.readDirectory === 'function')
+      const target = await page.evaluate(async () => {
+        const { endpoint, account } = await window.readDirectory()
+        return { endpoint, account, deviceId: 'host-studio', action: 'settings' }
+      })
+      const open = async deviceId => {
+        await page.evaluate(() => window.nativeVisibility('hosts'))
+        await page.waitForSelector('.shell[data-settings-visible]')
+        await page.evaluate(target => {
+          window.nativeVisibility(null)
+          window.openComputer(target)
+        }, { ...target, deviceId })
+      }
+      const reads = await page.evaluate(target => {
+        const client = window.__dshClient
+        const list = client.listHosts.bind(client)
+        let count = 0
+        client.listHosts = () => { ++count; return list() }
+        window.openComputer({ ...target, account: 'different@example.test' })
+        window.openComputer({ ...target, endpoint: 'https://other.example.test' })
+        client.listHosts = list
+        return count
+      }, target)
+      assert.equal(reads, 0)
+      await open('host-office')
+      await page.waitForSelector(settingsPage('host-office') + ' [data-testid=host-details-connect]')
+      assert.equal(await page.$eval('.host-preferences input:not([type=checkbox])', el => el.value), 'Office alias')
+      assert.equal(await page.$('[data-testid=account-quota]'), null)
+      for (let i = 0; i < 2; i++) {
+        await open('host-studio')
+        await page.waitForSelector(settingsPage('host-studio') + ' [data-testid=account-quota]')
+        assert.equal(await page.$eval('.host-preferences input:not([type=checkbox])', el => el.value), 'Studio alias')
+        await page.keyboard.press('Escape')
+        await page.waitForSelector('[data-testid=host-overview]')
+      }
+      await page.keyboard.press('Escape')
+      await page.waitForSelector(hostDetailsButton('host-studio'))
+      assert.ok(await page.$eval(hostDetailsButton('host-studio'), el => el === document.activeElement))
+      await page.keyboard.press('Escape')
+      await page.waitForSelector('[data-testid=host-picker]', { hidden: true })
+      await page.click('[data-testid=host-menu]')
+      await page.waitForSelector(hostDetailsButton('host-studio'))
+      assert.equal(await page.$(hostDetails), null)
     } finally { await ctx.close() }
   })
   await check('Desktop / computer details keep connection actions centered with room for their labels', async () => {
@@ -2079,15 +2169,23 @@ try {
       })
       await page.click('.desktop-rail .theme-btn')
       await page.waitForFunction(() => typeof window.notifySection === 'function')
+      await page.waitForSelector(server, { hidden: true })
+      assert.deepEqual(await page.evaluate(() => window.visits), [])
+      assert.equal(await page.$(popover), null)
+      assert.ok(await page.$(quota + ':enabled'), 'hiding a stopped service keeps the independent quota control')
+      await page.evaluate(() => {
+        window.localInfo = { status: 'starting' }
+        window.dispatchEvent(new Event('focus'))
+      })
+      await page.waitForSelector(server + ' [data-state=connecting]')
       await page.click(server)
       await aligned(server, popover)
-      assert.deepEqual(await page.evaluate(() => window.visits), [])
-      assert.match(await page.$eval(popover, el => el.innerText), /未启动/)
+      assert.match(await page.$eval(popover, el => el.innerText), /正在启动/)
       assert.doesNotMatch(await page.$eval(popover, el => el.innerText), /服务器在线|https?:/)
+      const refresh = popover + ' [aria-label="刷新自建服务状态"]'
       await page.evaluate(() => {
         window.localInfo = { status: 'online', webOnline: true, hostOnline: false, urls: ['http://127.0.0.1:8080'] }
       })
-      const refresh = popover + ' [aria-label="刷新自建服务状态"]'
       await page.click(refresh)
       await page.waitForFunction(selector => document.querySelector(selector).innerText.includes('127.0.0.1:8080'), {}, popover)
       await aligned(server, popover)
@@ -2107,6 +2205,27 @@ try {
       await page.keyboard.press('Escape')
       await page.waitForSelector(popover, { hidden: true })
       assert.ok(await page.$eval(server, el => el === document.activeElement))
+      await page.click(server)
+      await page.waitForSelector(refresh, { visible: true })
+      await page.evaluate(() => {
+        window.localInfo = { status: 'online', privateWorkspace: true }
+        window.desktopSettings.localServerState = undefined
+      })
+      await page.click(refresh)
+      await page.waitForSelector(server, { hidden: true })
+      await page.waitForSelector(popover, { hidden: true })
+      await page.waitForFunction(() => document.activeElement === document.querySelector('.desktop-rail [data-testid=account-menu]'))
+      await page.evaluate(() => {
+        window.localInfo = { status: 'online' }
+        window.dispatchEvent(new Event('focus'))
+      })
+      await page.waitForSelector(server + '[aria-expanded=false]')
+      assert.equal(await page.$(popover), null, 'an old popover must not reopen after service startup')
+      await page.evaluate(() => {
+        window.localInfo = { status: 'stopped' }
+        window.dispatchEvent(new Event('focus'))
+      })
+      await page.waitForSelector(server, { hidden: true })
     } finally { await ctx.close() }
   })
   await check('Desktop / rail buttons share hover bounds and show filled icons for open controls', async () => {
@@ -2370,17 +2489,21 @@ try {
     await page.focus(details)
     await page.keyboard.press('Enter')
     await page.waitForSelector(hostSettings, { visible: true })
+    assert.equal(await page.$(hostDetails + ' [data-testid="account-quota"]'), null)
     await page.click(hostSettings)
+    await page.waitForSelector(hostDetails + ' [data-testid="account-quota"]', { visible: true })
     assert.equal(await page.$eval('[data-source="harness"]', el => el.checked && el.disabled), true)
     await page.click('.host-preferences [type="submit"]')
     const saved = await page.evaluate(() => JSON.parse(localStorage.getItem(JSON.stringify(['remote.hostPreferences.v1', location.origin, 'reader@example.test']))))
     assert.deepEqual(saved['host-studio'], { alias: 'Studio alias', sources: ['harness', 'codex', 'pi'] })
     assert.deepEqual(saved['host-office'], { alias: 'Office alias', sources: ['harness', 'codex'] })
-    await page.waitForSelector(hostDetails + ' [data-testid="account-quota"]', { visible: true })
+    await page.waitForSelector(hostSettings, { visible: true })
+    assert.ok(await page.$eval(hostSettings, el => el === document.activeElement))
     await page.click(hostSettings)
     await page.type('.host-preferences input:not([type=checkbox])', ' discarded')
     await page.click('.host-preferences button[type=button]')
-    await page.waitForSelector(hostDetails + ' [data-testid="account-quota"]', { visible: true })
+    await page.waitForSelector(hostSettings, { visible: true })
+    assert.equal(await page.$(hostDetails + ' [data-testid="account-quota"]'), null)
     await page.click(hostDetailsBack)
     await page.waitForSelector(details, { visible: true })
     assert.ok(await page.$eval(details, el => el === document.activeElement))
@@ -2764,8 +2887,12 @@ try {
       assert.match(await page.$eval(hostDetails, node => node.innerText), /暂时找不到/)
       await page.tap(hostDetailsBack)
       await page.tap(hostDetailsButton('host-office'))
+      await page.waitForSelector('[data-testid=host-overview] [data-state=connected]')
+      assert.equal(await page.$('[data-testid=host-error]'), null)
+      await page.tap(hostSettings)
       await page.waitForSelector('[data-testid=account-quota]')
       assert.equal(await page.$('[data-testid=host-error]'), null)
+      await page.tap(hostDetailsBack)
       await page.tap(hostDetailsBack)
       await page.tap(hostDetailsButton('host-studio'))
       await page.tap('[data-testid=host-details-disconnect]')
@@ -2809,10 +2936,15 @@ try {
       await page.waitForSelector(studio, { visible: true })
       assert.deepEqual(await page.evaluate(() => window.quotaReads), [])
       await page.tap(studio)
-      await waitText(result, 'Studio plan')
+      await waitText('[data-testid=host-overview]', '已连接')
+      assert.deepEqual(await page.evaluate(() => window.quotaReads), [], 'the summary must not query either account')
+      assert.equal(await page.$(result), null)
       assert.equal(await page.$(host('host-office')), null)
       assert.equal(await page.$(picker + ' .endpoint-picker'), null)
       assert.equal(await page.$('.host-preferences'), null)
+      await page.tap(hostSettings)
+      await waitText(result, 'Studio plan')
+      assert.ok(await page.$('.host-preferences'))
       const dshButton = hostDetails + ' [data-testid="choose-harness"]'
       await page.focus(dshButton)
       await page.keyboard.press('Enter')
@@ -2837,6 +2969,7 @@ try {
       await page.waitForFunction(() => typeof window.finishOldRead === 'function')
 
       await page.tap(hostDetailsBack)
+      await page.tap(hostDetailsBack)
       await page.waitForSelector(office, { visible: true })
       await page.tap(hostDetailsButton('host-laptop'))
       await waitText(hostDetails, '离线')
@@ -2850,6 +2983,9 @@ try {
         .map(([provider, force]) => ['host-studio', provider, force])
       assert.deepEqual(await page.evaluate(() => window.quotaReads), studioReads)
       await page.tap(connect)
+      await waitText('[data-testid=host-overview]', '已连接')
+      assert.deepEqual(await page.evaluate(() => window.quotaReads), studioReads)
+      await page.tap(hostSettings)
       await waitText(result, 'Office plan')
       await page.evaluate(async () => {
         window.finishOldRead()
@@ -2857,6 +2993,7 @@ try {
       })
       assert.match(await page.$eval(result, el => el.innerText), /Office plan/)
       assert.deepEqual(await page.evaluate(() => window.quotaReads), [...studioReads, ['host-office', 'codex', false]])
+      await page.tap(hostDetailsBack)
       await page.tap(hostDetailsBack)
       await page.waitForSelector(host('host-office') + ' [data-current="true"]', { visible: true })
     } finally { await ctx.close() }
@@ -4725,4 +4862,5 @@ try {
   await browser?.close()
   await new Promise(resolve => server.close(resolve))
 }
+assert.ok(executed, 'No matching browser scenario')
 if (failures.length) process.exitCode = 1

@@ -1,0 +1,1478 @@
+[
+  {
+    "id": "native-input",
+    "history": [
+      "0740308"
+    ],
+    "problem": "同一 Codex 会话在桌面和手机同时输入时，第二次提交可能重开线程、重复发送或误停别人的任务。",
+    "expected": "两端共用原线程。控制权交接后只有当前持有人可以引导正在运行的轮次，停止操作保留未发送草稿。",
+    "checks": [
+      "xw-code-host/test/write-control.test.ts#concurrent sends start then steer, recover their receipts and respect approvals",
+      "xw-code-host/test/write-control.test.ts#shared CLI turns reach two subscribers and continue through explicit takeover",
+      "xw-code-desktop/verify/shared-codex.mjs#PASS  shared desktop and phone input, terminal steering and cross-device interruption with an unsent draft"
+    ],
+    "manual": "用测试账号打开同一线程。从终端开始一轮，手机接管并补充一条指令，桌面停止任务。确认原线程只有一条补充消息，手机草稿仍在。"
+  },
+  {
+    "id": "native-queue",
+    "history": [
+      "0740308",
+      "60cb1f8"
+    ],
+    "problem": "独立 Codex 窗口正在写入会话时，手机排队的文字和图片可能发到分支，或在重连后重复入队。",
+    "expected": "核对已授权的线程、原生写入者和队列能力。沿用提交编号重试，消息仅在原线程执行一次。",
+    "checks": [
+      "xw-code-host/test/write-control.test.ts#external native queue requires scope, probes support and dispatches at most once across reconnects",
+      "xw-code-desktop/verify/external-queue.mjs#PASS  An independent native writer persisted the question reply and processed the queued photo on its original thread",
+      "xw-code-desktop/verify/chat-composer.mjs#PASS  queued from touch browser and received the reply in the original thread while the native writer stayed open"
+    ]
+  },
+  {
+    "id": "quota-failure",
+    "history": [
+      "0740308",
+      "8538d20"
+    ],
+    "problem": "Codex 额度耗尽后，页面可能保持运行状态，重开会话时丢失失败原因或重复提示。",
+    "expected": "实时消息和分页历史都保留一条脱敏的额度提示，停止按钮回到发送状态。",
+    "checks": [
+      "xw-code-host/test/usage-limit.test.ts#bundled Codex RPC, live and paged history preserve subscription exhaustion",
+      "xw-code-web/app/scripts/smoke-lib.mjs#Codex quota produces one safe, durable notice across native and virtual history",
+      "xw-code-web/scripts/e2e-session-folds.mjs#Desktop / a failed Codex turn shows one quota notice and leaves stop mode",
+      "xw-code-web/scripts/e2e-session-folds.mjs#Mobile / a failed Codex turn shows one quota notice and leaves stop mode"
+    ]
+  },
+  {
+    "id": "archive-restore",
+    "history": [
+      "0740308"
+    ],
+    "problem": "同名归档会话不易区分，恢复时可能选错项目或操作越权会话。",
+    "expected": "手机和桌面能按标题、目录或会话编号检索并恢复指定项。恢复前核对授权目录和归档编号，运行中的会话不能被强制归档。",
+    "checks": [
+      "xw-code-web/scripts/e2e-session-folds.mjs#Archives / search, distinguish and restore with touch or keyboard",
+      "xw-code-host/test/write-control.test.ts#archive waits for concurrent starts and declines live native turns without interrupting them",
+      "xw-code-host/test/write-control.test.ts#restore of a cwd-only archive requires its ID in the authorized archived catalog"
+    ]
+  },
+  {
+    "id": "project-create",
+    "history": [
+      "0740308",
+      "60cb1f8"
+    ],
+    "problem": "相同目录或相同工作区编号下的不同来源可能混在一起，创建空白对话也可能改变项目排序。",
+    "expected": "在项目行新建时保留指定来源和工作目录。空白对话留在原位置，首次真实对话后再按活动排序。",
+    "checks": [
+      "xw-code-web/scripts/e2e-session-folds.mjs#Desktop / project actions create in the targeted Codex workspace",
+      "xw-code-web/scripts/e2e-session-folds.mjs#Mobile / project actions create in the targeted DSH workspace",
+      "xw-code-web/app/scripts/smoke-lib.mjs#mock project creation uses the selected backend for colliding workspace IDs and shared legacy directories",
+      "xw-code-web/app/scripts/smoke-lib.mjs#project recency follows the first real turn across incomplete and delayed catalogs"
+    ]
+  },
+  {
+    "id": "source-folds",
+    "history": [
+      "0740308"
+    ],
+    "problem": "切换会话或重新加载后，来源顺序、同名项目的折叠状态和当前选中会话可能互相覆盖。",
+    "expected": "各来源和项目单独保存折叠状态。调整顺序后刷新，手机抽屉和列表保持一致，桌面仍选中原会话。",
+    "checks": [
+      "xw-code-web/scripts/e2e-session-folds.mjs#Desktop / source order persists across a reload and keeps the selected chat and folds",
+      "xw-code-web/scripts/e2e-session-folds.mjs#Mobile / moving conversation sources updates the drawer and persists across a reload",
+      "xw-code-web/scripts/e2e-session-folds.mjs#Desktop / toggling a source or a same-named project leaves its sibling independent",
+      "xw-code-web/scripts/e2e-session-folds.mjs#Mobile / returning from a chat retains independent agent and project folds"
+    ]
+  },
+  {
+    "id": "offline-draft",
+    "history": [
+      "0740308",
+      "60cb1f8"
+    ],
+    "problem": "断线、切换登录地址或关闭设置时，用户还没发出的文字和图片可能被清空。",
+    "expected": "断线时仍能编辑草稿，恢复后须手动发送。取消切换服务或退出时保留所有草稿，包括正在读取的图片。",
+    "checks": [
+      "xw-code-web/scripts/e2e-session-folds.mjs#Conversation drafts / keep editing offline and send manually after reconnect",
+      "xw-code-web/app/scripts/smoke-lib.mjs#switching servers tracks unsent content across hosts, sessions and attachment reads",
+      "xw-code-desktop/verify/desktop-workspace.test.cjs#settings, tray and setup guide keep the remote workspace and attachments on cancellation",
+      "xw-code-desktop/verify/desktop-workspace.test.cjs#quit protects a draft, while an installation keeps its own restart confirmation"
+    ]
+  },
+  {
+    "id": "mobile-reading",
+    "history": [
+      "0740308",
+      "efddf40"
+    ],
+    "problem": "窄屏上的中文 Markdown、宽表格、长代码和附件可能撑开聊天区，引用内容会显示不完整。",
+    "expected": "保留中文段落和附件的可读宽度，长代码或表格在内容区内独立滚动，链接和图片仍可使用。",
+    "checks": [
+      "xw-code-web/scripts/e2e-session-folds.mjs#Mobile / Chinese Markdown keeps readable gutters and long code scrolls inside the reply",
+      "xw-code-web/scripts/e2e-session-folds.mjs#Desktop / shared reading column and attachment row fit both wide and narrow workspaces",
+      "xw-code-web/app/scripts/markdown.test.mjs#Markdown keeps scroll wrappers, aligned cells, links and images in nested tables"
+    ],
+    "manual": "在窄屏触摸设备打开含中文加粗、超宽表格和代码块的回复，左右滑动表格和代码块，再向上滚动正文，检查页面无整体横向溢出。"
+  },
+  {
+    "id": "host-identity",
+    "history": [
+      "0740308"
+    ],
+    "problem": "更改本机登录邮箱可能丢失已配对的设备，移除离线设备后旧凭据也可能继续使用。",
+    "expected": "修改邮箱保持设备身份和撤销状态。只有所属账号能移除离线设备，旧令牌失效，重新配对仍可用。",
+    "checks": [
+      "xw-code-desktop/verify/host-directory-relay.test.cjs#renaming the desktop login preserves device identity, tokens and revocations",
+      "xw-code-desktop/verify/host-directory-relay.test.cjs#only the account can forget an offline host; all its tokens expire together and it can pair again",
+      "xw-code-desktop/verify/client-connections.test.cjs#shows authenticated clients, handles replaced sockets, and restores only this account’s history"
+    ]
+  },
+  {
+    "id": "lan-origins",
+    "history": [
+      "0740308",
+      "e203bf0"
+    ],
+    "problem": "多网卡监听时，错误地址可能无法建立 WebSocket，或把账号密码发送给未经信任的 HTTP 服务。",
+    "expected": "核对请求来源和实际网卡。支持可信内网地址登录和建立连接，拒绝公网明文登录、带凭据的地址和跨来源冒用。",
+    "checks": [
+      "xw-code-desktop/verify/web-origins.test.cjs#all-address mode advertises current interfaces and validates each numeric IPv4 origin against its socket",
+      "xw-code-desktop/verify/web-origins.test.cjs#an alternate Web origin supports login, directory discovery and WebSockets",
+      "xw-code-web/app/scripts/host-transport.test.mjs#HTTP login requires loopback or a same-origin private literal, never a public origin or URL credentials",
+      "xw-code-desktop/verify/desktop-workspace.test.cjs#add excludes local service addresses, and private HTTP requires trusted network consent"
+    ]
+  },
+  {
+    "id": "first-connection",
+    "history": [
+      "0740308",
+      "7fbe26b",
+      "e203bf0"
+    ],
+    "problem": "第一次从网页连接另一台服务器时，输入凭据的页面可能不属于目标服务，设备上线后也不易找到。",
+    "expected": "先进入目标服务器的登录页面，再输入账号密码。登录后能发现新接入的主机。普通登录不会自动共享本机。",
+    "checks": [
+      "xw-code-web/scripts/e2e-session-folds.mjs#Web / first login opens the destination and discovers a new host",
+      "xw-code-web/scripts/e2e-session-folds.mjs#Desktop / add computer opens trusted settings once, normal login only lists computers",
+      "xw-code-desktop/verify/desktop-workspace.test.cjs#settings keep drafts until confirmation and never infer sharing from the login hint"
+    ]
+  },
+  {
+    "id": "profile-isolation",
+    "history": [
+      "0740308"
+    ],
+    "problem": "便携版或旧安装升级后可能切换到空的数据目录，同时运行预览版还可能争用日常版端口和登录状态。",
+    "expected": "日常版沿用原登录和主机目录。预览版使用独立目录和实例锁，已保存的地址与端口优先。",
+    "checks": [
+      "xw-code-desktop/verify/profile.test.cjs#new installs and legacy upgrades resolve a stable Chromium and Host profile",
+      "xw-code-desktop/verify/profile.test.cjs#daily and preview launches keep independent lock, session and Host directories",
+      "xw-code-desktop/verify/instance-services.test.cjs#saved Web addresses and ports take precedence over daily and preview defaults"
+    ],
+    "manual": "在隔离的测试账号先安装日常版并配对，再启动预览版。确认两边能同时使用各自端口，更新日常版后原配对仍在。"
+  },
+  {
+    "id": "release-discovery",
+    "history": [
+      "0740308",
+      "d5cbdd7"
+    ],
+    "problem": "发布接口限流、分页失败或版本顺序不一致，可能误报已是最新版，或把稳定版用户引向候选版本。",
+    "expected": "候选版按版本顺序寻找新发布并可升级到正式版。稳定版过滤预发布版本，部分查询失败时保留可信结果，无法确认时显示错误。",
+    "checks": [
+      "xw-code-desktop/verify/release-updates.test.cjs#an RC install graduates to the stable release in Atom",
+      "xw-code-desktop/verify/release-updates.test.cjs#a completed catalog confirms an RC is current; a rate-limited catalog preserves the recent Atom snapshot",
+      "xw-code-desktop/verify/release-updates.test.cjs#invalid stable redirects fall back to REST, filtering prerelease flags and prerelease tags",
+      "xw-code-desktop/verify/release-updates.test.cjs#when both sources fail, rate limits, transport failures and incomplete catalogs surface as errors"
+    ]
+  },
+  {
+    "id": "pwa-notification",
+    "history": [
+      "0740308",
+      "575a2a6"
+    ],
+    "problem": "应用不在前台时可能收不到审批和完成通知，点击提醒后也可能打开错误会话。",
+    "expected": "只向已订阅设备投递必要元数据。点击后优先唤起能确认接收的窗口，冷启动也能进入对应设备、主机和会话。",
+    "checks": [
+      "xw-code-host/test/task-push.test.ts#DSH observes completed turns and outstanding approvals without forwarding text, automatic approvals or subagents",
+      "xw-code-host/test/task-push.test.ts#pending approvals are rechecked at delivery and partial failure retries the same occurrence",
+      "xw-code-desktop/verify/pwa-push-relay.test.cjs#enrolled clients receive encrypted events from their Relay after disconnect and restart",
+      "xw-code-web/scripts/e2e-pwa-shell.mjs#assert.deepEqual(await click(), ['focus'])",
+      "xw-code-web/scripts/pwa-conversation.mjs#PWA verified: account menu, authenticated push settings, targeted cold and warm launch, offline conversation restore and reconnect."
+    ],
+    "manual": "在已安装的 HTTPS 主屏应用中启用通知，用测试任务分别触发审批和完成提醒。切到后台和完全关闭应用各试一次，核对进入的会话和通知正文。"
+  },
+  {
+    "id": "pwa-install",
+    "history": [
+      "0740308",
+      "f3180d8",
+      "43cb348"
+    ],
+    "problem": "安装提示在移动端遮挡登录，已安装的主屏应用或原生壳可能反复展示安装入口。",
+    "expected": "在普通浏览器展示适用的安装方式，关闭提示后刷新仍保持关闭。主屏应用与原生壳隐藏浏览器安装按钮。",
+    "checks": [
+      "xw-code-web/scripts/e2e-pwa-shell.mjs#iOS browser installation prompts and standalone launch passed.",
+      "xw-code-web/scripts/e2e-pwa-shell.mjs#Mobile shell appearance commands and theme restoration passed."
+    ],
+    "manual": "用 iPhone Safari 查看分享菜单中的添加到主屏幕指引，再从图标启动。确认能正常登录且安装提示不再出现。"
+  },
+  {
+    "id": "pwa-cache",
+    "history": [
+      "0740308",
+      "575a2a6",
+      "5e1fa88",
+      "0545915"
+    ],
+    "problem": "局域网连接挂起、网关重启或缓存读取失败，会导致已安装的网页无法启动；版本切换还可能让旧窗口丢失脚本。",
+    "expected": "服务暂停时可打开已缓存的界面，缓存不可读但网络可用时仍能加载资源。更新期间保留旧窗口依赖，不缓存登录参数或接口数据。",
+    "checks": [
+      "xw-code-web/scripts/e2e-pwa-shell.mjs#the worker should try the current online shell",
+      "xw-code-web/scripts/e2e-pwa-shell.mjs#online shell assets should load even if Cache Storage is unavailable",
+      "xw-code-web/scripts/e2e-pwa-shell.mjs#PWA shell passed: install notices and guides, browser installability, notifications, shell upgrade, offline and stalled-origin cold starts, and private-request isolation.",
+      "xw-code-web/scripts/e2e-pwa-shell.mjs#assert.equal(await page.evaluate(async url => (await fetch(url)).status, script), 200)"
+    ]
+  },
+  {
+    "id": "session-usage",
+    "history": [
+      "609d1b9",
+      "65b8b03"
+    ],
+    "problem": "用户容易把会话 Token 和缓存命中率误认成账号额度，手机上用量明细也会挤占输入空间。",
+    "expected": "手机最新回复旁仅保留一个会话用量入口。会话统计读取当前消息，账号额度独立显示套餐与周期。",
+    "checks": [
+      "xw-code-web/scripts/e2e-session-folds.mjs#Mobile / one usage action follows the latest reply and opens session, Token and context details",
+      "xw-code-web/scripts/e2e-session-folds.mjs#Account quota / the Token footer reads only session data and the rail refreshes account data",
+      "xw-code-web/app/scripts/smoke-lib.mjs#Codex rail shows the weekly plan window or primary allowance, ignoring model limits and wallets",
+      "xw-code-web/app/scripts/smoke-lib.mjs#Codex footer separates all-time tokens, cache hits and last request context"
+    ]
+  },
+  {
+    "id": "ios-keyboard",
+    "history": [
+      "ff34c3b",
+      "13f3df8",
+      "44e126a",
+      "43cb348"
+    ],
+    "problem": "iPhone 软键盘弹出、切换中文候选或立即重新聚焦时，聊天区可能黑屏、跳动或遮住最新回复。",
+    "expected": "输入框和最新回复保持在可视区域，键盘收起后聊天和菜单恢复高度，用户已有的阅读位置不被打乱。",
+    "checks": [
+      "xw-code-web/scripts/e2e-session-folds.mjs#Mobile / dismissing the IME restores the chat and both pickers before the last viewport event",
+      "xw-code-web/scripts/e2e-session-folds.mjs#Mobile / the iPhone keyboard keeps the latest reply and a compact composer above its inset"
+    ],
+    "manual": "分别在 Safari 主屏模式和 iOS 应用中使用系统拼音键盘。输入多行文字，切换候选，收起后立刻重新聚焦，再横竖屏切换，检查草稿、滚动位置和发送按钮。"
+  },
+  {
+    "id": "catalog-preview",
+    "history": [
+      "6d544eb",
+      "a84c535",
+      "1964b28"
+    ],
+    "problem": "手机进入长会话后要等待整份历史，后台预读还会挤占用户主动打开会话的读取。",
+    "expected": "后台只读取授权范围内的有限预览。点击时可先显示近期文字，再合并完整历史。后台预览不能触发工具或覆盖前台新内容。",
+    "checks": [
+      "xw-code-host/test/codex-history.test.ts#passive previews require a bounded index and recheck access without native history reads",
+      "xw-code-host/test/codex-history.test.ts#concurrent passive and foreground reads keep separate sources and share only matching previews",
+      "xw-code-host/test/harness-history-preview.test.ts#DSH background history is a bounded peer-scoped text read",
+      "xw-code-web/scripts/e2e-session-folds.mjs#Mobile / offscreen Codex and DSH updates prefetch before selecting, then reconcile with live history",
+      "xw-code-web/scripts/e2e-session-folds.mjs#Mobile / cold Codex opens the tail and complete history concurrently and renders only inert preview text",
+      "xw-code-web/app/scripts/smoke-lib.mjs#passive pages preserve matching full history and cannot overwrite a newer foreground response"
+    ]
+  },
+  {
+    "id": "native-catalog",
+    "history": [
+      "6d544eb",
+      "a84c535",
+      "180860e",
+      "7772884"
+    ],
+    "problem": "在原生窗口新建、改名或完成任务后，空闲的 XW 侧栏仍显示旧标题和旧状态。",
+    "expected": "合并来自原生会话的变更通知。未打开的 DSH 会话只读取授权标题元数据，迟到的列表不能覆盖新名称，当前选中项和草稿不变。",
+    "checks": [
+      "xw-code-host/test/catalog-changes.test.ts#journal writes and root Harness events emit coalesced backend invalidations and detach on close",
+      "xw-code-host/test/catalog-changes.test.ts#an independent DSH writer updates only titles on authorized cold rows for the same log",
+      "xw-code-host/test/catalog-changes.test.ts#cold title checks are bounded and use the latest checkpoints after concurrent edits",
+      "xw-code-desktop/verify/external-catalog.mjs#PASS  idle sidebar picks up native Codex creation, renaming, running and completion; selection and draft preserved",
+      "xw-code-web/scripts/e2e-selfhost-upgrade.mjs#PASS: external DSH rename reached the mobile session list with zero transcript reads"
+    ]
+  },
+  {
+    "id": "codex-goals",
+    "history": [
+      "0af2ee3",
+      "8538d20"
+    ],
+    "problem": "Codex 目标跨轮次执行时可能丢失输入控制权、收不到审批，或把目标草稿作为普通消息再次发送。",
+    "expected": "目标命令作用于原线程并服从当前写入权限。接管和重连后继续路由后续轮次的审批，输入菜单保留已有目标草稿。",
+    "checks": [
+      "xw-code-host/test/write-control.test.ts#authenticated goal commands and automatic review use the native thread and respect its writer",
+      "xw-code-host/test/write-control.test.ts#a goal follows an idle takeover before Codex starts its first turn",
+      "xw-code-host/test/write-control.test.ts#a reconnected goal owner receives approvals on subsequent turns",
+      "xw-code-web/app/scripts/smoke-lib.mjs#Codex goal commands read and update the native goal without sending a second prompt",
+      "xw-code-web/scripts/e2e-session-folds.mjs#textContent.includes('目标（进行中）：Verify release')"
+    ]
+  },
+  {
+    "id": "login-dismiss",
+    "history": [
+      "4bbb920",
+      "f0dfaaf"
+    ],
+    "problem": "桌面登录连接失败时，弹窗可能提前消失，关闭弹窗后无法回到原工作区。",
+    "expected": "连接失败时在原弹窗给出提示，用户关闭后返回工作区，仍可重新打开连接入口。",
+    "checks": [
+      "xw-code-desktop/verify/run-verify.mjs#failed connection stays in dialog",
+      "xw-code-desktop/verify/run-verify.mjs#server dialog preserves workspace on failure and cancellation",
+      "xw-code-desktop/verify/run-verify.mjs#connection dialog reopened"
+    ]
+  },
+  {
+    "id": "saved-login",
+    "history": [
+      "7fbe26b",
+      "bde0d79"
+    ],
+    "problem": "登录地址、账号候选和已填密码可能沿用到另一台服务器；关闭候选列表也可能误关整个登录框。",
+    "expected": "按服务器保存邮箱提示，不保存带密码或查询参数的地址。切换账号或服务器清理原密码，关闭候选后还可继续编辑。",
+    "checks": [
+      "xw-code-web/app/scripts/smoke-lib.mjs#login suggestions reuse bookmarks and remember only email hints for the matching server",
+      "xw-code-web/scripts/e2e-session-folds.mjs#Web / saved server and account selection isolates login credentials",
+      "xw-code-desktop/verify/server-endpoints.test.cjs#refuses credentials, queries and non-HTTP addresses in endpoint preferences"
+    ],
+    "manual": "在测试服务 A 填写账号和密码，展开候选后按 Esc。确认登录框保留，再切换到测试服务 B，检查密码已清空且只提供 B 的邮箱。"
+  },
+  {
+    "id": "mobile-connect",
+    "history": [
+      "9bd1fd3",
+      "43cb348",
+      "db5bf67"
+    ],
+    "problem": "手机连接失败时可能保存错误地址或泄露配对参数。修改地址后重试还可能继续使用旧配对链接。",
+    "expected": "成功前保留原服务器。原样重试沿用原请求，编辑后只提交新地址。公网拒绝 HTTP，可信内网确认仅对当前地址生效。",
+    "checks": [
+      "xw-code-web/scripts/mobile-native.mjs#PASS mobile connection retry, validation and edited address",
+      "xw-code-web/scripts/mobile-native.mjs#PASS private HTTP requires trust for this origin, public HTTP stays blocked",
+      "xw-code-ios/Tests/BrowserNavigation.swift#failed server must not become the next launch target",
+      "xw-code-ios/Tests/BrowserNavigation.swift#retry must retain the original pairing request"
+    ],
+    "manual": "在 iOS 和 Android 上先保存有效服务，再输入返回 503 的测试配对地址。原样重试后修改为另一地址，检查错误页没有配对密钥，重新启动仍能回到此前可用服务。"
+  },
+  {
+    "id": "mobile-permissions",
+    "history": [
+      "0af2ee3",
+      "8b74717"
+    ],
+    "problem": "切换 Codex 会话或等待主机回复时，权限菜单可能显示上一条会话的选中项，给用户错误的权限预期。",
+    "expected": "权限标签和菜单勾选以当前会话经主机确认的状态为准。重新载入时尊重已更新的原生沙箱设置。",
+    "checks": [
+      "xw-code-web/scripts/e2e-session-folds.mjs#Mobile / permission label and selected option follow the current Codex conversation",
+      "xw-code-web/app/scripts/smoke-lib.mjs#permission changes display the mode confirmed by the Host",
+      "xw-code-host/test/codex-history.test.ts#unloaded permission follows the latest indexed native turn and respects a newer explicit sandbox"
+    ]
+  },
+  {
+    "id": "offline-update",
+    "history": [
+      "d5cbdd7",
+      "aeebc19",
+      "84083ac",
+      "f8b6063"
+    ],
+    "problem": "网络中断或重启后，用户可能找不到已下载的安装包，也可能在没有确认时被要求中断工作。",
+    "expected": "只在用户点击或明确开启自动下载后获取匹配的安装包。准备就绪后才询问是否重启，取消后离线仍可再次确认。",
+    "checks": [
+      "xw-code-desktop/verify/desktop-updater.test.cjs#click starts one download immediately, only a ready package prompts, deferring leaves restart available",
+      "xw-code-desktop/verify/desktop-updater.test.cjs#a downloaded update survives a cancelled cold launch and needs explicit confirmation even offline",
+      "xw-code-desktop/verify/desktop-updater.test.cjs#selects the release artifact that matches the running installation",
+      "xw-code-desktop/verify/desktop-updater.test.cjs#only opt-in automatic downloads stage a package without a click",
+      "xw-code-desktop/verify/settings-updates.test.cjs#About suppresses double clicks during downloads, retries and restart confirmation"
+    ]
+  },
+  {
+    "id": "update-integrity",
+    "history": [
+      "d5cbdd7",
+      "1e7cd64"
+    ],
+    "problem": "下载中断后续传可能拼接错误的文件，已损坏的前缀、过期清单或截断内容也可能被当作完整安装包。",
+    "expected": "只有匹配当前版本校验值的分片可以续传。下载后重新校验整包，缺失或重复的校验值、损坏或截断的文件均不能安装。",
+    "checks": [
+      "xw-code-desktop/verify/desktop-updater.test.cjs#an interrupted update resumes on restart and verifies the combined file",
+      "xw-code-desktop/verify/desktop-updater.test.cjs#only resumes the matching checksum and handles servers that ignore or reject ranges",
+      "xw-code-desktop/verify/desktop-updater.test.cjs#a damaged prefix cannot be installed even when the remaining bytes are valid",
+      "xw-code-desktop/verify/desktop-updater.test.cjs#fails closed on duplicated, oversized or missing checksums and truncated files"
+    ]
+  },
+  {
+    "id": "mac-upgrade",
+    "history": [
+      "ae3b11e",
+      "9d548e2"
+    ],
+    "problem": "Mac 更新替换旧应用后，新包启动失败可能导致旧版也无法恢复。",
+    "expected": "替换后核实启动目标，失败时恢复原应用。成功时沿用原数据目录。",
+    "checks": [
+      "xw-code-desktop/verify/macos-update.mjs#assert.match(await readFile(report, 'utf8'), /已恢复原版本/)",
+      "xw-code-desktop/verify/macos-update.mjs#Verified macOS atomic replacement, rollback and restart using the existing profile."
+    ],
+    "manual": "分别在 Intel 和 Apple 芯片测试机上，用独立配置从旧版更新。验证重启后的应用路径、版本和标记文件。再用测试脚本模拟新应用无法启动，确认旧版可用。"
+  },
+  {
+    "id": "windows-upgrade",
+    "history": [
+      "14153b1",
+      "b67d42e",
+      "3ab0668",
+      "04ee905"
+    ],
+    "problem": "Windows 安装版与便携版采用不同的替换方式，旧进程未完成退出、管道断开或启动器更新失败可能让应用无法重新打开。",
+    "expected": "更新器先验证包和安装类型，等待退出再替换。安装版正常重启，便携版启动失败时恢复旧启动器，用户数据目录保留。",
+    "checks": [
+      "xw-code-desktop/verify/windows-update.test.cjs#unpacked Windows executables and inherited portable variables are not update targets",
+      "xw-code-desktop/verify/windows-update.test.cjs#Windows helper rejects a changed staged file before shutdown",
+      "xw-code-desktop/verify/windows-update.test.cjs#NSIS helper launches the installer and updated app without broker pipes",
+      "xw-code-desktop/verify/windows-update.test.cjs#portable restart swaps verified bytes, and restores the old launcher if starting the new file fails",
+      "xw-code-desktop/verify/windows-update-install.cjs#Expected the packaged app to relaunch with --updated"
+    ],
+    "manual": "在两套独立 Windows 测试环境分别运行 Setup 和便携版升级。关闭原终端后检查新版本自动打开、设置页可见、登录信息保留且无旧进程残留。"
+  },
+  {
+    "id": "dsh-private-context",
+    "history": [
+      "9b4fa6d",
+      "180860e"
+    ],
+    "problem": "DSH 将系统提醒、运行时上下文或生成的文件说明混入用户消息，旧预览中还可能残留半截提示。",
+    "expected": "实时、完整历史和旧预览都隐藏生成的上下文，保留用户实际问题、附件、引用示例和原回复。",
+    "checks": [
+      "xw-code-web/app/scripts/smoke-lib.mjs#DSH hides generated context on live and history paths, retaining human text, attachments and quoted examples",
+      "xw-code-web/app/scripts/smoke-lib.mjs#only preview recovery removes a cut-off generated reminder outside fenced code",
+      "xw-code-web/app/scripts/smoke-lib.mjs#legacy DSH previews reopen without runtime context and keep the real file question and answer",
+      "xw-code-web/scripts/e2e-selfhost-upgrade.mjs#DSH runtime context must stay out of both restored and live messages"
+    ]
+  },
+  {
+    "id": "quota-refresh",
+    "history": [
+      "b13f0e8",
+      "f4891d7",
+      "af240c6"
+    ],
+    "problem": "切换电脑或从后台返回后，额度刷新可能显示另一台电脑的数据，重复请求或停留在旧余额。",
+    "expected": "按连接和来源复用查询，合并重复刷新。窗口重新可见时补查，旧连接的排队结果不得写入新连接。",
+    "checks": [
+      "xw-code-web/app/scripts/smoke-lib.mjs#Codex quota expires and coalesces invalidations during a visible refresh",
+      "xw-code-web/app/scripts/smoke-lib.mjs#Queued quota refreshes cannot retry or publish on a replacement connection",
+      "xw-code-web/app/scripts/smoke-lib.mjs#Host details and sessions share quota reads per backend and connection",
+      "xw-code-web/scripts/e2e-session-folds.mjs#Desktop / an idle quota ring polls while visible and catches up on return",
+      "xw-code-web/scripts/e2e-session-folds.mjs#Mobile / host details query only the connected host and isolate account results after switching"
+    ]
+  },
+  {
+    "id": "codex-tier",
+    "history": [
+      "2d6cca6",
+      "8ea975b"
+    ],
+    "problem": "在手机上切换 Codex 快速和标准服务时，可能误改模型或推理强度，恢复标准后仍沿用快速配置。",
+    "expected": "独立更新服务档位，保留当前模型和推理强度。选回标准时清除旧档位，仅使用主机声明支持的功能。",
+    "checks": [
+      "xw-code-web/app/scripts/smoke-lib.mjs#Codex standard speed clears the previous tier on a direct turn and inherits observed settings until selected",
+      "xw-code-web/scripts/e2e-session-folds.mjs#Mobile / tapping Fast at 1.5× and Standard preserves the selected model and reasoning effort",
+      "xw-code-web/app/scripts/smoke-lib.mjs#Host extensions come from the connected Host description and never require a trial send"
+    ]
+  },
+  {
+    "id": "codex-questions",
+    "history": [
+      "0740308",
+      "ad082f1",
+      "60cb1f8"
+    ],
+    "problem": "Codex 提问与普通聊天共用草稿，迟到的回答回执可能清空新回答或错误标记另一道题。",
+    "expected": "单选、自填答案和中文候选互不干扰，按题目编号匹配回执。重连后只允许有权设备回答未完成的题目。",
+    "checks": [
+      "xw-code-web/scripts/e2e-session-folds.mjs#Codex / custom answers, radio choices and IME composition",
+      "xw-code-web/scripts/e2e-session-folds.mjs#Mobile / Codex questions submit selected and typed answers independently of the chat draft",
+      "xw-code-web/scripts/e2e-session-folds.mjs#Mobile / asynchronous Codex questions preserve drafts and match native answer receipts by item ID",
+      "xw-code-host/test/write-control.test.ts#native user input recovers across subscriptions, routes only owner answers and clears resolved requests"
+    ]
+  },
+  {
+    "id": "catalog-scope",
+    "history": [
+      "1964b28",
+      "7e29249"
+    ],
+    "problem": "多台设备同时读取目录时重复查询，归档列表与活动列表可能混用目录；一个来源变慢会拖住其他来源。",
+    "expected": "只合并同范围的正在进行的读取。不同来源独立加载，失败时保留最后一次有效快照，允许后续重试。",
+    "checks": [
+      "xw-code-host/test/codex-history.test.ts#simultaneous devices share in-flight catalog and preview pages, then fetch fresh data",
+      "xw-code-host/test/codex-history.test.ts#closing one reader leaves the other connected and failed reads are retried",
+      "xw-code-host/test/codex-history.test.ts#concurrent archive and active lists derive fallback workspaces from their own pages",
+      "xw-code-web/scripts/e2e-session-folds.mjs#A second window retains the saved catalog through a pending read and a failed read until recovery",
+      "xw-code-web/scripts/e2e-session-folds.mjs#Catalog / a slow DSH does not block Codex or duplicate startup reads"
+    ]
+  },
+  {
+    "id": "host-restart",
+    "history": [
+      "8e278ee",
+      "60cb1f8"
+    ],
+    "problem": "连续重试或切换服务器时，旧服务的迟到回调可能启动第二个 Host、覆盖新状态或清除无关错误。",
+    "expected": "同一轮重试共享一次关闭和启动。原服务器的回调不能重启或清理新 Host，恢复成功仅清除本次失败。",
+    "checks": [
+      "xw-code-desktop/verify/host-lifecycle.test.cjs#concurrent retries share the whole Host shutdown and startup attempt",
+      "xw-code-desktop/verify/host-lifecycle.test.cjs#a late shutdown from the previous server cannot launch or clear a replacement Host",
+      "xw-code-desktop/verify/host-lifecycle.test.cjs#Host setup errors do not reject background startup or overwrite another server",
+      "xw-code-desktop/verify/host-lifecycle.test.cjs#a recovered Host clears its own error and preserves unrelated service failures"
+    ]
+  },
+  {
+    "id": "selfhost-upgrade",
+    "history": [
+      "0740308",
+      "180860e",
+      "5e1fa88",
+      "84083ac",
+      "e203bf0",
+      "1e9f4c4"
+    ],
+    "problem": "自托管 Web 和中继重建后，原手机可能要求重新配对，已运行的主机断开或原会话丢失。",
+    "expected": "重新创建服务后仍沿用原设备身份和公钥。升级 Web 与中继无需重启已配对的 Host，原浏览器可在同一会话继续收发。",
+    "checks": [
+      "xw-code-web/scripts/e2e-compose.mjs#PASS Compose login, registration, WebSocket and persisted pairing after recreation",
+      "xw-code-web/scripts/e2e-selfhost-upgrade.mjs#PASS: replacement Web and Relay serve the same mobile browser and running Host; both messages survived in the original session",
+      "xw-code-web/scripts/e2e-selfhost-upgrade.mjs#device IDs and public keys must survive maintenance",
+      "xw-code-web/scripts/e2e-selfhost-upgrade.mjs#the returning browser must not log in or pair again"
+    ],
+    "manual": "保留测试部署的数据卷，在手机发送一条消息后替换 Web 和中继，保持 Host 运行。用原浏览器再次发送，核对设备编号、会话编号和两条消息的顺序。"
+  },
+  {
+    "id": "web-compression",
+    "history": [
+      "5e1fa88"
+    ],
+    "problem": "传输较大的前端脚本和样式时加载缓慢，压缩资源与未压缩版本不一致还会破坏离线更新。",
+    "expected": "支持压缩的客户端收到 gzip 资源，解压后与构建文件逐字节一致。离线缓存只记录原始资源地址。",
+    "checks": [
+      "xw-code-web/scripts/e2e-pwa-shell.mjs#assert.equal(response.headers.get('content-encoding'), 'gzip', asset)",
+      "xw-code-web/scripts/e2e-pwa-shell.mjs#PWA shell passed: install notices and guides, browser installability, notifications, shell upgrade, offline and stalled-origin cold starts, and private-request isolation.",
+      "xw-code-web/scripts/e2e-pwa-shell.mjs#assert.deepEqual(Buffer.from(await response.arrayBuffer()), original, asset)"
+    ]
+  },
+  {
+    "id": "history-scroll",
+    "history": [
+      "ea41fed",
+      "efddf40",
+      "4c4a4fb"
+    ],
+    "problem": "打开长对话一次挂载过多内容，向上翻阅时可能重复添加历史批次，导致阅读位置跳动。",
+    "expected": "优先显示最新问题与回复。向前加载时等待上一批渲染结束，保留阅读锚点，超长消息可按需完整展开。",
+    "checks": [
+      "xw-code-web/scripts/e2e-session-folds.mjs#Desktop / large replies in a short conversation load on demand without losing any text",
+      "xw-code-web/scripts/e2e-session-folds.mjs#Desktop / a multi-screen reply mounts with its question and prepends one large turn at a time",
+      "xw-code-web/scripts/e2e-session-folds.mjs#Mobile / long histories mount on demand and keep the reader anchored while filling in"
+    ],
+    "manual": "在手机上打开数百轮含长代码的会话，记住屏幕顶部的一句，快速向上滚动并等待新一批出现。确认可连续读到前文，没有重复段落或突然回到底部。"
+  },
+  {
+    "id": "runtime-discovery",
+    "history": [
+      "8362494",
+      "7bc5b74"
+    ],
+    "problem": "从系统启动应用时缺少终端环境变量，可能找不到已安装的 Claude、Node 或 Codex，或误选不兼容的旧版本。",
+    "expected": "优先使用有效的显式路径。Windows 和 macOS 按各自的安装布局发现可执行文件，避免使用不可信的相对路径和错误的命令入口。",
+    "checks": [
+      "xw-code-desktop/verify/claude-runtime.test.cjs#Claude and Node prefer existing overrides and ignore missing ones",
+      "xw-code-desktop/verify/claude-runtime.test.cjs#Windows searches each PATH entry and its npm package before global npm",
+      "xw-code-desktop/verify/claude-runtime.test.cjs#Claude Desktop rejects unsupported systems, relative PATH overrides and Windows shell shims",
+      "xw-code-host/test/codex.test.ts#Windows Host finds the registered desktop Codex before a stale CLI outside the app PATH",
+      "xw-code-host/test/codex.test.ts#Mac Host uses the installed Codex app before another CLI on PATH and honors explicit overrides"
+    ]
+  },
+  {
+    "id": "model-selection",
+    "history": [
+      "84083ac",
+      "3b336c4"
+    ],
+    "problem": "Codex 模型列表较长、加载缓慢或缓存到期时，菜单可能清空当前模型、只显示第一页或不能关闭。",
+    "expected": "按连接预热并刷新模型目录，加载完成前保留当前选择。手机可滚动到最后一个选项且能随时关闭。",
+    "checks": [
+      "xw-code-web/app/scripts/smoke-lib.mjs#Codex model catalog follows every page for new mobile sessions",
+      "xw-code-web/app/scripts/smoke-lib.mjs#Codex picker warms once per authenticated connection and refreshes cached choices without reading history",
+      "xw-code-web/scripts/e2e-session-folds.mjs#Desktop / Codex shows an unlisted live model while history and the option catalog are still loading",
+      "xw-code-web/scripts/e2e-session-folds.mjs#Desktop / both Codex model menus refresh an expired catalog without clearing the options",
+      "xw-code-web/scripts/e2e-session-folds.mjs#Mobile / a loading model catalog keeps its dismiss button in place and scrolls to the last option"
+    ]
+  },
+  {
+    "id": "release-preflight",
+    "history": [
+      "84083ac"
+    ],
+    "problem": "组件版本、锁文件或发布通道不一致时，桌面更新可能指向错误的发布包，随附源码也可能仍链接上一版。",
+    "expected": "发布前核对版本号、锁文件、发布说明和对应源码链接。候选版与正式版只允许选择匹配的单一发布通道。",
+    "checks": [
+      "xw-code-desktop/verify/release-plan.test.cjs#publishing requires exactly one matching channel and the exact stable tag",
+      "xw-code-desktop/verify/release-plan.test.cjs#preflight rejects noncanonical versions, stale lockfiles, empty notes and old source URLs"
+    ]
+  },
+  {
+    "id": "desktop-logs",
+    "history": [
+      "04ee905",
+      "f0dfaaf"
+    ],
+    "problem": "Windows 更新后旧终端管道断开可能让设置页空白、服务无法启动；大量输出还会让日志持续增长。",
+    "expected": "打包版启动不依赖继承的输出管道，断管或磁盘异常不能引发递归记录。运行中轮转日志并在退出前完成写入。",
+    "checks": [
+      "xw-code-desktop/verify/desktop-logs.test.cjs#packaged startup never accesses inherited pipes, even for diagnostics",
+      "xw-code-desktop/verify/desktop-logs.test.cjs#sync and asynchronous broken pipes permanently stop dev forwarding",
+      "xw-code-desktop/verify/desktop-logs.test.cjs#rotate during a single run, flush on exit, and bound oversized output",
+      "xw-code-desktop/verify/desktop-logs.test.cjs#disk errors and a blocked rotation never log recursively or append without a limit",
+      "xw-code-desktop/verify/run-verify.mjs#fresh profile visibly renders a usable client window"
+    ]
+  },
+  {
+    "id": "dsh-maintenance",
+    "history": [
+      "356fd19",
+      "3343562"
+    ],
+    "problem": "DSH 正在被 Host 使用时无法更新，更新替换后仍可能使用旧安装路径。",
+    "expected": "暂停与恢复经过确认，只重启 Host。释放旧安装占用，恢复时重新查找兼容运行环境，检测失败保持暂停。",
+    "checks": [
+      "xw-code-desktop/verify/dsh-maintenance.test.cjs#pause and resume each require confirmation, restart only the Host and re-detect Harness",
+      "xw-code-desktop/verify/dsh-maintenance.test.cjs#a missing, incompatible or failed desktop runtime stays paused without silently switching to CLI",
+      "xw-code-desktop/verify/dsh-runtime.test.cjs#detects a relocated Harness installation through its shortcut or PATH after an update",
+      "xw-code-desktop/verify/dsh-runtime.test.cjs#the Windows probe releases the application archive and reads the replacement"
+    ],
+    "manual": "在独立 Windows 测试环境暂停 DSH，确认本机登录地址仍可访问。替换测试版 DSH 后恢复，检查加载的是新安装且会话能重新打开。"
+  },
+  {
+    "id": "dsh-model-route",
+    "history": [
+      "dd52166",
+      "928c905"
+    ],
+    "problem": "新版 DSH 的模型目录结构变化后，新建会话看不到默认模型，旧会话不再可用的服务商也可能被静默替换。",
+    "expected": "读取兼容的模型目录，明确显示不可用的原选择。由用户手动切换后才更新当前模型。",
+    "checks": [
+      "xw-code-host/test/harness-model-catalog.test.ts#DSH 0.2/0.3 model catalogs keep the same peer and require explicit selection",
+      "xw-code-web/app/scripts/smoke-lib.mjs#DSH projections override route validity without changing the model automatically",
+      "xw-code-web/scripts/e2e-session-folds.mjs#DSH / shows the default and lets the user repair an unavailable model route",
+      "xw-code-desktop/verify/dsh-shared-window.mjs#PASS the installed DSH gateway lists the default model and accepts model selection"
+    ]
+  },
+  {
+    "id": "dsh-failed-turn",
+    "history": [
+      "1128dda",
+      "928c905"
+    ],
+    "problem": "DSH 失败轮次重开后可能消失、重复显示或被标成成功，服务商原始诊断也可能被带到用户界面。",
+    "expected": "保留已完成的部分文本与一次安全的失败提示，实时界面和重新打开的记录一致。",
+    "checks": [
+      "xw-code-web/app/scripts/smoke-lib.mjs#DSH terminal failures survive history and replay without publishing provider diagnostics",
+      "xw-code-web/scripts/e2e-session-folds.mjs#Desktop / failed DSH turns retain partial text without a success label or duplicate alert",
+      "xw-code-desktop/verify/dsh-shared-window.mjs#PASS failed model requests surface once in the live client and history"
+    ]
+  },
+  {
+    "id": "clipboard-images",
+    "history": [
+      "913dd47",
+      "60cb1f8",
+      "0545915"
+    ],
+    "problem": "在创建会话期间连续粘贴照片、文件和截图时，附件可能丢失、重复或变成一条本地路径。",
+    "expected": "创建和发送后保持附件顺序及实际图片类型。只从已授权的临时目录恢复原生图片，拒绝不支持的拖放。",
+    "checks": [
+      "xw-code-web/scripts/e2e-session-folds.mjs#Composer / copied files, screenshots and quick successive pastes survive creation and send",
+      "xw-code-web/app/scripts/smoke-lib.mjs#Codex clipboard images use verified media types in live and stored messages",
+      "xw-code-host/test/codex-history.test.ts#clipboard reads refresh stale paths and require authorized native images in the temp root",
+      "xw-code-web/scripts/composer-images.mjs#assert.deepEqual(await page.evaluate(() => window.dropImage()), [true, true])"
+    ],
+    "manual": "在空白聊天中先粘贴截图，再连续粘贴两张图片，等待创建后发送。换到只支持文字的会话拖入文件，确认没有插入路径或自动发送。"
+  },
+  {
+    "id": "queue-edit",
+    "history": [
+      "0c3f79a",
+      "60cb1f8"
+    ],
+    "problem": "编辑排队消息时可能丢掉原图、改变队列顺序，断线后还可能把新版本覆盖掉。",
+    "expected": "原位更新对应编号和版本的完整文字，保留附件。重连后如消息已变化或已离队，保留编辑内容并提示冲突。",
+    "checks": [
+      "xw-code-host/test/write-control.test.ts#queued drafts edit in place with private attachments, full text and stale-write protection",
+      "xw-code-web/app/scripts/smoke-lib.mjs#Codex queue edits read the complete text and update only that revision without retries",
+      "xw-code-web/scripts/e2e-session-folds.mjs#Mobile / queue edits survive reconnect and detect conflicts"
+    ]
+  },
+  {
+    "id": "send-time",
+    "history": [
+      "bd2dc0c"
+    ],
+    "problem": "运行中追加的消息可能沿用第一条提问时间，重开会话后的时间与实际发送顺序不符。",
+    "expected": "首条提问可使用轮次开始时间，后续引导消息不能借用该时间。实时消息和历史保留正确的阶段和完成时间。",
+    "checks": [
+      "xw-code-web/app/scripts/smoke-lib.mjs#Codex sent times use the opening turn clock only for the initial prompt, never for later steers",
+      "xw-code-web/app/scripts/smoke-lib.mjs#Codex live completion and history keep answer phase, elapsed time and finish time"
+    ],
+    "manual": "发送问题后等待一段时间再追加指令，比较两条消息时间并逐条复制。重新加载后核对顺序、显示时间和复制内容。"
+  },
+  {
+    "id": "dsh-workspace",
+    "history": [
+      "69ff829",
+      "928c905",
+      "60cb1f8"
+    ],
+    "problem": "在指定目录新建 DSH 会话后，独立 DSH 可能找不到它；兼容旧接口时重复创建还会产生两条会话。",
+    "expected": "先关联原生工作区，再创建一次。只有明确缺失接口时才走兼容路径。重启独立进程后仍可通过原会话和目录继续。",
+    "checks": [
+      "xw-code-web/app/scripts/smoke-lib.mjs#DSH reopens cwd-only sessions in their directory and never sends a display workspace ID to the Host",
+      "xw-code-web/app/scripts/smoke-lib.mjs#DSH falls back to the workspace baseline only for explicit missing gateway methods",
+      "xw-code-web/app/scripts/smoke-lib.mjs#DSH links chosen directories to native workspaces before creating a session and never retries a failed creation",
+      "xw-code-desktop/verify/dsh-shared-window.mjs#PASS independent DSH recovers the XW session, workspace, title and history on restart",
+      "xw-code-desktop/verify/dsh-shared-window.mjs#PASS XW reconnected to the same Host and continued both sessions in order without duplicate inputs"
+    ]
+  },
+  {
+    "id": "dsh-shared-window",
+    "history": [
+      "84083ac",
+      "69ff829",
+      "928c905"
+    ],
+    "problem": "打开共享 DSH 窗口可能指向其他服务，或在 Host 已停止后仍打开过期登录页面。",
+    "expected": "只打开当前本机 DSH 的窗口，拒绝外部跳转和过期授权。两个界面交替输入时，原会话中每条消息只有一次。",
+    "checks": [
+      "xw-code-desktop/verify/shared-dsh.test.cjs#shared DSH accepts only its own Web startup record and never navigates to the login URL",
+      "xw-code-desktop/verify/shared-dsh.test.cjs#shared DSH refuses foreign redirects and can retry after a failed login",
+      "xw-code-desktop/verify/shared-dsh.test.cjs#stopping the Host while authenticating cannot create a stale DSH window",
+      "xw-code-web/scripts/e2e-session-folds.mjs#Desktop / shared DSH opens only for the active local DSH without sending a draft",
+      "xw-code-desktop/verify/dsh-shared-window.mjs#PASS DSH Web and XW Host alternated in one process, both histories contain each input exactly once"
+    ]
+  },
+  {
+    "id": "send-receipt",
+    "history": [
+      "60cb1f8"
+    ],
+    "problem": "发送超时后重试可能重复执行，或在发送其他消息后重新输入相同内容，却误用旧回执并显示成功。",
+    "expected": "保留原稿重试时沿用原提交编号并核验回执，明确清空或另一次发送成功后生成新编号。迟到回执不能覆盖新尝试。",
+    "checks": [
+      "xw-code-web/app/scripts/smoke-lib.mjs#native window queue retries one request ID and requires its matching receipt",
+      "xw-code-web/app/scripts/smoke-lib.mjs#automatic Codex submit keeps its ID on an ambiguous receipt and never falls back on timeout",
+      "xw-code-web/app/scripts/smoke-lib.mjs#a retry survives reload, but a later accepted draft or explicit discard starts a fresh submission",
+      "xw-code-web/app/scripts/smoke-lib.mjs#late acknowledgements and rejected intervening messages preserve newer uncertain attempts without storage",
+      "xw-code-host/test/write-control.test.ts#queue projections, scoped actions and two-device retries use the native submission and turn IDs"
+    ]
+  },
+  {
+    "id": "queue-owner",
+    "history": [
+      "60cb1f8"
+    ],
+    "problem": "排队任务自动启动后，审批可能找不到原提交设备，或者错误发送给同一会话的旁观设备。",
+    "expected": "根据已核验的提交编号、设备和轮次恢复控制权。不能确认时不把审批自动交给其他设备。",
+    "checks": [
+      "xw-code-host/test/write-control.test.ts#queue projections, scoped actions and two-device retries use the native submission and turn IDs",
+      "xw-code-desktop/verify/external-queue.mjs#PASS  XW steered once and routed the auto-started follow-up to its submitting phone"
+    ],
+    "manual": "用两个测试设备打开同一会话，手机排队一条需要审批的测试消息。前一轮结束后确认审批发给原手机，未授权的旁观设备无法代答。"
+  },
+  {
+    "id": "late-creation",
+    "history": [
+      "60cb1f8"
+    ],
+    "problem": "从首页或项目新建的空会话在刷新后可能消失，分支创建的迟到响应还可能带走用户刚编辑的新草稿。",
+    "expected": "新建会话在刷新和重连后仍可找到。切换页面、开始搜索或修改内容后，旧创建结果不再改变当前页面和草稿。",
+    "checks": [
+      "xw-code-web/scripts/e2e-session-folds.mjs#Project / delayed creation preserves newer navigation and search",
+      "xw-code-web/scripts/e2e-session-folds.mjs#Desktop / keep unindexed drafts across refresh and reconnect",
+      "xw-code-web/scripts/e2e-session-folds.mjs#Mobile / Codex fork respects later navigation and edits",
+      "xw-code-web/scripts/e2e-session-folds.mjs#Mobile / revisiting the same DSH chat or editing a draft invalidates a delayed fork"
+    ]
+  },
+  {
+    "id": "catalog-completeness",
+    "history": [
+      "60cb1f8"
+    ],
+    "problem": "Claude 等 ACP 后端的后续项目可能无法显示，Windows 路径大小写和分隔符差异还会制造重复分组。",
+    "expected": "遍历全部项目并保留每个目录的协议上限提示。Windows 盘符和 UNC 变体正确归并，保留原始路径与 POSIX 大小写。",
+    "checks": [
+      "xw-code-web/app/scripts/smoke-lib.mjs#Codex groups Windows drive and UNC variants while preserving original paths and POSIX case",
+      "xw-code-web/app/scripts/smoke-lib.mjs#ACP reads all projects with at most four concurrent calls and keeps limits through partial failures",
+      "xw-code-web/app/scripts/smoke-lib.mjs#DSH and Codex projects with the same ids keep their metadata, order and fold keys after a refresh"
+    ]
+  },
+  {
+    "id": "service-rollback",
+    "history": [
+      "60cb1f8"
+    ],
+    "problem": "本机服务更换账号或端口时，候选服务启动或写盘失败可能留下新旧配置混用，导致重启后无法登录。",
+    "expected": "配置和凭据成对提交或回滚，候选启动失败恢复原服务，停止操作中止待启动任务。",
+    "checks": [
+      "xw-code-desktop/verify/service-config.test.cjs#failed persistence rolls back and an interrupted rollback can be resumed",
+      "xw-code-desktop/verify/desktop-workspace.test.cjs#stopping while the old children drain cancels a restart before binding a new port",
+      "xw-code-desktop/verify/desktop-workspace.test.cjs#failed candidate startup restores the prior running service and account",
+      "xw-code-desktop/verify/desktop-workspace.test.cjs#a LAN Web exit interrupts a pending Host and preserves the prior credentials",
+      "xw-code-desktop/verify/desktop-workspace.test.cjs#a failed spawn cancels the outstanding health request even without an exit event"
+    ]
+  },
+  {
+    "id": "theme-switch",
+    "history": [
+      "a840ced",
+      "2b57db4",
+      "b9d53eb"
+    ],
+    "problem": "切换服务器后，网页保存的旧主题可能覆盖桌面选择；手机在跟随系统时也可能保留过期的明暗状态。",
+    "expected": "桌面沿用应用级主题。原生壳在切换来源时恢复明确选择，跟随系统时响应系统外观变化。",
+    "checks": [
+      "xw-code-web/scripts/e2e-session-folds.mjs#Desktop / the shared theme wins over a stale server preference only at launch",
+      "xw-code-web/scripts/e2e-pwa-shell.mjs#Mobile shell appearance commands and theme restoration passed.",
+      "xw-code-web/scripts/mobile-native.mjs#PASS mobile native draft protection, Back navigation and uiMode"
+    ],
+    "manual": "在桌面切换两个主题偏好不同的测试服务，再在 iOS 和 Android 壳中选择跟随系统，分别切换系统明暗模式并检查状态栏和页面背景。"
+  },
+  {
+    "id": "switch-confirmation",
+    "history": [
+      "03e4e81",
+      "60cb1f8"
+    ],
+    "problem": "切换服务器时可能重复询问是否放弃未发送内容，按 Esc 也可能丢失草稿。",
+    "expected": "一次切换仅出现一次草稿确认。默认焦点按既定交互指向放弃，按 Esc 或取消不切换并保留草稿。",
+    "checks": [
+      "xw-code-desktop/verify/desktop-workspace.test.cjs#switch server uses existing draft dialog without a second native prompt",
+      "xw-code-desktop/verify/desktop-workspace.test.cjs#server manager focuses discard while an unconfirmed close keeps the draft",
+      "xw-code-desktop/verify/desktop-workspace.test.cjs#the native server switch defaults to discard, with Escape keeping the draft"
+    ]
+  },
+  {
+    "id": "memory-history",
+    "history": [
+      "efddf40",
+      "40d315b",
+      "db5bf67"
+    ],
+    "problem": "连续打开长会话时，原始历史页、超大工具输出和后台图片会一直占用内存。",
+    "expected": "近期历史共享内存预算，过大内容退回静态预览。收起工具面板后释放输出，重新展开仍能恢复最新内容和滚动位置。",
+    "checks": [
+      "xw-code-web/app/scripts/smoke-lib.mjs#warm sessions share one memory budget and oversized rows fall back to an inert preview",
+      "xw-code-web/app/scripts/smoke-lib.mjs#background sends shed inline images without changing pending sends, live messages or prompt placement",
+      "xw-code-web/app/scripts/smoke-lib.mjs#large transcripts stay pinned for live follow only, without their raw event pages",
+      "xw-code-web/app/scripts/smoke-lib.mjs#priced pages retain only compact numeric contributions for long text and schemas",
+      "xw-code-web/scripts/e2e-session-folds.mjs#Desktop / closing a live tool log releases its output and restores the latest rows and scroll offsets"
+    ],
+    "manual": "用固定的长文本、工具输出和图片样本反复切换会话，记录首次加载、连续切换及空闲后的进程内存。与同机基线比较，检查释放后不会随切换轮数持续增长。"
+  },
+  {
+    "id": "memory-transfers",
+    "history": [
+      "efddf40",
+      "db5bf67"
+    ],
+    "problem": "多设备反复读取大段历史时，重复传输和未完成的分片可能使内存持续增长，断开后仍保留旧缓冲区。",
+    "expected": "未变化的内容经授权核对后可省略重复传输。消费者按序共享读取，断线、超时和失败后释放临时帧与待提交数据。",
+    "checks": [
+      "xw-code-host/test/codex-history.test.ts#a large idle history skips identical rows only after a fresh authorized read",
+      "xw-code-web/app/scripts/transfer-core.test.mjs#broadcasts share a single ordered read, ignoring repeated markers before and after delivery",
+      "xw-code-web/app/scripts/transfer-core.test.mjs#idle subscribers release large frames without another transfer or a timer",
+      "xw-code-host/test/host-memory-lifecycle.test.ts#stream failure and peer disconnect discard outstanding commits",
+      "xw-code-host/test/host-memory-lifecycle.test.ts#idle cleanup respects the last append or read for each transfer",
+      "xw-code-host/test/codex-stdio-client.test.ts#retained Codex and Claude clients release interrupted frames on exit or close"
+    ]
+  },
+  {
+    "id": "memory-idle",
+    "history": [
+      "efddf40",
+      "40d315b"
+    ],
+    "problem": "仅做启动探测的 Codex 进程和隐藏登录窗口会长期驻留，过早回收又可能打断已连接设备。",
+    "expected": "只释放未使用的私有启动进程和从未编辑的隐藏登录页。并发首次访问只唤醒一个进程，保持已有连接及共享进程。",
+    "checks": [
+      "xw-code-host/test/codex-startup.test.ts#only an unused, verified private Codex startup process can be released",
+      "xw-code-host/test/codex-startup.test.ts#status and pairing stay available, concurrent requests and workspace checks wake one process",
+      "xw-code-host/test/codex-startup.test.ts#shared processes and processes with existing peers stay connected",
+      "xw-code-desktop/verify/desktop-workspace.test.cjs#only a hidden, untouched remote sign-in window can be released, and reopening keeps its target",
+      "xw-code-desktop/verify/desktop-workspace.test.cjs#preload preserves sign-in state after a gesture, autofill, edits or a login attempt"
+    ]
+  },
+  {
+    "id": "read-markers",
+    "history": [
+      "65d0976",
+      "40d315b",
+      "db5bf67"
+    ],
+    "problem": "会话目录更新早于正文时可能漏掉未读提示，迟到的旧版本又会让已读消息重新亮点。",
+    "expected": "确实看到最后一条回复后才清除未读与任务栏计数，折叠或调整窗口后也应更新。忽略已读旧版本，下一条新回复仍提醒。",
+    "checks": [
+      "xw-code-web/app/scripts/smoke-lib.mjs#read positions ignore a delayed directory, timestamp touches and temporary omissions, not the next reply",
+      "xw-code-web/app/scripts/smoke-lib.mjs#numeric read positions cover intermediate catalogs and older snapshots cannot consume a newer reply",
+      "xw-code-web/scripts/e2e-session-folds.mjs#Desktop / running rings, unread completions and taskbar count stay in sync",
+      "xw-code-web/scripts/e2e-session-folds.mjs#Desktop / a late catalog cannot relight a read reply but the next revision does",
+      "xw-code-web/scripts/e2e-session-folds.mjs#Desktop / an early directory cannot mark an unseen reply read",
+      "xw-code-web/scripts/e2e-session-folds.mjs#Desktop / unread clears when resizing or folding reveals the end without a scroll event"
+    ]
+  },
+  {
+    "id": "history-pagination",
+    "history": [
+      "db5bf67"
+    ],
+    "problem": "旧版 Codex 主机只显示最近一页，跨页工具调用和结果可能被拆散，读取中断时还可能保存半份会话。",
+    "expected": "沿首个快照的游标向前读取，各页工具记录只合并一次。取消、游标停滞或读取失败时不提交残缺历史。",
+    "checks": [
+      "xw-code-web/app/scripts/smoke-lib.mjs#Codex fallback pins the first cursor and folds tool calls split across pages only once",
+      "xw-code-web/app/scripts/smoke-lib.mjs#Codex fallback refuses stalled or cancelled pagination without caching a partial transcript",
+      "xw-code-web/app/scripts/smoke-lib.mjs#Codex paged-history fallback retains a live quota notice"
+    ]
+  },
+  {
+    "id": "stop-before-ack",
+    "history": [
+      "db5bf67"
+    ],
+    "problem": "用户在发送获确认前点停止时，可能中断之后才开始的另一台设备的任务。",
+    "expected": "仅在获知原发送对应的轮次编号后停止这一轮，不能确认时不猜测当前活动任务。",
+    "checks": [
+      "xw-code-web/scripts/e2e-session-folds.mjs#Desktop / a deferred stop targets the acknowledged turn only"
+    ],
+    "manual": "设备 A 在发送确认延迟时立即点停止，设备 B 随后开启新一轮。检查 B 的任务未被旧停止请求中断。"
+  },
+  {
+    "id": "claude-stream",
+    "history": [
+      "db5bf67"
+    ],
+    "problem": "Claude 单条会话断流后无法重试，未接收的消息会丢失，失败的历史读取还可能覆盖原有预览。",
+    "expected": "忽略旧流的迟到消息，允许在原会话重新发送。明确拒收时保留草稿，历史读取失败后保留已有内容并可重试。",
+    "checks": [
+      "xw-code-web/app/scripts/smoke-lib.mjs#Claude reconnects after stream loss, ignores old frames and rejects unaccepted prompts",
+      "xw-code-web/app/scripts/smoke-lib.mjs#Claude streams text, resolves only the current explicit approval, and ends failed or cancelled turns",
+      "xw-code-web/app/scripts/smoke-lib.mjs#ACP transfer errors do not replace history with an empty success and retry reads the Host",
+      "xw-code-web/scripts/e2e-session-folds.mjs#Mobile / a slow Claude response stays cancellable after the host accepts the message"
+    ]
+  },
+  {
+    "id": "file-preview",
+    "history": [
+      "db5bf67"
+    ],
+    "problem": "图片预览可能复用另一台电脑的路径，点开后显示错误原图，关闭后仍继续请求大量分片。",
+    "expected": "按连接和文件上下文隔离查询，使用已解析的原图路径。关闭时停止读取并避免重复扫描长文本。",
+    "checks": [
+      "xw-code-web/app/scripts/file-preview.test.mjs#long failed tokens do not rescan every suffix before the next image",
+      "xw-code-web/app/scripts/file-preview.test.mjs#a reconnected client never reuses candidates or directory listings across file contexts",
+      "xw-code-web/app/scripts/file-preview.test.mjs#cancellation stops chunks and candidate retries without evicting a known path",
+      "xw-code-web/app/scripts/file-preview.test.mjs#clicking a sibling thumbnail reads the resolved original and closing the modal stops the next chunk"
+    ]
+  },
+  {
+    "id": "host-shutdown",
+    "history": [
+      "db5bf67",
+      "8e278ee"
+    ],
+    "problem": "Host 在监听端口、初始化或接收退出信号时失败，可能遗留后台进程、日志句柄或失效监听器。",
+    "expected": "失败时保留原始错误，清理已启动的资源。并发退出请求只执行一次清理，不再发布就绪状态。",
+    "checks": [
+      "xw-code-host/test/standalone.test.ts#a failed health bind releases the embedded runtime and reports the original error",
+      "xw-code-host/test/standalone.test.ts#a partially started runtime is closed before returning a startup failure",
+      "xw-code-host/test/standalone.test.ts#interrupted startup closes a late listener without announcing readiness",
+      "xw-code-host/test/standalone.test.ts#overlapping termination signals drain every resource once even if close fails",
+      "xw-code-desktop/verify/desktop-workspace.test.cjs#standalone Host shutdown signals immediately and overlapping stops wait for the same exit"
+    ]
+  },
+  {
+    "id": "multi-host",
+    "history": [
+      "e203bf0"
+    ],
+    "problem": "不同电脑的会话编号可能相同，切换时容易沿用错误的历史和草稿。较慢的连接完成后可能抢走当前选择。",
+    "expected": "每台电脑独立保存历史、草稿和选中项。切换时复用连接，迟到结果不抢焦点，一台掉线不阻塞其他设备。",
+    "checks": [
+      "xw-code-web/scripts/e2e-selfhost-upgrade.mjs#PASS: two live Host connections, isolated matching IDs and drafts, mobile and desktop switches with no new WebSocket, background metadata",
+      "xw-code-web/scripts/e2e-selfhost-upgrade.mjs#PASS: second Host outage and recovery leave first Host writable, logout closes both sockets",
+      "xw-code-web/scripts/e2e-session-folds.mjs#Desktop / a slow third Host cannot take over after a quick switch",
+      "xw-code-web/app/scripts/smoke-lib.mjs#a pending Host does not block another, duplicate opens share the pending connection"
+    ]
+  },
+  {
+    "id": "rtc-fallback",
+    "history": [
+      "e203bf0"
+    ],
+    "problem": "连接状态可能把控制通道在线误报为直连，直连协商失败时原会话无法使用。",
+    "expected": "以真实传输路径判断直连状态，直连失败时回退中继并继续在原会话发送。退出和切换不遗留下一个设备的监听器。",
+    "checks": [
+      "xw-code-web/app/scripts/host-transport.test.mjs#an open control socket and a default P2P mode do not prove a selected direct pair",
+      "xw-code-desktop/verify/host-rtc.test.cjs#desktop RTC unavailable cleans up probe listeners and leaves Relay usable",
+      "xw-code-desktop/verify/host-rtc.test.cjs#desktop RTC isolates concurrent responders, forwards binary frames and drains outstanding calls on exit",
+      "xw-code-web/scripts/e2e-selfhost-upgrade.mjs#the dsh DataChannel must have a selected, successful ICE pair",
+      "xw-code-web/scripts/e2e-selfhost-upgrade.mjs#PASS: blocked offer fell back to Relay and the original session remained writable"
+    ],
+    "manual": "在两台测试电脑间先确认直连和双向流量，再通过测试夹具阻断直连协商。检查详情显示中继，消息仍进入原会话。"
+  },
+  {
+    "id": "share-consent",
+    "history": [
+      "e203bf0"
+    ],
+    "problem": "普通登录可能被误当成远程授权，确认期间切换账号、退出页面或保存失败也可能留下活动共享。",
+    "expected": "只有用户在本机确认相同服务和账号后才允许发布。确认失效时终止操作。停止共享应立即切断访问，即使持久化失败也不能保留活动授权。",
+    "checks": [
+      "xw-code-desktop/verify/host-sharing.test.cjs#sharing needs an explicit safe origin and a working system key store",
+      "xw-code-desktop/verify/host-sharing.test.cjs#a grant requires the same origin, account and login across confirmation",
+      "xw-code-desktop/verify/host-sharing.test.cjs#the workspace preload sends one token per confirmation and invalidates stale grants",
+      "xw-code-desktop/verify/desktop-workspace.test.cjs#enrollment never publishes after cancellation, navigation, stale login or a failed save",
+      "xw-code-desktop/verify/desktop-workspace.test.cjs#disabling sharing stops access even if persisting the opt-out fails"
+    ]
+  },
+  {
+    "id": "native-claude",
+    "history": [
+      "e203bf0",
+      "7bc5b74"
+    ],
+    "problem": "同名项目或不可信路径可能把 Claude 交还操作导向错误会话，任务和审批未结束时切换写入者还可能造成冲突。",
+    "expected": "只接受当前主机为已空闲会话签发的一次性交还凭据。核对原生编号和工作目录，获得本机确认后才恢复对应会话。",
+    "checks": [
+      "xw-code-host/test/claude-handoff.test.ts#Claude release is scoped to the authenticated idle owner and waits for calls, turns and approvals",
+      "xw-code-host/test/claude-handoff.test.ts#an idle receipt binds the trusted project only on local IPC, ignoring a peer-supplied path",
+      "xw-code-desktop/verify/desktop-workspace.test.cjs#local Claude handoff requires the current Host receipt and explicit confirmation exactly once",
+      "xw-code-desktop/verify/claude-runtime.test.cjs#native resume uses only the matched UUID, exact workspace and the CLI that advertised both options",
+      "xw-code-desktop/verify/claude-runtime.test.cjs#native resume rejects guessed IDs, ambiguous worktrees, sidechains and untrusted transcript paths"
+    ],
+    "manual": "准备两个同名但目录不同的测试项目。先在有待批任务时尝试交还，再结束任务后确认交还，核对恢复的原生编号和目录，仅目标会话发生变化。"
+  },
+  {
+    "id": "native-codex",
+    "history": [
+      "0740308",
+      "e203bf0"
+    ],
+    "problem": "在桌面打开 Codex 原会话可能误发排队内容，或者允许其他电脑提供任意应用链接。",
+    "expected": "只为当前本机主机和合法线程编号打开指定原生会话，不发送消息、不创建分支。",
+    "checks": [
+      "xw-code-desktop/verify/codex-thread-link.test.cjs#opens only the identified native Codex chat without a prompt",
+      "xw-code-desktop/verify/run-verify.mjs#native Codex chat links require the local Host and a bare thread UUID",
+      "xw-code-web/app/scripts/smoke-lib.mjs#Codex handoff acts on the selected thread and never sends a prompt or forks",
+      "xw-code-web/scripts/e2e-session-folds.mjs#Desktop / opens the local native owner by exact host and thread without submitting the queued message"
+    ]
+  },
+  {
+    "id": "dsh-handoff",
+    "history": [
+      "84083ac",
+      "e203bf0"
+    ],
+    "problem": "DSH 原工作进程仍占用会话时，等待、分支和跨电脑切换可能导致重复执行或把草稿带到错误会话。",
+    "expected": "只有确认拒收后才允许另建分支。接续须核对原会话、目录和活动代理，冲突或切换失败时保留草稿，不能自动重发不确定的请求。",
+    "checks": [
+      "xw-code-web/app/scripts/smoke-lib.mjs#DSH handoff requires an explicit live agent on the same native session and workspace",
+      "xw-code-web/app/scripts/smoke-lib.mjs#DSH does not automatically replay an uncertain submission or other busy errors",
+      "xw-code-web/scripts/e2e-session-folds.mjs#Mobile / DSH moves an unsent draft to its live agent for manual sending",
+      "xw-code-web/scripts/e2e-session-folds.mjs#Mobile / DSH rolls back and keeps the draft when only a different session is live",
+      "xw-code-web/scripts/e2e-session-folds.mjs#Mobile / DSH branches only after a confirmed refusal and carries the unsent text and image"
+    ]
+  },
+  {
+    "id": "host-capabilities",
+    "history": [
+      "e203bf0",
+      "7bc5b74",
+      "1e9f4c4"
+    ],
+    "problem": "只启用了 DSH 的主机升级后，客户端可能误显示 Codex 队列、Claude 文字续聊等不可用功能。",
+    "expected": "只采用当前认证主机明确声明的能力。未启用或旧版本不支持时不试发任务，不调用对应的模型、队列或工具接口。",
+    "checks": [
+      "xw-code-web/scripts/e2e-selfhost-upgrade.mjs#codexServiceTier: 'unsupported', codexQuota: 'unsupported', dshQuota: 'supported'",
+      "xw-code-web/scripts/e2e-selfhost-upgrade.mjs#claudeInput: 'unsupported', claudeDesktop: 'unsupported', claudeDesktopText: 'unsupported'",
+      "xw-code-web/app/scripts/smoke-lib.mjs#Host extensions come from the connected Host description and never require a trial send",
+      "xw-code-web/scripts/e2e-session-folds.mjs#Mobile / Host capabilities distinguish old and unsupported hosts before sending"
+    ]
+  },
+  {
+    "id": "claude-index",
+    "history": [
+      "7bc5b74",
+      "69004b1"
+    ],
+    "problem": "Claude Desktop 已安装且有 Code 项目，Windows 侧栏仍可能为空，或把桌面显示编号当作原生会话编号。",
+    "expected": "检查 Claude 和 Claude-3p 支持的本地目录，包含 Windows 本地应用数据与商店安装目录。匹配原生编号、项目及本地历史，排除普通聊天、云端项目和歧义记录。",
+    "checks": [
+      "xw-code-host/test/claude-desktop.test.ts#macOS (both profiles) and Windows (Roaming, Local and MSIX) match the original UUID, not the display ID",
+      "xw-code-host/test/claude-desktop.test.ts#rejects unverified, ambiguous, non-local, stale and sidechain records",
+      "xw-code-host/test/claude-desktop.test.ts#Code indexes exclude other desktop modes, non-local runtimes and projects moved to the cloud",
+      "xw-code-desktop/verify/claude-runtime.test.cjs#Windows detects the LocalAppData Claude-3p index and prevents a duplicate import"
+    ],
+    "manual": "在 Windows 的标准安装和商店安装中分别建立一条合成 Code 会话，再创建同名普通聊天。刷新本机侧栏，确认只显示可核对的 Code 会话并核实原目录。"
+  },
+  {
+    "id": "claude-branch",
+    "history": [
+      "7bc5b74"
+    ],
+    "problem": "Claude 新窗口、归档、回退或导入状态变化后，网页可能仍向旧映射发送消息，或把旧历史写回缓存。",
+    "expected": "读取时核对可见分支，发送前重新检查当前映射和所有相关窗口。任务或审批未完成时阻止写入并保留草稿，失效映射不能恢复旧缓存。",
+    "checks": [
+      "xw-code-host/test/claude-desktop.test.ts#persisted Code turns and interrupted approvals prevent writes without a CLI marker",
+      "xw-code-host/test/claude-desktop.test.ts#a second Desktop window opened after the mobile listing can block a write without a CLI marker",
+      "xw-code-host/test/claude-desktop.test.ts#a second window can change the active branch during history without a sidebar refresh",
+      "xw-code-web/app/scripts/host-transport.test.mjs#a late Claude Desktop history cannot repopulate the cache after the tab disappears and returns",
+      "xw-code-web/app/scripts/host-transport.test.mjs#Claude rechecks the selected Code tab after async stream and permission setup, before dispatch",
+      "xw-code-desktop/verify/claude-desktop-roundtrip.cjs#PASS a rewind removed stale history and blocked submission until a fresh read, preserving the draft"
+    ]
+  },
+  {
+    "id": "claude-readonly",
+    "history": [
+      "7bc5b74",
+      "f7196be",
+      "0545915"
+    ],
+    "problem": "已选择仅查看的用户在安装 CLI、添加适配器或更换账号后，可能被授予未经确认的写入和工具权限。",
+    "expected": "只读模式禁止发送和工具操作。升级文字续聊需要单独确认，取消或能力不足仍保持原权限。旧授权不能转给新账号或新配对。",
+    "checks": [
+      "xw-code-host/test/claude-desktop.test.ts#read-only gateway returns current visible branch, does not expose tool output and blocks mutations",
+      "xw-code-desktop/verify/desktop-workspace.test.cjs#Claude read access upgrades to text with one explicit confirmation and a single Host restart",
+      "xw-code-desktop/verify/desktop-workspace.test.cjs#Claude desktop read access never upgrades to a CLI or adapter without fresh consent",
+      "xw-code-desktop/verify/desktop-workspace.test.cjs#a later ACP installation cannot replace an authorized text-only CLI",
+      "xw-code-desktop/verify/desktop-workspace.test.cjs#Claude desktop grants cannot transfer across local logins, publication bindings or data directories"
+    ]
+  },
+  {
+    "id": "claude-text",
+    "history": [
+      "7bc5b74",
+      "f7196be"
+    ],
+    "problem": "Windows 缺少独立 CLI 或版本过旧时只能查看已有的 Claude Code 会话，选择错误的内置程序还会带来额外风险。",
+    "expected": "通过签名、产品和功能检查后才能使用内置 CLI。文字模式限定已核验的原会话和工作目录，不允许新建、模型切换或工具操作，也不传递主机凭据。",
+    "checks": [
+      "xw-code-desktop/verify/claude-runtime.test.cjs#Windows text mode can fall back to a verified Desktop CLI without changing ACP or explicit CLI choices",
+      "xw-code-host/test/claude-desktop.test.ts#text uses one verified CLI and cwd, passes no Host secrets and rejects active writers and changed mappings",
+      "xw-code-web/app/scripts/host-transport.test.mjs#Claude Desktop text mode needs an advertised writer and a current verified row, with no model, creation or tool RPC"
+    ],
+    "manual": "在 Windows 测试环境移除独立 CLI 的搜索路径，保留官方桌面包。确认可用的文字续聊能写回原对话，工具、附件和新建入口不可用。"
+  },
+  {
+    "id": "claude-lan",
+    "history": [
+      "f7196be"
+    ],
+    "problem": "手机通过可信局域网 HTTP 打开 Claude 历史时，浏览器可能缺少随机 UUID 接口，导致主机报告 RPC 参数无效。",
+    "expected": "在缺少该接口的环境仍生成符合协议的传输编号，正常读取已获授权的活动会话历史。",
+    "checks": [
+      "xw-code-web/app/scripts/host-transport.test.mjs#Claude Desktop history uses a UUID transfer ID on LAN HTTP without crypto.randomUUID"
+    ],
+    "manual": "手机在可信测试内网以 HTTP 连接已授权的主机，打开并刷新 Claude Code 会话。确认可读取已有内容，页面无参数无效提示。"
+  },
+  {
+    "id": "account-wallet",
+    "history": [
+      "7bc5b74"
+    ],
+    "problem": "切换到 DSH 后可能把自定义服务商凭据发到错误的余额接口，或将不支持余额查询误报成余额为零。",
+    "expected": "核验当前服务商、授权方式和官方目标。只返回余额及额度必要字段，区分未登录、不支持和临时失败。",
+    "checks": [
+      "xw-code-host/test/account-quota.test.ts#authenticated quota reads use native account APIs and project only wallet and limit fields",
+      "xw-code-host/test/account-quota.test.ts#DSH delegates wallet authorization only to the connected API-key route at the official destination",
+      "xw-code-web/app/scripts/smoke-lib.mjs#DSH account quota preserves wallet currency and precision and distinguishes a signed-out host",
+      "xw-code-web/app/scripts/smoke-lib.mjs#Account quota distinguishes old hosts, unsupported providers, sign-in and transient failures"
+    ]
+  },
+  {
+    "id": "host-reconnect",
+    "history": [
+      "66faaea"
+    ],
+    "problem": "共享电脑自动重连时可能被误判为在线，凭据刷新锁被占用却不断回退重启，错误提示也可能在列表刷新时消失。",
+    "expected": "保留每台电脑的上次失败信息直到该连接恢复。普通断线继续重试，凭据锁冲突给出明确提示并停止无效回退，原配对不丢失。",
+    "checks": [
+      "xw-code-host/test/standalone.test.ts#published Host health distinguishes a terminal refresh lock from a retry without leaking raw errors",
+      "xw-code-desktop/verify/desktop-workspace.test.cjs#a published Host keeps retrying a control outage without reporting an online computer",
+      "xw-code-desktop/verify/desktop-workspace.test.cjs#a published refresh lock surfaces immediately without gateway fallback or loss of the pairing",
+      "xw-code-web/app/scripts/smoke-lib.mjs#an offline retry keeps the last Host failure until that channel recovers or is replaced",
+      "xw-code-web/scripts/e2e-session-folds.mjs#Desktop / an offline retry retains the previous failure only on the affected computer"
+    ]
+  },
+  {
+    "id": "windows-taskbar",
+    "history": [
+      "0740308",
+      "69004b1"
+    ],
+    "problem": "Windows 浅色任务栏上圆角图标四角出现黑线，不同缩放比例下字标和未读角标可能模糊。",
+    "expected": "各尺寸图标保留透明四角且没有半透明黑边。可执行文件嵌入正确图稿，未读角标按实际显示尺寸生成。",
+    "checks": [
+      "xw-code-desktop/verify/windows-icon.test.cjs#Windows taskbar sizes have transparent corners and no partially transparent rim",
+      "xw-code-desktop/verify/windows-icon.mjs#different artwork at size",
+      "xw-code-desktop/verify/run-verify.mjs#Windows taskbar accepts physical-size unread badges through the native API",
+      "xw-code-desktop/verify/run-verify.mjs#Windows taskbar executable embeds every application icon size"
+    ],
+    "manual": "在 Windows 浅色任务栏分别以 100%、125%、150% 和 200% 缩放检查运行中及固定的图标。跨屏移动窗口后触发并清除未读角标，检查圆角和字标。"
+  },
+  {
+    "id": "windows-tray",
+    "history": [
+      "cc4afe3"
+    ],
+    "problem": "任务栏窗口图标已更新，但 Windows 通知区域仍从另一份资源加载旧图，四角继续出现黑线。",
+    "expected": "通知区域和窗口共用已修复的多尺寸 ICO，其他平台沿用各自的资源。",
+    "checks": [
+      "xw-code-desktop/verify/desktop-workspace.test.cjs#Windows tray uses the same multi-size ICO as the window, without changing other platforms",
+      "xw-code-desktop/verify/windows-icon.test.cjs#Windows taskbar sizes have transparent corners and no partially transparent rim"
+    ],
+    "manual": "完全退出旧进程后启动新版，分别检查右下角通知区域和隐藏图标列表。切换系统主题与缩放，在托盘菜单打开、关闭后再次确认四角干净。"
+  },
+  {
+    "id": "mobile-back",
+    "history": [
+      "db5bf67",
+      "0545915"
+    ],
+    "problem": "Android 返回键可能直接关闭正在编辑的登录框，或在平板状态弹层打开时退出应用。隐藏会话中的图片草稿也可能被误弃。",
+    "expected": "优先收起地址候选、状态和额度弹层。返回列表后草稿仍存在，真正离开页面前检查未发文字和附件。",
+    "checks": [
+      "xw-code-web/scripts/mobile-native.mjs#Back should close address suggestions without dismissing the login form",
+      "xw-code-web/scripts/mobile-native.mjs#'Back should close the ' + panel + ' on a tablet'",
+      "xw-code-web/scripts/mobile-native.mjs#the hidden chat still owns an image",
+      "xw-code-web/scripts/mobile-native.mjs#PASS mobile native draft protection, Back navigation and uiMode"
+    ],
+    "manual": "用 Android 系统返回键或手势依次关闭登录建议、聊天页和横屏状态弹层。在聊天粘贴图片后返回列表并尝试离开，确认仍提示保留草稿。"
+  },
+  {
+    "id": "landscape-input",
+    "history": [
+      "43cb348",
+      "db5bf67",
+      "0545915"
+    ],
+    "problem": "手机横屏打开软键盘后，可用区域过窄，连接、重试、移除图片及发送按钮可能被遮住。",
+    "expected": "地址与重试错误可见，输入多行文字和附图时仍可操作预览、移除及发送，按钮不落到键盘后面。",
+    "checks": [
+      "xw-code-web/scripts/mobile-native.mjs#PASS mobile landscape connection and retry above the keyboard",
+      "xw-code-web/scripts/mobile-native.mjs#PASS mobile landscape attachment preview, removal and Send target"
+    ],
+    "manual": "在小屏 iPhone 和 Android 横屏唤起系统键盘，先测试连接失败后的编辑重试，再在含图草稿中输入多行文字，逐个点击预览、关闭和移除。"
+  },
+  {
+    "id": "stale-connections",
+    "history": [
+      "0545915"
+    ],
+    "problem": "握手结束瞬间断开可能仍显示在线，恢复后旧定时器会重复重连。移除的电脑还可能被迟到的列表重新添加。",
+    "expected": "握手和重试结果仅更新仍有效的连接，恢复后取消旧重试。移除或重新配对后，旧目录、工作区和草稿不再进入新连接。",
+    "checks": [
+      "xw-code-web/app/scripts/smoke-lib.mjs#a disconnect as a handshake resolves cannot leave the Host falsely connected",
+      "xw-code-web/app/scripts/smoke-lib.mjs#transport recovery cancels a queued reconnect and still watches for the next outage",
+      "xw-code-web/app/scripts/smoke-lib.mjs#a background retry cannot restore a computer removed while the directory was loading",
+      "xw-code-web/app/scripts/smoke-lib.mjs#replacement pairings cannot inherit workspaces or sessions while the new catalog loads",
+      "xw-code-web/scripts/e2e-session-folds.mjs#Desktop / re-pairing the same device isolates history, drafts and unread state"
+    ]
+  },
+  {
+    "id": "codex-unloaded",
+    "history": [
+      "0545915"
+    ],
+    "problem": "Codex 会话卸载后仍显示运行中、待回答或待审批，上一轮结束事件也可能清除新任务的状态。",
+    "expected": "关闭和卸载清理相关写入者、问题和审批。迟到的完成事件只结束匹配轮次，不能将未知结果标为成功。",
+    "checks": [
+      "xw-code-host/test/write-control.test.ts#alone retires the writer, pending questions and approvals before the next send",
+      "xw-code-host/test/write-control.test.ts#a completion racing turn/start retires only the matching turn, even after a disconnect",
+      "xw-code-web/app/scripts/smoke-lib.mjs#Codex status-only endings clear stale controls, approvals and questions without claiming unloaded work finished",
+      "xw-code-web/app/scripts/smoke-lib.mjs#Codex stream handles a terminal quota before start acknowledgement without interrupting the next turn"
+    ]
+  },
+  {
+    "id": "search-navigation",
+    "history": [
+      "0545915"
+    ],
+    "problem": "调整会话来源顺序后输入关键词仍停留在排序模式，折叠项目还可能隐藏运行中的工作。",
+    "expected": "键入关键词回到搜索结果，折叠项目仍可看到运行项。快捷键聚焦搜索，上下键选择，回车打开正确会话。",
+    "checks": [
+      "xw-code-web/scripts/e2e-session-folds.mjs#Sessions / deep navigation, search and keyboard intent",
+      "xw-code-web/scripts/e2e-session-folds.mjs#Sessions / running jobs, searching from sort mode and keyboard navigation"
+    ],
+    "manual": "用 Ctrl+K 或 ⌘+K 打开搜索，输入中文并用回车确认候选，随后用方向键选中结果并打开。检查选词阶段未误开会话。"
+  },
+  {
+    "id": "composer-resize",
+    "history": [
+      "0545915",
+      "4c4a4fb"
+    ],
+    "problem": "缩放窗口后多行草稿高度未重新计算。阅读上文时编辑输入框可能把聊天突然拉回底部。",
+    "expected": "根据新宽度重新换行。原来位于底部时继续跟随，主动向上翻阅后保留阅读位置。",
+    "checks": [
+      "xw-code-web/scripts/e2e-session-folds.mjs#Composer / resizing drafts, session-specific controls and delayed replies",
+      "xw-code-web/scripts/composer-chat.mjs#field.clientHeight > h && field.scrollHeight <= field.clientHeight + 1",
+      "xw-code-web/scripts/composer-chat.mjs#assert.ok(Math.abs(await page.$eval('.chat-scroll', el => el.scrollTop) - 150) <= 2)"
+    ]
+  },
+  {
+    "id": "feedback-actions",
+    "history": [
+      "0545915",
+      "4c4a4fb",
+      "81d8a0d"
+    ],
+    "problem": "快速点击反馈按钮可能重复提交，失败后丢失原选择。上一条命令的迟到回复也可能关闭后来打开的菜单。",
+    "expected": "仅支持反馈的消息显示操作，提交中阻止重复请求。失败后恢复上次选择，新菜单不受旧命令影响。",
+    "checks": [
+      "xw-code-web/scripts/e2e-session-folds.mjs#Composer / resizing drafts, session-specific controls and delayed replies",
+      "xw-code-web/scripts/composer-chat.mjs#assert.ok(await page.$(up + '[aria-pressed=true]:enabled'))",
+      "xw-code-web/scripts/composer-chat.mjs#a late command cannot dismiss a newer menu"
+    ]
+  },
+  {
+    "id": "settings-after-save",
+    "history": [
+      "0545915"
+    ],
+    "problem": "修改本机端口或账号后，设置页仍显示上个服务的电脑列表，或错误展示远程工作区的设备。",
+    "expected": "按已保存的新地址和账号重新读取，忽略切换前仍在途的旧目录。远程工作区和本机管理信息保持分离。",
+    "checks": [
+      "xw-code-desktop/verify/desktop-workspace.test.cjs#local settings follow the newly saved address and login before the old workspace reloads",
+      "xw-code-desktop/verify/desktop-workspace.test.cjs#local configuration from a remote workspace keeps its account and never exposes the local Relay directory",
+      "xw-code-desktop/verify/desktop-workspace.test.cjs#a pending local directory read cannot overwrite the current login after a restart",
+      "xw-code-desktop/verify/run-verify.mjs#computer settings follow the saved login before returning to the workspace"
+    ]
+  },
+  {
+    "id": "deferred-installer",
+    "history": [
+      "0545915"
+    ],
+    "problem": "暂缓安装已下载的候选版后，用户可能无法继续检查更新，或在新版本已发布后误装旧包。",
+    "expected": "保留手动检查入口。发现新版本时更新提示，离线时保留可用包，重新安装仍需用户确认。",
+    "checks": [
+      "xw-code-desktop/verify/desktop-updater.test.cjs#a deferred download can be rechecked without installing an obsolete RC or losing it offline",
+      "xw-code-desktop/verify/desktop-updater.test.cjs#a newer release supersedes a failed install and removes its old package",
+      "xw-code-desktop/verify/settings-updates.test.cjs#About keeps a manual check for a deferred installer and displays the updated offer"
+    ]
+  },
+  {
+    "id": "logout-notifications",
+    "history": [
+      "0545915"
+    ],
+    "problem": "退出登录时推送提供方无法退订，系统通知区仍可能显示上一账号的审批和完成提醒。",
+    "expected": "退订失败也清除当前注册中已显示的通知，退出登录同时清除本地会话预览。",
+    "checks": [
+      "xw-code-web/scripts/e2e-pwa-shell.mjs#await page.waitForFunction(async () => window.unsubscribeAttempted",
+      "xw-code-web/app/scripts/smoke-lib.mjs#history previews survive reopening, exclude payloads, expire and invalidate other tabs on logout"
+    ],
+    "manual": "在测试浏览器接收两种通知。模拟退订失败后退出登录，检查系统通知中心不再显示旧提醒，重新登录其他账号不显示旧预览。"
+  },
+  {
+    "id": "computer-overview",
+    "history": [],
+    "baseline": "81d8a0d",
+    "problem": "单台电脑概览堆叠额度、版本、数据量和多组开关，设置中却缺少这些内容。",
+    "expected": "概览只显示电脑身份、连接状态和连接操作。名称、来源、Claude、额度、通道和版本集中在设置，原生设置对准同一设备。",
+    "checks": [
+      "xw-code-desktop/verify/run-verify.mjs#computer overview hides account and transport details",
+      "xw-code-web/scripts/e2e-session-folds.mjs#native computer settings open only the requested account and computer",
+      "xw-code-desktop/verify/desktop-workspace.test.cjs#managed computer actions require an attached view",
+      "xw-code-web/scripts/e2e-first-connection.mjs#assert.equal(await page.$(centered + ' [data-testid=account-quota]'), null)"
+    ],
+    "manual": "查看已连接和离线电脑，确认进入设置后才会显示额度。切换到另一台电脑设置，核对名称与来源不会相互覆盖。"
+  },
+  {
+    "id": "service-rail",
+    "history": [],
+    "baseline": "81d8a0d",
+    "problem": "未开自建服务时左侧出现服务按钮，让人误以为必须先开服务。",
+    "expected": "停止、未配置或仅供本机的工作区隐藏服务入口。已开启的自建服务可从侧栏查看，关闭后不残留浮层。",
+    "checks": [
+      "xw-code-desktop/verify/run-verify.mjs#remote Relay online, stopped local server is hidden",
+      "xw-code-web/scripts/e2e-session-folds.mjs#quota and local service popovers follow their own rail buttons",
+      "xw-code-web/scripts/e2e-session-folds.mjs#an old popover must not reopen after service startup"
+    ]
+  },
+  {
+    "id": "one-computer",
+    "history": [],
+    "baseline": "81d8a0d",
+    "problem": "打开本机 Agent 需要先选择服务架构，已配对电脑还可能启动第二套服务或跳到其他电脑。",
+    "expected": "首次仅在本机创建工作区，已启用服务时复用它。已有配对按地址、账号和设备进入，暂停不自启，找不到设备时可重试或手选。",
+    "checks": [
+      "xw-code-desktop/verify/desktop-workspace.test.cjs#use this computer resolves the existing pairing once",
+      "xw-code-desktop/verify/desktop-workspace.test.cjs#computer routing never resumes a paused share",
+      "xw-code-desktop/verify/desktop-workspace.test.cjs#after unpairing, local open reuses the Relay",
+      "xw-code-desktop/verify/desktop-workspace.test.cjs#after unpairing a running LAN service",
+      "xw-code-web/scripts/e2e-session-folds.mjs#paired computer uses one account-bound selection on login, restore and retry",
+      "xw-code-desktop/verify/run-verify.mjs#one click opens a private loopback workspace",
+      "xw-code-desktop/verify/run-verify.mjs#restart reopens the same private workspace"
+    ],
+    "manual": "从全新配置进入本机，退出后重开并核对设备身份。另用配对配置打开同一台电脑，更换账号、暂停共享各试一次，确认没有新增服务或自动恢复共享。"
+  },
+  {
+    "id": "service-resume",
+    "history": [],
+    "baseline": "81d8a0d",
+    "problem": "更新、覆盖安装或启动竞态可能丢失已开启的服务，主动停用与意外退出也容易混淆。",
+    "expected": "原配置目录内保存启动意图与备份，分开恢复前台工作区和后台服务。主动停止、仅连接、已暂停和配置损坏均不应新增监听。",
+    "checks": [
+      "xw-code-desktop/verify/workspace-resume.test.cjs#a reinstall retains the current profile",
+      "xw-code-desktop/verify/workspace-resume.test.cjs#a LAN listener requires an explicit start in the primary or backup preferences",
+      "xw-code-desktop/verify/workspace-resume.test.cjs#a failed stop write leaves the local workspace",
+      "xw-code-desktop/verify/workspace-resume.test.cjs#a failed stop backup is repaired by the next preference save",
+      "xw-code-desktop/verify/workspace-resume.test.cjs#legacy recovery requires confirmed local setup",
+      "xw-code-desktop/verify/workspace-resume.test.cjs#Windows and macOS draw recovery first",
+      "xw-code-desktop/verify/windows-workspace-upgrade.mjs#PASS version migration retained",
+      "xw-code-desktop/verify/workspace-resume.test.cjs#a remote workspace and its independent local service both survive",
+      "xw-code-desktop/verify/workspace-resume.test.cjs#an explicit stop cancels startup",
+      "xw-code-desktop/verify/windows-update.test.cjs#NSIS helper launches the installer and updated app"
+    ],
+    "manual": "在可丢弃的测试机分别从运行、停止和远端前台升级，核对原端口、账号、设备、登录会话及主题。不要在日常安装上测试卸载。"
+  },
+  {
+    "id": "local-defaults",
+    "history": [],
+    "baseline": "81d8a0d",
+    "problem": "使用本机 Claude 桌面 Code 会话和 Codex 终端续聊需要多次手动配置。",
+    "expected": "仅回环且没有既有选择时自动检测。沿用只读或停用，工具请求保留审批，终端不可用仍可用普通 Codex。对外共享不继承本机自动权限。",
+    "checks": [
+      "xw-code-desktop/verify/desktop-workspace.test.cjs#loopback Claude uses the available desktop mode",
+      "xw-code-desktop/verify/desktop-workspace.test.cjs#loopback Claude honors persistent opt-out",
+      "xw-code-desktop/verify/desktop-workspace.test.cjs#loopback defaults fail closed",
+      "xw-code-desktop/verify/desktop-workspace.test.cjs#Codex terminal defaults to loopback only",
+      "xw-code-desktop/verify/desktop-workspace.test.cjs#automatic Codex terminal failures leave ordinary Host continuation available",
+      "xw-code-desktop/verify/desktop-workspace.test.cjs#automatic Codex terminal respects an external runtime",
+      "xw-code-desktop/verify/desktop-workspace.test.cjs#a live publication locks Codex terminal changes until paused",
+      "xw-code-desktop/verify/desktop-workspace.test.cjs#Codex terminal settings explain the publication lock",
+      "xw-code-desktop/verify/windows-claude-default.mjs#PASS automatic local Claude-3p discovery",
+      "xw-code-desktop/verify/run-verify.mjs#automatic Codex continuation follows the draft network scope"
+    ],
+    "manual": "使用合成 Code 索引分别验证只读、文本和 ACP。停用并重启，再切换到局域网和配对账号，核对本机的自动许可没有带过去。"
+  }
+]

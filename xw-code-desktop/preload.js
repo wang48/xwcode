@@ -274,6 +274,12 @@ if (process.isMainFrame) contextBridge.exposeInMainWorld('desktopSettings', {
       ipcRenderer.on('desktop:managed-host-removed', listener)
       return () => ipcRenderer.removeListener('desktop:managed-host-removed', listener)
     },
+    takeWorkspaceComputer: account => ipcRenderer.invoke('desktop:take-workspace-computer', account),
+    onOpenWorkspaceComputer: callback => {
+      const listener = (_event, target) => callback(target)
+      ipcRenderer.on('desktop:open-workspace-computer', listener)
+      return () => ipcRenderer.removeListener('desktop:open-workspace-computer', listener)
+    },
   }),
   reportPendingDrafts: pending => ipcRenderer.send('desktop:workspace-drafts', pending === true),
   ...(!settingsDocument && (process.platform === 'win32' || process.platform === 'darwin') && { reportUnreadCount }),
@@ -332,6 +338,7 @@ if (process.isMainFrame && process.argv.includes('--xw-login-servers')) {
 if (location.protocol === 'file:' && location.pathname.endsWith('/index.html')) {
   contextBridge.exposeInMainWorld('desktopClient', {
     status: () => ipcRenderer.invoke('desktop:home-status'),
+    openThisComputer: () => ipcRenderer.invoke('desktop:open-this-computer'),
     openConsole: () => ipcRenderer.invoke('desktop:home-console'),
     connect: address => ipcRenderer.invoke('desktop:connect-remote', address),
     settings: () => openSettings(),
@@ -351,6 +358,8 @@ if (location.protocol === 'file:' || (!location.pathname.startsWith('/__dsh_cons
   ...(settingsDocument && process.isMainFrame ? {
     setDshPaused: paused => ipcRenderer.invoke('desktop:set-dsh-paused', paused),
     getManagedHosts: () => ipcRenderer.invoke('desktop:managed-hosts'),
+    openThisComputer: () => ipcRenderer.invoke('desktop:open-this-computer'),
+    openManagedComputer: (section, action) => ipcRenderer.invoke('desktop:open-managed-computer', section, action),
     getHostSharing: () => ipcRenderer.invoke('desktop:host-sharing'),
     changeHostSharing: (action, target) => ipcRenderer.invoke('desktop:change-host-sharing', action, target),
     setClaudeDesktop: (action, token) => ipcRenderer.invoke('desktop:set-claude-desktop', action, token),

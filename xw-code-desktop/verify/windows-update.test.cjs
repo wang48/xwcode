@@ -37,6 +37,8 @@ const inspectStreams = `
     [System.Runtime.InteropServices.DllImport("kernel32.dll")]
     static extern uint GetFileType(IntPtr handle);
     static void RecordStreams(string dir, string label) {
+        if (label == "stdio") File.WriteAllText(Path.Combine(dir, "relaunch-profile"),
+            Environment.GetEnvironmentVariable("DSH_DESKTOP_USER_DATA") ?? "");
         File.WriteAllText(Path.Combine(dir, label), String.Join(",", new uint[] {
             GetFileType(GetStdHandle(-10)), GetFileType(GetStdHandle(-11)), GetFileType(GetStdHandle(-12))
         }));
@@ -105,6 +107,7 @@ async function checkRelaunch(dir, expected) {
     if (!result) await delay(100)
   }
   assert.equal(result, expected)
+  assert.equal(await fs.readFile(path.join(dir, 'relaunch-profile'), 'utf8'), dir)
   assert.match(await fs.readFile(path.join(dir, 'stdio'), 'utf8'), /^[02],[02],[02]$/,
     'stdin, stdout and stderr must not inherit a pipe from the exited update broker')
 }

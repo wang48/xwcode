@@ -48,6 +48,12 @@
   line-height: 1.4;
 }
 .computer-start .btn-primary { height: auto; font-weight: 550; }
+.computer-start .local-start { width: min(100%, 388px); }
+.local-start .connected-devices { height: clamp(86px, 19vh, 165px); margin-bottom: 16px; }
+.local-start .own-computer-name { margin-top: 9px; overflow-wrap: anywhere; }
+.local-start p[role="alert"] { overflow-wrap: anywhere; margin-block: 12px; }
+.local-start .start-link { font-size: 13px; }
+.local-start .start-option { text-align: start; }
 .computer-start .start-link { color: var(--text-secondary); margin-top: 5px; }
 .start-group h2 {
   display: flex;

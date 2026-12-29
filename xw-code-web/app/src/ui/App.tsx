@@ -80,6 +80,8 @@ export function App({ client, isMock }: AppProps) {
   const theme = useTheme()
   const desktopHome = 'desktopClient' in window
   const settings = window.desktopSettings
+  const takeWorkspaceComputer = settings?.takeWorkspaceComputer
+  const requestedComputer = useRef<string | null | undefined>(undefined)
   const loginIntent = useRef(!desktopHome && settings?.onReadHostDirectory ? desktopLoginIntent(location.hash) : undefined)
   const finishLoginIntent = useCallback(() => {
     const intent = loginIntent.current
@@ -135,6 +137,8 @@ export function App({ client, isMock }: AppProps) {
   const [currentHost, setCurrentHost] = useState<RemoteHostInfo | undefined>(undefined)
   const [catalogs, setCatalogs] = useState<Record<string, CatalogSnapshot>>({})
   const [pickerMode, setPickerMode] = useState<'session-scope' | 'sidebar'>()
+  const [pickerTarget, setPickerTarget] = useState<{ id: string, revision: number }>()
+  const pickerRevision = useRef(0)
   const [hostFilter, setHostFilter] = useState<HostFilter>('all')
   const [switchingHostId, setSwitchingHostId] = useState<string | undefined>(undefined)
   const [failedSwitch, setSwitchError] = useState<{ host: RemoteHostInfo; message?: string }>()
@@ -220,6 +224,7 @@ export function App({ client, isMock }: AppProps) {
   }, [account, active?.state, active?.host.deviceId])
 
   const cancelHostIntent = useCallback(() => {
+    requestedComputer.current = undefined
     ++hostOperation.current
     ++directoryRequest.current
     fetchingHosts.current = undefined
@@ -263,6 +268,9 @@ export function App({ client, isMock }: AppProps) {
 
   const loadHosts = useCallback(async (resume?: AccountInfo, background = false, restoreView = false): Promise<void> => {
     const request = ++directoryRequest.current
+    // Keep an explicit device selection across directory retries. Never
+    // substitute the last-used computer when the pairing doesn't match.
+    const own = resume && requestedComputer.current
     const device = client.getDeviceId?.()
     const requested = notificationTarget.current
     const notification = resume?.serverUrl === location.origin && requested?.deviceId === device ? requested : undefined
@@ -271,7 +279,7 @@ export function App({ client, isMock }: AppProps) {
       clearLaunchHash()
     }
     const saved = resume && device && standalone() ? readResume(resume, device) : undefined
-    const lastHost = resume && !loginIntent.current?.add ? readChoice(hostKey(resume)) : null
+    const lastHost = own !== undefined ? own : (resume && !loginIntent.current?.add ? readChoice(hostKey(resume)) : null)
     const preview = restoreView && saved && saved.host.deviceId === (notification?.hostId ?? lastHost) ? saved : undefined
     if (preview) {
       setCurrentHost(preview.host)
@@ -288,7 +296,7 @@ export function App({ client, isMock }: AppProps) {
       // A local service may be accepting logins while its computer is unavailable.
       // A working directory never requires a new login just to start that computer.
       const requestedId = notification?.hostId ?? lastHost
-      const local = requestedId === null && 'desktopLocalLogin' in window
+      const local = own !== null && requestedId === null && 'desktopLocalLogin' in window
         ? await window.desktopShell?.getHostStatus().catch(() => undefined) : undefined
       if (request !== directoryRequest.current) return
       const unavailable = local?.localHost === false ? '这台电脑有其他共享设置，请点「管理」查看。'
@@ -301,6 +309,14 @@ export function App({ client, isMock }: AppProps) {
       setLocalNotice(unavailable)
       if (resume) {
         setReconnectError(null)
+        if (own === null) {
+          requestedComputer.current = undefined
+          setRetryDirectory(false)
+          setConnection(client.getState())
+          setHostsError('本机配对信息已变化，请确认登录的是配对账号，或手动选择电脑。')
+          setPhase('hosts')
+          return
+        }
         const id = requestedId ?? (unavailable ? undefined : local?.hostDeviceId)
         const target = list.find(host => host.deviceId === id)
         if (local && !unavailable && !target?.online) {
@@ -310,6 +326,7 @@ export function App({ client, isMock }: AppProps) {
           return
         }
         if (target) {
+          requestedComputer.current = undefined
           setRetryDirectory(false)
           setCurrentHost(target)
           if (saved?.host.deviceId === target.deviceId && (saved.host.identityKey !== target.identityKey || saved.host.membershipId !== target.membershipId)) {
@@ -333,7 +350,8 @@ export function App({ client, isMock }: AppProps) {
             setCurrentHost(undefined)
             setPendingSessionId(undefined)
           }
-          const reason = notification ? '暂时找不到通知对应的电脑。' : '暂时找不到上次使用的电脑。请重试或选择其他电脑。'
+          const reason = notification ? '暂时找不到通知对应的电脑。'
+            : own ? '配对账号中暂时找不到这台电脑。请重试或选择其他电脑。' : '暂时找不到上次使用的电脑。请重试或选择其他电脑。'
           setHostsError(reason)
           setReconnectError(reason)
           setRetryDirectory(true)
@@ -368,7 +386,9 @@ export function App({ client, isMock }: AppProps) {
     if (loginIntent.current?.add && settings && !hostsLoading && !hostsError) {
       const intent = finishLoginIntent()
       void settings.open(intent?.fromSettings ? 'hosts-join' : 'join').catch(() => setHostsError('请打开「设置 → 我的电脑」添加这台电脑。'))
-    } else if (previous && (['hosts', 'join', 'invite', 'setup', 'hosts-join', 'hosts-setup', 'invite-setup'].includes(previous) || previous.startsWith('hosts/'))) {
+    } else if (previous && !hostsLoading && (['hosts', 'join', 'invite', 'setup', 'hosts-join', 'hosts-setup', 'invite-setup'].includes(previous) || previous.startsWith('hosts/'))) {
+      // A native selection already reads the current directory. A second
+      // refresh here would invalidate it when both events arrive together.
       void loadHosts(retryDirectory ? account : undefined, true)
     }
   }, [settings, settingsSection, phase, account, hostsLoading, hostsError, retryDirectory, loadHosts, finishLoginIntent])
@@ -419,6 +439,9 @@ export function App({ client, isMock }: AppProps) {
         }
         setAccount(restored)
         setLoginError(undefined)
+        const own = await takeWorkspaceComputer?.(restored.account).catch(() => null)
+        if (cancelled) return
+        requestedComputer.current = own
         await loadHosts(restored, false, true)
       } catch (error) {
         if (cancelled) return
@@ -429,7 +452,7 @@ export function App({ client, isMock }: AppProps) {
     return () => {
       cancelled = true
     }
-  }, [client, desktopHome, loadHosts])
+  }, [client, desktopHome, loadHosts, takeWorkspaceComputer])
 
   const handleLogin = useCallback(
     async (input: LoginInput): Promise<void> => {
@@ -440,6 +463,7 @@ export function App({ client, isMock }: AppProps) {
         setAccount(nextAccount)
         setLoginHint(undefined)
         rememberChoice('remote.skipLocalLogin', '')
+        requestedComputer.current = await takeWorkspaceComputer?.(nextAccount.account).catch(() => null)
         await loadHosts(nextAccount)
       } catch (error) {
         setLoginError(errorMessage(error))
@@ -447,12 +471,13 @@ export function App({ client, isMock }: AppProps) {
         setLoggingIn(false)
       }
     },
-    [client, loadHosts],
+    [client, loadHosts, takeWorkspaceComputer],
   )
 
   const handleConnect = useCallback(
     async (host: RemoteHostInfo, keepPickerOpen = false): Promise<void> => {
       if (switching.current) return
+      requestedComputer.current = undefined
       ++directoryRequest.current
       setHostsLoading(false)
       setRetryDirectory(false)
@@ -696,6 +721,42 @@ export function App({ client, isMock }: AppProps) {
     }
   }), [settings, client, activeClient, readHostDirectory, currentHost?.deviceId])
 
+  // Settings uses account-scoped routes. Recheck the active account and use
+  // the current directory rather than carrying a connection or credentials
+  // across the native view boundary.
+  useEffect(() => settings?.onOpenWorkspaceComputer?.(target => {
+    const { endpoint, account: owner, deviceId, action } = target
+    if (!account || endpoint !== account.serverUrl || owner !== account.account || !deviceId) return
+    cancelHostIntent()
+    const request = ++directoryRequest.current
+    setHostsLoading(true)
+    void readHostDirectory().then(list => {
+      if (request !== directoryRequest.current) return
+      const host = list.find(item => item.deviceId === deviceId)
+      if (!host) throw new Error('这台电脑已从当前账号移除。')
+      setHosts(list)
+      setHostsError(undefined)
+      setPickerMode(undefined)
+      if (action === 'settings') {
+        setPickerTarget({ id: deviceId, revision: ++pickerRevision.current })
+        setPhase('hosts')
+      } else {
+        setPickerTarget(undefined)
+        void switchHost(host, { filter: deviceId })
+      }
+    }).catch(error => {
+      if (request !== directoryRequest.current) return
+      setHostsError(connectionIssue(error, 'directory'))
+      setPhase('hosts')
+    }).finally(() => {
+      if (request === directoryRequest.current) setHostsLoading(false)
+    })
+  }), [settings, account, cancelHostIntent, readHostDirectory, switchHost])
+
+  useEffect(() => {
+    if (phase !== 'hosts') setPickerTarget(undefined)
+  }, [phase])
+
   useEffect(() => settings?.onManagedHostRemoved?.(({ endpoint, account: owner, deviceId }) => {
     if (!account || account.serverUrl !== endpoint || account.account !== owner) return
     // Ignore any directory request started before the removal was confirmed.
@@ -781,6 +842,7 @@ export function App({ client, isMock }: AppProps) {
       onConsumePendingSession={consumePendingSession}
       onDismissSwitchError={() => setSwitchError(undefined)}
       onOpenHostPicker={mode => {
+        setPickerTarget(undefined)
         setPickerMode(mode)
         if (desktopHome) location.hash = addressDialog ? '' : 'connect'
         else if (!account) setPhase('login')
@@ -798,6 +860,8 @@ export function App({ client, isMock }: AppProps) {
     />
     {phase === 'hosts' && (
       <HostPicker
+        key={pickerTarget?.revision}
+        openSettingsFor={pickerTarget?.id}
         fromSidebar={pickerMode === 'sidebar'}
         account={account}
         channels={channels}

@@ -132,16 +132,12 @@ export function HostDetails({ host, platform, deviceLabel, preferences, catalog,
         <small title={host.deviceId}>{settingsOpen ? name + ' · ' : ''}{platform} · {deviceLabel}</small>
       </div>
       {!settingsOpen && <button type="button" className="host-detail-settings" data-testid="host-details-settings"
-        onClick={onSettings}><IconSettings size={16}/>设置</button>}
+        title="电脑设置、账户额度和连接详情" onClick={onSettings}><IconSettings size={16}/>设置</button>}
     </header>
-    <div className="host-detail-body" key={settingsOpen ? 'settings' : 'overview'}>
+    <div className="host-detail-body" key={settingsOpen ? 'settings' : 'overview'}
+      data-testid={settingsOpen ? 'host-settings-page' : 'host-overview'}>
       {error}
-      {client && !switchingHost && <ClaudeDesktopSetup hostId={host.deviceId} inDetails onError={setManageError} />}
-      {manageError && <div className="banner-error" role="alert">{manageError}</div>}
-      {settingsOpen ? <>
-        <HostPreferencesForm host={host} preferences={preferences} catalog={catalog} onSave={onSave} onBack={onBack} />
-        <HostInfo key={host.deviceId} host={host} connected={!!client} capabilities={capabilities} onDismiss={onDismiss} />
-      </> : client ? <HostAccountQuota client={client} provider={provider} onProviderChange={setProvider} /> : <div className="host-quota-unavailable">
+      {!client && <div className="host-quota-unavailable">
         {(connecting || !error) && <p role="status">{connecting ? '正在连接电脑…' : onDisconnect ? '连接已中断。请检查这台电脑的网络，并保持 XW Code 运行。'
           : canConnect ? '连接后就能查看这台电脑的会话和账户额度。' : '这台电脑已离线。请唤醒电脑，检查网络，并打开 XW Code。'}</p>}
         {canConnect ? <button type="button" className="btn-primary" data-testid="host-details-connect"
@@ -149,9 +145,24 @@ export function HostDetails({ host, platform, deviceLabel, preferences, catalog,
           : <button type="button" className="btn-primary" data-testid="host-details-refresh"
             disabled={checking || switchingHost} onClick={onRefresh}>{checking ? '正在检查…' : '重新检查'}</button>}
       </div>}
-      {client && <HostTransport client={client} hostId={host.deviceId} />}
-      {!settingsOpen && onDisconnect && <button type="button" className="btn-ghost host-disconnect" disabled={switchingHost}
-        data-testid="host-details-disconnect" onClick={onDisconnect}>断开这台电脑</button>}
+      {settingsOpen ? <>
+        {client && !switchingHost && <ClaudeDesktopSetup hostId={host.deviceId} inDetails onError={setManageError} />}
+        {manageError && <div className="banner-error" role="alert">{manageError}</div>}
+        <HostPreferencesForm host={host} preferences={preferences} catalog={catalog} onSave={onSave} onBack={onBack} />
+        {client && <HostAccountQuota client={client} provider={provider} onProviderChange={setProvider} />}
+        {client && <HostTransport client={client} hostId={host.deviceId} />}
+        <HostInfo key={host.deviceId} host={host} connected={!!client} capabilities={capabilities} onDismiss={onDismiss} />
+      </> : <>
+        {client && <div className="host-overview-status">
+          <span>连接状态</span>
+          <span className="connection-indicator" data-state="connected" role="status">
+            <span className="state-dot" aria-hidden="true" />
+            <span>已连接<HostTransport compact client={client} hostId={host.deviceId} /></span>
+          </span>
+        </div>}
+        {onDisconnect && <button type="button" className="btn-ghost host-disconnect" disabled={switchingHost}
+          data-testid="host-details-disconnect" onClick={onDisconnect}>断开这台电脑</button>}
+      </>}
     </div>
   </section>
 }

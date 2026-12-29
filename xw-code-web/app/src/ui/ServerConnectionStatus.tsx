@@ -18,7 +18,7 @@ function useLocalService(open: boolean) {
   const [refreshing, setRefreshing] = useState(false)
   const refresh = useRef<() => void>(undefined)
   const readLocal = window.desktopSettings?.localServerState
-  const readDetails = open ? window.desktopSettings?.localServiceInfo : undefined
+  const readDetails = open || !readLocal ? window.desktopSettings?.localServiceInfo : undefined
   useEffect(() => {
     if (!readLocal && !readDetails) return
     let active = true
@@ -41,11 +41,13 @@ function useLocalService(open: boolean) {
     void check()
     const timer = window.setInterval(check, 5000)
     document.addEventListener('visibilitychange', check)
+    window.addEventListener('focus', check)
     return () => {
       active = false
       refresh.current = undefined
       window.clearInterval(timer)
       document.removeEventListener('visibilitychange', check)
+      window.removeEventListener('focus', check)
     }
   }, [open, readLocal, readDetails])
   return { info, refreshing, refresh }
@@ -61,10 +63,21 @@ export function ServerConnectionStatus({ health, serviceSelected, beforeOpen }: 
   const trigger = useRef<HTMLButtonElement>(null)
   const panel = useRef<HTMLDivElement>(null)
   const panelId = useId()
-  useHostPopoverPosition(panel, open, trigger)
-  useToolPopup(open, setOpen, false, trigger, panel)
   const settings = window.desktopSettings
   const { info, refreshing, refresh } = useLocalService(open)
+  // Only the desktop rail represents a local service. The Web rail shows
+  // the current server and must keep its offline/reconnect controls.
+  const visible = !settings || (!!info && !info.privateWorkspace && ['online', 'starting', 'error'].includes(info.status))
+  useHostPopoverPosition(panel, open && visible, trigger)
+  useToolPopup(open && visible, setOpen, false, trigger, panel)
+  useEffect(() => {
+    if (visible || !open) return
+    setOpen(false)
+    if (document.activeElement === document.body) {
+      document.querySelector<HTMLButtonElement>('.desktop-rail [data-testid=account-menu]')?.focus({ preventScroll: true })
+    }
+  }, [visible, open])
+  if (!visible) return null
   const local = localStates[info?.status ?? 'unknown']
   const state = settings ? local.state : health.state
   const label = settings ? '自建服务' + local.label : health.label
@@ -111,8 +124,7 @@ export function ServerConnectionStatus({ health, serviceSelected, beforeOpen }: 
             {info.hostOnline !== undefined && <div><dt>这台电脑</dt><dd>{info.hostOnline ? '在线' : '离线'}</dd></div>}
             {info.urls && <div><dt>访问地址</dt><dd>{info.urls.length
               ? info.urls.map(url => <span key={url}>{url}</span>) : '暂无可用地址'}</dd></div>}
-          </dl> : <p>{info?.status === 'stopped' ? '已有登录地址时无需开启。要添加电脑，请打开「我的电脑」。'
-            : info?.status === 'starting' ? '启动完成后将自动刷新。'
+          </dl> : <p>{info?.status === 'starting' ? '启动完成后将自动刷新。'
             : '请刷新状态或在设置中检查自建服务。'}</p>}
           <div className="host-manager-link">
             <button type="button" className="link-btn" data-testid="local-service-settings" onClick={async () => {

@@ -24,10 +24,12 @@ const { createLog, diagnosticOutput } = require('./src/desktop-logs.cjs')
 const { attachUnreadBadge } = require('./src/unread-badge.cjs')
 const { probePort, checkWebPort, networkConfigReader, webOrigin, networkServiceUrls } = require('./src/web-port.cjs')
 const { serverOrigin, restoreWorkspace, sharingOrigin } = require('./src/server-endpoints.cjs')
+const { workspaceResume } = require('./src/workspace-resume.cjs')
 const { sharingStore, publishedEnv, attachUnlock, authorizeHost, readWorkspaceGrant } = require('./src/host-sharing.cjs')
 const { attachHostRtc } = require('./src/host-rtc.cjs')
 const { createHostStarter, hostHealthPatch } = require('./src/host-lifecycle.cjs')
 const { serviceConfig } = require('./src/service-config.cjs')
+const { computerRoute, privateWorkspace, workspaceSelection } = require('./src/computer-access.cjs')
 const { createServiceQueue, waitForHost } = require('./src/service-queue.cjs')
 const { trackHostFiles } = require('./src/host-update.cjs')
 const { checkForUpdates, requestRelease } = require('./src/release-updates.cjs')
@@ -161,6 +163,7 @@ function hostUpdatePending() {
   return Boolean(hostProc && state.hostStatus === 'ready' && hostFilesChanged?.())
 }
 let sharedCodex = null
+let sharedCodexUnavailable = false
 let hostMonitorTimer = null
 let pendingHostStop
 let mainWindow = null
@@ -446,7 +449,7 @@ function killChild(child, name, { gracefulIpc = false } = {}) {
 //   CLAUDE_CODE_EXECUTABLE=<locally installed Claude CLI, resolved at launch>
 // The adapter is never bundled: its @anthropic-ai/claude-agent-sdk dependency is
 // proprietary ("All rights reserved") and must be installed by the user. Without
-// an adapter, only an explicit text/read desktop grant can enable Claude.
+// an adapter, the loopback desktop default or an explicit text/read grant can enable Claude.
 // `DSH_HOST_CLAUDE_ARGS` is intentionally NOT used: the host splits it on spaces, so
 // an install path containing spaces (e.g. "Program Files") would break the adapter.
 // The host supports `--claude-command`/DSH_HOST_CLAUDE_COMMAND as a single resolved
@@ -640,7 +643,7 @@ function currentDesktopConsent() {
   const dataDir = publication ? publication.dataDir : path.join(state.userData, 'host')
   const account = publication ? publication.account : credentials?.account
   if (!dataDir || !account || /[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/u.test(account)) return
-  return desktopConsent(dataDir, credentials, publication)
+  return desktopConsent(dataDir, credentials, publication, state.bindAddress)
 }
 
 // stopHost relinquishes hostProc before the old child has necessarily exited.
@@ -658,7 +661,8 @@ function liveDesktopMode(scope) {
 
 function currentDesktopGrant(consent) {
   const grant = desktopHosts.get(hostProc)
-  if (consent?.mode && grant?.scope === consent.scope && grant.authorizedMode === consent.mode &&
+  if ((consent?.mode || consent?.automatic) && grant?.scope === consent.scope &&
+      grant.authorizedMode === consent.mode && grant.automatic === consent.automatic &&
       grant.owner === hostOwner() && hostProc.exitCode === null) return grant
 }
 
@@ -705,7 +709,7 @@ async function spawnHostProcess(serverPort, entry, mode, extra = {}) {
   const consent = mode === 'real' && currentDesktopConsent()
   let desktop
   if (mode === 'real') {
-    if (sharedCodex) {
+    if (sharedCodex?.running) {
       hostEnv.XW_CODE_CODEX_ENDPOINT = sharedCodex.endpoint
       hostEnv.XW_CODE_CODEX_TOKEN_FILE = sharedCodex.tokenFile
     }
@@ -713,14 +717,14 @@ async function spawnHostProcess(serverPort, entry, mode, extra = {}) {
     if (consent?.mode === 'read') {
       // Restoring read access never requires starting or discovering a CLI.
       if (claudeDesktopInstalled()) desktop = { mode: 'read' }
-    } else if (consent?.mode) {
+    } else if (consent?.mode || consent?.automatic) {
       // Keep the granted writer when a new adapter appears. Never let its
       // automatic discovery turn an existing read grant into tool access.
       desktop = await probeDesktop(claudeDesktopIntegration, consent.mode === 'text' ? '' : adapterEntry)
       if (!liveHostOwner(owner)) return { mode, error: 'server stopped' }
-      if (desktop && desktop.mode !== consent.mode) desktop = { mode: 'read' }
+      if (desktop && !consent.automatic && desktop.mode !== consent.mode) desktop = { mode: 'read' }
     }
-    if (adapterEntry && (!consent?.mode || desktop?.mode === 'acp')) {
+    if (adapterEntry && ((!desktop && !consent?.mode) || desktop?.mode === 'acp')) {
       const claudeNode = resolveNodeExecutable()
       hostEnv.DSH_HOST_CLAUDE_NODE = claudeNode
       hostEnv.DSH_HOST_CLAUDE_COMMAND = adapterEntry
@@ -779,9 +783,9 @@ async function spawnHostProcess(serverPort, entry, mode, extra = {}) {
     ]) : undefined
     // Recheck after asynchronous detection. Installing a CLI or an adapter
     // cannot silently upgrade a previous grant, or disrupt normal CLI sessions.
-    if (desktop && (desktop.mode === consent.mode || desktop.mode === 'read')) {
+    if (desktop && (consent.automatic || desktop.mode === consent.mode || desktop.mode === 'read')) {
       const current = currentDesktopConsent()
-      if (current?.scope === consent.scope && current.mode === consent.mode) {
+      if (current?.scope === consent.scope && current.mode === consent.mode && current.automatic === consent.automatic) {
         hostEnv.XW_CLAUDE_DESKTOP = desktop.mode
         if (desktop.mode !== 'acp') hostEnv.DSH_HOST_CLAUDE = '1'
         if (desktop.mode === 'text') hostEnv.CLAUDE_CODE_EXECUTABLE = desktop.binary
@@ -790,7 +794,8 @@ async function spawnHostProcess(serverPort, entry, mode, extra = {}) {
     child = spawnEmbedded('host', entry, hostEnv, launch)
     hostProc = child
     if (hostEnv.XW_CLAUDE_DESKTOP) {
-      desktopHosts.set(child, { owner, scope: consent.scope, authorizedMode: consent.mode, mode: hostEnv.XW_CLAUDE_DESKTOP })
+      desktopHosts.set(child, { owner, scope: consent.scope, authorizedMode: consent.mode,
+        automatic: consent.automatic, mode: hostEnv.XW_CLAUDE_DESKTOP })
       child.once('exit', () => desktopHosts.delete(child))
       child.once('close', () => desktopHosts.delete(child))
     }
@@ -990,19 +995,39 @@ async function stopServices() {
 async function stopSharedCodex() {
   const owned = sharedCodex
   sharedCodex = null
+  sharedCodexUnavailable = false
   await owned?.stop()
 }
 
+function sharedCodexPreference(network) {
+  const automatic = network.sharedCodex === undefined
+  const enabled = automatic ? !publication && !sharingError && !network.enabled : network.sharedCodex === true
+  return { automatic, enabled }
+}
+
 async function ensureSharedCodex(network, signal) {
-  if (!sharedCodex && network.sharedCodex && !process.env.XW_CODE_CODEX_ENDPOINT) {
+  const { automatic, enabled } = sharedCodexPreference(network)
+  if (sharedCodex || !enabled || process.env.XW_CODE_CODEX_ENDPOINT || process.env.XW_CODE_CODEX_TOKEN_FILE ||
+      process.env.DSH_HOST_CODEX === '0' || process.env.DSH_DESKTOP_DISABLE_EMBEDDED_HOST === '1') return
+  if (automatic && (state.bindAddress !== '127.0.0.1' || resolveHostEntry().mode !== 'real')) return
+  try {
+    signal.throwIfAborted()
     const binary = await resolveSharedCodexBinary(HOST_REAL_ENTRY)
     const port = await getFreePort()
     signal.throwIfAborted()
     sharedCodex = await startSharedCodex({ profile: state.userData, binary, port,
       cwd: hostWorkingDirectory(), onExit: () => {
+        sharedCodexUnavailable = automatic
         if (!shuttingDown) writeStatus({ lastError: '共享 Codex 服务已退出，请重新启动电脑端服务。' })
       } })
     signal.throwIfAborted()
+  } catch (error) {
+    // Older CLIs can still resume sessions over stdio without the optional
+    // authenticated terminal listener. Don't mask a cancelled service change.
+    signal.throwIfAborted()
+    if (!automatic) throw error
+    sharedCodexUnavailable = true
+    appLog('Shared Codex terminal unavailable; using the standard Host runtime.')
   }
 }
 
@@ -1430,6 +1455,9 @@ async function shutdownAndExit(exitCode = 0) {
   updateSchedule?.stop()
   updater.stop()
   appLog('shutting down')
+  // Both an update and a normal quit stop the children. Keep the last
+  // committed choice even if a restart was interrupted or a port was busy.
+  checkpointResume()
   writeStatus({ phase: 'stopping' })
   try {
     tray?.destroy()
@@ -1642,13 +1670,25 @@ function serviceUrls(addresses = localAddresses()) {
   return networkServiceUrls(state, addresses)
 }
 // The first window and later settings views share this desktop appearance.
+const resumeStore = workspaceResume(state.userData, appLog)
 let resumeState = restoreWorkspace()
+let pendingStopSave = false
 function saveResume(patch) {
   const next = { ...resumeState, ...patch }
-  const file = path.join(state.userData, 'resume.json')
-  fs.writeFileSync(file + '.tmp', JSON.stringify(next))
-  fs.renameSync(file + '.tmp', file)
+  // A stop takes effect even when storage is temporarily unavailable. Later
+  // preference changes and the exit checkpoint must carry that same choice.
+  if (patch.running === false) {
+    resumeState = next
+    pendingStopSave = true
+  }
+  resumeStore.save(next, pendingStopSave && !next.running)
   resumeState = next
+  pendingStopSave = false
+}
+function checkpointResume() {
+  if (!pendingStopSave && !resumeState.running && !serverOrigin(resumeState.destination)) return
+  try { saveResume({}) }
+  catch (error) { appLog('Could not save the current workspace: ' + error.message) }
 }
 function workspaceUrl() {
   if (resumeState.destination === 'local' && state.phase === 'ready') return state.url
@@ -1743,14 +1783,17 @@ function confirmDraftLoss(action) {
     buttons: ['保留草稿', '放弃草稿'],
   }) === 1
 }
-function loadWorkspacePage(url, { reload = false, discardDrafts = false, onProceed } = {}) {
+const computerSelection = workspaceSelection()
+function loadWorkspacePage(url, { reload = false, discardDrafts = false, onProceed, computer } = {}) {
   if (!mainWindow && sleepingLogin) {
+    computerSelection.set(computer)
     onProceed?.()
     mainWindow = createWindow(url)
     return
   }
   const navigate = reload || mainWindow.webContents.getURL() !== new URL(url).href
   if (navigate && discardDrafts !== true && !confirmDraftLoss(reload ? '重新加载工作区' : '离开当前工作区')) return false
+  if (navigate) computerSelection.set(computer)
   onProceed?.()
   disposeSettingsView()
   if (!navigate) return mainWindow.webContents.focus()
@@ -1953,6 +1996,31 @@ async function managedHosts(event) {
 }
 ipcMain.handle('desktop:managed-hosts', managedHosts)
 
+// The trusted settings view can point the existing client at the selected
+// computer. Re-read the directory to exclude a login change or stale row.
+ipcMain.handle('desktop:open-managed-computer', async (event, section, action) => {
+  requireManager(event)
+  const view = settingsView
+  const source = managerSection
+  const assertView = () => {
+    requireManager(event)
+    if (!view || view !== settingsView || !settingsAttached || reloadWorkspaceOnReturn ||
+        source !== managerSection || switchingEndpoint || shuttingDown) throw new Error('工作区已变化，请重新打开电脑设置。')
+  }
+  assertView()
+  const directory = await managedHosts(event)
+  assertView()
+  const host = directory.hosts.find(item => item.section === section)
+  if (!host || !section || !directory.account || !['connect', 'settings'].includes(action) ||
+      (section !== source && !(action === 'connect' && host.deviceId === directory.thisHostId &&
+        ['hosts', 'join', 'hosts-join'].includes(source)))) throw new Error('请重新选择这台电脑。')
+  if (action === 'connect' && !host.online) throw new Error('这台电脑还未上线，请稍后重试。')
+  closeSettings()
+  mainWindow.webContents.send('desktop:open-workspace-computer', {
+    endpoint: directory.endpoint, account: directory.account, deviceId: host.deviceId, action,
+  })
+})
+
 function desktopAccess(event, busy = services.busy) {
   // The overview manages this computer even when viewing another service.
   // Details must belong to this Host on the service and account being viewed.
@@ -1963,15 +2031,19 @@ function desktopAccess(event, busy = services.busy) {
   const mode = liveDesktopMode(consent.scope)
   // Reuse the opaque token across settings polls, never across targets or launches.
   const target = { frame: event.senderFrame, section: managerSection, connection: managerConnection,
-    owner: hostOwner(), host: hostProc, scope: consent.scope, grant: consent.mode, mode }
+    owner: hostOwner(), host: hostProc, scope: consent.scope, grant: consent.mode, mode,
+    automatic: consent.automatic, localOnly: consent.localOnly }
   if (!desktopOffer || Object.keys(target).some(key => target[key] !== desktopOffer[key])) {
     desktopOffer = { ...target, token: crypto.randomUUID() }
   }
-  const stopping = Boolean(mode && !consent.mode)
+  const grant = currentDesktopGrant(consent)
+  const automatic = grant?.automatic === true
+  const stopping = Boolean(mode && !consent.mode && !automatic)
   const ready = (state.hostStatus === 'ready' && hostProc) || state.hostStatus === 'error'
-  const catalog = state.hostStatus === 'ready' && currentDesktopGrant(consent)?.catalog
+  const catalog = state.hostStatus === 'ready' && grant?.catalog
   return { section: managerSection, token: desktopOffer.token, enabled: Boolean(consent.mode || mode), mode, stopping,
-    ...(consent.mode === 'read' && mode === 'read' && { canRequestText: true }),
+    ...(automatic && { automatic: true }),
+    ...((consent.mode === 'read' || automatic) && mode === 'read' && { canRequestText: true }),
     ...(catalog && { catalog }), busy: stopping || busy || dshMaintenance.snapshot().changing || !ready }
 }
 
@@ -2011,7 +2083,8 @@ ipcMain.handle('desktop:set-claude-desktop', async (event, action, token) => {
     if (enabled && !desktop) throw new Error('未检测到可用的 Claude 桌面端 Code 项目。')
     const service = publication?.endpoint ?? `本机服务 ${state.url}`
     const account = publication?.account ?? credentials.account
-    const { response } = await dialog.showMessageBox(mainWindow, desktopConfirmation(service, account, desktop?.mode, enabled, requestText))
+    const { response } = await dialog.showMessageBox(mainWindow,
+      desktopConfirmation(service, account, desktop?.mode, enabled, requestText, currentDesktopConsent().localOnly))
     if (response !== 1) return false
     check()
     if (managerSection !== 'hosts') {
@@ -2042,6 +2115,8 @@ ipcMain.handle('desktop:host-sharing', event => {
   requireManager(event)
   return {
     computer: os.hostname(), error: sharingError, local: managerOpenedFromLocal,
+    route: thisComputerRoute(), privateWorkspace: privateWorkspace(readNetworkConfig()),
+    attached: Boolean(settingsView && settingsAttached && !reloadWorkspaceOnReturn),
     claudeDesktop: desktopAccess(event),
     localOnline: !publication && state.hostOnline,
     localOnly: state.phase === 'ready' && state.bindAddress === '127.0.0.1',
@@ -2207,6 +2282,7 @@ function requireServiceWorkspace(event) {
 }
 ipcMain.handle('desktop:local-server-state', event => {
   requireServiceWorkspace(event)
+  if (privateWorkspace(readNetworkConfig())) return 'stopped'
   return localServerState()
 })
 ipcMain.handle('desktop:local-service-info', async event => {
@@ -2225,6 +2301,7 @@ ipcMain.handle('desktop:local-service-info', async event => {
   // addresses in trusted documents and account details in settings only.
   return {
     status, webOnline: Boolean(webOnline), hostOnline: state.hostOnline,
+    ...(privateWorkspace(readNetworkConfig()) && { privateWorkspace: true }),
     urls: webOnline && trustedLoginPage(event) ? serviceUrls() : undefined,
   }
 })
@@ -2252,7 +2329,88 @@ ipcMain.handle('desktop:home-status', event => {
   const network = readNetworkConfig()
   const address = network.enabled && network.address ? network.address : '127.0.0.1'
   return { phase: state.phase, url: state.url, hostOnline: state.hostOnline, defaultAddress: state.url || webOrigin(address, network.port),
-    configured: Boolean(credentials?.password), hasAddresses: resumeState.endpoints.length > 0 }
+    configured: Boolean(credentials?.password), hasAddresses: resumeState.endpoints.length > 0,
+    route: thisComputerRoute(), computer: os.hostname(), privateWorkspace: privateWorkspace(network),
+    restoring: !workspaceRestored && resumeState.running && resumeState.destination === 'local' && !shuttingDown }
+})
+function thisComputerRoute() {
+  return computerRoute({ publication, sharingError, ready: state.phase === 'ready', network: readNetworkConfig() })
+}
+ipcMain.handle('desktop:take-workspace-computer', (event, account) => {
+  if (!isClientWorkspace(event) || typeof account !== 'string') return
+  const url = event.senderFrame.url.split('#')[0]
+  const id = computerSelection.take(url, account)
+  if (id === undefined) return
+  if (!id) return null
+  if (publication) {
+    if (publication.enabled && publication.deviceId === id && publication.account === account &&
+        url === publication.endpoint + clientPrefix + 'index.html') return id
+  } else if (!sharingError && isReadyWorkspace(event) && url === state.url + '/' &&
+      credentials.account === account && state.hostDeviceId === id) return id
+  return null
+})
+// The local Web and Relay can stay running while the Host belongs to a
+// paired account. After revocation, an explicit local open only needs to
+// bring back the Host, keeping the workspace origin and credentials intact.
+async function retryWorkspaceHost(signal) {
+  const owner = hostOwner()
+  if (!liveHostOwner(owner)) throw new Error('请先检查本机服务或共享状态。')
+  await ensureSharedCodex(readNetworkConfig(), signal)
+  signal.throwIfAborted()
+  if (!liveHostOwner(owner)) throw new Error('本机连接方式已变化，请重试。')
+  return waitForHost(startEmbeddedHost(), signal)
+}
+
+ipcMain.handle('desktop:open-this-computer', async event => {
+  const fromSettings = isManagerFrame(event)
+  const check = () => {
+    if (fromSettings) requireManager(event)
+    else {
+      requireHome(event)
+      if (settingsView) throw new Error('请先返回主页。')
+    }
+    if (switchingEndpoint || shuttingDown) throw new Error('工作区正在切换，请稍后再试。')
+  }
+  check()
+  const route = thisComputerRoute()
+  if (route === 'paused' || route === 'locked') return openServerManager('hosts')
+  if (route === 'network') return openServerManager(fromSettings ? 'hosts-setup' : 'setup')
+  if (route === 'paired') {
+    const { endpoint, account, deviceId } = publication
+    const url = endpoint + clientPrefix + 'index.html'
+    if (mainWindow.webContents.getURL().split('#')[0] === url) {
+      throw new Error('请确认已登录配对账号，然后在电脑列表中选择这台电脑。')
+    }
+    return loadWorkspacePage(url, { computer: { url, account, deviceId },
+      onProceed: () => saveResume({ destination: endpoint }) })
+  }
+  if (services.busy) throw new Error('本机工作区正在启动，请稍候。')
+  if (route === 'running' && (!hostProc || state.hostStatus === 'starting')) {
+    // Never resume a LAN-facing Host implicitly after an account change.
+    if (state.bindAddress !== '127.0.0.1' || readNetworkConfig().enabled) return openServerManager('tools')
+    await changeServices(async signal => {
+      check()
+      if (thisComputerRoute() !== 'running') throw new Error('本机连接方式已变化，请重试。')
+      if (!hostProc || state.hostStatus === 'starting') await retryWorkspaceHost(signal)
+    })
+  }
+  if (route === 'private') {
+    await changeServices(async signal => {
+      const previous = readNetworkConfig()
+      // Reserve a stable origin after first use. An explicit server port
+      // belongs to the user's configuration and is never silently changed.
+      const port = credentials.password ? previous.port : await getFreePort()
+      check()
+      if (thisComputerRoute() !== 'private') throw new Error('本机连接方式已变化，请重试。')
+      await applyServerConfig(signal, { ...previous, enabled: false, address: '', port, privateWorkspace: true }, true)
+    })
+  }
+  check()
+  if (thisComputerRoute() !== 'running') throw new Error('本机工作区暂不可用，请检查设置。')
+  const url = state.url + '/'
+  return loadWorkspacePage(url, { reload: reloadWorkspaceOnReturn,
+    computer: state.hostDeviceId && hostProc ? { url, account: credentials.account, deviceId: state.hostDeviceId } : undefined,
+    onProceed: () => saveResume({ destination: 'local' }) })
 })
 ipcMain.handle('desktop:home-console', event => {
   requireHome(event)
@@ -2290,7 +2448,11 @@ ipcMain.handle('desktop:settings-menu', event => {
 ipcMain.handle('desktop:server-info', event => {
   requireManager(event)
   const addresses = localAddresses()
-  return { url: state.url, urls: serviceUrls(addresses), instanceKind, phase: state.phase, error: state.lastError, account: credentials.account, passwordSet: Boolean(credentials.password), hostOnline: state.hostOnline, hostEnabled: liveHostOwner(hostOwner()), network: readNetworkConfig(), addresses,
+  const network = readNetworkConfig()
+  const codex = sharedCodexPreference(network)
+  return { url: state.url, urls: serviceUrls(addresses), instanceKind, phase: state.phase, error: state.lastError, account: credentials.account, passwordSet: Boolean(credentials.password), hostOnline: state.hostOnline, hostEnabled: liveHostOwner(hostOwner()), addresses,
+    network: { ...network, sharedCodex: codex.enabled }, sharedCodexAutomatic: codex.automatic, sharedCodexUnavailable,
+    sharedCodexPairing: publication ? (publication.enabled ? 'active' : 'paused') : undefined,
     setupAddresses: addresses.filter(address => sharingOrigin(`http://${address}`)),
     computer: os.hostname(), localHost: !publication && !sharingError, hostStatus: state.hostStatus,
     dsh: dshMaintenance.snapshot(), updatePending: hostUpdatePending(), sharedTerminal: sharedCodex?.running ? sharedCodex.command : undefined, externalCodex: Boolean(process.env.XW_CODE_CODEX_ENDPOINT) }
@@ -2467,8 +2629,7 @@ ipcMain.handle('desktop:resume-claude', async (event, hostId, id, cwd, receipt) 
         handoff.id !== id || handoff.cwd !== cwd || handoff.receipt !== receipt || handoff.expires <= Date.now()) return false
     if (!grant) return true // Independent CLI handoff cannot read the Desktop index.
     const consent = currentDesktopConsent()
-    return grant === desktopHosts.get(child) && grant.mode === 'acp' && consent?.mode === 'acp' &&
-      grant.scope === consent.scope && state.hostHealth?.acp?.claudeDesktopMode !== 'read'
+    return grant === currentDesktopGrant(consent) && grant.mode === 'acp' && state.hostHealth?.acp?.claudeDesktopMode !== 'read'
   }
   if (!valid() || handoff.pending || !mainWindow.isFocused() || typeof cwd !== 'string' || cwd.length > 4096 ||
       /[\x00-\x1f\x7f\u202a-\u202e\u2066-\u2069]/.test(cwd) || !/^[a-f0-9-]{36}$/i.test(id)) {
@@ -2525,13 +2686,21 @@ function toggleServer(enabled) {
     // A cancelled port change may already have replaced state.url. Remote
     // consoles are served from clientPrefix, only the local one lives at /.
     const wasLocalWorkspace = /^https?:/.test(previous) && new URL(previous).pathname === '/'
+    // Commit an explicit stop before waiting for child processes to drain.
+    let saveError
+    try {
+      saveResume({ running: false, destination: resumeState.destination === 'local' ? 'home' : resumeState.destination })
+    } catch (error) {
+      saveError = error
+      appLog('Could not persist local service stop: ' + error.message)
+    }
     await stopServices()
     writeStatus({ phase: 'stopped', url: '', lastError: '', ...(!publication && { hostOnline: false, hostStatus: 'stopped' }) })
-    saveResume({ running: false, destination: resumeState.destination === 'local' ? 'home' : resumeState.destination })
     if (wasLocalWorkspace && mainWindow?.webContents.getURL() === previous) {
       if (settingsView) reloadWorkspaceOnReturn = true
       else if (mainWindow) await loadWorkspacePage(workspaceUrl())
     }
+    if (saveError) throw new Error('本机服务已停止，但停用设置未能完整保存。退出时会重试，请检查数据目录的写入权限。', { cause: saveError })
   }, true)
 }
 ipcMain.handle('desktop:toggle-server', (event, enabled) => {
@@ -2541,7 +2710,7 @@ ipcMain.handle('desktop:toggle-server', (event, enabled) => {
 function configureServer(config) {
   return changeServices(signal => applyServerConfig(signal, config ?? readNetworkConfig()))
 }
-async function applyServerConfig(signal, config) {
+async function applyServerConfig(signal, config, openingComputer = false) {
   const port = Number(config.port)
   if (!Number.isInteger(port) || port < 1024 || port > 65535) throw new Error('端口须为 1024–65535')
   if (config.enabled && config.address !== '0.0.0.0' && !localAddresses().includes(config.address)) throw new Error('请选择本机当前的局域网地址')
@@ -2555,8 +2724,16 @@ async function applyServerConfig(signal, config) {
   if (typeof password !== 'string' || password.length < 12 || password.length > 1024) throw new Error('请设置 12–1024 位登录密码')
   const priorCredentials = credentials
   const wasRunning = state.phase === 'ready'
+  const previousNetwork = readNetworkConfig()
+  // Restarting the local Relay leaves a published Host and its terminal alive.
+  // Reject stale toggles and preserve implicit defaults on unrelated saves.
+  if (publication?.enabled && config.sharedCodex !== undefined && config.sharedCodex !== sharedCodexPreference(previousNetwork).enabled) {
+    throw new Error('请先在「我的电脑」中停止共享，再修改 Codex 终端连接。')
+  }
+  const shared = publication?.enabled || config.sharedCodex === undefined ? previousNetwork.sharedCodex : config.sharedCodex
   const network = { enabled: Boolean(config.enabled), address: config.address, port,
-    sharedCodex: config.sharedCodex === undefined ? Boolean(readNetworkConfig().sharedCodex) : config.sharedCodex === true }
+    ...(shared !== undefined && { sharedCodex: shared === true }) }
+  if (!network.enabled && (config.privateWorkspace === true || privateWorkspace(previousNetwork))) network.privateWorkspace = true
   pendingNetwork = network
   credentials = { account, storeAccount: priorCredentials.storeAccount ?? priorCredentials.account, password, configured: true }
   try {
@@ -2586,7 +2763,7 @@ async function applyServerConfig(signal, config) {
     managerConnection = state.url
     managerOpenedFromLocal = true
   }
-  if (chooseLocal && mainWindow?.webContents.getURL().split('#')[0] === homeUrl) {
+  if (!openingComputer && chooseLocal && mainWindow?.webContents.getURL().split('#')[0] === homeUrl) {
     if (settingsView) reloadWorkspaceOnReturn = true
     else openConsole()
   }
@@ -2626,7 +2803,7 @@ ipcMain.handle('desktop:host-status', event => ({
 ipcMain.handle('desktop:host-retry', async event => {
   requireManager(event)
   if (services.busy) throw new Error('服务正在切换，请稍后重试。')
-  return { result: await startEmbeddedHost() }
+  return { result: await changeServices(retryWorkspaceHost) }
 })
 ipcMain.handle('desktop:set-dsh-paused', (event, paused) => {
   requireManager(event)
@@ -2683,7 +2860,10 @@ if (!gotLock) {
   diagnostic(`${APP_TITLE}: another instance is already running; exiting.`)
   app.exit(0)
 } else {
-  app.on('second-instance', () => showWindow())
+  // An installer and its update helper can both launch us. An early second
+  // launch must not create a home window before its preferences are loaded.
+  const activateWindow = () => { if (mainWindow || workspaceRestored) showWindow() }
+  app.on('second-instance', activateWindow)
 
   app.on('before-quit', event => {
     if (!shuttingDown) {
@@ -2696,7 +2876,7 @@ if (!gotLock) {
     // Keep running in the tray on every platform; quitting is explicit.
   })
 
-  app.on('activate', () => showWindow())
+  app.on('activate', activateWindow)
 
   app.whenReady().then(async () => {
     openLog('app')
@@ -2708,28 +2888,12 @@ if (!gotLock) {
       savedConfig.recover()
       credentials = loadOrCreateCredentials()
       writeStatus({ credentialsFile: state.credentialsFile, logsDir: path.join(state.userData, 'logs') })
-      if (canAutoUpdate && fs.existsSync(path.join(updateCache, 'pending.json'))) {
-        // Restore the downloaded offer for offline use. Starting the app does
-        // not authorize installation or closing the restored workspace.
-        await updater.initialize().catch(error => appLog('Could not restore update: ' + error.message))
-      }
       writeStatus({ phase: 'stopped', url: '', hostStatus: 'stopped' })
       sharing = sharingStore(state.userData, require('electron').safeStorage)
       try { publication = sharing.load() }
       catch { sharingError = '无法解锁本机共享配置。请检查系统安全存储，未启动电脑端服务。' }
-      const resumeFile = path.join(state.userData, 'resume.json')
-      const hasResume = fs.existsSync(resumeFile)
-      if (hasResume) {
-        try {
-          const saved = JSON.parse(fs.readFileSync(resumeFile, 'utf8'))
-          resumeState = restoreWorkspace(saved)
-          resumeState.autoDownload = saved.autoDownload === true
-          if (saved.theme === 'dark' || saved.theme === 'light') {
-            desktopTheme = saved.theme
-            resumeState.theme = saved.theme
-          }
-        } catch (error) { appLog('Could not read workspace preferences: ' + error.message) }
-      }
+      resumeState = resumeStore.load(credentials, Boolean(publication || sharingError))
+      if (resumeState.theme) desktopTheme = resumeState.theme
       nativeTheme.themeSource = desktopTheme
       // The remote client uses bundled assets and its own server. Do not load
       // the home page first or block it on local Relay, Web or Host startup.
@@ -2738,6 +2902,11 @@ if (!gotLock) {
       else showWindow()
       if (!offscreenProbe) createTray()
       if (canAutoUpdate) {
+        if (fs.existsSync(path.join(updateCache, 'pending.json'))) {
+          // Verifying a downloaded offer can take time. Let the workspace
+          // paint first and leave installation to a separate confirmation.
+          await updater.initialize().catch(error => appLog('Could not restore update: ' + error.message))
+        }
         const failureLog = path.join(state.userData, 'update-install-error.txt')
         try {
           const detail = await fs.promises.readFile(failureLog, 'utf8')
@@ -2757,15 +2926,22 @@ if (!gotLock) {
           void startEmbeddedHost()
         }).catch(() => writeStatus({ hostStatus: 'error', lastError: '本机共享启动失败，请重试。' }))
       }
-      if (hasResume) {
+      if (resumeState.running || serverOrigin(resumeState.destination)) {
         try {
-          if (resumeState.running && !services.busy && !serverProc && !shuttingDown) {
+          if (resumeState.running && !shuttingDown) {
             try {
-              const { hostReady } = await changeServices(signal => startServices(signal))
-              if (resumeState.destination === 'local') await hostReady
+              await changeServices(async signal => {
+                if (!resumeState.running || serverProc || shuttingDown) return
+                const network = resumeStore.serviceNetwork(credentials)
+                const { hostReady, startupSignal } = await startServices(signal, network)
+                if (resumeState.destination === 'local') await waitForHost(hostReady, startupSignal)
+              })
             } catch (error) {
-              if (!serverOrigin(resumeState.destination)) throw error
-              appLog('Could not restore local services: ' + error.message)
+              if (!shuttingDown && resumeState.running && !services.busy) {
+                if (state.phase === 'stopped') writeStatus({ phase: 'error', lastError: error.message })
+                if (!serverOrigin(resumeState.destination)) throw error
+                appLog('Could not restore local services: ' + error.message)
+              }
             }
           }
           if (!openedRemote && !shuttingDown && mainWindow && ['', homeUrl].includes(mainWindow.webContents.getURL())) {

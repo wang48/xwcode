@@ -143,6 +143,13 @@ async function verifySharedControl(desktop, phone, target, {endpoint, profile}) 
     if (completion.params.turn.status !== 'interrupted' || await desktop.evaluate(input + '.value') !== 'keep this unsent draft') {
       throw new Error('Desktop stop did not interrupt the observed turn while keeping its draft')
     }
+    // Finish the fixture after proving the interrupted turn kept its draft.
+    // Otherwise the native close guard correctly waits for a user forever.
+    await desktop.evaluate(input + '.select()')
+    for (const type of ['rawKeyDown', 'keyUp']) await desktop.send('Input.dispatchKeyEvent', {
+      type, key: 'Backspace', code: 'Backspace', windowsVirtualKeyCode: 8,
+    })
+    await desktop.waitFor(input + "?.value === ''", 5000, 'fixture draft cleared before quit')
     console.log('PASS  shared desktop and phone input, terminal steering and cross-device interruption with an unsent draft')
   } finally { terminal.close() }
 }

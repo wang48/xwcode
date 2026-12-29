@@ -7,7 +7,12 @@ function selectProfile(appData, productName, override) {
   if (override) return path.resolve(override)
   const current = path.join(appData, productName)
   const legacy = path.join(appData, 'DeepSeek Remote')
-  if (fs.existsSync(path.join(current, 'desktop-status.json')) || !fs.existsSync(legacy)) return current
+  // A reinstall can leave the settings in place without the runtime status
+  // file. Keep the selected account even if an older branded folder exists.
+  if (!fs.existsSync(legacy) ||
+      ['desktop-status.json', 'resume.json', 'resume.backup.json', 'host-sharing.bin', 'host-sharing.bin.paused']
+        .some(file => fs.existsSync(path.join(current, file))) ||
+      (fs.existsSync(path.join(current, 'network.json')) && fs.existsSync(path.join(current, 'credentials.json')))) return current
   return legacy
 }
 
