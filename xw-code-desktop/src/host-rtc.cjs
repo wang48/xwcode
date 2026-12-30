@@ -27,7 +27,10 @@ function attachHostRtc(child, { WebContentsView, MessageChannelMain }) {
     const wc = view.webContents
     wc.setWindowOpenHandler(() => ({ action: 'deny' }))
     wc.session.setPermissionRequestHandler((_wc, _permission, callback) => callback(false))
+    wc.session.setPermissionCheckHandler(() => false)
     wc.on('will-navigate', event => event.preventDefault())
+    wc.on('will-frame-navigate', event => event.preventDefault())
+    wc.on('will-redirect', event => event.preventDefault())
     wc.once('render-process-gone', close)
     wc.once('destroyed', close)
     await wc.loadURL('data:text/html,<meta http-equiv="Content-Security-Policy" content="default-src %27none%27">')

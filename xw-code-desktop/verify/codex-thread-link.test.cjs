@@ -39,6 +39,12 @@ test('preload only exposes local DSH and Codex windows on the local workspace wi
   assert.equal(load(local + '/', ['--xw-open-shared-dsh'])?.openCodexThread, undefined)
   assert.equal(load(local + '/', undefined, false)?.openCodexThread, undefined)
   assert.equal(load(local + '/', undefined, false)?.openSharedDsh, undefined)
+  for (const page of ['file:///app/index.html', 'file:///app/index.html?local', 'file:///app/src/server-manager.html']) {
+    assert.equal(load(page, undefined, false), undefined)
+  }
+  for (const page of ['file:///app/other.html', 'file:///app/index.html?unused', local + '/asset', local + '/?other']) {
+    assert.equal(load(page), undefined)
+  }
   for (const href of ['http://192.0.2.4:8080/', 'file:///app/index.html', local + '/__dsh_console__/index.html', local + '/?mock=1']) {
     assert.equal(load(href)?.openCodexThread, undefined)
     assert.equal(load(href)?.openSharedDsh, undefined)

@@ -2,14 +2,18 @@
 <html lang="zh-CN">
   <head>
     <meta charset="UTF-8" />
+    <meta name="referrer" content="no-referrer" />
     <link rel="icon" type="image/svg+xml" href="/favicon.svg" />
     <link rel="apple-touch-icon" href="/apple-touch-icon.png" />
     <link rel="manifest" href="/manifest.webmanifest" />
     <meta name="apple-mobile-web-app-title" content="XW Code" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
     <meta name="theme-color" content="#1b1c1d" />
-    <script>
+    <script id="xw-boot">
       (() => {
+        document.addEventListener('DOMContentLoaded', () => {
+          document.getElementById('startup-reload')?.addEventListener('click', () => location.reload())
+        }, { once: true })
         const desktop = window.desktopAppearance
         const valid = value => value === 'light' || value === 'dark' || (!desktop && value === 'system')
         const shell = /(?:^|\s)XWCodeMobile\/\d+(?:\.\d+)*(?:\s|$)/.test(navigator.userAgent)
@@ -47,7 +51,7 @@
       <div class="startup-placeholder">
         <strong>XW Code</strong>
         <p role="status">正在加载界面…</p>
-        <button type="button" onclick="location.reload()">重新加载</button>
+        <button type="button" id="startup-reload">重新加载</button>
       </div>
     </div>
     <script type="module" src="/src/main.tsx"></script>

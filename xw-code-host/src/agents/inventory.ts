@@ -135,10 +135,10 @@ async function detectOne(definition: AgentDefinition, context: DetectOneContext)
     }
   }
 
-  const versionResult = await context.runVersion(resolved.command, definition.versionArgs, context.timeoutMs).catch(error => ({
+  const versionResult = await context.runVersion(resolved.command, definition.versionArgs, context.timeoutMs).catch(() => ({
     code: -1,
     stdout: '',
-    stderr: error instanceof Error ? error.message : String(error),
+    stderr: '',
     timedOut: false,
   }))
   const version = parseVersion(`${versionResult.stdout}\n${versionResult.stderr}`, definition.versionPattern)
@@ -151,8 +151,7 @@ async function detectOne(definition: AgentDefinition, context: DetectOneContext)
       ...(binaryName === undefined ? {} : { binary: binaryName }),
       reason: versionResult.timedOut
         ? `\`${binaryName ?? definition.binaries[0]} ${definition.versionArgs.join(' ')}\` timed out.`
-        : `Could not parse a version from \`${binaryName ?? definition.binaries[0]} ${definition.versionArgs.join(' ')}\`.`
-        + (versionResult.stderr.trim().length > 0 ? ` ${versionResult.stderr.trim().slice(0, 200)}` : ''),
+        : `Could not parse a version from \`${binaryName ?? definition.binaries[0]} ${definition.versionArgs.join(' ')}\`.`,
     }
   }
 

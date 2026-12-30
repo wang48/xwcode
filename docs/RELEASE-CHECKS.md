@@ -1,5 +1,13 @@
 # XW Code 发布检查
 
+## v0.1.0-rc.30
+
+- 基于 RC.29 的 `25fcefa`，保留 Windows 运行副本、Codex 恢复和本机直连。收紧桌面权限、Host 回环接口与 Web 响应策略，外部图片改为逐张确认。[候选版说明](releases/v0.1.0-rc.30.md) · [安全检查](../SECURITY.md) · [回归清单](REGRESSIONS.md)
+- Windows 本地通过 Web、Host 类型检查和构建，Web 基础检查 216 项、单测 54 项、Host 157 项。Web 浏览器验证报告 153 项通过，另验 PWA 更新和离线启动。移动端用浏览器模拟，未在手机安装。
+- 桌面端隔离检查通过 247 项。设置页使用模拟接口。Electron 用独立配置与虚拟摄像头验证扫码页权限，使用解包版 ASAR 和 Web 资源验证本机 IPC、菜单及焦点恢复。未操作真实账户、摄像头或共享。回归索引 104 条，464 处引用。
+- 更新桌面打包链的 cross-spawn、minimatch、semver、tar 和配套的 node-gyp。四份 npm 锁文件包含 642 项依赖记录，检查来源和完整性字段，更新后 npm 公告查询未命中。桌面 npm audit 和干净目录安装通过，部分间接开发依赖仍有弃用提示。使用 Node.js 24、模拟头文件和本机测试服务验证归档解包与 node-gyp 安装。
+- Windows x64 解包版通过资源与分发审计，逐一比对包内 14 个文件。包含 Relay 的集成测试、Windows 安装升级、macOS 两种架构构建与启动、附件摘要按发布工作流在 GitHub Actions 验证。本地没有实装升级或运行可选 Nginx 模板。
+
 ## v0.1.0-rc.29
 
 - 在 RC.28（`2285388`）上合入 Windows 运行副本与 Codex 恢复修复（`965bf49`），合并提交为 `95fd518`。保留本机直连的权限限制和设置页的本机服务状态。[候选版说明](releases/v0.1.0-rc.29.md) · [回归清单](REGRESSIONS.md)

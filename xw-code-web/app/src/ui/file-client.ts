@@ -73,10 +73,12 @@ interface FileDebugEntry {
 }
 
 function debugEnabled(): boolean {
-  if (typeof window === 'undefined') return false
+  // Regular desktop workspaces can run on loopback. Do not retain the
+  // user's file names or directory listings in a global diagnostic buffer.
+  if (!import.meta.env?.DEV || typeof window === 'undefined') return false
   try {
     const params = new URLSearchParams(window.location.search)
-    return params.get('debugFiles') === '1' || window.location.hostname === '127.0.0.1'
+    return params.get('debugFiles') === '1'
   } catch {
     return false
   }
@@ -102,6 +104,17 @@ const TEXT_EXTENSIONS = /\.(txt|md|markdown|json|log|ts|tsx|js|jsx|css|html|xml|
 export function isExternalUrl(url: string): boolean {
   const value = url.trim()
   return /^(https?:\/\/|mailto:|tel:|data:|blob:|\/\/|#)/i.test(value)
+}
+
+/** Never resolve message URLs against a local file:// desktop workspace. */
+export function messageWebAddress(value: string): URL | undefined {
+  const raw = value.trim()
+  if (!/^(?:https?:)?\/\//i.test(raw)) return
+  const protocol = typeof location !== 'undefined' && location.protocol === 'http:' ? 'http:' : 'https:'
+  try {
+    const url = new URL(raw.startsWith('//') ? protocol + raw : raw)
+    if (!url.username && !url.password && (url.protocol === 'http:' || url.protocol === 'https:')) return url
+  } catch { /* A malformed address has no actionable target. */ }
 }
 
 export function isLocalFileHref(url: string): boolean {

@@ -1,6 +1,22 @@
 import fs from 'node:fs'
 import path from 'node:path'
 
+// The desktop and standalone entry points serve the same privileged UI.
+// Set defaults before routing so early errors also get the page policy.
+export function setWebHeaders(res) {
+  res.setHeader('x-content-type-options', 'nosniff')
+  res.setHeader('referrer-policy', 'no-referrer')
+  res.setHeader('x-frame-options', 'DENY')
+  res.setHeader('content-security-policy', "frame-ancestors 'none'; base-uri 'none'; object-src 'none'")
+  res.setHeader('cache-control', 'no-store')
+}
+
+export function gatewayError(res) {
+  if (res.headersSent) return res.destroy()
+  res.writeHead(502, { 'content-type': 'application/json' })
+  res.end(JSON.stringify({ error: { code: 'BAD_GATEWAY', message: '服务暂时不可用，请稍后重试。' } }))
+}
+
 const MIME = {
   '.html': 'text/html; charset=utf-8',
   '.js': 'text/javascript; charset=utf-8',

@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto'
 import { mkdir, writeFile } from 'node:fs/promises'
 import { fileURLToPath } from 'node:url'
 import { build } from 'vite'
@@ -16,6 +17,8 @@ const result = await build({
 })
 const { output } = Array.isArray(result) ? result[0] : result
 const js = output.find(file => file.type === 'chunk' && file.isEntry).code
+const script = js.replace(/<\/script/gi, '<\\/script').replace(/\r\n?/g, '\n')
+const hash = createHash('sha256').update(script).digest('base64')
 const css = output.find(file => file.fileName.endsWith('.css')).source
 const licenses = output.filter(file => /licenses\.(md|txt)$/i.test(file.fileName))
   .map(file => file.source).join('\n').replaceAll('--', '—')
@@ -23,7 +26,9 @@ const dist = new URL('../../../xw-code-mobile-web/', import.meta.url)
 await mkdir(dist, { recursive: true })
 await writeFile(new URL('connect.html', dist), `<!doctype html>
 <html lang="zh-CN"><head><meta charset="utf-8"><title>XW Code</title>
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'sha256-${hash}'; style-src 'unsafe-inline'; img-src data: blob:; connect-src 'none'; base-uri 'none'; form-action 'none'">
+<meta name="referrer" content="no-referrer">
 <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
 <meta name="theme-color" content="#181818"><style>${css}</style></head>
-<body><div id="root"></div><script>${js.replace(/<\/script/gi, '<\\/script')}</script></body></html>
+<body><div id="root"></div><script>${script}</script></body></html>
 <!-- ${licenses} -->`)

@@ -4802,6 +4802,64 @@ try {
       await page.waitForSelector('dialog[open]', { hidden: true })
     } finally { await ctx.close() }
   })
+  await check('Privacy / external images wait for a per-session choice and keep the conversation URL private', async () => {
+    const { ctx, page, root } = await prepare(browser, false)
+    try {
+      const requests = []
+      const png = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+aB7sAAAAASUVORK5CYII=', 'base64')
+      await page.setRequestInterception(true)
+      page.on('request', request => {
+        const target = new URL(request.url())
+        if (target.hostname === 'media.example.invalid') {
+          const firstFailure = target.pathname === '/second' && !requests.some(item => item.path === '/second')
+          requests.push({ path: target.pathname, referrer: request.headers().referer ?? '' })
+          void request.respond({ status: firstFailure ? 503 : 200, contentType: 'image/png',
+            body: firstFailure ? '' : png, headers: { 'cache-control': 'no-store' } })
+        } else if (target.origin === new URL(url).origin || ['blob:', 'data:'].includes(target.protocol)) {
+          void request.continue()
+        } else void request.abort()
+      })
+      await page.evaluate(() => {
+        const text = [
+          '![日程图](https://media.example.invalid/first?size=1)',
+          '[![笔记](https://media.example.invalid/second)](https://docs.example.invalid/guide)',
+          '[无效地址](https://reader@example.invalid/file)',
+          '![不可用](https://reader@media.example.invalid/unavailable)',
+          '[工作区文档](./notes.md)',
+        ].join('\n\n')
+        window.__dshClient.history = async id => [{ id: 'private-image', role: 'assistant', text: id + '\n\n' + text, createdAt: 1 }]
+      })
+      await page.click(row(root, 'Codex', 'codex:review-1'))
+      const reply = '[data-message-id="private-image"] .md'
+      const load = reply + ' [data-testid="load-external-image"]'
+      await page.waitForSelector(reply + ' [data-testid="file-ref"]')
+      assert.equal(await page.$(reply + ' img'), null, 'reading the conversation must not request external images')
+      assert.deepEqual(requests, [])
+      assert.equal(await page.$$eval(load, els => els.length), 2)
+      assert.match(await page.$eval(load, el => el.textContent), /https:\/\/media\.example\.invalid/)
+      assert.equal(await page.$(reply + ' a button'), null)
+      assert.deepEqual(await page.$$eval(reply + ' a', els => els.map(el => [el.href, el.rel])), [
+        ['https://docs.example.invalid/guide', 'noreferrer noopener'],
+      ])
+      await page.focus(load)
+      await page.keyboard.press('Enter')
+      await page.waitForFunction(selector => document.querySelector(selector + ' img')?.naturalWidth === 1, {}, reply)
+      assert.deepEqual(requests, [{ path: '/first', referrer: '' }])
+      assert.equal(await page.$$eval(load, els => els.length), 1)
+      await page.click(row(root, 'Codex', 'codex:other'))
+      await page.waitForFunction(selector => document.querySelector(selector)?.textContent.includes('codex:other'), {}, reply)
+      assert.equal(await page.$$eval(load, els => els.length), 2, 'another session must not inherit image access')
+      assert.equal(requests.length, 1)
+      const second = await page.$$(load)
+      await second[1].click()
+      await page.waitForFunction(selector => [...document.querySelectorAll(selector)].some(el => el.textContent.includes('重试')), {}, load)
+      assert.deepEqual(requests.map(item => item.path), ['/first', '/second'])
+      await (await page.$$(load))[1].click()
+      await page.waitForFunction(selector => document.querySelector(selector + ' img')?.naturalWidth === 1, {}, reply)
+      assert.deepEqual(requests.slice(1), Array(2).fill({ path: '/second', referrer: '' }))
+      assert.equal(await page.$$eval(load, els => els.length), 1)
+    } finally { await ctx.close() }
+  })
   await check('Mobile / Chinese Markdown keeps readable gutters and long code scrolls inside the reply', async () => {
     const { ctx, page, root } = await prepare(browser, true)
     try {
@@ -4934,6 +4992,7 @@ try {
       await page.tap('[data-testid="file-ref"][data-path$="notes.md"]')
       await page.waitForSelector('[data-testid="file-preview-text"]', { visible: true })
       assert.equal(await page.$eval('[data-testid="file-preview-text"]', el => el.textContent), 'sample document')
+      assert.equal(await page.evaluate(() => '__dshFileDebug' in window), false, 'loopback production views do not retain file path diagnostics')
       await page.keyboard.press('Escape')
       await page.waitForSelector('[data-testid="file-preview"]', { hidden: true })
     } finally {

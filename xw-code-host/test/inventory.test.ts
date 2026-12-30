@@ -96,11 +96,22 @@ test('detectAgents reports a broken version command without failing the run', as
   const statuses = await detectAgents({
     platform: 'linux',
     env: { PATH: '/usr/bin' },
-    resolve: name => (name === 'codex' ? { command: '/usr/bin/codex', shellShim: false, source: 'path' as const } : undefined),
-    runVersion: async () => ({ code: 1, stdout: '', stderr: 'boom', timedOut: false }),
+    resolve: name => (['codex', 'claude', 'opencode'].includes(name)
+      ? { command: '/usr/bin/' + name, shellShim: false, source: 'path' as const } : undefined),
+    runVersion: async command => {
+      if (command.endsWith('/opencode')) throw new Error('private startup details for tool 1.2.3')
+      if (command.endsWith('/claude')) return { code: 0, stdout: '', stderr: '2.0.0 (Claude Code)', timedOut: false }
+      return { code: 1, stdout: '', stderr: 'boom', timedOut: false }
+    },
   })
   const codex = statuses.find(status => status.backend === 'codex')
   assert.equal(codex?.installed, true)
   assert.equal(codex?.status, 'error')
   assert.match(codex?.reason ?? '', /Could not parse a version/u)
+  assert.doesNotMatch(codex?.reason ?? '', /boom/u)
+  assert.equal(statuses.find(item => item.backend === 'claude')?.version, '2.0.0')
+  const opencode = statuses.find(item => item.backend === 'opencode')
+  assert.equal(opencode?.status, 'error')
+  assert.equal(opencode?.version, undefined)
+  assert.doesNotMatch(JSON.stringify(statuses), /private startup details/u)
 })

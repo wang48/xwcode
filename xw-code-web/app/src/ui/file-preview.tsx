@@ -9,6 +9,7 @@ import {
 import type { PromptImage } from '../lib/types'
 import { imageThumbnail } from './image-thumbnail'
 import { IconFileText, IconX } from './icons'
+import { ExternalImage } from './ExternalImage'
 
 const TEXT_PREVIEW_LIMIT = 200 * 1024
 
@@ -22,15 +23,18 @@ interface PreviewState {
 }
 
 export function FilePreviewProvider({ children }: { children: ReactNode }) {
-  const [preview, setPreview] = useState<{ path: string; imageUrl?: string }>()
+  const scope = useFileContext()
+  const [preview, setPreview] = useState<{ scope: typeof scope; path: string; imageUrl?: string }>()
   const value = useMemo(
-    () => ({ openPreview: (path: string, imageUrl?: string) => setPreview({ path, imageUrl }) }),
-    [],
+    () => ({ openPreview: (path: string, imageUrl?: string) => setPreview({ scope, path, imageUrl }) }),
+    [scope],
   )
+  // A preview must never read its old path through the new conversation.
+  if (preview && preview.scope !== scope) setPreview(undefined)
   return (
     <FilePreviewContext.Provider value={value}>
       {children}
-      {preview ? (
+      {preview?.scope === scope ? (
         <FilePreviewModal {...preview} onClose={() => setPreview(undefined)} />
       ) : null}
     </FilePreviewContext.Provider>
@@ -73,6 +77,9 @@ export function AttachmentPreview({ name, src, testId, original }: {
     }
   }, [src, thumbnail])
 
+  if (!/^data:image\/(?:png|jpeg|webp|gif);base64,/i.test(src)) {
+    return <ExternalImage key={src} src={src} alt={name} />
+  }
   const visible = !thumbnail ? src : preview?.source === src ? preview.url : undefined
   return <button ref={button} type="button" className="attachment-preview" aria-label={`预览图片：${name}`}
     onClick={() => openPreview(name, original ? `data:${original.mediaType};base64,${original.data}` : src)}>

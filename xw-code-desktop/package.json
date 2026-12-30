@@ -1,7 +1,7 @@
 {
   "name": "xw-code-desktop",
   "productName": "XW Code",
-  "version": "0.1.0-rc.29",
+  "version": "0.1.0-rc.30",
   "description": "Desktop workspace for managing local and remote coding agent sessions.",
   "private": true,
   "license": "MIT",
@@ -134,6 +134,9 @@
     "semver": "7.8.6"
   },
   "overrides": {
-    "minimatch@>=7 <11.0.1": "11.0.1"
+    "minimatch@>=7 <11.0.31": "11.0.31",
+    "semver@>=7 <7.8.6": "7.8.6",
+    "node-gyp@12": "13.2.0",
+    "tar@7": "8.2.3"
   }
 }

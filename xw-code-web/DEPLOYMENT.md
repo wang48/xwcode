@@ -34,6 +34,8 @@ DSH_SERVER_PUBLIC_URL=https://code.example.com
 
 将整个站点转发至 `http://127.0.0.1:8080`，包括 `/api/`、`/ws/` 和 `/healthz`，支持 WebSocket 升级并保留原始 `Origin`。所有电脑和手机使用相同协议、主机和端口，直接填写最终地址，不带账号、密码、路径或查询参数。请勿关闭 Origin 校验。
 
+请直接打开工作区。内置 Web 服务和示例 Nginx 配置禁止其他页面用 iframe 嵌入工作区。反向代理应保留响应中的内容安全策略和缓存限制，避免向 HTML 注入统计脚本或改写启动脚本。登录、接口与健康检查响应不应被共享缓存保存。带版本指纹的静态文件可继续缓存。
+
 ## 两个容器
 
 准备 Docker Compose，构建时需要访问 npm 和 GHCR。在 `xw-code-web/app/deploy/.env` 中填写上面的地址配置、账号和至少 12 个字符的密码，实际环境文件仅保存在部署机。仅供本机试用时可以省略地址配置，访问 `http://localhost:8080`。

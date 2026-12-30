@@ -2160,7 +2160,7 @@ export function Shell({
         ) : (
           <section className="chat-screen" data-testid="chat-screen">
             <ChatView
-              key={deviceId}
+              key={hostScope}
               atBottom={followingLatest}
               setAtBottom={setFollowingLatest}
               unread={selectedUnread}

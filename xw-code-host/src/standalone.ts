@@ -30,6 +30,7 @@ import { createHostAgentInventory } from './agents/inventory.js'
 import { DEFAULT_REMOTE_SERVER_URL, normalizeServerUrl } from './config-shim.js'
 import { desktopBootstrap, unlockDesktopStore } from './desktop-private.mjs'
 import { hostPath } from './default-paths.js'
+import { loopbackRequestUrl } from './loopback-http.ts'
 import type { AgentStatus } from './agents/types.js'
 
 const HERE: string = typeof __dirname === 'string' ? __dirname : process.cwd()
@@ -170,7 +171,8 @@ function startHealthServer(
   readAgents: () => Promise<AgentStatus[]>,
 ): Promise<{ port: number; close: () => Promise<void> }> {
   const server = createServer((req: IncomingMessage, res: ServerResponse) => {
-    const url = new URL(req.url ?? '/', 'http://127.0.0.1')
+    const url = loopbackRequestUrl(req, res)
+    if (!url) { json(res, 403, { error: 'forbidden' }); return }
     if (req.method !== 'GET') { json(res, 405, { error: 'method_not_allowed' }); return }
     if (url.pathname === '/health' || url.pathname === '/') {
       const value = state()
@@ -180,7 +182,7 @@ function startHealthServer(
       return
     }
     if (url.pathname === '/agents') {
-      void readAgents().then(agents => json(res, 200, { agents }), error => json(res, 500, { error: String(error) }))
+      void readAgents().then(agents => json(res, 200, { agents }), () => json(res, 500, { error: 'agent_inventory_failed' }))
       return
     }
     if (url.pathname === '/status') {
@@ -410,14 +412,16 @@ export async function startHost(localGateway?: import('../vendor/ds-harness-remo
     refresh.unref()
 
     if (localGateway) listenForShutdown()
-    process.on('uncaughtException', error => {
+    // Exceptions from Agents and third-party services may include private
+    // context. Only the event category belongs in health and process logs.
+    process.on('uncaughtException', () => {
       health.status = 'error'
-      health.error = error instanceof Error ? error.message : String(error)
-      logger.error(`uncaught exception: ${health.error}`)
+      health.error = 'uncaught_exception'
+      logger.error('uncaught exception')
     })
-    process.on('unhandledRejection', error => {
-      health.error = error instanceof Error ? error.message : String(error)
-      logger.error(`unhandled rejection: ${health.error}`)
+    process.on('unhandledRejection', () => {
+      health.error = 'unhandled_rejection'
+      logger.error('unhandled rejection')
     })
   } catch (error) {
     const message = error instanceof Error ? error.message : String(error)

@@ -42,7 +42,8 @@ function fixture(t, origin = remote, modules = {}, platform = 'linux', switches 
   const win = {
     isDestroyed: () => false, isMinimized: () => false, show: noop, focus: noop, setMenu: noop,
     contentView: { removeChildView: noop },
-    webContents: { mainFrame: { url }, isDestroyed: () => false, getURL: () => url, focus: noop, send: noop },
+    webContents: { mainFrame: { url, get origin() { return new URL(this.url).origin } },
+      isDestroyed: () => false, getURL: () => url, focus: noop, send: noop },
     loadURL: async target => { f.loads.push(target); f.draft = null },
   }
   const manager = { mainFrame: {}, isDestroyed: () => false, close: noop }
@@ -79,6 +80,7 @@ function fixture(t, origin = remote, modules = {}, platform = 'linux', switches 
   `)
   f.select = section => ipcMain.emit('desktop:settings-section-changed', { sender: manager, senderFrame: manager.mainFrame }, section)
   f.invoke = (name, ...args) => handlers.get('desktop:' + name)({ sender: manager, senderFrame: manager.mainFrame }, ...args)
+  f.invokeAs = (name, sender, senderFrame) => handlers.get('desktop:' + name)({ sender, senderFrame })
   f.invokeWorkspace = (name, ...args) => handlers.get('desktop:' + name)({ sender: win.webContents, senderFrame: win.webContents.mainFrame }, ...args)
   electron.dialog.showMessageBox = async (_, options) => { f.prompts.push(options); return { response: f.answer } }
   f.read = file => JSON.parse(fs.readFileSync(path.join(profile, file + '.json'), 'utf8'))
@@ -294,6 +296,60 @@ test('setup preserves navigation and only offers private network addresses in tr
   assert.equal(home.configured, true)
   assert.equal(home.hasAddresses, true)
   assert.doesNotMatch(JSON.stringify(home), /saved.invalid|password|example.invalid/)
+})
+
+test('local maintenance IPC requires a live settings document and rejects stale frames', async t => {
+  for (const origin of [local, remote]) {
+    const f = fixture(t, origin)
+    const { manager } = f.context
+    for (const method of ['get-status', 'get-credentials', 'copy-address', 'copy-text', 'open-data', 'open-logs', 'host-open-log']) {
+      assert.throws(() => f.invokeWorkspace(method), /仅本机设置/)
+    }
+    await assert.rejects(f.invokeWorkspace('restart-services'), /仅本机设置/)
+    assert.deepEqual(f.opened, [])
+    assert.equal(f.invoke('get-credentials').account, f.old.account)
+    f.invoke('open-data')
+    assert.deepEqual(f.opened, [f.profile])
+    assert.throws(() => f.invokeAs('get-status', manager, { url: manager.mainFrame.url }), /仅本机设置/)
+    assert.throws(() => f.invokeAs('get-status', manager, null), /仅本机设置/)
+    manager.mainFrame.detached = true
+    assert.throws(() => f.invoke('server-password'), /仅本机设置/)
+    manager.mainFrame.detached = false
+    manager.isDestroyed = () => true
+    assert.throws(() => f.invoke('open-data'), /仅本机设置/)
+    assert.deepEqual(f.opened, [f.profile])
+  }
+})
+
+test('only trusted local documents can read Host diagnostics or request a capture', async t => {
+  const f = fixture(t)
+  f.run('state.hostPid = 100; state.hostHealth = { backends: [] }')
+  assert.deepEqual(Object.keys(f.invokeWorkspace('host-status')), [])
+  assert.throws(() => f.invokeWorkspace('open-pairing'), /本机/)
+  assert.throws(() => f.invokeWorkspace('quit'), /本机/)
+  await assert.rejects(f.invokeWorkspace('capture-window'), /本机/)
+  f.run('win.webContents.mainFrame.url = homeUrl')
+  assert.equal(f.invokeWorkspace('host-status').hostPid, 100)
+  f.run('win.capturePage = async () => { win.webContents.mainFrame = { url: homeUrl }; return {} }')
+  await assert.rejects(f.invokeWorkspace('capture-window'), /本机/)
+  assert.equal(fs.existsSync(path.join(f.profile, 'captures')), false)
+  f.run("win.webContents.mainFrame.url = homeUrl + '?other'")
+  assert.deepEqual(Object.keys(f.invokeWorkspace('host-status')), [])
+})
+
+test('local login rechecks the active frame and service after awaiting a response', async t => {
+  for (const change of ['', 'win.webContents.mainFrame.detached = true', 'serverProc = { exitCode: null }',
+    'Object.defineProperty(win.webContents.mainFrame, "origin", { value: "null" })',
+    'win.webContents.mainFrame.url = homeUrl', 'credentials = { ...credentials, account: "changed" }']) {
+    const f = fixture(t, local)
+    f.run('serverProc.exitCode = null')
+    f.context.fetch = async () => ({ ok: true, json: async () => {
+      if (change) f.run(change)
+      return { account: f.old.account, token: 'fixture' }
+    } })
+    if (change) await assert.rejects(f.invokeWorkspace('local-login'), /本机控制台登录/)
+    else assert.equal((await f.invokeWorkspace('local-login')).account, f.old.account)
+  }
 })
 
 test('only the local console can identify its own default computer', t => {
@@ -2156,8 +2212,8 @@ test('a live publication locks Codex terminal changes until paused without freez
 })
 
 test('Codex terminal settings explain the publication lock and preserve editable drafts while paused', () => {
-  const html = fs.readFileSync(require.resolve('../src/server-manager.html'), 'utf8')
-  const body = html.slice(html.indexOf('function renderCodexTerminal('), html.indexOf('function networkValues('))
+  const source = fs.readFileSync(require.resolve('../src/server-manager.js'), 'utf8')
+  const body = source.slice(source.indexOf('function renderCodexTerminal('), source.indexOf('function networkValues('))
   const terminal = { checked: true }
   const help = {}
   const controls = { 'shared-codex': terminal, 'shared-help': help, enabled: { checked: true } }

@@ -1,3 +1,4 @@
+import './browser-validation'
 import { createRoot } from 'react-dom/client'
 import { LoginScreen } from './ui/LoginScreen'
 import { useTheme } from './ui/theme'

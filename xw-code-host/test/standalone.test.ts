@@ -5,6 +5,7 @@ import { createRequire } from 'node:module'
 import test from 'node:test'
 import { compileFunction } from 'node:vm'
 import { transformSync } from 'esbuild'
+import { loopbackRequestUrl } from '../src/loopback-http.ts'
 
 // Exercise the actual entry point without starting agents, accessing credentials,
 // or installing signal handlers on the test runner.
@@ -21,6 +22,7 @@ function fixture(options: {
   failStart?: boolean
   failBind?: boolean
   failClose?: boolean
+  failInventory?: boolean
   interrupt?: 'bind' | 'probe'
 } = {}) {
   const events: string[] = []
@@ -58,6 +60,7 @@ function fixture(options: {
     if (options.localOnly) throw new Error('unexpected server bootstrap or identity access')
   }
   const mocks = {
+    loopbackRequestUrl,
     PLUGIN_VERSION: 'fixture-host',
     existsSync: () => false, mkdir: async () => {}, hostPath: () => '/',
     createServer: (listener: typeof handle) => { handle = listener; return server }, DEFAULT_REMOTE_SERVER_URL: 'https://example.invalid',
@@ -81,6 +84,7 @@ function fixture(options: {
       localHarnessVersion() { return 'fixture-gateway' }
       hostStatus() { return status }
       acpStatus() {}
+      codexStatus() {}
       async start() {
         events.push('runtime.start')
         if (options.failStart) throw new Error('runtime start failed')
@@ -92,6 +96,7 @@ function fixture(options: {
     },
     createHostAgentInventory: () => async () => {
       if (options.interrupt === 'probe') proc.emit('SIGINT', 'SIGINT')
+      if (options.failInventory) throw new Error('private-probe-detail')
       return []
     },
   }
@@ -99,15 +104,74 @@ function fixture(options: {
   const timer = { unref() {} }
   load(entry, (id: string) => ['node:path', 'node:os'].includes(id) ? require(id) : mocks,
     proc, (tick: typeof update) => { update = tick; return timer }, (handle: unknown) => { if (handle === timer) events.push('clearInterval') })
+  function get(path: string, headers: Record<string, string> = { host: '127.0.0.1:1234' }) {
+    return new Promise<{ code: number; headers: Record<string, string>; body: string }>(resolve => {
+      let code = 0
+      const result: Record<string, string> = {}
+      handle({
+        method: 'GET', url: path, socket: { localAddress: '127.0.0.1', localPort: 1234 }, headers,
+        headersDistinct: Object.fromEntries(Object.entries(headers).map(([key, value]) => [key, [value]])),
+      }, {
+        setHeader(key: string, value: string) { result[key.toLowerCase()] = value },
+        writeHead(status: number, fields: object) { code = status; Object.assign(result, fields) },
+        end(body: string) { resolve({ code, headers: result, body }) },
+      })
+    })
+  }
   function health(next: object) {
     status = next
     update()
     let body = ''
-    handle({ method: 'GET', url: '/health' }, { writeHead() {}, end(value: string) { body = value } })
+    handle({
+      method: 'GET', url: '/health', headers: { host: '127.0.0.1:1234' },
+      headersDistinct: { host: ['127.0.0.1:1234'] }, socket: { localAddress: '127.0.0.1', localPort: 1234 },
+    }, { setHeader() {}, writeHead() {}, end(value: string) { body = value } })
     return JSON.parse(body)
   }
-  return { startHost: entry.exports.startHost, events, output, proc, health, config: () => config }
+  return { startHost: entry.exports.startHost, events, output, proc, health, get, config: () => config }
 }
+
+test('Host diagnostics accept only the bound loopback authority and local or same-origin requests', async () => {
+  const f = fixture({ localOnly: true, ipc: true })
+  await f.startHost()
+  const host = '127.0.0.1:1234'
+  for (const path of ['/health', '/', '/agents', '/status']) {
+    for (const headers of [
+      { host: 'example.invalid:1234' }, { host: '127.0.0.1:5678' }, { host, origin: 'null' },
+      { host, origin: 'http://localhost:1234' }, { host, 'sec-fetch-site': 'cross-site' },
+    ] as Record<string, string>[]) {
+      const denied = await f.get(path, headers)
+      assert.equal(denied.code, 403)
+      assert.doesNotMatch(denied.body, /hostDeviceId|fixture-host|agents/)
+    }
+    for (const headers of [
+      { host }, { host, origin: 'http://' + host, 'sec-fetch-site': 'same-origin' },
+      { host: 'localhost:1234', 'sec-fetch-site': 'none' },
+    ] as Record<string, string>[]) {
+      const allowed = await f.get(path, headers)
+      assert.equal(allowed.code, 200)
+      assert.equal(allowed.headers['cache-control'], 'no-store')
+      assert.equal(allowed.headers['cross-origin-resource-policy'], 'same-origin')
+      assert.equal(allowed.headers['x-content-type-options'], 'nosniff')
+    }
+  }
+  assert.equal((await f.get('/not-found')).code, 404)
+})
+
+test('Host diagnostics keep runtime and inventory exception details out of responses and error logs', async () => {
+  const f = fixture({ failInventory: true })
+  await f.startHost()
+  const inventory = await f.get('/agents')
+  assert.equal(inventory.code, 500)
+  assert.doesNotMatch(inventory.body, /private-probe-detail/)
+  for (const event of ['unhandledRejection', 'uncaughtException']) {
+    f.proc.emit(event, new Error('private-runtime-detail'))
+    const health = await f.get('/health')
+    assert.equal(health.code, event === 'uncaughtException' ? 503 : 200)
+    assert.ok(JSON.parse(health.body).error)
+    assert.doesNotMatch(health.body + (await f.get('/status')).body + f.output.join(' '), /private-runtime-detail/)
+  }
+})
 
 test('desktop IPC-only Host skips pairing and credentials and shuts down with the parent in both runtimes', async () => {
   for (const gateway of [undefined, {}]) {

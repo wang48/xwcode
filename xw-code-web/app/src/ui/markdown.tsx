@@ -1,8 +1,9 @@
 import { memo, useMemo } from 'react'
+import type { Element, Root } from 'hast'
 import ReactMarkdown, { defaultUrlTransform, type Components } from 'react-markdown'
 import remarkCjkFriendly from 'remark-cjk-friendly/parseOnly'
 import remarkGfm from 'remark-gfm'
-import { isExternalUrl } from './file-client'
+import { isExternalUrl, messageWebAddress } from './file-client'
 import { FileRef, LocalImage } from './local-files'
 import { wrapMarkdownTables } from './markdown-tables'
 
@@ -20,7 +21,30 @@ import { wrapMarkdownTables } from './markdown-tables'
  */
 
 const REMARK_PLUGINS = [remarkGfm, remarkCjkFriendly]
-const REHYPE_PLUGINS = [wrapMarkdownTables]
+const REHYPE_PLUGINS = [wrapMarkdownTables, separateLinkedImages]
+
+// A preview/load button must not be nested inside a link. Keep the label
+// clickable and render any associated image controls next to the link.
+function separateLinkedImages() {
+  return (tree: Root) => visit(tree)
+  function visit(parent: Root | Element, linked?: Element[]) {
+    for (let i = 0; i < parent.children.length; i++) {
+      const node = parent.children[i]
+      if (node.type !== 'element') continue
+      if (node.tagName === 'a') {
+        const images: Element[] = []
+        visit(node, images)
+        if (images.length) {
+          parent.children.splice(i + 1, 0, ...images)
+          i += images.length
+        }
+      } else if (linked && node.tagName === 'img') {
+        linked.push(node)
+        parent.children[i] = { type: 'text', value: String(node.properties.alt || '打开链接') }
+      } else if (node.children.length) visit(node, linked)
+    }
+  }
+}
 
 // Drive paths are opened by our Host file preview. All other URLs use the Markdown sanitizer.
 function fileUrlTransform(url: string): string {
@@ -82,7 +106,8 @@ export function normalizeAutolinkSpacing(text: string): string {
 
 const COMPONENTS: Components = {
   a: ({ href, children }) => {
-    const url = typeof href === 'string' ? href : ''
+    let url = typeof href === 'string' ? href : ''
+    if (/^(?:https?:)?\/\//i.test(url.trim())) url = messageWebAddress(url)?.href ?? ''
     if (url === '') return <span>{children}</span>
     if (isExternalUrl(url)) {
       return (
@@ -96,10 +121,7 @@ const COMPONENTS: Components = {
   img: ({ src, alt }) => {
     const url = typeof src === 'string' ? src : ''
     if (url === '') return null
-    if (isExternalUrl(url)) {
-      return <img src={url} alt={alt ?? ''} loading="lazy" />
-    }
-    return <LocalImage path={url} alt={alt ?? ''} />
+    return <LocalImage key={url} path={url} alt={alt ?? ''} />
   },
 }
 

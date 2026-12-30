@@ -20,6 +20,7 @@ const { app, BrowserWindow, WebContentsView, MessageChannelMain, Tray, Menu, nat
 const { spawn } = require('node:child_process')
 const { EventEmitter } = require('node:events')
 const { desktopPeer } = require('./src/desktop-peer.cjs')
+const { installRendererPermissions, externalWebAddress } = require('./src/renderer-permissions.cjs')
 const crypto = require('node:crypto')
 const fs = require('node:fs')
 const { createLog, diagnosticOutput } = require('./src/desktop-logs.cjs')
@@ -1289,6 +1290,7 @@ function createWindow(url) {
   const restrictNavigation = event => event.preventDefault()
   attachUnreadBadge(win, isClientWorkspace)
   win.webContents.on('will-navigate', restrictNavigation)
+  win.webContents.on('will-frame-navigate', restrictNavigation)
   win.webContents.on('will-redirect', restrictNavigation)
   win.webContents.on('did-start-navigation', navigation => {
     if (navigation.isMainFrame && !navigation.isSameDocument) {
@@ -1319,7 +1321,13 @@ function createWindow(url) {
     if (!shuttingDown) win.reload()
   })
   win.webContents.setWindowOpenHandler(({ url: target }) => {
-    if (/^https?:/u.test(target)) shell.openExternal(target)
+    const address = externalWebAddress(target)
+    if (address && mainWindow === win && !win.isDestroyed() && !win.webContents.isDestroyed()) {
+      const event = { sender: win.webContents, senderFrame: win.webContents.mainFrame }
+      if (isClientWorkspace(event) || isManagerFrame(event)) {
+        void shell.openExternal(address).catch(() => appLog('Could not open external web link'))
+      }
+    }
     return { action: 'deny' }
   })
   // Closing the window hides it to the tray; quitting really quits (tray menu).
@@ -1595,9 +1603,7 @@ const settingsUrl = require('node:url').pathToFileURL(path.join(ROOT, 'src', 'se
 const homeUrl = require('node:url').pathToFileURL(path.join(WEB_DIST, 'index.html')).href
 const directUrl = homeUrl + '?local'
 ipcMain.on('desktop:is-console-origin', event => {
-  const page = URL.parse(event.senderFrame?.url || '')
-  event.returnValue = Boolean(state.url && page && event.sender === mainWindow?.webContents &&
-    event.senderFrame === event.sender.mainFrame && page.origin === new URL(state.url).origin)
+  event.returnValue = isReadyWorkspace(event) && event.senderFrame.url.split('#')[0] === state.url + '/'
 })
 let clientUrl = homeUrl
 const clientPrefix = '/__dsh_console__/'
@@ -1840,13 +1846,21 @@ let settingsView = null
 let settingsAttached = false
 let reloadWorkspaceOnReturn = false
 
+function isLiveMainFrame(event) {
+  const frame = event.senderFrame
+  if (!event.sender || event.sender.isDestroyed() || !frame || frame.detached || frame !== event.sender.mainFrame) return false
+  // For local files the exact application path is checked by the caller.
+  // An HTTP renderer must also have the security origin of its loaded URL.
+  const page = URL.parse(frame.url)
+  return Boolean(page && (page.protocol === 'file:' ||
+    (['http:', 'https:'].includes(page.protocol) && frame.origin === page.origin)))
+}
 function isWorkspaceFrame(event) {
-  return Boolean(mainWindow && !mainWindow.isDestroyed() && event.sender === mainWindow.webContents &&
-    event.senderFrame && event.senderFrame === event.sender.mainFrame)
+  return Boolean(mainWindow && !mainWindow.isDestroyed() && event.sender === mainWindow.webContents && isLiveMainFrame(event))
 }
 function isDirectWorkspace(event) {
   return !shuttingDown && clientUrl === directUrl && isWorkspaceFrame(event) &&
-    !event.senderFrame.detached && event.senderFrame.url.split('#')[0] === directUrl
+    event.senderFrame.url.split('#')[0] === directUrl
 }
 function directHost() {
   if (liveHostOwner(hostOwner()) && state.hostMode === 'real' && state.hostHealth?.localIpc === true &&
@@ -1922,8 +1936,14 @@ function isReadyWorkspace(event) {
     isWorkspaceFrame(event))
 }
 function isManagerFrame(event) {
-  return Boolean(event.senderFrame?.url === settingsUrl && event.senderFrame === event.sender.mainFrame &&
+  return Boolean(isLiveMainFrame(event) && event.senderFrame.url === settingsUrl &&
     (isWorkspaceFrame(event) || event.sender === settingsView?.webContents))
+}
+function isLocalShell(event) {
+  return isManagerFrame(event) || isDirectWorkspace(event) || (isWorkspaceFrame(event) && trustedLoginPage(event))
+}
+function requireLocalShell(event) {
+  if (!isLocalShell(event)) throw new Error('仅本机页面可执行此操作')
 }
 function normalizedSection(section) {
   if (typeof section === 'string' && /^hosts\/[a-f0-9]{64}$/.test(section)) return section
@@ -2628,15 +2648,13 @@ ipcMain.handle('desktop:home-console', event => {
   return openConsole()
 })
 function requireHome(event) {
-  if (event.sender !== mainWindow?.webContents || event.senderFrame !== event.sender.mainFrame ||
-      event.senderFrame.url.split('#')[0] !== homeUrl) throw new Error('请从客户端首页操作')
+  if (!isWorkspaceFrame(event) || event.senderFrame.url.split('#')[0] !== homeUrl) throw new Error('请从客户端首页操作')
 }
 ipcMain.on('desktop:settings-theme', event => {
   event.returnValue = isManagerFrame(event) ? desktopTheme : isWorkspaceFrame(event) ? resumeState.theme ?? null : null
 })
 ipcMain.on('desktop:window-theme', (event, theme, toolbarHeight) => {
-  if (event.sender === mainWindow?.webContents && event.senderFrame === event.sender.mainFrame &&
-      (theme === 'dark' || theme === 'light')) {
+  if (isWorkspaceFrame(event) && (theme === 'dark' || theme === 'light')) {
     if (theme !== desktopTheme) {
       desktopTheme = theme
       nativeTheme.themeSource = theme
@@ -2675,6 +2693,7 @@ ipcMain.handle('desktop:client-connections', async event => {
   const owner = serverProc
   const live = owner && owner.exitCode === null && owner.signalCode === null
   const result = await connectionHistory().snapshot(live ? readRelayClients : null)
+  requireManager(event)
   if (serverProc !== owner) throw new Error('本机服务正在切换，请刷新')
   return result
 })
@@ -2799,9 +2818,14 @@ ipcMain.handle('desktop:open-update-release', event => {
   return shell.openExternal(updater.releasePage())
 })
 ipcMain.handle('desktop:local-login', async event => {
-  if (!isReadyWorkspace(event) || ![state.url + '/', state.url + '/#use-computer'].includes(event.senderFrame.url)) {
-    throw new Error('仅限本机控制台登录')
+  const frame = event.senderFrame
+  const owner = serverProc
+  const login = credentials
+  function check() {
+    if (!isReadyWorkspace(event) || owner !== serverProc || login !== credentials || event.senderFrame !== frame ||
+        ![state.url + '/', state.url + '/#use-computer'].includes(frame.url)) throw new Error('仅限本机控制台登录')
   }
+  check()
   const response = await fetch('http://127.0.0.1:' + state.serverPort + '/api/v1/auth/login', {
     method: 'POST', redirect: 'error', signal: AbortSignal.timeout(5000),
     headers: { 'content-type': 'application/json' },
@@ -2809,6 +2833,7 @@ ipcMain.handle('desktop:local-login', async event => {
   })
   if (!response.ok) throw new Error('本机自动登录失败，请手动登录')
   const { account, token } = await response.json()
+  check()
   return { account, token }
 })
 function isLocalHostWorkspace(event, hostId) {
@@ -2989,18 +3014,34 @@ async function applyServerConfig(signal, config, openingComputer = false) {
   return { ok: true }
 }
 
-ipcMain.handle('desktop:get-status', () => ({ ...state, credentialsFile: state.credentialsFile }))
-ipcMain.handle('desktop:copy-address', () => {
+ipcMain.handle('desktop:get-status', event => {
+  requireManager(event)
+  return { ...state, credentialsFile: state.credentialsFile }
+})
+ipcMain.handle('desktop:copy-address', event => {
+  requireManager(event)
   const url = serviceUrls()[0] || ''
   clipboard.writeText(url)
   return { url }
 })
-ipcMain.handle('desktop:get-credentials', () => ({ account: credentials?.account, note: 'local only' }))
-ipcMain.handle('desktop:restart-services', async () => ({ url: await restartServices() }))
-ipcMain.handle('desktop:open-data', () => shell.openPath(state.userData))
-ipcMain.handle('desktop:open-logs', () => shell.openPath(path.join(state.userData, 'logs')))
+ipcMain.handle('desktop:get-credentials', event => {
+  requireManager(event)
+  return { account: credentials?.account, note: 'local only' }
+})
+ipcMain.handle('desktop:restart-services', async event => {
+  requireManager(event)
+  return { url: await restartServices() }
+})
+ipcMain.handle('desktop:open-data', event => {
+  requireManager(event)
+  return shell.openPath(state.userData)
+})
+ipcMain.handle('desktop:open-logs', event => {
+  requireManager(event)
+  return shell.openPath(path.join(state.userData, 'logs'))
+})
 // Embedded Host ("本机 Agent") controls.
-ipcMain.handle('desktop:host-status', event => ({
+ipcMain.handle('desktop:host-status', event => isLocalShell(event) ? {
   ...(isDirectWorkspace(event) && { localHost: true, claudeDesktopSetup: claudeDesktopSetup(event) }),
   // Only the local console can auto-select the Host belonging to its own service.
   ...(isReadyWorkspace(event) && event.senderFrame.url.split('#')[0] === state.url + '/' && {
@@ -3019,7 +3060,7 @@ ipcMain.handle('desktop:host-status', event => ({
   hostBackends: state.hostBackends,
   hostPid: state.hostPid,
   hostHealthPort: state.hostHealthPort,
-}))
+} : {})
 ipcMain.handle('desktop:host-retry', async event => {
   requireManager(event)
   if (services.busy) throw new Error('服务正在切换，请稍后重试。')
@@ -3029,13 +3070,18 @@ ipcMain.handle('desktop:set-dsh-paused', (event, paused) => {
   requireManager(event)
   return dshMaintenance.setPaused(paused, () => requireManager(event))
 })
-ipcMain.handle('desktop:host-open-log', (_event, processLog) => {
+ipcMain.handle('desktop:host-open-log', (event, processLog) => {
+  requireManager(event)
   const hostLog = path.join(state.userData, 'host', 'logs', 'host.log')
   const wrapperLog = path.join(state.userData, 'logs', 'host.log')
   return shell.openPath(processLog !== true && fs.statSync(hostLog, { throwIfNoEntry: false })?.isFile() ? hostLog : wrapperLog)
 })
 ipcMain.handle('desktop:show-window', event => { requireManager(event); showWindow() })
-ipcMain.handle('desktop:open-pairing', () => { openServerManager('pairing'); return true })
+ipcMain.handle('desktop:open-pairing', event => {
+  requireLocalShell(event)
+  openServerManager('pairing')
+  return true
+})
 ipcMain.handle('desktop:pairing-qr', async (event, selected) => {
   requireManager(event)
   const addresses = localAddresses()
@@ -3044,17 +3090,25 @@ ipcMain.handle('desktop:pairing-qr', async (event, selected) => {
   if (!urls.includes(address)) return null
   const link = new URL(address)
   link.hash = new URLSearchParams({ account: credentials.account }).toString()
-  return { address, image: await require('qrcode').toDataURL(link.href, { width: 232, margin: 4 }) }
+  const image = await require('qrcode').toDataURL(link.href, { width: 232, margin: 4 })
+  requireManager(event)
+  return { address, image }
 })
-ipcMain.handle('desktop:copy-text', (_event, text) => {
+ipcMain.handle('desktop:copy-text', (event, text) => {
+  requireManager(event)
   if (typeof text === 'string') clipboard.writeText(text)
   return { ok: true }
 })
 // Window content capture (used by verify/ and by future "copy screenshot" actions).
 // Saves under userData/captures/ so the renderer cannot write outside the profile.
-ipcMain.handle('desktop:capture-window', async () => {
-  if (!mainWindow || mainWindow.isDestroyed()) throw new Error('no main window')
-  const image = await mainWindow.capturePage()
+ipcMain.handle('desktop:capture-window', async event => {
+  requireLocalShell(event)
+  const win = mainWindow
+  const frame = event.senderFrame
+  if (!win || win.isDestroyed()) throw new Error('no main window')
+  const image = await win.capturePage()
+  requireLocalShell(event)
+  if (win !== mainWindow || event.senderFrame !== frame) throw new Error('本机窗口已变化。')
   if (image.isEmpty()) throw new Error('captured an empty window image')
   const dir = path.join(state.userData, 'captures')
   fs.mkdirSync(dir, { recursive: true })
@@ -3063,7 +3117,8 @@ ipcMain.handle('desktop:capture-window', async () => {
   const { width, height } = image.getSize()
   return { path: file, width, height, bytes: fs.statSync(file).size }
 })
-ipcMain.handle('desktop:quit', () => {
+ipcMain.handle('desktop:quit', event => {
+  requireLocalShell(event)
   setImmediate(() => app.quit())
   return { ok: true }
 })
@@ -3099,6 +3154,10 @@ if (!gotLock) {
   app.on('activate', activateWindow)
 
   app.whenReady().then(async () => {
+    installRendererPermissions(require('electron').session.defaultSession, {
+      workspace: isClientWorkspace,
+      scanner: event => isManagerFrame(event) && managerSection === 'pairing',
+    })
     openLog('app')
     appLog(`app ready (electron ${process.versions.electron}, node ${process.versions.node}, packaged=${IS_PACKAGED})`)
     appLog(`userData: ${state.userData}`)

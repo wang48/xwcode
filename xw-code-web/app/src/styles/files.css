@@ -85,6 +85,25 @@
   border-radius: 8px;
 }
 
+.external-image-request {
+  display: inline-grid;
+  max-width: 100%;
+  min-height: 44px;
+  gap: 2px;
+  padding: 8px 12px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-md);
+  background: var(--bg-subtle);
+  color: var(--text);
+  text-align: start;
+  overflow-wrap: anywhere;
+  font-size: 14px;
+  line-height: 1.45;
+}
+.external-image-request > :last-child { color: var(--text-secondary); font-size: 13px; }
+.external-image-request:hover { background: var(--bg-hover); }
+.external-image-request:focus-visible { outline: 2px solid var(--text); outline-offset: 2px; }
+
 .local-image-loading {
   place-items: center;
   min-width: 180px;

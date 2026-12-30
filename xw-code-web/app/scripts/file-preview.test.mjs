@@ -12,6 +12,17 @@ const fileClient = await import('../src/ui/file-client.ts')
 const { extractImagePathsFromBody: paths, readFileWithCandidates: read } = fileClient
 const { SessionHistoryCache } = await import('../src/ui/session-history-cache.ts')
 
+test('message web addresses keep HTTP(S) resources separate from local paths and reject embedded credentials', () => {
+  const address = fileClient.messageWebAddress
+  assert.equal(address('https://EXAMPLE.invalid:443/image?size=1').href, 'https://example.invalid/image?size=1')
+  assert.equal(address('http://example.invalid:8080/a').origin, 'http://example.invalid:8080')
+  assert.equal(address('//example.invalid/a').href, 'https://example.invalid/a')
+  for (const value of ['notes.md', 'D:/test/photo.png', '#page', 'mailto:hello@example.invalid', 'https://',
+    'https://reader@example.invalid/a', '//reader:fixture@example.invalid/image', 'file:///test.txt']) {
+    assert.equal(address(value), undefined)
+  }
+})
+
 test('body paths preserve drives, inline code, adjacent images, exclusions and the gallery limit', () => {
   const text = '![alt](./a.png) `./a.png` ../img/@a-2.JPG prefixD:\\截图\\预览.webp C:/图/1.GIF b.png/c.svg d.ico e.avif'
   assert.deepEqual(paths(text), ['../img/@a-2.JPG', 'D:/截图/预览.webp', 'C:/图/1.GIF', 'b.png', '/c.svg', 'd.ico'])
@@ -158,6 +169,7 @@ async function previewView(file, name, props, context, openPreview) {
   let slot = 0
   const modules = {
     react: {
+      useMemo: create => create(),
       useRef: () => ({ current: { showModal() {}, close() {} } }),
       useState(initial) {
         const i = slot++
@@ -173,7 +185,11 @@ async function previewView(file, name, props, context, openPreview) {
       },
     },
     'react/jsx-runtime': jsx,
-    './file-context': { useFileContext: () => context, useFilePreview: () => ({ openPreview }) },
+    './file-context': {
+      FilePreviewContext: { Provider: 'provider' },
+      useFileContext: () => typeof context === 'function' ? context() : context,
+      useFilePreview: () => ({ openPreview }),
+    },
     './file-client': fileClient,
     './image-thumbnail': { imageThumbnail: async () => new Blob(['thumbnail']) },
     './icons': { IconFileText: 'i', IconX: 'i' },
@@ -186,6 +202,19 @@ async function previewView(file, name, props, context, openPreview) {
     unmount() { effects.forEach(effect => effect.cleanup?.()) },
   }
 }
+
+test('a preview closes when switching file contexts, even with matching session and workspace names', async () => {
+  const first = { client: {}, sessionId: 's', workspacePath: 'work' }
+  let current = first
+  const view = await previewView('file-preview', 'FilePreviewProvider', {}, () => current)
+  view.render().props.value.openPreview('notes.md')
+  assert.equal(view.render().props.children[1].props.path, 'notes.md')
+  current = { ...first, client: {} }
+  assert.equal(view.render().props.children[1], null)
+  current = first
+  assert.equal(view.render().props.children[1], null)
+  view.unmount()
+})
 
 test('clicking a sibling thumbnail reads the resolved original and closing the modal stops the next chunk', async () => {
   const calls = []

@@ -1,6 +1,6 @@
 # 参与 XW Code
 
-使用 Node.js 22.18+、npm 和仓库中的 lockfile。三个组件分别安装依赖。首次开发桌面版请按[桌面构建步骤](xw-code-desktop/README.md)准备 Web、Host 和内嵌 Relay。仅修改界面时，Web 的 `?mock=1` 演示模式即可离线运行。
+使用 Node.js 22.18+、npm 和仓库中的 lockfile。桌面打包建议使用 Node.js 22 最新补丁版（至少 22.22.2）或 24.15 以上的 24.x 版本。三个组件分别安装依赖。首次开发桌面版请按[桌面构建步骤](xw-code-desktop/README.md)准备 Web、Host 和内嵌 Relay。仅修改界面时，Web 的 `?mock=1` 演示模式即可离线运行。
 
 ## 提交前测试
 

@@ -31,6 +31,8 @@ try {
   })
   await page.evaluateOnNewDocument(() => {
     window.commands = []
+    window.policyViolations = []
+    document.addEventListener('securitypolicyviolation', event => window.policyViolations.push(event.effectiveDirective))
     navigation.addEventListener('navigate', event => {
       if (!event.destination.url.startsWith('xwcode:')) return
       event.preventDefault()
@@ -47,9 +49,13 @@ try {
   pickerUrl.hash = new URLSearchParams({ address: 'https://retry.test', error: 'HTTP 503', retry: '1' })
   await page.setUserAgent('Mozilla/5.0 (iPhone) Mobile XWCodeMobile/1.0')
   await page.goto(pickerUrl.href)
+  const policy = await page.$eval('meta[http-equiv="Content-Security-Policy"]', el => el.content)
+  assert.match(policy, /script-src 'sha256-[A-Za-z0-9+/=]+';/, 'the offline picker pins its bundled script')
+  assert.match(policy, /connect-src 'none'/)
   const submit = '[data-testid="login-submit"]'
   const field = '#login-server'
   await visible(field)
+  assert.deepEqual(await page.evaluate(() => window.policyViolations), [], 'the offline picker boots within its script policy')
   assert.equal(await page.$eval(submit, el => el.textContent), '重试连接')
   await assertWorkspaceAction(page, submit)
   assert.ok(await page.$eval(submit, el => el.offsetHeight >= 44 && el.offsetWidth >= 44))

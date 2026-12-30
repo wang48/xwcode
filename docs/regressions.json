@@ -232,14 +232,15 @@
       "0545915"
     ],
     "problem": "局域网连接挂起、网关重启或缓存读取失败，会导致已安装的网页无法启动；版本切换还可能让旧窗口丢失脚本。",
-    "expected": "服务暂停时可打开已缓存的界面，缓存不可读但网络可用时仍能加载资源。更新期间保留旧窗口依赖，不缓存登录参数或接口数据。",
+    "expected": "服务暂停时可打开已缓存的界面，缓存不可读但网络可用时仍能加载资源。更新期间保留旧窗口依赖，不缓存登录参数或接口数据。启动脚本受内容安全策略约束，主题、工作区和离线服务仍可正常加载。",
     "checks": [
       "xw-code-web/scripts/e2e-pwa-shell.mjs#the worker should try the current online shell",
       "xw-code-web/scripts/e2e-pwa-shell.mjs#online shell assets should load even if Cache Storage is unavailable",
       "xw-code-web/scripts/e2e-pwa-shell.mjs#the waiting shell must have matching HTML and JavaScript before shutdown",
       "xw-code-web/scripts/e2e-pwa-shell.mjs#the replacement worker must activate after the last client closes",
       "xw-code-web/scripts/e2e-pwa-shell.mjs#PWA shell passed: install notices and guides, browser installability, notifications, shell upgrade, offline and stalled-origin cold starts, and private-request isolation.",
-      "xw-code-web/scripts/e2e-pwa-shell.mjs#assert.equal(await page.evaluate(async url => (await fetch(url)).status, script), 200)"
+      "xw-code-web/scripts/e2e-pwa-shell.mjs#assert.equal(await page.evaluate(async url => (await fetch(url)).status, script), 200)",
+      "xw-code-web/scripts/e2e-pwa-shell.mjs#the Web boot policy permits the theme, app and worker"
     ]
   },
   {
@@ -359,12 +360,14 @@
     "history": [],
     "baseline": "f1879c8",
     "problem": "扫码遇到权限拒绝、摄像头不可用或播放失败时，用户难以判断如何重试。取消后的异步回执也可能重新占用摄像头。",
-    "expected": "区分请求中、扫描中和拒绝状态，提供重试与选择图片的提示。停止或切换图片后释放视频轨道，忽略迟到的授权和播放结果。",
+    "expected": "区分请求中、扫描中和拒绝状态，提供重试与选择图片的提示。停止或切换图片后释放视频轨道，忽略迟到的授权和播放结果。桌面端仅在当前配对设置页允许申请摄像头视频，离开后拒绝新请求，不开放麦克风。",
     "checks": [
       "xw-code-desktop/verify/pairing.test.cjs#camera denial offers retry and image fallback without automatic permission requests",
       "xw-code-desktop/verify/pairing.test.cjs#late camera permission responses cannot restart or replace the current scan",
       "xw-code-desktop/verify/pairing.test.cjs#switching to the image picker while video starts releases the camera and suppresses late playback",
-      "xw-code-desktop/verify/pairing.test.cjs#missing camera and failed playback offer recovery and release any tracks"
+      "xw-code-desktop/verify/pairing.test.cjs#missing camera and failed playback offer recovery and release any tracks",
+      "xw-code-desktop/verify/renderer-permissions.test.cjs#desktop permits camera video only in the active pairing settings frame",
+      "xw-code-desktop/verify/renderer-permissions.cjs#PASS isolated Electron camera permission follows the active pairing page"
     ]
   },
   {
@@ -375,12 +378,14 @@
       "db5bf67"
     ],
     "problem": "手机连接失败时可能保存错误地址或泄露配对参数。修改地址后重试还可能继续使用旧配对链接。",
-    "expected": "成功前保留原服务器。原样重试沿用原请求，编辑后只提交新地址。公网拒绝 HTTP，可信内网确认仅对当前地址生效。",
+    "expected": "成功前保留原服务器。原样重试沿用原请求，编辑后只提交新地址。公网拒绝 HTTP，可信内网确认仅对当前地址生效。离线地址选择页只执行构建时固定摘要的脚本，禁止页面直接发起网络连接。",
     "checks": [
       "xw-code-web/scripts/mobile-native.mjs#PASS mobile connection retry, validation and edited address",
       "xw-code-web/scripts/mobile-native.mjs#PASS private HTTP requires trust for this origin, public HTTP stays blocked",
       "xw-code-ios/Tests/BrowserNavigation.swift#failed server must not become the next launch target",
-      "xw-code-ios/Tests/BrowserNavigation.swift#retry must retain the original pairing request"
+      "xw-code-ios/Tests/BrowserNavigation.swift#retry must retain the original pairing request",
+      "xw-code-web/scripts/mobile-native.mjs#the offline picker pins its bundled script",
+      "xw-code-web/scripts/mobile-native.mjs#the offline picker boots within its script policy"
     ],
     "manual": "在 iOS 和 Android 上先保存有效服务，再输入返回 503 的测试配对地址。原样重试后修改为另一地址，检查错误页没有配对密钥，重新启动仍能回到此前可用服务。"
   },
@@ -1044,12 +1049,14 @@
       "db5bf67"
     ],
     "problem": "图片预览可能复用另一台电脑的路径，点开后显示错误原图，关闭后仍继续请求大量分片。",
-    "expected": "按连接和文件上下文隔离查询，使用已解析的原图路径。关闭时停止读取并避免重复扫描长文本。",
+    "expected": "按连接和文件上下文隔离查询，使用已解析的原图路径。关闭时停止读取并避免重复扫描长文本。切换设备或重新配对后关闭原预览，即使工作区和会话同名也要隔离。正式版不在页面全局对象保留文件路径调试记录。",
     "checks": [
       "xw-code-web/app/scripts/file-preview.test.mjs#long failed tokens do not rescan every suffix before the next image",
       "xw-code-web/app/scripts/file-preview.test.mjs#a reconnected client never reuses candidates or directory listings across file contexts",
       "xw-code-web/app/scripts/file-preview.test.mjs#cancellation stops chunks and candidate retries without evicting a known path",
-      "xw-code-web/app/scripts/file-preview.test.mjs#clicking a sibling thumbnail reads the resolved original and closing the modal stops the next chunk"
+      "xw-code-web/app/scripts/file-preview.test.mjs#clicking a sibling thumbnail reads the resolved original and closing the modal stops the next chunk",
+      "xw-code-web/app/scripts/file-preview.test.mjs#a preview closes when switching file contexts, even with matching session and workspace names",
+      "xw-code-web/scripts/e2e-session-folds.mjs#loopback production views do not retain file path diagnostics"
     ]
   },
   {
@@ -1567,5 +1574,57 @@
       "xw-code-desktop/verify/run-verify.mjs#automatic Codex continuation follows the draft network scope"
     ],
     "manual": "使用合成 Code 索引分别验证只读、文本和 ACP。停用并重启，再切换到局域网和配对账号，核对本机的自动许可没有带过去。"
+  },
+  {
+    "id": "external-images",
+    "history": [],
+    "baseline": "25fcefa",
+    "problem": "阅读含外部图片的会话可能自动联系第三方，暴露访问时间和当前页面地址。",
+    "expected": "先显示来源和站点 Cookie 提示，用户选择后只加载当前图片，不发送来源页地址。其他会话不继承选择，加载失败可重试。拒绝带内嵌凭据的网页地址，保留本地文件预览。",
+    "checks": [
+      "xw-code-web/app/scripts/file-preview.test.mjs#message web addresses keep HTTP(S) resources separate from local paths and reject embedded credentials",
+      "xw-code-web/scripts/e2e-session-folds.mjs#Privacy / external images wait for a per-session choice and keep the conversation URL private"
+    ],
+    "manual": "用拦截网络请求的测试页面打开含两张同站图片的历史。按 Tab 和回车加载一张，确认没有打开外层链接。切到另一会话，模拟图片请求失败再重试。"
+  },
+  {
+    "id": "desktop-permissions",
+    "history": [],
+    "baseline": "25fcefa",
+    "problem": "桌面设置与工作区共用浏览器会话。切换页面或服务后，旧页面发起的本机操作可能仍然返回信息。",
+    "expected": "维护操作只接受当前设置页主框架。诊断、截图和登录都核对调用页面，登录回执还须匹配当前服务。工作区仅按需放行剪贴板写入和本地网络访问。隔离的 RTC 页面拒绝浏览器权限、弹窗和导航。外部链接只接收无内嵌凭据的 HTTP 或 HTTPS 地址。",
+    "checks": [
+      "xw-code-desktop/verify/desktop-workspace.test.cjs#local maintenance IPC requires a live settings document and rejects stale frames",
+      "xw-code-desktop/verify/desktop-workspace.test.cjs#only trusted local documents can read Host diagnostics or request a capture",
+      "xw-code-desktop/verify/desktop-workspace.test.cjs#local login rechecks the active frame and service after awaiting a response",
+      "xw-code-desktop/verify/renderer-permissions.test.cjs#desktop permission checks keep workspace copies and LAN connections scoped to the current document",
+      "xw-code-desktop/verify/renderer-permissions.test.cjs#desktop external links accept only web addresses without embedded credentials",
+      "xw-code-desktop/verify/renderer-permissions.test.cjs#the isolated Host RTC view denies browser permissions, popups and frame navigation",
+      "xw-code-desktop/verify/web-response.test.cjs#privileged desktop settings load packaged scripts only and block direct network access"
+    ]
+  },
+  {
+    "id": "host-diagnostics",
+    "history": [],
+    "baseline": "25fcefa",
+    "problem": "本机诊断和管理接口仅监听回环地址时，仍要区分浏览器请求的来源。版本探测或运行出错时，原始错误可能包含本机私有信息。",
+    "expected": "仅接受实际监听端口的 127.0.0.1 或 localhost，校验浏览器来源，保留本机工具访问及管理令牌和操作确认。禁止缓存响应，诊断错误使用固定分类，不回显原始异常或命令错误输出。",
+    "checks": [
+      "xw-code-host/test/standalone.test.ts#Host diagnostics accept only the bound loopback authority and local or same-origin requests",
+      "xw-code-host/test/standalone.test.ts#Host diagnostics keep runtime and inventory exception details out of responses and error logs",
+      "xw-code-host/test/loopback-http.test.ts#local management checks destination and browser origin before health or token authorization",
+      "xw-code-host/test/inventory.test.ts#detectAgents reports a broken version command without failing the run"
+    ]
+  },
+  {
+    "id": "web-response-policy",
+    "history": [],
+    "baseline": "25fcefa",
+    "problem": "自建入口的页面可能被嵌入其他网站，私有接口响应可能被缓存。转发失败或记录启动信息时可能暴露上游连接细节。",
+    "expected": "桌面内置和独立 Web 都拒绝框架嵌入、类型嗅探和发送来源页地址。接口和健康检查响应禁止缓存，带摘要的静态资源保留长期缓存。代理错误使用固定提示，启动日志只保留后端来源。",
+    "checks": [
+      "xw-code-desktop/verify/web-response.test.cjs#Web keeps pages unframed and private responses out of caches",
+      "xw-code-desktop/verify/web-response.test.cjs#Web proxy returns a stable error without connection details"
+    ]
   }
 ]

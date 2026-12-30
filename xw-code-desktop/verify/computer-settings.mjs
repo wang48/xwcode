@@ -14,6 +14,9 @@ try {
   await page.setViewport({ width: 1100, height: 870 })
   const errors = []
   page.on('pageerror', error => errors.push(String(error)))
+  page.on('console', message => {
+    if (message.type() === 'error' && /Content Security Policy/i.test(message.text())) errors.push(message.text())
+  })
   await page.setRequestInterception(true)
   page.on('request', request => request.url().startsWith('file:') ? request.continue() : request.abort())
   await page.evaluateOnNewDocument(() => {

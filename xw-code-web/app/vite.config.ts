@@ -42,6 +42,18 @@ export default defineConfig({
     name: 'offline-app-shell',
     apply: (_config, env) => env.command === 'build' && env.mode !== 'mobile-connect',
     enforce: 'post',
+    // The packaged desktop also opens the built HTML without an HTTP server.
+    // Hash only the known early theme/reload bootstrap, before caching the shell.
+    transformIndexHtml: {
+      order: 'post',
+      handler(html) {
+        const boot = html.match(/<script id="xw-boot">([\s\S]*?)<\/script>/)?.[1]
+        if (!boot) throw new Error('Missing XW Code boot script')
+        const hash = createHash('sha256').update(boot.replace(/\r\n?/g, '\n')).digest('base64')
+        const policy = `script-src 'self' 'sha256-${hash}'; script-src-attr 'none'; worker-src 'self'; base-uri 'none'; object-src 'none'; form-action 'self'`
+        return [{ tag: 'meta', attrs: { 'http-equiv': 'Content-Security-Policy', content: policy }, injectTo: 'head-prepend' }]
+      },
+    },
     generateBundle: {
       order: 'post',
       handler(_, bundle) {

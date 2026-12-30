@@ -27,6 +27,8 @@
 - **Reply from your phone.** Open the same session in your browser to add instructions. In supported sessions, approve or decline tool requests.
 - **Switch computers.** When multiple computers are connected, select All computers to search across them. The page keeps each computer’s last session and draft while it stays open. Save drafts before refreshing or signing out.
 
+External images in conversations and file previews load only when you select them. Check the site shown on the button first. The site will see your network address and may receive cookies from your browser.
+
 ## Get started
 
 Download a pre-release from [GitHub Releases](https://github.com/wang48/xwcode/releases). You can verify the file against the matching `SHA256SUMS.txt`. Set up [your coding tools](#supported-tools) on the computer that runs the project.

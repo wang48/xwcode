@@ -15,6 +15,7 @@ import { detectAgents } from './agents/inventory.ts'
 import { formatCommand, manageAgent } from './agents/manage.ts'
 import manifest from '../package.json' with { type: 'json' }
 import { hostPath } from './default-paths.ts'
+import { loopbackRequestUrl } from './loopback-http.ts'
 
 export const HOST_VERSION = manifest.version
 const DEFAULT_TOKEN_FILE = hostPath(process.cwd(), '-token')
@@ -51,8 +52,8 @@ export async function startServer(options: HostServerOptions = {}): Promise<Host
   const tokenPath = options.tokenPath ?? DEFAULT_TOKEN_FILE
   const token = options.token ?? ensureToken(tokenPath)
   const server = createServer((request, response) => {
-    void handleRequest(request, response, token).catch(error => {
-      sendJson(response, 500, { error: error instanceof Error ? error.message : String(error) })
+    void handleRequest(request, response, token).catch(() => {
+      sendJson(response, 500, { error: 'Local Host request failed.' })
     })
   })
   await new Promise<void>((resolve, reject) => {
@@ -72,7 +73,11 @@ export async function startServer(options: HostServerOptions = {}): Promise<Host
 }
 
 async function handleRequest(request: IncomingMessage, response: ServerResponse, token: string): Promise<void> {
-  const url = new URL(request.url ?? '/', 'http://127.0.0.1')
+  const url = loopbackRequestUrl(request, response)
+  if (!url) {
+    sendJson(response, 403, { error: 'Forbidden' })
+    return
+  }
   if (url.pathname === '/health' && request.method === 'GET') {
     sendJson(response, 200, {
       ok: true,
@@ -107,8 +112,8 @@ async function handleRequest(request: IncomingMessage, response: ServerResponse,
       try {
         const result = await readCodexSessions({ limit: limitParam(url, 20) })
         sendJson(response, 200, result)
-      } catch (error) {
-        sendJson(response, 502, { error: error instanceof Error ? error.message : String(error) })
+      } catch {
+        sendJson(response, 502, { error: 'Could not read Codex sessions.' })
       }
       return
     }
@@ -200,7 +205,7 @@ function streamServerEvents(
 ): void {
   response.writeHead(200, {
     'Content-Type': 'text/event-stream; charset=utf-8',
-    'Cache-Control': 'no-cache, no-transform',
+    'Cache-Control': 'no-store, no-transform',
     Connection: 'keep-alive',
   })
   const emit = (event: string, data: unknown): void => {

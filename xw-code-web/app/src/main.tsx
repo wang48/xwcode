@@ -1,3 +1,4 @@
+import './browser-validation'
 import { StrictMode } from 'react'
 import { createRoot } from 'react-dom/client'
 import { createDesktopClient, createRemoteClient } from './lib/index.js'

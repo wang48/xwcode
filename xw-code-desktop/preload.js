@@ -3,9 +3,10 @@
 // The web console itself is unchanged (xw-code-web/app); this bridge only adds
 // desktop affordances (status, address copy, service restart, quit, folders).
 const { contextBridge, ipcRenderer, webFrame } = require('electron')
-const settingsDocument = location.protocol === 'file:' && location.pathname.endsWith('/server-manager.html')
-const directDocument = process.isMainFrame && location.protocol === 'file:' &&
-  location.pathname.endsWith('/index.html') && location.search === '?local'
+const localFile = process.isMainFrame && location.protocol === 'file:'
+const settingsDocument = localFile && location.pathname.endsWith('/server-manager.html') && !location.search
+const homeDocument = localFile && location.pathname.endsWith('/index.html') && !location.search
+const directDocument = localFile && location.pathname.endsWith('/index.html') && location.search === '?local'
 const supportsWorkspaceSettings = process.argv.includes('--dsh-workspace-settings')
 if (process.isMainFrame && (settingsDocument || supportsWorkspaceSettings)) {
   window.addEventListener('online', () => ipcRenderer.send('desktop:update-online'))
@@ -306,13 +307,12 @@ if (process.isMainFrame) contextBridge.exposeInMainWorld('desktopSettings', {
     }
   },
 })
-const localConsole = process.isMainFrame && location.pathname === '/' && ipcRenderer.sendSync('desktop:is-console-origin')
+const localConsole = process.isMainFrame && location.pathname === '/' && !location.search && ipcRenderer.sendSync('desktop:is-console-origin')
 if (localConsole) {
   contextBridge.exposeInMainWorld('desktopLocalLogin', () => ipcRenderer.invoke('desktop:local-login'))
 }
 if (!directDocument && process.isMainFrame && process.argv.includes('--xw-login-servers')) {
-  const home = location.protocol === 'file:' && location.pathname.endsWith('/index.html')
-  if (home || localConsole) {
+  if (homeDocument || localConsole) {
     contextBridge.exposeInMainWorld('desktopLoginServers', {
       list: () => ipcRenderer.invoke('desktop:login-servers'),
       connect: address => ipcRenderer.invoke('desktop:connect-login-server', address),
@@ -349,7 +349,7 @@ if (directDocument) {
       return () => ipcRenderer.removeListener('desktop:local-data', listener)
     },
   })
-} else if (location.protocol === 'file:' && location.pathname.endsWith('/index.html')) {
+} else if (homeDocument) {
   contextBridge.exposeInMainWorld('desktopClient', {
     status: () => ipcRenderer.invoke('desktop:home-status'),
     openThisComputer: () => ipcRenderer.invoke('desktop:open-this-computer'),
@@ -358,7 +358,7 @@ if (directDocument) {
     settings: () => openSettings(),
   })
 }
-if (location.protocol === 'file:' || (!location.pathname.startsWith('/__dsh_console__/') && ipcRenderer.sendSync('desktop:is-console-origin'))) contextBridge.exposeInMainWorld('desktopShell', {
+if (settingsDocument || homeDocument || directDocument || localConsole) contextBridge.exposeInMainWorld('desktopShell', {
   openConsole: () => ipcRenderer.invoke('desktop:open-console'),
   returnHome: () => ipcRenderer.invoke('desktop:return-home'),
   openServerManager: () => openSettings(),

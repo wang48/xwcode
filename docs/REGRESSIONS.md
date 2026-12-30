@@ -138,7 +138,7 @@ Codex 额度耗尽后，页面可能保持运行状态，重开会话时丢失�
 
 局域网连接挂起、网关重启或缓存读取失败，会导致已安装的网页无法启动；版本切换还可能让旧窗口丢失脚本。
 
-**验收**　服务暂停时可打开已缓存的界面，缓存不可读但网络可用时仍能加载资源。更新期间保留旧窗口依赖，不缓存登录参数或接口数据。
+**验收**　服务暂停时可打开已缓存的界面，缓存不可读但网络可用时仍能加载资源。更新期间保留旧窗口依赖，不缓存登录参数或接口数据。启动脚本受内容安全策略约束，主题、工作区和离线服务仍可正常加载。
 
 [0740308](https://github.com/wang48/xwcode/commit/0740308)、[575a2a6](https://github.com/wang48/xwcode/commit/575a2a6)、[5e1fa88](https://github.com/wang48/xwcode/commit/5e1fa88)、[0545915](https://github.com/wang48/xwcode/commit/0545915) · [e2e-pwa-shell.mjs](../xw-code-web/scripts/e2e-pwa-shell.mjs)
 
@@ -206,15 +206,15 @@ Codex 目标跨轮次执行时可能丢失输入控制权、收不到审批，�
 
 扫码遇到权限拒绝、摄像头不可用或播放失败时，用户难以判断如何重试。取消后的异步回执也可能重新占用摄像头。
 
-**验收**　区分请求中、扫描中和拒绝状态，提供重试与选择图片的提示。停止或切换图片后释放视频轨道，忽略迟到的授权和播放结果。
+**验收**　区分请求中、扫描中和拒绝状态，提供重试与选择图片的提示。停止或切换图片后释放视频轨道，忽略迟到的授权和播放结果。桌面端仅在当前配对设置页允许申请摄像头视频，离开后拒绝新请求，不开放麦克风。
 
-对照 [f1879c8](https://github.com/wang48/xwcode/commit/f1879c8) · [pairing.test.cjs](../xw-code-desktop/verify/pairing.test.cjs)
+对照 [f1879c8](https://github.com/wang48/xwcode/commit/f1879c8) · [pairing.test.cjs](../xw-code-desktop/verify/pairing.test.cjs) · [renderer-permissions.test.cjs](../xw-code-desktop/verify/renderer-permissions.test.cjs) · [renderer-permissions.cjs](../xw-code-desktop/verify/renderer-permissions.cjs)
 
 ## mobile-connect
 
 手机连接失败时可能保存错误地址或泄露配对参数。修改地址后重试还可能继续使用旧配对链接。
 
-**验收**　成功前保留原服务器。原样重试沿用原请求，编辑后只提交新地址。公网拒绝 HTTP，可信内网确认仅对当前地址生效。
+**验收**　成功前保留原服务器。原样重试沿用原请求，编辑后只提交新地址。公网拒绝 HTTP，可信内网确认仅对当前地址生效。离线地址选择页只执行构建时固定摘要的脚本，禁止页面直接发起网络连接。
 
 **复测**　在 iOS 和 Android 上先保存有效服务，再输入返回 503 的测试配对地址。原样重试后修改为另一地址，检查错误页没有配对密钥，重新启动仍能回到此前可用服务。
 
@@ -586,9 +586,9 @@ Claude 单条会话断流后无法重试，未接收的消息会丢失，失败�
 
 图片预览可能复用另一台电脑的路径，点开后显示错误原图，关闭后仍继续请求大量分片。
 
-**验收**　按连接和文件上下文隔离查询，使用已解析的原图路径。关闭时停止读取并避免重复扫描长文本。
+**验收**　按连接和文件上下文隔离查询，使用已解析的原图路径。关闭时停止读取并避免重复扫描长文本。切换设备或重新配对后关闭原预览，即使工作区和会话同名也要隔离。正式版不在页面全局对象保留文件路径调试记录。
 
-[db5bf67](https://github.com/wang48/xwcode/commit/db5bf67) · [file-preview.test.mjs](../xw-code-web/app/scripts/file-preview.test.mjs)
+[db5bf67](https://github.com/wang48/xwcode/commit/db5bf67) · [file-preview.test.mjs](../xw-code-web/app/scripts/file-preview.test.mjs) · [e2e-session-folds.mjs](../xw-code-web/scripts/e2e-session-folds.mjs)
 
 ## host-shutdown
 
@@ -875,3 +875,37 @@ Codex 会话卸载后仍显示运行中、待回答或待审批，上一轮结�
 **复测**　使用合成 Code 索引分别验证只读、文本和 ACP。停用并重启，再切换到局域网和配对账号，核对本机的自动许可没有带过去。
 
 [c265721](https://github.com/wang48/xwcode/commit/c265721) · [desktop-workspace.test.cjs](../xw-code-desktop/verify/desktop-workspace.test.cjs) · [windows-claude-default.mjs](../xw-code-desktop/verify/windows-claude-default.mjs) · [run-verify.mjs](../xw-code-desktop/verify/run-verify.mjs)
+
+## external-images
+
+阅读含外部图片的会话可能自动联系第三方，暴露访问时间和当前页面地址。
+
+**验收**　先显示来源和站点 Cookie 提示，用户选择后只加载当前图片，不发送来源页地址。其他会话不继承选择，加载失败可重试。拒绝带内嵌凭据的网页地址，保留本地文件预览。
+
+**复测**　用拦截网络请求的测试页面打开含两张同站图片的历史。按 Tab 和回车加载一张，确认没有打开外层链接。切到另一会话，模拟图片请求失败再重试。
+
+对照 [25fcefa](https://github.com/wang48/xwcode/commit/25fcefa) · [file-preview.test.mjs](../xw-code-web/app/scripts/file-preview.test.mjs) · [e2e-session-folds.mjs](../xw-code-web/scripts/e2e-session-folds.mjs)
+
+## desktop-permissions
+
+桌面设置与工作区共用浏览器会话。切换页面或服务后，旧页面发起的本机操作可能仍然返回信息。
+
+**验收**　维护操作只接受当前设置页主框架。诊断、截图和登录都核对调用页面，登录回执还须匹配当前服务。工作区仅按需放行剪贴板写入和本地网络访问。隔离的 RTC 页面拒绝浏览器权限、弹窗和导航。外部链接只接收无内嵌凭据的 HTTP 或 HTTPS 地址。
+
+对照 [25fcefa](https://github.com/wang48/xwcode/commit/25fcefa) · [desktop-workspace.test.cjs](../xw-code-desktop/verify/desktop-workspace.test.cjs) · [renderer-permissions.test.cjs](../xw-code-desktop/verify/renderer-permissions.test.cjs) · [web-response.test.cjs](../xw-code-desktop/verify/web-response.test.cjs)
+
+## host-diagnostics
+
+本机诊断和管理接口仅监听回环地址时，仍要区分浏览器请求的来源。版本探测或运行出错时，原始错误可能包含本机私有信息。
+
+**验收**　仅接受实际监听端口的 127.0.0.1 或 localhost，校验浏览器来源，保留本机工具访问及管理令牌和操作确认。禁止缓存响应，诊断错误使用固定分类，不回显原始异常或命令错误输出。
+
+对照 [25fcefa](https://github.com/wang48/xwcode/commit/25fcefa) · [standalone.test.ts](../xw-code-host/test/standalone.test.ts) · [loopback-http.test.ts](../xw-code-host/test/loopback-http.test.ts) · [inventory.test.ts](../xw-code-host/test/inventory.test.ts)
+
+## web-response-policy
+
+自建入口的页面可能被嵌入其他网站，私有接口响应可能被缓存。转发失败或记录启动信息时可能暴露上游连接细节。
+
+**验收**　桌面内置和独立 Web 都拒绝框架嵌入、类型嗅探和发送来源页地址。接口和健康检查响应禁止缓存，带摘要的静态资源保留长期缓存。代理错误使用固定提示，启动日志只保留后端来源。
+
+对照 [25fcefa](https://github.com/wang48/xwcode/commit/25fcefa) · [web-response.test.cjs](../xw-code-desktop/verify/web-response.test.cjs)

@@ -91,7 +91,12 @@ function desktop(f, { platform = 'win32', paired, fail, pending, handshaking } =
     requestSingleInstanceLock: () => true, whenReady: () => ({ then: start => { ready = start } }),
     exit: code => events.push('exit:' + code),
   })
+  const permissions = {
+    setPermissionCheckHandler(handler) { this.check = handler },
+    setPermissionRequestHandler(handler) { this.request = handler },
+  }
   const electron = { app, ipcMain: Object.assign(new EventEmitter(), { handle: noop }), nativeTheme: {},
+    session: { defaultSession: permissions },
     Menu: { setApplicationMenu: noop }, dialog: { showErrorBox: (_title, detail) => assert.fail(detail) } }
   const modules = {
     electron,
@@ -119,7 +124,13 @@ function desktop(f, { platform = 'win32', paired, fail, pending, handshaking } =
   run(fs.readFileSync(main, 'utf8'))
   Object.assign(context, {
     createTray: noop, buildTrayMenu: noop, ensureSharedCodex: noop, killChild: noop,
-    createWindow(url) { events.push(url); current = url; return win },
+    createWindow(url) {
+      assert.equal(typeof permissions.check, 'function')
+      assert.equal(typeof permissions.request, 'function')
+      events.push(url)
+      current = url
+      return win
+    },
     loadWorkspacePage(url) { events.push(url); current = url },
     openServerManager(section) { events.push('settings:' + section) },
     async startServices(signal, settings) {

@@ -20,7 +20,7 @@
 //   XW_CODE_INSTANCE_KIND  "preview" identifies this instance to its own Web clients
 import http from 'node:http'
 import net from 'node:net'
-import { serveStatic } from './static.mjs'
+import { serveStatic, setWebHeaders, gatewayError } from './static.mjs'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 import webPort from './web-port.cjs'
@@ -53,6 +53,7 @@ function proxyHttp(req, res, origin, pathname) {
   const upstream = http.request(
     { host: BACKEND_HOST, port: BACKEND_PORT, method: req.method, path: req.url, headers, agent: proxyAgent },
     async up => {
+      up.headers['cache-control'] = 'no-store'
       if (req.url === '/healthz') up.headers['x-dsh-lan'] = HOST === '127.0.0.1' ? 'disabled' : 'enabled'
       if (adaptDirectory && up.statusCode === 200) {
         try {
@@ -73,14 +74,12 @@ function proxyHttp(req, res, origin, pathname) {
     },
   )
   upstream.setTimeout(300_000, () => upstream.destroy(new Error('upstream timeout')))
-  upstream.on('error', err => {
-    if (!res.headersSent) res.writeHead(502, { 'content-type': 'application/json' })
-    res.end(JSON.stringify({ error: { code: 'BAD_GATEWAY', message: String(err.message || err) } }))
-  })
+  upstream.on('error', () => gatewayError(res))
   req.pipe(upstream)
 }
 
 const server = http.createServer((req, res) => {
+  setWebHeaders(res)
   let pathname
   try { pathname = decodeURIComponent(new URL(req.url, 'http://app.local').pathname) }
   catch { res.writeHead(400).end(); return }
@@ -158,7 +157,7 @@ function listenWeb() {
   server.listen(PORT, HOST, () => {
     webLog(`[web] listening on http://${HOST}:${server.address().port}`)
     webLog(`[web]   static: ${STATIC_ROOT}`)
-    webLog(`[web]   backend: ${BACKEND.href}`)
+    webLog(`[web]   backend: ${BACKEND.origin}`)
   })
 }
 

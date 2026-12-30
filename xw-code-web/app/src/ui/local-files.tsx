@@ -13,6 +13,7 @@ import {
 import { imageThumbnail } from './image-thumbnail'
 import { IconFileText, IconImage } from './icons'
 import { useMediaQuery } from './useMediaQuery'
+import { ExternalImage } from './ExternalImage'
 
 interface LocalImageProps {
   path: string
@@ -23,8 +24,7 @@ interface LocalImageProps {
 
 type ImageState =
   | { status: 'loading' }
-  | { status: 'ready'; url: string; external: true }
-  | { status: 'ready'; url: string; external: false; resolvedPath: string }
+  | { status: 'ready'; url: string; resolvedPath: string }
   | { status: 'error'; message: string }
 
 const IMAGE_TIMEOUT_MS = 15_000
@@ -56,13 +56,8 @@ export function LocalImage({ path, alt, variant = 'inline', preferredPaths }: Lo
   }, [])
 
   useEffect(() => {
-    if (!nearViewport) return
+    if (!nearViewport || isExternalUrl(path)) return
     const { client, sessionId, workspacePath, cwd } = fileContext
-    if (isExternalUrl(path)) {
-      setState({ status: 'ready', url: path, external: true })
-      return undefined
-    }
-
     if (client === undefined || sessionId === undefined) {
       setState({ status: 'error', message: '当前没有可用的 Host 连接' })
       return undefined
@@ -91,7 +86,7 @@ export function LocalImage({ path, alt, variant = 'inline', preferredPaths }: Lo
           : undefined
         if (signal.aborted) return
         objectUrl = URL.createObjectURL(preview ?? file.content)
-        setState({ status: 'ready', url: objectUrl, external: false, resolvedPath })
+        setState({ status: 'ready', url: objectUrl, resolvedPath })
       } catch (error) {
         if (!signal.aborted) setState({ status: 'error', message: error instanceof Error ? error.message : '无法加载图片' })
       } finally {
@@ -107,6 +102,8 @@ export function LocalImage({ path, alt, variant = 'inline', preferredPaths }: Lo
   }, [attempt, fileContext, nearViewport, path, preferredKey, variant])
 
   const variantClass = variant === 'inline' ? '' : ` local-image-${variant}`
+
+  if (isExternalUrl(path)) return <ExternalImage key={path} src={path} alt={alt ?? ''} />
 
   if (state.status === 'loading') {
     return (
@@ -136,10 +133,6 @@ export function LocalImage({ path, alt, variant = 'inline', preferredPaths }: Lo
         </button>
       </span>
     )
-  }
-
-  if (state.external) {
-    return <img className={`local-image-external${variantClass}`} src={state.url} alt={alt ?? fileName(path)} />
   }
 
   return (

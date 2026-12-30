@@ -10,7 +10,7 @@
 //   STATIC_ROOT   built SPA directory (default ./dist)
 import http from 'node:http'
 import net from 'node:net'
-import { serveStatic } from './static.mjs'
+import { serveStatic, setWebHeaders, gatewayError } from './static.mjs'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 
@@ -33,19 +33,17 @@ function proxyHttp(req, res) {
   const upstream = http.request(
     { host: BACKEND_HOST, port: BACKEND_PORT, method: req.method, path: req.url, headers, agent: proxyAgent },
     up => {
-      res.writeHead(up.statusCode ?? 502, up.headers)
+      res.writeHead(up.statusCode ?? 502, { ...up.headers, 'cache-control': 'no-store' })
       up.pipe(res)
     },
   )
   upstream.setTimeout(300_000, () => upstream.destroy(new Error('upstream timeout')))
-  upstream.on('error', err => {
-    if (!res.headersSent) res.writeHead(502, { 'content-type': 'application/json' })
-    res.end(JSON.stringify({ error: { code: 'BAD_GATEWAY', message: String(err.message || err) } }))
-  })
+  upstream.on('error', () => gatewayError(res))
   req.pipe(upstream)
 }
 
 const server = http.createServer((req, res) => {
+  setWebHeaders(res)
   let pathname
   try { pathname = decodeURIComponent(new URL(req.url, 'http://app.local').pathname) }
   catch { res.writeHead(400).end(); return }
@@ -87,5 +85,5 @@ server.on('error', error => {
 server.listen(PORT, HOST, () => {
   console.log(`XW Code Web listening on http://${HOST}:${server.address().port}`)
   console.log(`  static: ${STATIC_ROOT}`)
-  console.log(`  backend: ${BACKEND.href}`)
+  console.log(`  backend: ${BACKEND.origin}`)
 })
