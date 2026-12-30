@@ -48,6 +48,11 @@ test('Windows helper rejects a changed staged file before shutdown', windows, as
     userData, version: '1.0.0', sha256: '0'.repeat(64),
   }), /checksum/)
   assert.deepEqual(await fs.readdir(userData), ['candidate.exe'])
+  // Failure is final when the call rejects: neither the file nor the
+  // worker's working directory should still be held by PowerShell.
+  await fs.truncate(file, 0)
+  await fs.rename(userData, userData + '-released')
+  await fs.rename(userData + '-released', userData)
 })
 
 // A GUI app may have no console or a NUL device. A pipe would point at
@@ -177,3 +182,7 @@ test('portable restart swaps verified bytes, and restores the old launcher if st
     assert.equal((await fs.readdir(userData)).some(name => name.startsWith('.xw-update-')), false)
   }
 })
+
+// These checks also start and replace Windows executables. Run them in
+// sequence with the updater, not during its cold PowerShell startup.
+require('./windows-agent-cases.cjs')

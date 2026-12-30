@@ -34,6 +34,8 @@ Download a pre-release from [GitHub Releases](https://github.com/wang48/xwcode/r
 - **Windows x64** offers an installer (Setup) and a portable build. Both are unsigned.
 - **macOS** offers DMG and ZIP files for Apple silicon (arm64) and Intel (x64). The app has an ad hoc signature and has not been notarized by Apple.
 
+On Windows, XW Code runs local copies of the DeepSeek Harness runtime and supported Codex desktop CLI files so the original apps can update. This needs extra disk space. After your tasks finish, restart XW Code to pick up the new versions.
+
 ### Start on this computer
 
 Open the desktop app and choose **Use this computer** (使用这台电脑). A fresh setup creates a local-only workspace with no sign-in address to enter. Choose a project to resume a session or start one.

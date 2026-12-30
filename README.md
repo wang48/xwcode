@@ -34,6 +34,8 @@
 - **Windows x64** 提供安装版（Setup）和便携版（portable），均未签名。
 - **macOS** 按 Apple 芯片（arm64）或 Intel（x64）选择 DMG 或 ZIP。应用使用临时签名，未经 Apple 公证。
 
+在 Windows 上，桌面版会为 DeepSeek Harness 和受支持的 Codex 桌面版准备独立运行文件，方便原应用更新。运行副本需要额外磁盘空间。等任务结束后重启 XW Code 即可载入新版。[更新本机 Agent](xw-code-desktop/README.md#更新本机-agent)
+
 ### 先在本机使用
 
 打开桌面版，点 **「使用这台电脑」**。首次使用会创建仅本机可访问的工作区，无需填写登录地址。选择项目，打开已有会话或新建会话。
