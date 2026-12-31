@@ -100,11 +100,11 @@ Codex 额度耗尽后，页面可能保持运行状态，重开会话时丢失�
 
 便携版或旧安装升级后可能切换到空的数据目录，同时运行预览版还可能争用日常版端口和登录状态。
 
-**验收**　日常版沿用原登录和主机目录。预览版使用独立目录和实例锁，已保存的地址与端口优先。
+**验收**　日常版沿用原登录和主机目录。首次直接自建登录地址默认端口为 6651，预览版使用独立目录、实例锁和端口 24872。已保存的地址与端口优先，包括旧版的 8080。
 
 **复测**　在隔离的测试账号先安装日常版并配对，再启动预览版。确认两边能同时使用各自端口，更新日常版后原配对仍在。
 
-[0740308](https://github.com/wang48/xwcode/commit/0740308) · [profile.test.cjs](../xw-code-desktop/verify/profile.test.cjs) · [instance-services.test.cjs](../xw-code-desktop/verify/instance-services.test.cjs)
+[0740308](https://github.com/wang48/xwcode/commit/0740308) · [profile.test.cjs](../xw-code-desktop/verify/profile.test.cjs) · [instance-services.test.cjs](../xw-code-desktop/verify/instance-services.test.cjs) · [run-verify.mjs](../xw-code-desktop/verify/run-verify.mjs)
 
 ## release-discovery
 

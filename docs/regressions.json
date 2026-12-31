@@ -168,11 +168,13 @@
       "0740308"
     ],
     "problem": "便携版或旧安装升级后可能切换到空的数据目录，同时运行预览版还可能争用日常版端口和登录状态。",
-    "expected": "日常版沿用原登录和主机目录。预览版使用独立目录和实例锁，已保存的地址与端口优先。",
+    "expected": "日常版沿用原登录和主机目录。首次直接自建登录地址默认端口为 6651，预览版使用独立目录、实例锁和端口 24872。已保存的地址与端口优先，包括旧版的 8080。",
     "checks": [
       "xw-code-desktop/verify/profile.test.cjs#new installs and legacy upgrades resolve a stable Chromium and Host profile",
       "xw-code-desktop/verify/profile.test.cjs#daily and preview launches keep independent lock, session and Host directories",
-      "xw-code-desktop/verify/instance-services.test.cjs#saved Web addresses and ports take precedence over daily and preview defaults"
+      "xw-code-desktop/verify/instance-services.test.cjs#saved Web addresses and ports, including legacy 8080, take precedence over daily and preview defaults",
+      "xw-code-desktop/verify/instance-services.test.cjs#first setup keeps the daily default even when startup cannot bind 6651",
+      "xw-code-desktop/verify/run-verify.mjs#fixed daily Web port is reserved for self-hosting"
     ],
     "manual": "在隔离的测试账号先安装日常版并配对，再启动预览版。确认两边能同时使用各自端口，更新日常版后原配对仍在。"
   },

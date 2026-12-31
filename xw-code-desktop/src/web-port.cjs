@@ -39,7 +39,7 @@ function networkConfigReader(file, instanceKind) {
     }
     // Keep the settings form and independent remote sharing usable while a
     // damaged file is repaired. Automatic startup validates the file itself.
-    return { enabled: false, address: '', port: instanceKind === 'preview' ? 24872 : 8080 }
+    return { enabled: false, address: '', port: instanceKind === 'preview' ? 24872 : 6651 }
   }
 }
 
