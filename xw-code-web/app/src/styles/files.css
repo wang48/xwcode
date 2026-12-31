@@ -300,6 +300,8 @@
   font-size: 13px;
 }
 
+.file-preview-error .btn-ghost { min-height: 44px; }
+
 .file-preview-foot {
   display: flex;
   flex: 0 0 auto;

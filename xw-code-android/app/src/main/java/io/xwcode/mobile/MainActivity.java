@@ -12,8 +12,10 @@ import android.net.Uri;
 import android.os.Build;
 import android.os.Bundle;
 import android.view.View;
+import android.view.ViewGroup;
 import android.view.inputmethod.InputMethodManager;
 import android.webkit.JavascriptInterface;
+import android.webkit.RenderProcessGoneDetail;
 import android.webkit.ValueCallback;
 import android.webkit.WebChromeClient;
 import android.webkit.WebResourceError;
@@ -109,6 +111,34 @@ public final class MainActivity extends Activity {
         decor.setSystemUiVisibility(flags);
     }
 
+    private void releasePage(WebView view, boolean stopLoading) {
+        if (view == null) return;
+        view.setWebChromeClient(null);
+        view.setWebViewClient(null);
+        view.removeJavascriptInterface("XWSystemBars");
+        if (view.getParent() instanceof ViewGroup) ((ViewGroup) view.getParent()).removeView(view);
+        if (stopLoading) view.stopLoading();
+        view.destroy();
+    }
+
+    private class PageClient extends WebViewClient {
+        @Override public boolean onRenderProcessGone(WebView view, RenderProcessGoneDetail detail) {
+            if (view != page) return true;
+            ServerAddress retry = server;
+            page = null;
+            hasRemoteDocument = false;
+            checkingLeave = false;
+            finishFiles(null);
+            releasePage(view, false);
+            if (!isFinishing() && !isDestroyed()) {
+                String address = retry == null
+                        ? getPreferences(MODE_PRIVATE).getString("origin", "") : retry.origin;
+                showAddresses(address, "网页已关闭，请重新连接。未发送的草稿可能已被系统清除。", retry);
+            }
+            return true;
+        }
+    }
+
     private WebView replacePage(ServerAddress target) {
         WebView previous = page;
         server = target;
@@ -138,15 +168,14 @@ public final class MainActivity extends Activity {
         setContentView(view);
         if (previous != null) {
             finishFiles(null);
-            previous.stopLoading();
-            previous.destroy();
+            releasePage(previous, true);
         }
         return view;
     }
 
     private void showAddresses(String initial, String failure, ServerAddress retry) {
         WebView picker = replacePage(null);
-        picker.setWebViewClient(new WebViewClient() {
+        picker.setWebViewClient(new PageClient() {
             @Override public boolean shouldOverrideUrlLoading(WebView view, WebResourceRequest request) {
                 if (view != page || !request.isForMainFrame()) return true;
                 String loaded = view.getUrl();
@@ -185,7 +214,7 @@ public final class MainActivity extends Activity {
 
     private void open(ServerAddress target) {
         replacePage(target);
-        page.setWebViewClient(new WebViewClient() {
+        page.setWebViewClient(new PageClient() {
             // A failed main-frame request can still deliver onPageFinished
             // before the posted transition to the picker runs.
             private boolean failedLoad;
@@ -256,6 +285,10 @@ public final class MainActivity extends Activity {
         });
         page.setWebChromeClient(new WebChromeClient() {
             @Override public boolean onShowFileChooser(WebView view, ValueCallback<Uri[]> callback, FileChooserParams params) {
+                if (view != page || !sameOrigin(view.getUrl()) || isFinishing() || isDestroyed()) {
+                    callback.onReceiveValue(null);
+                    return true;
+                }
                 finishFiles(null);
                 pendingFiles = callback;
                 Intent pick = new Intent(Intent.ACTION_OPEN_DOCUMENT).addCategory(Intent.CATEGORY_OPENABLE)
@@ -289,10 +322,9 @@ public final class MainActivity extends Activity {
     }
 
     private void finishFiles(Uri[] result) {
-        if (pendingFiles != null) {
-            pendingFiles.onReceiveValue(result);
-            pendingFiles = null;
-        }
+        ValueCallback<Uri[]> callback = pendingFiles;
+        pendingFiles = null;
+        if (callback != null) callback.onReceiveValue(result);
     }
 
     private boolean sameOrigin(String url) {
@@ -338,8 +370,13 @@ public final class MainActivity extends Activity {
     }
 
     @Override protected void onDestroy() {
+        WebView previous = page;
+        page = null;
+        checkingLeave = false;
+        hasRemoteDocument = false;
         if (leaveDialog != null) leaveDialog.dismiss();
         finishFiles(null);
+        releasePage(previous, true);
         super.onDestroy();
     }
 }

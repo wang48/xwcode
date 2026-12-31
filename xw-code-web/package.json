@@ -4,7 +4,7 @@
   "type": "module",
   "scripts": {
     "preverify": "node ../scripts/regressions.mjs",
-    "verify": "node scripts/e2e-session-folds.mjs && node scripts/e2e-picker-focus.mjs && npm run verify:mobile",
+    "verify": "node scripts/e2e-session-folds.mjs && node scripts/e2e-picker-focus.mjs && node scripts/e2e-mobile-media.mjs && npm run verify:mobile",
     "verify:mobile": "node app/scripts/build-mobile-connect.mjs && node scripts/mobile-native.mjs",
     "e2e": "node scripts/e2e-app.mjs"
   },

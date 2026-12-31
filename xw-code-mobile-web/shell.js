@@ -29,6 +29,15 @@
         else if (dialog.dispatchEvent(new Event('cancel', { cancelable: true }))) dialog.close()
         return 'handled'
       }
+      // Native Back is evaluated by the wrapper, so the browser never gets
+      // the opportunity to light-dismiss HTML popovers (e.g. session details).
+      // Older WebViews lack both hidePopover and the :popover-open selector.
+      const popovers = [...document.querySelectorAll('[popover]')].filter(element =>
+        typeof element.hidePopover === 'function' && element.matches(':popover-open'))
+      if (popovers.length) {
+        popovers[popovers.length - 1].hidePopover()
+        return 'handled'
+      }
       const popup = document.querySelector('[role="menu"], .host-picker-dropdown, .stats-detail-close, .rail-menu-panel[role="dialog"]')
       if (popup) {
         sendEscape(popup)

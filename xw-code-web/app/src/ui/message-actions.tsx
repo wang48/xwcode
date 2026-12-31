@@ -105,6 +105,8 @@ function MessageFeedback({ client, sessionId, replyId, onError }: {
 /** DSH-style copy / feedback / share bar under one completed assistant reply. */
 export function MessageActions({ client, sessionId, messages, text, completedAt, replyId, usageSlot }: MessageActionsProps) {
   const { showToast, status } = useMessageToast()
+  const sharing = useRef(false)
+  const [sharePending, setSharePending] = useState(false)
   const assistantMessages = useMemo(
     () => messages.filter(message => message.role === 'assistant'),
     [messages],
@@ -117,6 +119,28 @@ export function MessageActions({ client, sessionId, messages, text, completedAt,
   const handleCopy = async (share: boolean): Promise<void> => {
     const copied = await copyText(text)
     showToast(copied ? (share ? '已复制分享内容' : '已复制') : '复制失败')
+  }
+
+  const handleShare = async (): Promise<void> => {
+    if (sharing.current) return
+    sharing.current = true
+    setSharePending(true)
+    try {
+      const data = { text }
+      if (typeof navigator.share !== 'function' ||
+          (typeof navigator.canShare === 'function' && !navigator.canShare(data))) {
+        await handleCopy(true)
+        return
+      }
+      // Invoke during the click's user activation, before any async work.
+      await navigator.share(data)
+    } catch (error) {
+      // Closing the system sheet is a normal choice, not a failed copy.
+      if (!(error instanceof Error && error.name === 'AbortError')) showToast('分享失败，请使用复制按钮')
+    } finally {
+      sharing.current = false
+      setSharePending(false)
+    }
   }
 
   if (text.trim() === '' || assistantMessages.length === 0) return null
@@ -145,8 +169,9 @@ export function MessageActions({ client, sessionId, messages, text, completedAt,
           data-testid="message-share"
           title="分享回复"
           aria-label="分享回复"
+          disabled={sharePending}
           onClick={() => {
-            void handleCopy(true)
+            void handleShare()
           }}
         >
           <IconShare size={14} />

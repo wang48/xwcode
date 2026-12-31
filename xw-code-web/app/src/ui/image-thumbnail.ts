@@ -7,38 +7,39 @@ export function imageThumbnail(source: Blob | (() => Blob), edge: number, cancel
     if (cancelled?.()) return
     const file = typeof source === 'function' ? source() : source
     const bitmap = typeof createImageBitmap === 'function' ? await createImageBitmap(file).catch(() => null) : null
-    if (!bitmap) {
-      // Some browsers accept more images in <img> than in createImageBitmap.
-      // Keep the same validation and original preview for those files.
-      const image = new Image()
-      const url = URL.createObjectURL(file)
-      try {
+    let image: HTMLImageElement | undefined
+    let url: string | undefined
+    try {
+      if (!bitmap) {
+        if (cancelled?.()) return
+        // Some mobile WebViews accept more images in <img> than in
+        // createImageBitmap. Apply the same thumbnail budget in either case.
+        image = new Image()
+        url = URL.createObjectURL(file)
         image.src = url
         await image.decode()
-      } finally {
-        URL.revokeObjectURL(url)
       }
-      return
-    }
-
-    try {
-      const scale = edge / Math.max(bitmap.width, bitmap.height)
+      const width = bitmap?.width ?? image!.naturalWidth
+      const height = bitmap?.height ?? image!.naturalHeight
+      const scale = edge / Math.max(width, height)
       // Keep small files and potentially animated formats in their original form.
       if (scale >= 1 || cancelled?.() || file.type === 'image/gif' || file.type === 'image/webp') return
       const canvas = document.createElement('canvas')
-      canvas.width = Math.max(1, Math.round(bitmap.width * scale))
-      canvas.height = Math.max(1, Math.round(bitmap.height * scale))
+      canvas.width = Math.max(1, Math.round(width * scale))
+      canvas.height = Math.max(1, Math.round(height * scale))
       try {
         const ctx = canvas.getContext('2d', { willReadFrequently: true })
         if (!ctx) return
-        ctx.drawImage(bitmap, 0, 0, canvas.width, canvas.height)
+        ctx.drawImage(bitmap ?? image!, 0, 0, canvas.width, canvas.height)
         const result = await new Promise<Blob | null>(resolve => canvas.toBlob(resolve, 'image/webp', 0.88))
         return result ?? undefined
       } finally {
-        canvas.width = 0
+        canvas.width = canvas.height = 0
       }
     } finally {
-      bitmap.close()
+      bitmap?.close()
+      image?.removeAttribute('src')
+      if (url) URL.revokeObjectURL(url)
     }
   })
   pending = job.then(() => {}, () => {})

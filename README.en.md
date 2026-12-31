@@ -64,6 +64,8 @@ Sign in over trusted HTTPS in a browser that supports Web Push to subscribe to t
 
 A phone browser is enough. You can also build the Android or iPhone app from source. Enter the full sign-in address to load the same mobile web client. Sign in separately in the app and browser. [Mobile build guide in Chinese](docs/MOBILE-APP.md)
 
+Share below a reply opens the system share sheet when the browser supports it, or copies the reply otherwise. Retry failed file previews in place. Android Back closes session details and other overlays first. In the iPhone app, conversation links that request a new window open in the system browser, keeping the current chat and draft.
+
 ### Add another computer
 
 On a computer where you’re signed in, open Settings → My computers → Connect to other devices from this computer → Add another computer and copy the sign-in address. If you [deployed a separate server](#deploy-the-server-with-docker-compose), use its address.

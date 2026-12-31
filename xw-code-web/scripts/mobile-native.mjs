@@ -179,6 +179,12 @@ try {
   await tap(row)
   await visible(input)
   assert.equal(await page.$eval(input, el => el.value), 'keep this draft')
+  await tap('[data-testid="chat-title"]')
+  await visible('.full-session-title:popover-open')
+  assert.equal(await navigate(true), 'handled')
+  await page.waitForSelector('.full-session-title:popover-open', { hidden: true })
+  assert.ok(await page.$(input), 'Back closes session information before leaving the mobile chat')
+  assert.equal(await page.$eval(input, el => el.value), 'keep this draft')
   await page.$eval(input, el => el.select())
   await page.keyboard.press('Backspace')
   assert.equal(await navigate(), 'clean')
@@ -242,6 +248,10 @@ try {
   await systemTheme(true, 'light')
   assert.equal(await navigate(true), 'clean')
   await page.setViewport({ width: 1024, height: 768, isMobile: true, hasTouch: true })
+  await tap('[data-testid="chat-title"]')
+  await visible('.full-session-title:popover-open')
+  assert.equal(await navigate(true), 'handled', 'Back closes session information before exiting a tablet')
+  await page.waitForSelector('.full-session-title:popover-open', { hidden: true })
   for (const [trigger, panel] of [['server-menu', 'server-popover'], ['host-quota-button', 'host-quota-popover']]) {
     // Let the rail settle after switching from the compact layout.
     await page.locator('[data-testid="' + trigger + '"]').click()

@@ -79,6 +79,39 @@ final class SceneDelegate: UIResponder, UIWindowSceneDelegate {
         respond("200 OK")
         try await wait("only the successful origin, without pairing arguments") { saved == origin }
         let remote = web
+        let remoteURL = remote.url
+        var externalLinks: [URL] = []
+        var externalResult: ((Bool) -> Void)?
+        browser.openExternalURL = { url, completion in
+            externalLinks.append(url)
+            externalResult = completion
+        }
+        _ = try await remote.evaluateJavaScript("""
+            window.xwNativePendingDrafts = true;
+            const draft = document.createElement('textarea');
+            draft.id = 'test-draft'; draft.value = 'keep this draft'; document.body.append(draft);
+            const link = document.createElement('a');
+            link.id = 'test-link'; link.target = '_blank'; link.href = '/help'; document.body.append(link);
+            link.click();
+            """)
+        try await wait("same-origin link in the external browser") { externalLinks.count == 1 || request != nil }
+        precondition(web === remote && remote.url == remoteURL && request == nil,
+                     "a same-origin new-window link must not replace the live chat")
+        precondition(externalLinks.map(\.absoluteString) == [origin + "/help"])
+        let draft = try await remote.evaluateJavaScript("document.querySelector('#test-draft').value") as? String
+        precondition(draft == "keep this draft", "opening a link must preserve the unsent draft")
+        externalResult?(true)
+        _ = try await remote.evaluateJavaScript("document.querySelector('#test-link').href='https://docs.example/guide'; document.querySelector('#test-link').click()")
+        try await wait("external link") { externalLinks.count == 2 }
+        externalResult?(false)
+        try await wait("failed external open") { browser.presentedViewController is UIAlertController }
+        precondition(web === remote && remote.url == remoteURL,
+                     "an unavailable external browser must leave the chat recoverable")
+        browser.dismiss(animated: false)
+        try await wait("dismiss failed external open") { browser.presentedViewController == nil }
+        _ = try await remote.evaluateJavaScript("document.querySelector('#test-link').click()")
+        try await wait("pending external open") { externalLinks.count == 3 }
+        let staleExternalResult = externalResult
         _ = try await remote.evaluateJavaScript("window.xwNativePendingDrafts = true; location.assign('xwcode://servers')")
         try await wait("discard confirmation") { browser.presentedViewController is UIAlertController }
         browser.dismiss(animated: false)
@@ -93,6 +126,9 @@ final class SceneDelegate: UIResponder, UIWindowSceneDelegate {
         _ = try await remote.evaluateJavaScript("window.xwNativePendingDrafts = false")
         browser.showServers()
         try await wait("clean shortcut") { web !== remote && web.url?.isFileURL == true }
+        staleExternalResult?(false)
+        precondition(browser.presentedViewController == nil,
+                     "a late external-open result must not affect a replacement page")
         precondition(saved == origin)
     }
 }

@@ -90,6 +90,7 @@ export function AttachmentPreview({ name, src, testId, original }: {
 export function FilePreviewModal({ path, imageUrl, onClose }: { path: string; imageUrl?: string; onClose: () => void }) {
   const fileContext = useFileContext()
   const [state, setState] = useState<PreviewState>({ status: 'loading' })
+  const [attempt, setAttempt] = useState(0)
   const dialog = useRef<HTMLDialogElement>(null)
 
   useEffect(() => {
@@ -145,7 +146,7 @@ export function FilePreviewModal({ path, imageUrl, onClose }: { path: string; im
       controller.abort()
       if (objectUrl !== undefined) URL.revokeObjectURL(objectUrl)
     }
-  }, [fileContext, path, imageUrl])
+  }, [fileContext, path, imageUrl, attempt])
 
   useEffect(() => {
     const element = dialog.current
@@ -195,13 +196,16 @@ export function FilePreviewModal({ path, imageUrl, onClose }: { path: string; im
               正在读取…
             </div>
           ) : state.status === 'error' ? (
-            <div className="file-preview-error" data-testid="file-preview-error">
+            <div className="file-preview-error" data-testid="file-preview-error" role="alert">
               <IconFileText size={20} />
               <strong>无法读取文件</strong>
               <span>{state.error ?? '未知错误'}</span>
+              {imageUrl === undefined && <button type="button" className="btn-ghost" data-testid="file-preview-retry"
+                onClick={() => setAttempt(value => value + 1)}>重试读取</button>}
             </div>
           ) : state.imageUrl !== undefined ? (
-            <img className="file-preview-image" src={state.imageUrl} alt={fileName(path)} />
+            <img className="file-preview-image" src={state.imageUrl} alt={fileName(path)}
+              onError={() => setState({ status: 'error', error: '图片无法打开，请重新读取或选择其他图片。' })} />
           ) : (
             <>
               <pre className="file-preview-text" data-testid="file-preview-text">

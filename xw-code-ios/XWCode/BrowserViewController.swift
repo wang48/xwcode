@@ -3,6 +3,9 @@ import WebKit
 
 final class BrowserViewController: UIViewController, WKNavigationDelegate {
     var startWithPicker = false
+    var openExternalURL: (URL, @escaping (Bool) -> Void) -> Void = { url, completion in
+        UIApplication.shared.open(url, completionHandler: completion)
+    }
     private let addressKey = "serverOrigin"
     private let appearanceKey = "appearancePreference"
     private let pickerFile = Bundle.main.url(forResource: "connect", withExtension: "html")!
@@ -187,6 +190,18 @@ final class BrowserViewController: UIViewController, WKNavigationDelegate {
         }
     }
 
+    private func openExternal(_ url: URL, from web: WKWebView) {
+        guard ["http", "https", "mailto", "tel"].contains(url.scheme?.lowercased() ?? "") else { return }
+        let sourceURL = web.url
+        openExternalURL(url) { [weak self, weak web] opened in
+            guard !opened, let self, let web, web === self.browser, web.url == sourceURL,
+                  self.presentedViewController == nil else { return }
+            let alert = UIAlertController(title: "无法打开链接", message: "没有可用的应用打开此链接。你可以留在当前会话中继续操作。", preferredStyle: .alert)
+            alert.addAction(UIAlertAction(title: "好", style: .default))
+            self.present(alert, animated: true)
+        }
+    }
+
     func webView(_ webView: WKWebView, decidePolicyFor action: WKNavigationAction,
                  decisionHandler: @escaping (WKNavigationActionPolicy) -> Void) {
         guard webView === browser, let url = action.request.url else { return decisionHandler(.cancel) }
@@ -199,20 +214,21 @@ final class BrowserViewController: UIViewController, WKNavigationDelegate {
             return decisionHandler(isPicker(url) && action.targetFrame?.isMainFrame == true ? .allow : .cancel)
         }
         if action.targetFrame?.isMainFrame == false { return decisionHandler(.allow) }
+        // Markdown links ask for a new window. Keep the live chat and its
+        // drafts intact, including when the link uses this server's origin.
+        if action.targetFrame == nil {
+            decisionHandler(.cancel)
+            if action.navigationType == .linkActivated { openExternal(url, from: webView) }
+            return
+        }
         if let address = ServerAddress(url.absoluteString), address.origin == serverOrigin {
-            if action.targetFrame == nil {
-                decisionHandler(.cancel)
-                webView.load(action.request)
-            } else {
-                retryURL = url
-                decisionHandler(.allow)
-            }
+            retryURL = url
+            decisionHandler(.allow)
             return
         }
         decisionHandler(.cancel)
-        if action.navigationType == .linkActivated,
-           ["http", "https", "mailto", "tel"].contains(url.scheme?.lowercased() ?? "") {
-            UIApplication.shared.open(url)
+        if action.navigationType == .linkActivated {
+            openExternal(url, from: webView)
         } else if action.targetFrame?.isMainFrame == true {
             showServers(error: "此链接指向其他服务器，请确认服务器地址。")
         }

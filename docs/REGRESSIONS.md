@@ -212,11 +212,11 @@ Codex 目标跨轮次执行时可能丢失输入控制权、收不到审批，�
 
 ## mobile-connect
 
-手机连接失败时可能保存错误地址或泄露配对参数。修改地址后重试还可能继续使用旧配对链接。
+手机连接失败时可能保存错误地址或泄露配对参数。修改地址后重试还可能继续使用旧配对链接。iPhone 中同服务的新窗口链接可能替换当前聊天并丢失草稿。Android 网页进程退出时可能崩溃，页面销毁后也可能残留文件选择回调。
 
-**验收**　成功前保留原服务器。原样重试沿用原请求，编辑后只提交新地址。公网拒绝 HTTP，可信内网确认仅对当前地址生效。离线地址选择页只执行构建时固定摘要的脚本，禁止页面直接发起网络连接。
+**验收**　成功前保留原服务器。原样重试沿用原请求，编辑后只提交新地址。公网拒绝 HTTP，可信内网确认仅对当前地址生效。离线地址选择页只执行构建时固定摘要的脚本，禁止页面直接发起网络连接。iPhone 的新窗口会话链接交系统浏览器，打开失败保留当前聊天，迟到回调不得影响已经替换的页面。Android 网页进程退出后释放旧页面和回调，返回连接页并保留重试目标；Activity 销毁时释放 WebView。
 
-**复测**　在 iOS 和 Android 上先保存有效服务，再输入返回 503 的测试配对地址。原样重试后修改为另一地址，检查错误页没有配对密钥，重新启动仍能回到此前可用服务。
+**复测**　在 iOS 和 Android 上先保存有效服务，再输入返回 503 的测试配对地址。原样重试后修改为另一地址，检查错误页没有配对密钥，重新启动仍能回到此前可用服务。按 xw-code-ios/Tests/README.md 运行隔离 WKWebView 测试。在 Android API 26+ 的测试设备上终止 WebView 渲染进程，确认返回连接页、能重试且不自动发送；在文件选择器打开时切换或关闭 App，确认旧回调不影响新页面。此过程中的内存草稿可能被系统清除。
 
 [9bd1fd3](https://github.com/wang48/xwcode/commit/9bd1fd3)、[43cb348](https://github.com/wang48/xwcode/commit/43cb348)、[db5bf67](https://github.com/wang48/xwcode/commit/db5bf67) · [mobile-native.mjs](../xw-code-web/scripts/mobile-native.mjs) · [BrowserNavigation.swift](../xw-code-ios/Tests/BrowserNavigation.swift)
 
@@ -526,11 +526,11 @@ Claude 等 ACP 后端的后续项目可能无法显示，Windows 路径大小写
 
 连续打开长会话时，原始历史页、超大工具输出和后台图片会一直占用内存。
 
-**验收**　近期历史共享内存预算，过大内容退回静态预览。收起工具面板后释放输出，重新展开仍能恢复最新内容和滚动位置。 复用相同正文的完整快照时仍推进观测时间，拒绝更早发出的迟到结果。
+**验收**　近期历史共享内存预算，过大内容退回静态预览。收起工具面板后释放输出，重新展开仍能恢复最新内容和滚动位置。 复用相同正文的完整快照时仍推进观测时间，拒绝更早发出的迟到结果。浏览器不支持 createImageBitmap 或拒绝解码时，备用图片解码仍遵守缩略图尺寸预算，释放临时资源；单图失败不阻塞后续图片。
 
 **复测**　用固定的长文本、工具输出和图片样本反复切换会话，记录首次加载、连续切换及空闲后的进程内存。与同机基线比较，检查释放后不会随切换轮数持续增长。
 
-[efddf40](https://github.com/wang48/xwcode/commit/efddf40)、[40d315b](https://github.com/wang48/xwcode/commit/40d315b)、[db5bf67](https://github.com/wang48/xwcode/commit/db5bf67) · [smoke-lib.mjs](../xw-code-web/app/scripts/smoke-lib.mjs) · [e2e-session-folds.mjs](../xw-code-web/scripts/e2e-session-folds.mjs)
+[efddf40](https://github.com/wang48/xwcode/commit/efddf40)、[40d315b](https://github.com/wang48/xwcode/commit/40d315b)、[db5bf67](https://github.com/wang48/xwcode/commit/db5bf67) · [smoke-lib.mjs](../xw-code-web/app/scripts/smoke-lib.mjs) · [e2e-session-folds.mjs](../xw-code-web/scripts/e2e-session-folds.mjs) · [e2e-mobile-media.mjs](../xw-code-web/scripts/e2e-mobile-media.mjs)
 
 ## memory-transfers
 
@@ -584,11 +584,11 @@ Claude 单条会话断流后无法重试，未接收的消息会丢失，失败�
 
 ## file-preview
 
-图片预览可能复用另一台电脑的路径，点开后显示错误原图，关闭后仍继续请求大量分片。
+图片预览可能复用另一台电脑的路径，点开后显示错误原图，关闭后仍继续请求大量分片。损坏图片可能只显示破图，临时读取失败后缺少重试入口。
 
-**验收**　按连接和文件上下文隔离查询，使用已解析的原图路径。关闭时停止读取并避免重复扫描长文本。切换设备或重新配对后关闭原预览，即使工作区和会话同名也要隔离。正式版不在页面全局对象保留文件路径调试记录。
+**验收**　按连接和文件上下文隔离查询，使用已解析的原图路径。关闭时停止读取并避免重复扫描长文本。切换设备或重新配对后关闭原预览，即使工作区和会话同名也要隔离。正式版不在页面全局对象保留文件路径调试记录。图片解码失败显示明确提示，原电脑上的文件读取失败可在当前预览重试。
 
-[db5bf67](https://github.com/wang48/xwcode/commit/db5bf67) · [file-preview.test.mjs](../xw-code-web/app/scripts/file-preview.test.mjs) · [e2e-session-folds.mjs](../xw-code-web/scripts/e2e-session-folds.mjs)
+[db5bf67](https://github.com/wang48/xwcode/commit/db5bf67) · [file-preview.test.mjs](../xw-code-web/app/scripts/file-preview.test.mjs) · [e2e-session-folds.mjs](../xw-code-web/scripts/e2e-session-folds.mjs) · [e2e-mobile-media.mjs](../xw-code-web/scripts/e2e-mobile-media.mjs)
 
 ## host-shutdown
 
@@ -742,11 +742,11 @@ Windows 浅色任务栏上圆角图标四角出现黑线，不同缩放比例下
 
 ## mobile-back
 
-Android 返回键可能直接关闭正在编辑的登录框，或在平板状态弹层打开时退出应用。隐藏会话中的图片草稿也可能被误弃。
+Android 返回键可能直接关闭正在编辑的登录框、跳过会话信息面板，或在平板状态弹层打开时退出应用。隐藏会话中的图片草稿也可能被误弃。
 
-**验收**　优先收起地址候选、状态和额度弹层。返回列表后草稿仍存在，真正离开页面前检查未发文字和附件。
+**验收**　优先收起地址候选、会话信息、状态和额度弹层。关闭信息后仍停留在原聊天并保留草稿；返回列表后草稿仍存在，真正离开页面前检查未发文字和附件。
 
-**复测**　用 Android 系统返回键或手势依次关闭登录建议、聊天页和横屏状态弹层。在聊天粘贴图片后返回列表并尝试离开，确认仍提示保留草稿。
+**复测**　用 Android 系统返回键或手势依次关闭登录建议、会话信息、聊天页和横屏状态弹层。在聊天粘贴图片后返回列表并尝试离开，确认仍提示保留草稿。
 
 [db5bf67](https://github.com/wang48/xwcode/commit/db5bf67)、[0545915](https://github.com/wang48/xwcode/commit/0545915) · [mobile-native.mjs](../xw-code-web/scripts/mobile-native.mjs)
 
@@ -909,3 +909,13 @@ Codex 会话卸载后仍显示运行中、待回答或待审批，上一轮结�
 **验收**　桌面内置和独立 Web 都拒绝框架嵌入、类型嗅探和发送来源页地址。接口和健康检查响应禁止缓存，带摘要的静态资源保留长期缓存。代理错误使用固定提示，启动日志只保留后端来源。
 
 对照 [25fcefa](https://github.com/wang48/xwcode/commit/25fcefa) · [web-response.test.cjs](../xw-code-desktop/verify/web-response.test.cjs)
+
+## mobile-share
+
+回复的分享按钮仅复制文字，支持系统分享的手机也无法选择分享目标。
+
+**验收**　有 Web Share 支持时由用户点击打开系统分享面板，进行中不重复打开；取消不复制或报错，不支持时继续复制回复。
+
+**复测**　在支持 Web Share 的手机浏览器中点回复下方的分享，先取消并确认剪贴板未改变，再选择自己的应用目标。内网 HTTP 或不支持该 API 时确认显示复制结果。
+
+对照 [3b09452](https://github.com/wang48/xwcode/commit/3b09452) · [e2e-mobile-media.mjs](../xw-code-web/scripts/e2e-mobile-media.mjs)
