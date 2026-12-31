@@ -104,7 +104,7 @@ Codex 额度耗尽后，页面可能保持运行状态，重开会话时丢失�
 
 **复测**　在隔离的测试账号先安装日常版并配对，再启动预览版。确认两边能同时使用各自端口，更新日常版后原配对仍在。
 
-[0740308](https://github.com/wang48/xwcode/commit/0740308) · [profile.test.cjs](../xw-code-desktop/verify/profile.test.cjs) · [instance-services.test.cjs](../xw-code-desktop/verify/instance-services.test.cjs) · [run-verify.mjs](../xw-code-desktop/verify/run-verify.mjs)
+[0740308](https://github.com/wang48/xwcode/commit/0740308)、[8f71f5e](https://github.com/wang48/xwcode/commit/8f71f5e) · [profile.test.cjs](../xw-code-desktop/verify/profile.test.cjs) · [instance-services.test.cjs](../xw-code-desktop/verify/instance-services.test.cjs) · [run-verify.mjs](../xw-code-desktop/verify/run-verify.mjs)
 
 ## release-discovery
 
@@ -864,7 +864,7 @@ Codex 会话卸载后仍显示运行中、待回答或待审批，上一轮结�
 
 **复测**　在可丢弃的测试机分别从运行、停止和远端前台升级，核对原端口、账号、设备、登录会话及主题。不要在日常安装上测试卸载。
 
-[c265721](https://github.com/wang48/xwcode/commit/c265721) · [workspace-resume.test.cjs](../xw-code-desktop/verify/workspace-resume.test.cjs) · [windows-workspace-upgrade.mjs](../xw-code-desktop/verify/windows-workspace-upgrade.mjs) · [e2e-session-folds.mjs](../xw-code-web/scripts/e2e-session-folds.mjs) · [windows-port-recovery.mjs](../xw-code-desktop/verify/windows-port-recovery.mjs) · [windows-update.test.cjs](../xw-code-desktop/verify/windows-update.test.cjs)
+[c265721](https://github.com/wang48/xwcode/commit/c265721)、[8b55ad9](https://github.com/wang48/xwcode/commit/8b55ad9) · [workspace-resume.test.cjs](../xw-code-desktop/verify/workspace-resume.test.cjs) · [windows-workspace-upgrade.mjs](../xw-code-desktop/verify/windows-workspace-upgrade.mjs) · [e2e-session-folds.mjs](../xw-code-web/scripts/e2e-session-folds.mjs) · [windows-port-recovery.mjs](../xw-code-desktop/verify/windows-port-recovery.mjs) · [windows-update.test.cjs](../xw-code-desktop/verify/windows-update.test.cjs)
 
 ## local-defaults
 
