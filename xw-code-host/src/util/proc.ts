@@ -280,12 +280,24 @@ export function firstExisting(candidates: readonly string[]): string | undefined
   return undefined
 }
 
+const terminatingChildren = new WeakSet<ChildProcess>()
+
 /** Kill a long-lived child and ignore already-exited processes. */
 export function killChild(child: ChildProcess | undefined): void {
-  if (child === undefined || child.exitCode !== null || child.killed) return
-  child.kill('SIGTERM')
+  if (child === undefined || child.exitCode !== null || child.signalCode !== null || terminatingChildren.has(child)) return
+  // killed means a signal was sent, not that the process exited. JsonRpcPeer
+  // has already sent SIGTERM before its caller reaches this cleanup.
+  terminatingChildren.add(child)
+  if (!child.killed) child.kill('SIGTERM')
+  const cleanup = () => {
+    clearTimeout(timer)
+    child.off('exit', cleanup)
+    terminatingChildren.delete(child)
+  }
   const timer = setTimeout(() => {
-    if (child.exitCode === null) child.kill('SIGKILL')
+    cleanup()
+    if (child.exitCode === null && child.signalCode === null) child.kill('SIGKILL')
   }, 2_000)
+  child.once('exit', cleanup)
   timer.unref()
 }

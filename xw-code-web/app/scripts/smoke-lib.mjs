@@ -311,6 +311,20 @@ check('passive pages preserve matching full history and cannot overwrite a newer
   cache.forget('host', 's')
   assert.deepEqual(cache.read('host', 's'), [])
 })
+check('matching passive previews advance the full snapshot watermark before delayed writes arrive', () => {
+  const cache = new SessionHistoryCache({serverUrl:'https://test.invalid', account:'preview-order'}, true, undefined)
+  const now = Date.now()
+  const history = [{id:'tool', role:'tool', text:'finished'}, {id:'reply', role:'assistant', text:'latest reply'}]
+  cache.write('host', 's', history, now)
+  cache.writePreview('host', 's', [history[1]], now + 2)
+  cache.writePreview('host', 's', [{...history[1], text:'older reply'}], now + 1)
+  assert.deepEqual(cache.readFull('host', 's'), history)
+  cache.write('host', 's', [{...history[1], text:'late foreground snapshot'}], now + 1)
+  assert.deepEqual(cache.readFull('host', 's'), history)
+  cache.writePreview('host', 's', [{...history[1], text:'next reply'}], now + 3)
+  assert.equal(cache.readFull('host', 's'), undefined)
+  assert.equal(cache.read('host', 's')[0].text, 'next reply')
+})
 check('unread uses host revisions for background completions and preserves active reading and cache baselines', () => {
   const activity = new SessionActivity(undefined, false)
   const base = {sessionId:'codex:a', title:'A', updatedAt:Date.now() - 5000, historyRevision:'1'}
