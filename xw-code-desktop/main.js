@@ -1187,6 +1187,7 @@ async function startServices(request, network) {
       await ensureSharedCodex(network, signal)
     }
 
+    restorationError = ''
     writeStatus({ phase: 'ready', url: publicUrl, startedAt: new Date().toISOString() })
     appLog(`ready: ${publicUrl}`)
     tray?.setToolTip(`${displayTitle} — ${publicUrl}`)
@@ -2555,6 +2556,7 @@ ipcMain.handle('desktop:home-status', event => {
   const network = readNetworkConfig()
   const address = network.enabled && network.address ? network.address : '127.0.0.1'
   return { phase: state.phase, url: state.url, hostOnline: state.hostOnline, defaultAddress: state.url || webOrigin(address, network.port),
+    restorationError,
     configured: Boolean(credentials?.password), hasAddresses: resumeState.endpoints.length > 0,
     route: thisComputerRoute(), computer: os.hostname(), privateWorkspace: privateWorkspace(network),
     localHost: localHostSummary(),
@@ -2709,6 +2711,7 @@ const updateHint = canAutoUpdate ? '' : (isPreview || !IS_PACKAGED)
   : '当前平台不支持应用内更新。'
 let lastUpdateMenu
 let workspaceRestored = false
+let restorationError = ''
 let updateSchedule
 function settingsUpdateState(next = updater.snapshot()) {
   return { ...next, hint: updateHint, autoDownload: canAutoUpdate && resumeState.autoDownload === true }
@@ -2936,6 +2939,7 @@ function toggleServer(enabled) {
       appLog('Could not persist local service stop: ' + error.message)
     }
     await stopServices()
+    restorationError = ''
     writeStatus({ phase: 'stopped', url: '', lastError: '', ...(!publication && !localOnlyOwner && { hostOnline: false, hostStatus: 'stopped' }) })
     if (wasLocalWorkspace && mainWindow?.webContents.getURL() === previous) {
       if (settingsView) reloadWorkspaceOnReturn = true
@@ -3231,8 +3235,11 @@ if (!gotLock) {
             }
           }
         } catch (error) {
-          appLog('Could not restore workspace: ' + error.message)
-          if (mainWindow?.webContents.getURL() === homeUrl) openServerManager('network')
+          // Keep the home page usable, even if recovery fails before it loads.
+          // Opening settings here can turn a recoverable service failure into
+          // a fatal startup error or replace the home page during navigation.
+          restorationError = error.message || String(error)
+          appLog('Could not restore workspace: ' + restorationError)
         }
       }
       workspaceRestored = true

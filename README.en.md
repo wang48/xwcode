@@ -44,7 +44,7 @@ Open the desktop app and choose **Use this computer** (使用这台电脑). A fr
 
 XW Code reuses a running local service. On a paired computer, it connects directly to the local Host even when sharing is paused or the remote server is offline. Model requests still depend on each tool’s network access and sign-in status.
 
-Keep the original data directory when updating or reinstalling so it can try to restore your last workspace and enabled services. Services you turned off stay off, and paused sharing stays paused.
+Keep the original data directory when updating or reinstalling so it can try to restore your last workspace and enabled services. Services you turned off stay off, and paused sharing stays paused. If the saved port is occupied, the app stays open and shows the error. Change the port under Settings → Self-hosted sign-in address → Network settings (设置 → 自建登录地址 → 网络设置), then retry.
 
 Before creating a session, check the computer, source and full path. The dialog remembers the folder for each source until you close it. Select a folder again when switching to a different path.
 

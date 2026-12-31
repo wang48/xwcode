@@ -7,7 +7,7 @@ import { createRequire } from 'node:module'
 import path from 'node:path'
 import { once } from 'node:events'
 import { assertWorkspaceAction, verifyAddComputer, verifyPairedComputer, verifyFirstConnection, verifyLocalComputer, verifyLoginServerPicker, waitForConnectionButton,
-  verifyChooseComputer, verifyComputerDirections, verifyDirectComputer } from './e2e-first-connection.mjs'
+  verifyChooseComputer, verifyComputerDirections, verifyDirectComputer, verifyRestorationFailure } from './e2e-first-connection.mjs'
 import { verifyArchiveSearch } from './archive-search.mjs'
 import { verifyArchiveConsistency, verifyArchiveDraft, verifyArchiveLogout } from './e2e-archive-consistency.mjs'
 import { verifyOfflineDraft } from './offline-draft.mjs'
@@ -1567,6 +1567,7 @@ try {
   }
   await check('Desktop / unavailable local computer keeps other computers usable and startup still connects', () => verifyLocalComputer(browser, url))
   await check('Desktop / local access stays separate from paused sharing and remote login', () => verifyComputerDirections(browser, url))
+  await check('Desktop / a restored port conflict keeps recovery settings and other computers usable', () => verifyRestorationFailure(browser, url))
   await check('Desktop / local access without an account recovers a failed Host and keeps history', () => verifyDirectComputer(browser, url))
   await check('Desktop / explicit device selection overrides local and remembered computers', () => verifyChooseComputer(browser, url))
   await check('Desktop / directory outage keeps live computers usable and distinguishes retries', async () => {

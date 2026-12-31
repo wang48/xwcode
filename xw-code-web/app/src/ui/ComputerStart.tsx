@@ -26,7 +26,7 @@ export function ComputerStart({ signedIn, settingsSection, onOpen, guide }: Prop
     const read = () => void home.status().then(info => {
       if (!active) return
       setStatus(info)
-      if (info.restoring || info.localHost?.status === 'starting') timer = window.setTimeout(read, 750)
+      if (info.restoring || (!info.restorationError && info.localHost?.status === 'starting')) timer = window.setTimeout(read, 750)
     }).catch(() => {
       if (active) {
         setStatus(undefined)
@@ -42,7 +42,7 @@ export function ComputerStart({ signedIn, settingsSection, onOpen, guide }: Prop
   async function openSettings(section: string) {
     try {
       setSettingsError('')
-      await window.desktopSettings!.open(section)
+      if (await window.desktopSettings!.open(section) === false) throw new Error('Settings unavailable')
     } catch { setSettingsError('无法打开设置，请重试。') }
   }
   const openSetup = () => openSettings('setup')
@@ -61,12 +61,19 @@ export function ComputerStart({ signedIn, settingsSection, onOpen, guide }: Prop
       setError(e instanceof Error ? e.message.replace(/^Error invoking remote method '[^']+': (Error: )?/, '') : '无法打开这台电脑，请检查连接。')
     } finally { setOpening(false) }
   }
+  const recovery = status?.restorationError && <>
+    <p role="alert" data-testid="restoration-error">{status.restorationError}</p>
+    <button type="button" className="start-link" data-testid="restoration-settings" onClick={() => openSettings('network')}>
+      检查登录地址设置
+    </button>
+  </>
   if (home?.openThisComputer) {
     const local = status?.localHost
     const sharing = status?.sharing
     const note = readFailed ? '暂时无法读取本机状态，请重试。'
       : !status ? '正在读取本机状态…'
       : status.restoring ? '正在恢复上次的工作区…'
+      : status.restorationError ? '上次的登录地址未能恢复，请检查设置。'
       : local?.status === 'missing' ? '缺少本机会话服务，请安装完整的 XW Code 桌面版。'
       : local?.status === 'disabled' ? '本机会话服务已停用，请检查应用设置。'
       : local?.status === 'error' ? '本机会话服务启动失败。请重试或在「应用与维护」中检查。'
@@ -99,6 +106,7 @@ export function ComputerStart({ signedIn, settingsSection, onOpen, guide }: Prop
         </button>
         {status?.computer && <small className="own-computer-name">{status.computer}
           {local?.status === 'ready' && ' · 本机会话服务可用'}</small>}
+        {recovery}
         {(error || settingsError) && <p role="alert">{settingsError || error}</p>}
         {!busy && (status || readFailed) && <div className="start-group" role="group" aria-labelledby="existing-account">
           <h2 id="existing-account">跨设备使用</h2>
@@ -152,6 +160,7 @@ export function ComputerStart({ signedIn, settingsSection, onOpen, guide }: Prop
         {returning && setupButton}
         {guide && <button type="button" id="skip-guide" className="start-link" onClick={() => { location.hash = '' }}>返回主页</button>}
       </> : useComputer}
+      {recovery}
       {(error || settingsError) && <p role="alert">{settingsError || error}</p>}
     </section>
   </div>

@@ -24,7 +24,7 @@ interface Window {
   desktopLocalHost?: DesktopLocalHost
   desktopClient?: {
     status(): Promise<{ phase: string; defaultAddress: string; configured: boolean; hasAddresses: boolean
-      restoring?: boolean; computer?: string; privateWorkspace?: boolean
+      restoring?: boolean; restorationError?: string; computer?: string; privateWorkspace?: boolean
       route?: 'private' | 'running' | 'network' | 'paused' | 'locked' | 'paired' | 'direct'
       sharing?: 'active' | 'paused' | 'locked' | 'none' | 'lan'
       localHost?: { status: 'starting' | 'ready' | 'stopped' | 'error' | 'disabled' | 'missing'

@@ -858,13 +858,13 @@ Codex 会话卸载后仍显示运行中、待回答或待审批，上一轮结�
 
 ## service-resume
 
-更新、覆盖安装或启动竞态可能丢失已开启的服务，主动停用与意外退出也容易混淆。
+更新、覆盖安装或启动竞态可能丢失已开启的服务，主动停用与意外退出也容易混淆。保存的端口被占用后，恢复界面异常还可能导致应用退出。
 
-**验收**　原配置目录内保存启动意图与备份，分开恢复前台工作区和后台服务。主动停止、仅连接、已暂停和配置损坏均不应新增监听。
+**验收**　原配置目录内保存启动意图与备份，分开恢复前台工作区和后台服务。主动停止、仅连接、已暂停和配置损坏均不应新增监听。端口恢复失败保留首页、原错误和配置，由用户点击进入设置，不能因自动跳转设置失败而退出。改端口后可恢复，主动停用后重开不再监听。
 
 **复测**　在可丢弃的测试机分别从运行、停止和远端前台升级，核对原端口、账号、设备、登录会话及主题。不要在日常安装上测试卸载。
 
-[c265721](https://github.com/wang48/xwcode/commit/c265721) · [workspace-resume.test.cjs](../xw-code-desktop/verify/workspace-resume.test.cjs) · [windows-workspace-upgrade.mjs](../xw-code-desktop/verify/windows-workspace-upgrade.mjs) · [windows-update.test.cjs](../xw-code-desktop/verify/windows-update.test.cjs)
+[c265721](https://github.com/wang48/xwcode/commit/c265721) · [workspace-resume.test.cjs](../xw-code-desktop/verify/workspace-resume.test.cjs) · [windows-workspace-upgrade.mjs](../xw-code-desktop/verify/windows-workspace-upgrade.mjs) · [e2e-session-folds.mjs](../xw-code-web/scripts/e2e-session-folds.mjs) · [windows-port-recovery.mjs](../xw-code-desktop/verify/windows-port-recovery.mjs) · [windows-update.test.cjs](../xw-code-desktop/verify/windows-update.test.cjs)
 
 ## local-defaults
 
