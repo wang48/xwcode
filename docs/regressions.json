@@ -168,11 +168,13 @@
       "0740308"
     ],
     "problem": "便携版或旧安装升级后可能切换到空的数据目录，同时运行预览版还可能争用日常版端口和登录状态。",
-    "expected": "日常版沿用原登录和主机目录。预览版使用独立目录和实例锁，已保存的地址与端口优先。",
+    "expected": "日常版沿用原登录和主机目录。首次直接自建登录地址默认端口为 6651，预览版使用独立目录、实例锁和端口 24872。已保存的地址与端口优先，包括旧版的 8080。",
     "checks": [
       "xw-code-desktop/verify/profile.test.cjs#new installs and legacy upgrades resolve a stable Chromium and Host profile",
       "xw-code-desktop/verify/profile.test.cjs#daily and preview launches keep independent lock, session and Host directories",
-      "xw-code-desktop/verify/instance-services.test.cjs#saved Web addresses and ports take precedence over daily and preview defaults"
+      "xw-code-desktop/verify/instance-services.test.cjs#saved Web addresses and ports, including legacy 8080, take precedence over daily and preview defaults",
+      "xw-code-desktop/verify/instance-services.test.cjs#first setup keeps the daily default even when startup cannot bind 6651",
+      "xw-code-desktop/verify/run-verify.mjs#fixed daily Web port is reserved for self-hosting"
     ],
     "manual": "在隔离的测试账号先安装日常版并配对，再启动预览版。确认两边能同时使用各自端口，更新日常版后原配对仍在。"
   },
@@ -1546,8 +1548,8 @@
     "history": [
       "c265721"
     ],
-    "problem": "更新、覆盖安装或启动竞态可能丢失已开启的服务，主动停用与意外退出也容易混淆。",
-    "expected": "原配置目录内保存启动意图与备份，分开恢复前台工作区和后台服务。主动停止、仅连接、已暂停和配置损坏均不应新增监听。",
+    "problem": "更新、覆盖安装或启动竞态可能丢失已开启的服务，主动停用与意外退出也容易混淆。保存的端口被占用后，恢复界面异常还可能导致应用退出。",
+    "expected": "原配置目录内保存启动意图与备份，分开恢复前台工作区和后台服务。主动停止、仅连接、已暂停和配置损坏均不应新增监听。端口恢复失败保留首页、原错误和配置，由用户点击进入设置，不能因自动跳转设置失败而退出。改端口后可恢复，主动停用后重开不再监听。",
     "checks": [
       "xw-code-desktop/verify/workspace-resume.test.cjs#a reinstall retains the current profile",
       "xw-code-desktop/verify/workspace-resume.test.cjs#a LAN listener requires an explicit start in the primary or backup preferences",
@@ -1558,6 +1560,11 @@
       "xw-code-desktop/verify/windows-workspace-upgrade.mjs#PASS version migration retained",
       "xw-code-desktop/verify/workspace-resume.test.cjs#a remote workspace and its independent local service both survive",
       "xw-code-desktop/verify/workspace-resume.test.cjs#an explicit stop cancels startup",
+      "xw-code-desktop/verify/workspace-resume.test.cjs#a fast restore failure keeps the home page and its port error available",
+      "xw-code-desktop/verify/workspace-resume.test.cjs#restore recovery never replaces a newer destination or reopens settings after an explicit stop",
+      "xw-code-desktop/verify/workspace-resume.test.cjs#an occupied port and a broken recovery view leave repeated launches usable and preserve configuration",
+      "xw-code-web/scripts/e2e-session-folds.mjs#Desktop / a restored port conflict keeps recovery settings and other computers usable",
+      "xw-code-desktop/verify/windows-port-recovery.mjs#PASS Windows saved-port conflict: repeated startup, visible recovery settings, port repair and persistent stop",
       "xw-code-desktop/verify/windows-update.test.cjs#NSIS helper launches the installer and updated app"
     ],
     "manual": "在可丢弃的测试机分别从运行、停止和远端前台升级，核对原端口、账号、设备、登录会话及主题。不要在日常安装上测试卸载。"

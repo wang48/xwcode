@@ -843,7 +843,7 @@ async function main() {
     ))
     if (!process.env.DSH_DESKTOP_VERIFY_LAN) {
       const proposed = new URL(await setup.evaluate('window.desktopClient.status().then(s => s.defaultAddress)'))
-      record('fixed daily Web port is reserved for self-hosting', proposed.origin === 'http://127.0.0.1:8080')
+      record('fixed daily Web port is reserved for self-hosting', proposed.origin === 'http://127.0.0.1:6651')
     }
     const measureDropdown = `(() => {
       const panel = document.querySelector('dialog[open].server-connect-dropdown')

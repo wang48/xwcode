@@ -1,6 +1,7 @@
 const { test } = require('node:test')
 const assert = require('node:assert/strict')
 const { EventEmitter } = require('node:events')
+const { createServer } = require('node:net')
 const { createRequire } = require('node:module')
 const fs = require('node:fs')
 const os = require('node:os')
@@ -80,11 +81,12 @@ test('a corrupt preference uses the last committed workspace without logging ses
 
 // Run the real main-process startup and shutdown callbacks. Keep Electron,
 // installers, child processes, credentials and networking inside the fixture.
-function desktop(f, { platform = 'win32', paired, fail, pending, handshaking } = {}) {
+function desktop(f, { platform = 'win32', paired, fail, pending, handshaking, loading, settingsFailure, realService } = {}) {
   const main = require.resolve('../main.js')
   const fromMain = createRequire(main)
   const events = []
   let ready, install, current
+  const dialogs = []
   const app = Object.assign(new EventEmitter(), {
     commandLine: { hasSwitch: () => false, appendSwitch: noop }, isPackaged: true,
     setPath: noop, getPath: () => f.profile, setName: noop, setAppUserModelId: noop, getVersion: () => '1.0.1',
@@ -97,7 +99,7 @@ function desktop(f, { platform = 'win32', paired, fail, pending, handshaking } =
   }
   const electron = { app, ipcMain: Object.assign(new EventEmitter(), { handle: noop }), nativeTheme: {},
     session: { defaultSession: permissions },
-    Menu: { setApplicationMenu: noop }, dialog: { showErrorBox: (_title, detail) => assert.fail(detail) } }
+    Menu: { setApplicationMenu: noop }, dialog: { showErrorBox: (_title, detail) => dialogs.push(detail) } }
   const modules = {
     electron,
     './src/unread-badge.cjs': { attachUnreadBadge: noop },
@@ -113,7 +115,8 @@ function desktop(f, { platform = 'win32', paired, fail, pending, handshaking } =
     './src/update-schedule.cjs': { scheduleUpdateChecks: () => ({ stop: noop }) },
     './src/update-prompts.cjs': { createUpdatePrompts(options) { install = options.onInstalled; return { remind: async () => {} } } },
   }
-  const win = { isDestroyed: () => false, webContents: { getURL: () => current, isDestroyed: () => false } }
+  const contents = Object.assign(new EventEmitter(), { getURL: () => current, isDestroyed: () => false })
+  const win = { isDestroyed: () => false, webContents: contents }
   const context = vm.createContext({
     __dirname: path.dirname(main), require: name => modules[name] ?? fromMain(name),
     process: { env: { DSH_DESKTOP_USER_DATA: f.profile }, platform, resourcesPath: f.profile,
@@ -128,23 +131,27 @@ function desktop(f, { platform = 'win32', paired, fail, pending, handshaking } =
       assert.equal(typeof permissions.check, 'function')
       assert.equal(typeof permissions.request, 'function')
       events.push(url)
-      current = url
+      current = loading ? '' : url
       return win
     },
     loadWorkspacePage(url) { events.push(url); current = url },
-    openServerManager(section) { events.push('settings:' + section) },
-    async startServices(signal, settings) {
+    openServerManager(section) {
+      events.push('settings:' + section)
+      if (settingsFailure) throw new Error('fixture settings view failed')
+    },
+    ...(!realService && { async startServices(signal, settings) {
       events.push('service:' + settings.port)
       if (fail) throw new Error('fixture port occupied')
       run("writeStatus({ phase: 'ready', url: '" + local + "' })")
       return { startupSignal: signal, hostReady: handshaking ?? Promise.resolve() }
-    },
+    } }),
   })
   if (pending) {
     fs.mkdirSync(path.join(f.profile, 'desktop-updates'), { recursive: true })
     f.write('desktop-updates/pending', {})
   }
-  return { run, app, ready, events, install, home: run('homeUrl'), current: () => current }
+  return { run, app, ready, events, install, dialogs, contents, home: run('homeUrl'), current: () => current,
+    finish(url = run('homeUrl')) { current = url; contents.emit('did-finish-load') } }
 }
 
 test('Windows and macOS draw recovery first, restore a local workspace and keep it through update shutdown', async t => {
@@ -299,7 +306,7 @@ test('service startup errors keep the original destination and intent for an ord
     const d = desktop(f, { fail: true })
     await d.ready()
     assert.equal(d.run('workspaceRestored'), true)
-    assert.equal(d.events.includes('settings:network'), destination === 'local')
+    assert.equal(d.events.includes('settings:network'), false)
     if (destination === remote) assert.equal(d.current(), remote + '/__dsh_console__/index.html')
     await d.run('shutdownAndExit()')
     assert.equal(f.read('resume').running, true)
@@ -319,4 +326,75 @@ test('an explicit stop cancels startup without waiting for the Host or persistin
   assert.equal(d.run('workspaceRestored'), true)
   assert.equal(f.read('resume').running, false)
   assert.equal(d.current(), d.home)
+})
+
+test('a fast restore failure keeps the home page and its port error available', async t => {
+  const f = fixture(t)
+  f.configure()
+  const d = desktop(f, { fail: true, loading: true })
+  await d.ready()
+  assert.equal(d.run('workspaceRestored'), true)
+  assert.match(d.run('restorationError'), /port occupied/)
+  assert.equal(d.events.includes('settings:network'), false)
+  d.finish()
+  assert.equal(d.events.includes('settings:network'), false)
+  assert.equal(d.current(), d.home)
+  assert.equal(d.contents.listenerCount('did-finish-load'), 0)
+  assert.deepEqual(d.dialogs, [])
+  assert.equal(d.events.some(event => event.startsWith('exit:')), false)
+})
+
+test('restore recovery never replaces a newer destination or reopens settings after an explicit stop', async t => {
+  for (const destination of [remote, 'destroyed', 'stopped']) {
+    const f = fixture(t)
+    f.configure()
+    const d = desktop(f, { fail: true, loading: true })
+    await d.ready()
+    if (destination === 'stopped') {
+      await d.run('toggleServer(false)')
+      d.finish()
+      assert.equal(d.run('restorationError'), '')
+    } else if (destination === 'destroyed') d.contents.emit('destroyed')
+    else d.finish(destination)
+    assert.equal(d.events.includes('settings:network'), false)
+    assert.equal(d.contents.listenerCount('did-finish-load'), 0)
+    assert.equal(d.contents.listenerCount('destroyed'), 0)
+    assert.deepEqual(d.dialogs, [])
+  }
+})
+
+test('an occupied port and a broken recovery view leave repeated launches usable and preserve configuration', async t => {
+  const blocker = createServer()
+  await new Promise((resolve, reject) => { blocker.once('error', reject); blocker.listen(0, '127.0.0.1', resolve) })
+  t.after(() => new Promise(resolve => blocker.close(resolve)))
+  const port = blocker.address().port
+  const f = fixture(t)
+  f.configure()
+  f.write('network', { ...network, port })
+  f.write('resume', { running: true, destination: 'local' })
+  for (let attempt = 0; attempt < 2; attempt++) {
+    const d = desktop(f, { realService: true, settingsFailure: true })
+    await d.ready()
+    assert.deepEqual(d.dialogs, [])
+    assert.equal(d.events.some(event => event.startsWith('exit:')), false)
+    assert.equal(d.run('workspaceRestored'), true)
+    assert.equal(d.current(), d.home)
+    assert.equal(d.events.includes('settings:network'), false)
+    assert.equal(d.run('state.phase'), 'error')
+    assert.match(d.run('restorationError'), new RegExp('端口 ' + port + ' 已被占用'))
+    assert.equal(d.run('serverProc'), null)
+    assert.equal(d.run('webProc'), null)
+    assert.deepEqual(f.read('network'), { ...network, port })
+    assert.deepEqual(f.read('credentials'), credentials)
+    if (attempt === 1) {
+      await d.run('toggleServer(false)')
+      assert.equal(d.run('restorationError'), '')
+    }
+    await d.run('shutdownAndExit()')
+    assert.equal(f.read('resume').running, attempt === 0)
+  }
+  const stopped = desktop(f, { realService: true })
+  await stopped.ready()
+  assert.equal(stopped.run('state.phase'), 'stopped')
+  assert.deepEqual(stopped.dialogs, [])
 })

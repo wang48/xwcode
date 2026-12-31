@@ -42,9 +42,11 @@ On Windows, XW Code runs local copies of the DeepSeek Harness runtime and suppor
 
 Open the desktop app and choose **Use this computer** (使用这台电脑). A fresh setup creates a local-only workspace with no sign-in address to enter. Choose a project to resume a session or start one.
 
+Creating a sign-in address directly on first launch uses desktop port `6651` by default. Existing configurations keep their saved port, including when you enable LAN access from a local workspace. You can change it under Settings → Self-hosted sign-in address → Network settings (设置 → 自建登录地址 → 网络设置).
+
 XW Code reuses a running local service. On a paired computer, it connects directly to the local Host even when sharing is paused or the remote server is offline. Model requests still depend on each tool’s network access and sign-in status.
 
-Keep the original data directory when updating or reinstalling so it can try to restore your last workspace and enabled services. Services you turned off stay off, and paused sharing stays paused.
+Keep the original data directory when updating or reinstalling so it can try to restore your last workspace and enabled services. Services you turned off stay off, and paused sharing stays paused. If the saved port is occupied, the app stays open and shows the error. Change the port under Settings → Self-hosted sign-in address → Network settings (设置 → 自建登录地址 → 网络设置), then retry.
 
 Before creating a session, check the computer, source and full path. The dialog remembers the folder for each source until you close it. Select a folder again when switching to a different path.
 

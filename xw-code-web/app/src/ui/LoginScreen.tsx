@@ -200,7 +200,7 @@ export function LoginScreen({
         || (mobileConnect && (serverUrl.port === '0' || !/^https?:\/\//i.test(address) || address.includes('\\')))
         || ((client || desktopServers) && (serverUrl.pathname !== '/' || serverUrl.search || serverUrl.hash))) {
       serverInput.current?.focus()
-      setLocalError('请输入完整的登录地址，例如 http://192.168.1.10:8080')
+      setLocalError('请输入完整的登录地址，例如 http://192.168.1.10:6651')
       return
     }
     if (!isMock && serverUrl.protocol === 'http:' && !['localhost', '127.0.0.1', '[::1]'].includes(serverUrl.hostname)) {
@@ -288,7 +288,7 @@ export function LoginScreen({
             requestAnimationFrame(() => serverInput.current?.select())
           }}>更换</button>
         </div> : <LoginSuggestionField id="login-server" label="登录地址" icon={<IconServer size={15} />}
-          inputRef={serverInput} type="url" placeholder="http://192.168.1.10:8080"
+          inputRef={serverInput} type="url" placeholder="http://192.168.1.10:6651"
           disabled={connecting || loading} value={server} suggestions={servers}
           onChange={changeServer} onSelect={selectServer} openNativePicker={desktopServers?.pick ? pickDesktopServer : undefined} />}
 

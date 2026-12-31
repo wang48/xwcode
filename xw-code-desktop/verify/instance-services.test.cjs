@@ -13,29 +13,32 @@ function directory(t) {
   return dir
 }
 
-test('first setup keeps the daily default even when startup cannot bind 8080', async t => {
+test('first setup keeps the daily default even when startup cannot bind 6651', async t => {
   const file = path.join(directory(t), 'network.json')
   const listener = net.createServer()
   try {
-    await new Promise((resolve, reject) => listener.once('error', reject).listen(8080, '127.0.0.1', resolve))
+    await new Promise((resolve, reject) => listener.once('error', reject).listen(6651, '127.0.0.1', resolve))
     t.after(() => new Promise(resolve => listener.close(resolve)))
   } catch (error) {
     // CI or a developer machine may already have a listener or reservation here.
     if (error.code !== 'EADDRINUSE' && error.code !== 'EACCES') throw error
   }
   const read = networkConfigReader(file, 'daily')
-  assert.equal(read().port, 8080)
-  await assert.rejects(checkWebPort(8080, '127.0.0.1'), /端口 8080.*自建登录地址.*重试/)
-  assert.equal(read().port, 8080)
+  assert.equal(read().port, 6651)
+  await assert.rejects(checkWebPort(6651, '127.0.0.1'), /端口 6651.*自建登录地址.*重试/)
+  assert.equal(read().port, 6651)
   assert.equal(networkConfigReader(file, 'preview')().port, 24872)
   assert.equal(fs.existsSync(file), false)
 })
 
-test('saved Web addresses and ports take precedence over daily and preview defaults', t => {
+test('saved Web addresses and ports, including legacy 8080, take precedence over daily and preview defaults', t => {
   const file = path.join(directory(t), 'network.json')
-  const stored = { enabled: true, address: '192.168.1.10', port: 18081, sharedCodex: true }
-  fs.writeFileSync(file, JSON.stringify(stored))
-  for (const kind of ['daily', 'preview']) assert.deepEqual(networkConfigReader(file, kind)(), stored)
+  for (const port of [8080, 18081]) {
+    const stored = { enabled: true, address: '192.168.1.10', port, sharedCodex: true }
+    fs.writeFileSync(file, JSON.stringify(stored))
+    for (const kind of ['daily', 'preview']) assert.deepEqual(networkConfigReader(file, kind)(), stored)
+    assert.deepEqual(JSON.parse(fs.readFileSync(file, 'utf8')), stored)
+  }
 })
 
 test('two running instances independently recognize changed Host code and clear the notice on relaunch', t => {

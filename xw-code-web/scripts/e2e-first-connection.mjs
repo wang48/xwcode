@@ -211,6 +211,69 @@ export async function verifyLocalComputer(browser, url) {
 
 // The desktop bridge and all computers below are synthetic. No account or
 // publishing API is needed to exercise either direction of the desktop flow.
+export async function verifyRestorationFailure(browser, url) {
+  for (const [theme, width] of [['light', 960], ['dark', 960], ['light', 390], ['dark', 390]]) {
+    const context = await browser.createBrowserContext()
+    try {
+      const page = await context.newPage()
+      page.setDefaultTimeout(6000)
+      await page.setViewport({ width, height: 720 })
+      await page.evaluateOnNewDocument(theme => {
+        localStorage.setItem('dsh.theme', theme)
+        window.actions = []
+        window.statusReads = 0
+        window.failSettings = true
+        window.desktopSettings = { onVisibilityChange: handler => { window.visibility = handler },
+          async open(section) {
+            window.actions.push(section)
+            if (window.failSettings === 'refused') return false
+            if (window.failSettings) throw new Error('fixture settings unavailable')
+          } }
+        window.desktopClient = {
+          async status() {
+            window.statusReads++
+            return { phase: 'error', configured: true, restoring: false, route: 'direct', sharing: 'none',
+              restorationError: '端口 18271 已被占用。请在设置中选择其他空闲端口后重试。',
+              localHost: { status: 'starting', current: false, direct: true, backends: [] } }
+          },
+          async openThisComputer() { window.actions.push('local') },
+        }
+      }, theme)
+      await page.goto(url)
+      const local = '[data-testid=start-this-computer]'
+      const issue = '[data-testid=restoration-error]'
+      const settings = '[data-testid=restoration-settings]'
+      await page.waitForSelector(local + ':enabled')
+      await page.waitForSelector(issue, { visible: true })
+      assert.match(await page.$eval(issue, el => el.innerText), /18271.*已被占用/)
+      assert.equal(await page.$eval(settings, el => el.textContent), '检查登录地址设置')
+      assert.ok(await page.$eval(issue, el => el.getBoundingClientRect().right <= innerWidth))
+      assert.deepEqual(await page.evaluate(() => window.actions), [])
+      await page.click(settings)
+      await page.waitForFunction(() => document.querySelector('[data-testid=computer-start]')?.textContent.includes('无法打开设置，请重试。'))
+      assert.match(await page.$eval(issue, el => el.innerText), /18271.*已被占用/)
+      assert.ok(await page.$(local + ':enabled'))
+      await page.evaluate(() => { window.failSettings = 'refused' })
+      await page.click(settings)
+      await page.waitForFunction(() => window.actions.length === 2 && document.querySelector('[data-testid=computer-start]')?.textContent.includes('无法打开设置，请重试。'))
+      assert.match(await page.$eval(issue, el => el.innerText), /18271.*已被占用/)
+      await page.evaluate(() => { window.failSettings = false })
+      await page.click(settings)
+      await page.waitForFunction(() => window.actions.length === 3)
+      assert.deepEqual(await page.evaluate(() => window.actions), ['network', 'network', 'network'])
+      assert.match(await page.$eval(issue, el => el.innerText), /18271.*已被占用/)
+      await page.click(local)
+      assert.deepEqual(await page.evaluate(() => window.actions), ['network', 'network', 'network', 'local'])
+      // A terminal restoration failure must not keep polling the stale starting state.
+      await page.evaluate(() => new Promise(resolve => setTimeout(resolve, 900)))
+      assert.equal(await page.evaluate(() => window.statusReads), 1)
+      await page.click('[data-testid=start-open-computers]')
+      await page.waitForSelector('#login-server', { visible: true })
+      assert.deepEqual(await page.evaluate(() => window.actions), ['network', 'network', 'network', 'local'])
+    } finally { await context.close() }
+  }
+}
+
 export async function verifyComputerDirections(browser, url) {
   const context = await browser.createBrowserContext()
   try {

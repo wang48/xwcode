@@ -43,7 +43,7 @@ function BrowserEndpoints({ current }: { current?: string }) {
     }}>
       <label htmlFor={field}>保存新地址</label>
       <div className="endpoint-address-input"><input id={field} type="text" inputMode="url" autoComplete="url"
-        value={address} placeholder="http://192.168.1.10:8080" spellCheck={false}
+        value={address} placeholder="http://192.168.1.10:6651" spellCheck={false}
         onChange={event => { setAddress(event.target.value); setError('') }} />
         <button type="submit" className="btn-ghost" disabled={!address.trim()}>保存</button></div>
     </form>

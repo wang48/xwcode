@@ -67,6 +67,12 @@ async function testPackage(root, kind, file) {
       // NSIS requires an unquoted /D= as the final argument.
       assert.ok(!/\s/.test(install), 'Runner temp path must support the silent NSIS /D= argument.')
       await run(file, ['/S', '/currentuser', '/D=' + install], { windowsHide: true, env, timeout: 180_000 })
+      // Exercise saved-port recovery in the real installed app before testing
+      // its updater. The regression owns a separate temporary profile.
+      const recovery = await run(process.execPath, [path.join(__dirname, 'windows-port-recovery.mjs'), executable], {
+        windowsHide: true, env, timeout: 300_000,
+      })
+      console.log(recovery.stdout.trim())
       expectedLicense = await digest(license)
       await fs.writeFile(license, 'replaced when the setup actually runs')
     } else {
