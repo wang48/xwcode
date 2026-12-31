@@ -59,6 +59,80 @@ test('Windows Harness runs outside the installation and refreshes only after rep
   await fs.access(source + '.old')
 })
 
+test('concurrent Windows runtime preparation shares one copy and removes it on close', async t => {
+  const { dsh, profile, runtimes } = await fixture(t)
+  const copies = await Promise.all(Array.from({ length: 8 }, () => runtimes.harness(dsh)))
+  assert.equal(new Set(copies.map(copy => copy.executable)).size, 1)
+  assert.equal((await fs.readdir(path.join(profile, 'agent-runtimes'))).length, 1)
+  await runtimes.close()
+  assert.deepEqual(await fs.readdir(path.join(profile, 'agent-runtimes')), [])
+})
+
+test('closing Windows runtimes drains pending discovery and refuses late copies', async t => {
+  const { dsh, profile, runtimes } = await fixture(t)
+  const pending = runtimes.harness(dsh)
+  const rejected = assert.rejects(pending, /closed/)
+  await runtimes.close()
+  await rejected
+  await assert.rejects(runtimes.harness(dsh), /closed/)
+  const files = await fs.readdir(path.join(profile, 'agent-runtimes')).catch(error => {
+    if (error.code === 'ENOENT') return []
+    throw error
+  })
+  assert.deepEqual(files, [])
+  await runtimes.close()
+})
+
+test('closing Windows runtimes waits for in-progress copying before removing the directory', async t => {
+  const { dsh, profile, runtimes } = await fixture(t)
+  const copyFile = fs.copyFile.bind(fs)
+  const started = Promise.withResolvers()
+  const release = Promise.withResolvers()
+  t.mock.method(fs, 'copyFile', async (...args) => {
+    started.resolve()
+    await release.promise
+    return copyFile(...args)
+  })
+  const pending = runtimes.harness(dsh)
+  const rejected = assert.rejects(pending, /closed/)
+  await started.promise
+  let stopped = false
+  const closing = runtimes.close().then(() => { stopped = true })
+  await new Promise(resolve => setImmediate(resolve))
+  assert.equal(stopped, false)
+  release.resolve()
+  await Promise.all([closing, rejected])
+  assert.deepEqual(await fs.readdir(path.join(profile, 'agent-runtimes')), [])
+})
+
+test('failed concurrent Windows copying cleans partial files and can retry', async t => {
+  const { dsh, profile, runtimes } = await fixture(t)
+  const copyFile = fs.copyFile.bind(fs)
+  const firstCopy = Promise.withResolvers()
+  const release = Promise.withResolvers()
+  const copying = t.mock.method(fs, 'copyFile', async (...args) => {
+    if (args[0] === dsh.executable) {
+      firstCopy.resolve()
+      await release.promise
+      throw Object.assign(new Error('disk full'), { code: 'ENOSPC' })
+    }
+    return copyFile(...args)
+  })
+  const first = runtimes.harness(dsh)
+  const firstError = assert.rejects(first, { code: 'ENOSPC' })
+  await firstCopy.promise
+  const second = runtimes.harness(dsh)
+  const secondError = assert.rejects(second, { code: 'ENOSPC' })
+  release.resolve()
+  await Promise.all([firstError, secondError])
+  assert.deepEqual(await fs.readdir(path.join(profile, 'agent-runtimes')), [])
+  copying.mock.restore()
+  const copy = await runtimes.harness(dsh)
+  assert.equal(await fs.readFile(copy.executable, 'utf8'), 'exe')
+  await runtimes.close()
+  assert.deepEqual(await fs.readdir(path.join(profile, 'agent-runtimes')), [])
+})
+
 test('Harness update isolation leaves a CLI and macOS unchanged and rejects linked payloads', async t => {
   const { root, profile, source, dsh, archive, runtimes } = await fixture(t)
   const cli = { executable: process.execPath, cli: path.join(root, 'bin.js') }

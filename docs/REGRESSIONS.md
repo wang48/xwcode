@@ -386,7 +386,7 @@ DSH 正在被 Host 使用时无法更新，更新替换后仍可能使用旧安�
 
 Windows 桌面端的 Codex 子进程可能占用安装文件。共享进程退出后，重试启动仍可能沿用已退出的实例。
 
-**验收**　Windows 的共享与私有服务使用桌面 CLI 的独立副本，保留外部服务和独立 CLI。重试重新检测已退出的实例，不打断活跃服务，旧退出通知不覆盖新实例。
+**验收**　Windows 的共享与私有服务使用桌面 CLI 的独立副本，保留外部服务和独立 CLI。重试重新检测已退出的实例，不打断活跃服务，旧退出通知不覆盖新实例。 同源并发准备共用一份副本，退出时等待正在扫描或复制的操作完成清理，磁盘写入失败后仍可重试。
 
 **复测**　在可丢弃的 Windows 环境分别开启和关闭终端共享，检查官方客户端可替换安装文件，任务结束后重启 XW Code 并确认原线程能继续使用。
 
@@ -526,7 +526,7 @@ Claude 等 ACP 后端的后续项目可能无法显示，Windows 路径大小写
 
 连续打开长会话时，原始历史页、超大工具输出和后台图片会一直占用内存。
 
-**验收**　近期历史共享内存预算，过大内容退回静态预览。收起工具面板后释放输出，重新展开仍能恢复最新内容和滚动位置。
+**验收**　近期历史共享内存预算，过大内容退回静态预览。收起工具面板后释放输出，重新展开仍能恢复最新内容和滚动位置。 复用相同正文的完整快照时仍推进观测时间，拒绝更早发出的迟到结果。
 
 **复测**　用固定的长文本、工具输出和图片样本反复切换会话，记录首次加载、连续切换及空闲后的进程内存。与同机基线比较，检查释放后不会随切换轮数持续增长。
 
@@ -544,9 +544,9 @@ Claude 等 ACP 后端的后续项目可能无法显示，Windows 路径大小写
 
 仅做启动探测的 Codex 进程和隐藏登录窗口会长期驻留，过早回收又可能打断已连接设备。
 
-**验收**　只释放未使用的私有启动进程和从未编辑的隐藏登录页。并发首次访问只唤醒一个进程，保持已有连接及共享进程。
+**验收**　只释放未使用的私有启动进程和从未编辑的隐藏登录页。并发首次访问只唤醒一个进程，保持已有连接及共享进程。 目录探测结束后回收忽略退出信号的临时进程，重复清理共用计时器，进程退出后取消计时。
 
-[efddf40](https://github.com/wang48/xwcode/commit/efddf40)、[40d315b](https://github.com/wang48/xwcode/commit/40d315b) · [codex-startup.test.ts](../xw-code-host/test/codex-startup.test.ts) · [desktop-workspace.test.cjs](../xw-code-desktop/verify/desktop-workspace.test.cjs)
+[efddf40](https://github.com/wang48/xwcode/commit/efddf40)、[40d315b](https://github.com/wang48/xwcode/commit/40d315b) · [codex-startup.test.ts](../xw-code-host/test/codex-startup.test.ts) · [desktop-workspace.test.cjs](../xw-code-desktop/verify/desktop-workspace.test.cjs) · [process-lifecycle.test.ts](../xw-code-host/test/process-lifecycle.test.ts)
 
 ## read-markers
 

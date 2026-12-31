@@ -112,3 +112,5 @@ docker compose up -d --build
 ## 项目说明
 
 XW Code 使用 DSH Remote 的 Host 运行时、协议和 Relay。项目自身代码采用 MIT 许可。[上游与归属](docs/UPSTREAM.md) · [许可证](LICENSE) · [参与开发](CONTRIBUTING.md)
+
+[运行与资源审查](docs/RUNTIME-REVIEW.md)记录临时进程回收、Windows 运行副本、历史缓存和依赖更新的修复与验证范围。

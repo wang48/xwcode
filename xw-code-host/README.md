@@ -46,6 +46,8 @@ node --disable-warning=ExperimentalWarning --experimental-transform-types src/cl
 node --disable-warning=ExperimentalWarning --experimental-transform-types src/cli.ts claude-adapter --dry-run
 ```
 
+Session inspection closes its temporary Codex or ACP process after reading the catalog. If that process ignores the initial termination signal, it is forcibly stopped after two seconds. Existing shared Agent processes keep their normal lifecycle.
+
 The CLI supports `install <id> [--upgrade] [--dry-run] [--yes]`. An actual install requires explicit confirmation. `serve` exposes a loopback API for detection, install/upgrade and local session inspection. Authenticated routes use the local token created by the management API. Keep this token private.
 
 Access diagnostics and management directly at `http://127.0.0.1:<port>` or `http://localhost:<port>` using the actual listener port. Both interfaces accept local tools and same-origin browser requests. Do not expose them through a reverse proxy. Local processes can still reach diagnostics. Check the local application when a diagnostic reports a generic failure.

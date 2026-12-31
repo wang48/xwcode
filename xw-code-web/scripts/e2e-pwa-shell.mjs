@@ -188,7 +188,31 @@ async function checkInsecureInstall(browser, origin) {
     const page = await context.newPage()
     const lan = new URL(origin)
     lan.hostname = 'pwa-http.test'
-    await page.goto(lan.href)
+    // Keep the synthetic HTTP origin in Chromium, but route its requests to
+    // this suite's loopback server. System proxies can intercept test domains
+    // despite Chrome's resolver rules and return their own empty error page.
+    await page.setRequestInterception(true)
+    page.on('request', request => {
+      const route = async () => {
+        const url = new URL(request.url())
+        if (url.origin !== lan.origin) return request.continue()
+        const target = new URL(origin)
+        target.pathname = url.pathname
+        target.search = url.search
+        const headers = { ...request.headers(), 'accept-encoding': 'identity' }
+        delete headers.host
+        const response = await fetch(target, {
+          method: request.method(), headers,
+          body: request.postData(), redirect: 'manual', signal: AbortSignal.timeout(10000),
+        })
+        await request.respond({ status: response.status, headers: Object.fromEntries(response.headers),
+          body: Buffer.from(await response.arrayBuffer()) })
+      }
+      void route().catch(() => request.abort().catch(() => {}))
+    })
+    const response = await page.goto(lan.href)
+    assert.equal(response.status(), 200, 'the synthetic HTTP origin must serve the built app')
+    assert.equal(new URL(page.url()).origin, lan.origin)
     assert.equal(await page.evaluate(() => isSecureContext), false)
     await checkNoticeInView(page, '[data-testid="login-screen"]')
     assert.match(await page.$eval(notice, el => el.textContent), /HTTPS/)

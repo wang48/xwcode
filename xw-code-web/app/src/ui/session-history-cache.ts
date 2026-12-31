@@ -149,8 +149,13 @@ export class SessionHistoryCache {
       if (partial) {
         // Keep the detailed foreground snapshot when its entire text suffix still matches.
         const suffix = entry && historyPreview(entry.messages).slice(-messages.length)
-        if (suffix?.length === messages.length && messages.every((row, i) =>
-          row.id === suffix[i]?.id && row.text === suffix[i]?.text && row.role === suffix[i]?.role)) return
+        if (entry && suffix?.length === messages.length && messages.every((row, i) =>
+          row.id === suffix[i]?.id && row.text === suffix[i]?.text && row.role === suffix[i]?.role)) {
+          // Matching text still confirms a later observation. A delayed request
+          // must not replace it merely because the detailed snapshot was reused.
+          entry.observedAt = observedAt
+          return
+        }
       }
       this.full.delete(key)
       const rows = partial ? messages : historyPreview(messages)

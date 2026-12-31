@@ -112,3 +112,5 @@ Sign in at the configured address in a browser, then pair the computer running y
 ## Project notes
 
 XW Code uses the DSH Remote Host runtime, protocol and Relay. XW Code’s own code is MIT-licensed. [Upstream credits](docs/UPSTREAM.md) · [License](LICENSE) · [Contributing](CONTRIBUTING.md)
+
+The [runtime review in Chinese](docs/RUNTIME-REVIEW.md) records fixes and validation for temporary processes, Windows runtime copies, history caching and dependency updates.

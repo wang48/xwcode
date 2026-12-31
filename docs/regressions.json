@@ -703,14 +703,18 @@
       "c8c1909"
     ],
     "problem": "Windows 桌面端的 Codex 子进程可能占用安装文件。共享进程退出后，重试启动仍可能沿用已退出的实例。",
-    "expected": "Windows 的共享与私有服务使用桌面 CLI 的独立副本，保留外部服务和独立 CLI。重试重新检测已退出的实例，不打断活跃服务，旧退出通知不覆盖新实例。",
+    "expected": "Windows 的共享与私有服务使用桌面 CLI 的独立副本，保留外部服务和独立 CLI。重试重新检测已退出的实例，不打断活跃服务，旧退出通知不覆盖新实例。 同源并发准备共用一份副本，退出时等待正在扫描或复制的操作完成清理，磁盘写入失败后仍可重试。",
     "checks": [
       "xw-code-desktop/verify/windows-agent-cases.cjs#Windows Codex copies only desktop CLI resources and respects independent installations",
       "xw-code-desktop/verify/windows-agent-cases.cjs#Windows Codex can replace its CLI while the isolated app server executable runs",
       "xw-code-desktop/verify/desktop-workspace.test.cjs#Windows private and shared Codex both use the isolated desktop runtime but external servers stay external",
       "xw-code-desktop/verify/desktop-workspace.test.cjs#a failed Windows Codex snapshot does not re-open the original installation and can recover",
       "xw-code-desktop/verify/desktop-workspace.test.cjs#Host retry rediscovers an updated Codex after exit and ignores a late close from the old server",
-      "xw-code-desktop/verify/desktop-workspace.test.cjs#a Codex exit before the listener is adopted allows automatic fallback but rejects explicit startup"
+      "xw-code-desktop/verify/desktop-workspace.test.cjs#a Codex exit before the listener is adopted allows automatic fallback but rejects explicit startup",
+      "xw-code-desktop/verify/windows-agent-cases.cjs#concurrent Windows runtime preparation shares one copy and removes it on close",
+      "xw-code-desktop/verify/windows-agent-cases.cjs#closing Windows runtimes drains pending discovery and refuses late copies",
+      "xw-code-desktop/verify/windows-agent-cases.cjs#closing Windows runtimes waits for in-progress copying before removing the directory",
+      "xw-code-desktop/verify/windows-agent-cases.cjs#failed concurrent Windows copying cleans partial files and can retry"
     ],
     "manual": "在可丢弃的 Windows 环境分别开启和关闭终端共享，检查官方客户端可替换安装文件，任务结束后重启 XW Code 并确认原线程能继续使用。"
   },
@@ -943,13 +947,14 @@
       "db5bf67"
     ],
     "problem": "连续打开长会话时，原始历史页、超大工具输出和后台图片会一直占用内存。",
-    "expected": "近期历史共享内存预算，过大内容退回静态预览。收起工具面板后释放输出，重新展开仍能恢复最新内容和滚动位置。",
+    "expected": "近期历史共享内存预算，过大内容退回静态预览。收起工具面板后释放输出，重新展开仍能恢复最新内容和滚动位置。 复用相同正文的完整快照时仍推进观测时间，拒绝更早发出的迟到结果。",
     "checks": [
       "xw-code-web/app/scripts/smoke-lib.mjs#warm sessions share one memory budget and oversized rows fall back to an inert preview",
       "xw-code-web/app/scripts/smoke-lib.mjs#background sends shed inline images without changing pending sends, live messages or prompt placement",
       "xw-code-web/app/scripts/smoke-lib.mjs#large transcripts stay pinned for live follow only, without their raw event pages",
       "xw-code-web/app/scripts/smoke-lib.mjs#priced pages retain only compact numeric contributions for long text and schemas",
-      "xw-code-web/scripts/e2e-session-folds.mjs#Desktop / closing a live tool log releases its output and restores the latest rows and scroll offsets"
+      "xw-code-web/scripts/e2e-session-folds.mjs#Desktop / closing a live tool log releases its output and restores the latest rows and scroll offsets",
+      "xw-code-web/app/scripts/smoke-lib.mjs#matching passive previews advance the full snapshot watermark before delayed writes arrive"
     ],
     "manual": "用固定的长文本、工具输出和图片样本反复切换会话，记录首次加载、连续切换及空闲后的进程内存。与同机基线比较，检查释放后不会随切换轮数持续增长。"
   },
@@ -977,13 +982,16 @@
       "40d315b"
     ],
     "problem": "仅做启动探测的 Codex 进程和隐藏登录窗口会长期驻留，过早回收又可能打断已连接设备。",
-    "expected": "只释放未使用的私有启动进程和从未编辑的隐藏登录页。并发首次访问只唤醒一个进程，保持已有连接及共享进程。",
+    "expected": "只释放未使用的私有启动进程和从未编辑的隐藏登录页。并发首次访问只唤醒一个进程，保持已有连接及共享进程。 目录探测结束后回收忽略退出信号的临时进程，重复清理共用计时器，进程退出后取消计时。",
     "checks": [
       "xw-code-host/test/codex-startup.test.ts#only an unused, verified private Codex startup process can be released",
       "xw-code-host/test/codex-startup.test.ts#status and pairing stay available, concurrent requests and workspace checks wake one process",
       "xw-code-host/test/codex-startup.test.ts#shared processes and processes with existing peers stay connected",
       "xw-code-desktop/verify/desktop-workspace.test.cjs#only a hidden, untouched remote sign-in window can be released, and reopening keeps its target",
-      "xw-code-desktop/verify/desktop-workspace.test.cjs#preload preserves sign-in state after a gesture, autofill, edits or a login attempt"
+      "xw-code-desktop/verify/desktop-workspace.test.cjs#preload preserves sign-in state after a gesture, autofill, edits or a login attempt",
+      "xw-code-host/test/process-lifecycle.test.ts#a probe that ignores SIGTERM is reaped after its JSON-RPC peer closes",
+      "xw-code-host/test/process-lifecycle.test.ts#repeated cleanup keeps one escalation and stops it when the child exits",
+      "xw-code-host/test/process-lifecycle.test.ts#an already signalled live child still receives one forced termination"
     ]
   },
   {

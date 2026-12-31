@@ -54,7 +54,9 @@ function codexFile(dir, name) {
 function createAgentRuntimes(profile, platform = process.platform) {
   const root = path.join(profile, 'agent-runtimes')
   const copies = new Map()
-  let ready
+  const preparing = new Set()
+  let ready, closing
+  const closed = () => new Error('Agent runtimes are closed')
   async function prepare() {
     await fs.mkdir(root, { recursive: true, mode: 0o700 })
     if (!(await fs.lstat(root)).isDirectory()) throw new Error('Unexpected runtime directory')
@@ -65,11 +67,21 @@ function createAgentRuntimes(profile, platform = process.platform) {
     }
   }
 
-  async function snapshot(kind, source, include, required, rename) {
+  function snapshot(...args) {
+    if (closing) return Promise.reject(closed())
+    const pending = prepareSnapshot(...args)
+    preparing.add(pending)
+    pending.then(() => preparing.delete(pending), () => preparing.delete(pending))
+    return pending
+  }
+
+  async function prepareSnapshot(kind, source, include, required, rename) {
     const { files, directories, key } = await inventory(source, include)
+    if (closing) throw closed()
     if (copies.has(key)) return copies.get(key)
-    for (const file of required) await fs.access(path.join(source, file))
+    // Register the copy before any further I/O lets a concurrent caller pass.
     const pending = (async () => {
+      for (const file of required) await fs.access(path.join(source, file))
       await (ready ??= prepare().catch(error => { ready = undefined; throw error }))
       const dir = await fs.mkdtemp(path.join(root, kind + '-'))
       try {
@@ -77,6 +89,7 @@ function createAgentRuntimes(profile, platform = process.platform) {
         await batches(files, file => fs.copyFile(path.join(source, file), path.join(dir, rename?.(file) ?? file),
           raw.constants.COPYFILE_FICLONE | raw.constants.COPYFILE_EXCL))
         if ((await inventory(source, include)).key !== key) throw new Error('Agent installation changed during startup')
+        if (closing) throw closed()
         return dir
       } catch (error) {
         await fs.rm(dir, { recursive: true, force: true }).catch(() => {})
@@ -111,12 +124,16 @@ function createAgentRuntimes(profile, platform = process.platform) {
     return path.join(dir, 'codex.exe')
   }
 
-  async function close() {
-    for (const pending of copies.values()) {
-      const dir = await pending.catch(() => undefined)
-      if (dir) await fs.rm(dir, { recursive: true, force: true }).catch(() => {})
-    }
-    copies.clear()
+  function close() {
+    return closing ??= (async () => {
+      // Discovery may still be running before a copy enters the cache.
+      await Promise.allSettled([...preparing])
+      for (const pending of copies.values()) {
+        const dir = await pending.catch(() => undefined)
+        if (dir) await fs.rm(dir, { recursive: true, force: true }).catch(() => {})
+      }
+      copies.clear()
+    })()
   }
 
   return { harness, codex, close }
